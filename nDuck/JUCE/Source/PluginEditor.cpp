@@ -1,0 +1,564 @@
+#include "PluginEditor.h"
+
+#include <cmath>
+#include "FactoryPresets.h"
+#include "Theme.h"
+
+using namespace NDuck::theme;
+namespace P = NDuck::params;
+
+namespace
+{
+constexpr int kUserPresetIdBase = 1000;
+constexpr double kMatchMessageSeconds = 10.0;
+
+struct Layout
+{
+    static constexpr int width = 1180;
+    static constexpr int height = 548;
+
+    static inline const juce::Rectangle<int> toolbar { 5, 8, 1170, 41 };
+    static inline const juce::Rectangle<int> leftPanel { 5, 60, 170, 300 };
+    static inline const juce::Rectangle<int> centerPanel { 181, 60, 994, 300 };
+    static inline const juce::Rectangle<int> bottomPanel { 5, 366, 1170, 174 };
+
+    static inline const juce::Rectangle<int> view { 191, 94, 974, 228 };
+    static inline const juce::Rectangle<int> phaseStrip { 191, 328, 974, 24 };
+    static inline const juce::Rectangle<int> corrReadout { 464, 66, 104, 22 };
+    static inline const juce::Rectangle<int> matchOverlay { 235, 102, 922, 24 };
+    static inline const juce::Rectangle<int> bottomContent { 17, 378, 1146, 152 };
+    static inline const juce::Rectangle<int> rateLabel { 592, 66, 40, 22 };
+    static inline const juce::Rectangle<int> rateCombo { 632, 66, 86, 22 };
+};
+
+
+struct ScopeWindow { const char* label; const char* longLabel; double quarterNotes; };
+constexpr std::array<ScopeWindow, 4> kScopeWindows { { { "1/2", "1/2 BEAT", 0.5 }, { "1 BT", "1 BEAT", 1.0 }, { "2 BT", "2 BEATS", 2.0 }, { "1 BAR", "1 BAR", 4.0 } } };
+} // namespace
+
+//==============================================================================
+NDuckAudioProcessorEditor::NDuckAudioProcessorEditor(NDuckAudioProcessor& p)
+    : juce::AudioProcessorEditor(&p)
+    , duckProcessor(p)
+    , depthKnob(p.getState(), P::depth, "Depth")
+    , smoothKnob(p.getState(), P::smooth, "Smooth")
+    , fadeKnob(p.getState(), P::fade, "Fade")
+    , mixKnob(p.getState(), P::mix, "Mix")
+    , gainKnob(p.getState(), P::output, "Track Gain")
+    , scopeView(p.getAnalysis())
+    , phaseToggle(p.getState(), P::rotateOn, "PHASE")
+    , phaseSlider(p.getState(), P::rotateAngle, "Rotate", 54, 40)
+    , matchFreqSlider(p.getState(), P::matchFreq, "Below", 44, 54)
+    , phasePanel(p)
+{
+    setLookAndFeel(&lnf);
+    auto& state = duckProcessor.getState();
+
+    // Toolbar ------------------------------------------------------------------------
+    addAndMakeVisible(powerButton);
+    powerButton.setTooltip("Power (bypass)");
+    powerAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(state, P::power, powerButton);
+
+    for (auto* b : { &presetPrevButton, &presetNextButton, &loadButton, &saveButton, &abCopyButton })
+        addButton(*b);
+    for (auto* b : { &abAButton, &abBButton })
+        addButton(*b, true);
+
+    presetPrevButton.onClick = [this] { stepPreset(-1); };
+    presetNextButton.onClick = [this] { stepPreset(1); };
+    loadButton.onClick = [this] { openPreset(); };
+    saveButton.onClick = [this] { savePreset(); };
+    abAButton.onClick = [this] { duckProcessor.selectABSlot(0); };
+    abBButton.onClick = [this] { duckProcessor.selectABSlot(1); };
+    abCopyButton.onClick = [this] { duckProcessor.copyActiveABSlotToInactive(); };
+    abCopyButton.setTooltip("Copy the active slot to the other one");
+
+    addAndMakeVisible(presetBox);
+    presetBox.onChange = [this]
+    {
+        if (syncingPresetBox)
+            return;
+
+        const int id = presetBox.getSelectedId();
+        if (id >= 1 && id <= static_cast<int>(NDuck::kFactoryPresets.size()))
+            duckProcessor.setCurrentProgram(id - 1);
+        else if (id >= kUserPresetIdBase && id - kUserPresetIdBase < static_cast<int>(userPresetFiles.size()))
+            duckProcessor.loadPresetFromFile(userPresetFiles[static_cast<size_t>(id - kUserPresetIdBase)]);
+
+        refreshPresetDisplay();
+    };
+    rebuildPresetMenu();
+
+    // Left column --------------------------------------------------------------------
+    gainKnob.setBipolar(true);
+    fadeKnob.getSlider().setTooltip("Fade: smooth cosine transition into each new cycle. In SYNC it ends exactly on the beat, "
+                                    "so the bass fades out before the kick instead of being cut (no chewing/clicks)");
+    for (auto* k : { &depthKnob, &smoothKnob, &fadeKnob, &mixKnob, &gainKnob })
+        addAndMakeVisible(*k);
+
+    // Center: curve with kick + bass behind it -----------------------------------------
+    addAndMakeVisible(curveEditor);
+    curveEditor.setCurve(duckProcessor.getCurve());
+    curveEditor.paintBackground = [this] (juce::Graphics& g, juce::Rectangle<float> area)
+    {
+        curveBackground.paint(g, area);
+    };
+    curveEditor.onCurveChanged = [this] (const NDuck::DuckCurve& c) { duckProcessor.setCurve(c, true, false); };
+    curveEditor.onGridChanged = [this] (int divisions) { setUiProperty("uiGridX", divisions); };
+    curveEditor.setGridDivisions(static_cast<int>(getUiProperty("uiGridX", 4)));
+    curveEditor.onHistoryChanged = [this] { updateHistoryButtons(); };
+
+    addChildComponent(scopeView);
+
+    for (auto* b : { &scopeButton, &scopeScButton, &scopePostButton, &scopeShapeButton, &freezeButton })
+        addButton(*b, true);
+    for (auto* b : { &undoButton, &redoButton, &invertButton, &flipButton })
+        addButton(*b);
+
+    scopeButton.setTooltip("Oscilloscope: kick, bass and curve over 1/2 beat .. 1 bar");
+    scopeButton.setToggleState(static_cast<bool>(getUiProperty("uiScope", false)), juce::dontSendNotification);
+    scopeButton.onClick = [this]
+    {
+        scopeButton.setToggleState(!scopeButton.getToggleState(), juce::dontSendNotification);
+        setUiProperty("uiScope", scopeButton.getToggleState());
+        updateCenterView();
+    };
+
+    const std::pair<juce::TextButton*, ScopeView::Trace> traceButtons[] {
+        { &scopeScButton, ScopeView::sc }, { &scopePostButton, ScopeView::post }, { &scopeShapeButton, ScopeView::shape }
+    };
+    for (const auto& [button, trace] : traceButtons)
+    {
+        button->setToggleState(scopeView.isShown(trace), juce::dontSendNotification);
+        button->onClick = [this, b = button, t = trace]
+        {
+            b->setToggleState(!b->getToggleState(), juce::dontSendNotification);
+            scopeView.setShown(t, b->getToggleState());
+        };
+    }
+    freezeButton.onClick = [this] { freezeButton.setToggleState(!freezeButton.getToggleState(), juce::dontSendNotification); scopeView.setFrozen(freezeButton.getToggleState()); };
+
+    for (int i = 0; i < 4; ++i)
+    {
+        auto& b = scopeWindowButtons[static_cast<size_t>(i)];
+        b.setButtonText(kScopeWindows[static_cast<size_t>(i)].label);
+        addButton(b, true);
+        b.onClick = [this, i] { setScopeWindow(i); };
+    }
+    setScopeWindow(static_cast<int>(getUiProperty("uiScopeWindow", 1)));
+
+    undoButton.onClick = [this] { curveEditor.undo(); };
+    redoButton.onClick = [this] { curveEditor.redo(); };
+    invertButton.onClick = [this] { curveEditor.invert(); };
+    flipButton.onClick = [this] { curveEditor.flip(); };
+    undoButton.setTooltip("Undo curve edit (Cmd/Ctrl+Z)");
+    redoButton.setTooltip("Redo curve edit (Shift+Cmd/Ctrl+Z)");
+    invertButton.setTooltip("Invert the curve vertically");
+    flipButton.setTooltip("Mirror the curve in time");
+    updateHistoryButtons();
+
+    // Phase strip ----------------------------------------------------------------------
+    phaseToggle.setTooltip("Phase rotation on/off (no latency)");
+    phaseSlider.getSlider().setTooltip("Rotate the phase of the track until the bass lines up with the kick (double-click = 0)");
+    matchFreqSlider.getSlider().setTooltip("MATCH compares kick and bass below this frequency");
+    phaseMinusButton.setTooltip("Rotate -1 degree");
+    phasePlusButton.setTooltip("Rotate +1 degree");
+    phaseMatchButton.setTooltip("Listens to ~2 s of kick, then rotates the bass to line up with it (includes the Bass Mono phase shift)");
+    addAndMakeVisible(phaseToggle);
+    addAndMakeVisible(phaseSlider);
+    addAndMakeVisible(matchFreqSlider);
+    for (auto* b : { &phaseMinusButton, &phasePlusButton, &phaseMatchButton })
+        addButton(*b);
+    phaseMinusButton.onClick = [this] { nudgePhase(-1); };
+    phasePlusButton.onClick = [this] { nudgePhase(1); };
+    phaseMatchButton.onClick = [this]
+    {
+        duckProcessor.startPhaseMatch();
+        showMatchMessage("MATCH: listening to the kick...");
+        phasePanel.setMessage(matchMessage);
+    };
+
+    // Rate in the curve header --------------------------------------------------------
+    rateBox.addItemList(P::rateNames(), 1);
+    rateBox.setTooltip("Length of one curve cycle");
+    rateAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(state, P::rate, rateBox);
+    addAndMakeVisible(rateBox);
+
+    addAndMakeVisible(phasePanel);
+
+    duckProcessor.addChangeListener(this);
+
+    setSize(Layout::width, Layout::height);
+    updateCenterView();
+    refreshPresetDisplay();
+    timerCallback();
+    startTimerHz(30);
+}
+
+NDuckAudioProcessorEditor::~NDuckAudioProcessorEditor()
+{
+    duckProcessor.removeChangeListener(this);
+    setLookAndFeel(nullptr);
+}
+
+void NDuckAudioProcessorEditor::addButton(juce::TextButton& button, bool toggle)
+{
+    button.setClickingTogglesState(false);
+    button.setToggleable(toggle);
+    addAndMakeVisible(button);
+}
+
+juce::var NDuckAudioProcessorEditor::getUiProperty(const char* name, const juce::var& fallback) const
+{
+    return duckProcessor.getState().state.getProperty(name, fallback);
+}
+
+void NDuckAudioProcessorEditor::setUiProperty(const char* name, const juce::var& value)
+{
+    duckProcessor.getState().state.setProperty(name, value, nullptr);
+}
+
+void NDuckAudioProcessorEditor::nudgePhase(int degrees)
+{
+    const int angle = (juce::roundToInt(duckProcessor.getParam(P::rotateAngle)) + degrees + 360) % 360;
+    duckProcessor.setParam(P::rotateAngle, static_cast<float>(angle));
+    if (duckProcessor.getParam(P::rotateOn) < 0.5f)
+        duckProcessor.setParam(P::rotateOn, 1.0f);
+}
+
+void NDuckAudioProcessorEditor::showMatchMessage(const juce::String& text)
+{
+    matchMessage = text;
+    matchMessageTime = juce::Time::getMillisecondCounterHiRes() * 0.001;
+    repaint(Layout::matchOverlay.expanded(2));
+}
+
+//==============================================================================
+void NDuckAudioProcessorEditor::paint(juce::Graphics& g)
+{
+    g.fillAll(background);
+    g.setColour(body);
+    g.fillRect(getLocalBounds().withTrimmedTop(54));
+
+    drawPanel(g, Layout::toolbar.toFloat(), toolbar, 4.0f);
+    for (const auto& panel : { Layout::leftPanel, Layout::centerPanel, Layout::bottomPanel })
+        drawPanel(g, panel.toFloat(), section);
+
+    drawShadowedText(g, isScopeView() ? "SCOPE" : "CURVE",
+                     { static_cast<float>(Layout::centerPanel.getX() + 12), static_cast<float>(Layout::centerPanel.getY() + 8), 70.0f, 16.0f },
+                     juce::Justification::centredLeft, font(11.0f, juce::Font::bold), text.withAlpha(0.9f));
+
+    if (!isScopeView())
+    {
+        // Legend: what is drawn behind the curve.
+        const int ly = Layout::centerPanel.getY() + 17;
+        g.setFont(font(10.5f, juce::Font::bold));
+        g.setColour(scColour);
+        g.fillRect(260, ly - 1, 12, 3);
+        g.drawText("KICK (SC)", juce::Rectangle<int>(276, ly - 7, 70, 14), juce::Justification::centredLeft);
+        g.setColour(postColour);
+        g.fillRect(350, ly - 1, 12, 3);
+        g.drawText("BASS (POST)", juce::Rectangle<int>(366, ly - 7, 90, 14), juce::Justification::centredLeft);
+
+        const bool present = phaseStats.sidechainPresent;
+        g.setFont(font(11.0f, juce::Font::bold));
+        g.setColour(!present ? textDim : (phaseStats.correlation >= 0.3f ? good : (phaseStats.correlation >= -0.3f ? warn : bad)));
+        g.drawText(present ? "CORR " + juce::String(phaseStats.correlation, 2) : "NO KICK", Layout::corrReadout, juce::Justification::centredLeft);
+
+        g.setFont(font(10.5f, juce::Font::bold));
+        g.setColour(text.withAlpha(0.8f));
+        g.drawText("RATE", Layout::rateLabel, juce::Justification::centredLeft);
+    }
+
+}
+
+void NDuckAudioProcessorEditor::paintOverChildren(juce::Graphics& g)
+{
+    if (isScopeView() || matchMessage.isEmpty())
+        return;
+
+    const bool listening = duckProcessor.isPhaseMatchListening();
+    const double age = juce::Time::getMillisecondCounterHiRes() * 0.001 - matchMessageTime;
+    if (!listening && age > kMatchMessageSeconds)
+        return;
+
+    auto box = Layout::matchOverlay.toFloat();
+    g.setColour(glass.withAlpha(0.88f));
+    g.fillRoundedRectangle(box, 4.0f);
+    drawOutline(g, box, 4.0f);
+
+    if (listening)
+    {
+        const float progress = duckProcessor.getPhaseMatchProgress();
+        g.setColour(accent.withAlpha(0.35f));
+        g.fillRoundedRectangle(box.reduced(2.0f).withWidth((box.getWidth() - 4.0f) * progress), 3.0f);
+    }
+
+    g.setFont(font(11.5f, juce::Font::bold));
+    g.setColour(listening ? accentBright : text);
+    const auto shown = listening ? "MATCH: listening to the kick... " + juce::String(juce::roundToInt(duckProcessor.getPhaseMatchProgress() * 100.0f)) + " %"
+                                 : matchMessage;
+    g.drawFittedText(shown, box.reduced(10.0f, 0.0f).toNearestInt(), juce::Justification::centredLeft, 1);
+}
+
+void NDuckAudioProcessorEditor::resized()
+{
+    // Toolbar
+    constexpr int buttonH = 26;
+    const int ty = Layout::toolbar.getY() + (Layout::toolbar.getHeight() - buttonH) / 2;
+    int x = Layout::toolbar.getX() + 10;
+    powerButton.setBounds(x, ty, 32, buttonH);
+    x += 44;
+    presetPrevButton.setBounds(x, ty, 32, buttonH);
+    x += 38;
+
+    int right = Layout::toolbar.getRight() - 10;
+    for (auto* b : { &abBButton, &abCopyButton, &abAButton })
+    {
+        b->setBounds(right - 32, ty, 32, buttonH);
+        right -= 38;
+    }
+    right -= 6;
+    saveButton.setBounds(right - 56, ty, 56, buttonH);
+    right -= 62;
+    loadButton.setBounds(right - 56, ty, 56, buttonH);
+    right -= 68;
+    presetNextButton.setBounds(right - 32, ty, 32, buttonH);
+    right -= 38;
+    presetBox.setBounds(x, ty, right - x, buttonH);
+
+    // Left column
+    // Two columns: Depth | Smooth, Fade | Mix, Track Gain centred.
+    const int lx = Layout::leftPanel.getX() + 6;
+    const int ly0 = Layout::leftPanel.getY() + 8;
+    depthKnob.setBounds(lx, ly0, 79, 94);
+    smoothKnob.setBounds(lx + 79, ly0, 79, 94);
+    fadeKnob.setBounds(lx, ly0 + 96, 79, 94);
+    mixKnob.setBounds(lx + 79, ly0 + 96, 79, 94);
+    gainKnob.setBounds(lx + 40, ly0 + 192, 79, 94);
+
+    // Center header
+    const int hy = Layout::centerPanel.getY() + 6;
+    int hx = Layout::centerPanel.getRight() - 10;
+    scopeButton.setBounds(hx - 64, hy, 64, 22);
+    hx -= 64 + 14;
+    for (auto* b : { &flipButton, &invertButton, &redoButton, &undoButton })
+    {
+        const int w = (b == &flipButton || b == &invertButton) ? 44 : 52;
+        b->setBounds(hx - w, hy, w, 22);
+        hx -= w + 6;
+    }
+
+    int sx = 260;
+    for (auto* b : { &scopeScButton, &scopePostButton, &scopeShapeButton })
+    {
+        const int w = b == &scopeScButton ? 36 : (b == &scopeShapeButton ? 56 : 48);
+        b->setBounds(sx, hy, w, 22);
+        sx += w + 4;
+    }
+    sx += 14;
+    for (auto& b : scopeWindowButtons)
+    {
+        b.setBounds(sx, hy, 48, 22);
+        sx += 52;
+    }
+    freezeButton.setBounds(sx + 10, hy, 64, 22);
+
+    curveEditor.setBounds(Layout::view);
+    scopeView.setBounds(Layout::view.withHeight(Layout::view.getHeight() + Layout::phaseStrip.getHeight() + 6));
+
+    const auto strip = Layout::phaseStrip;
+    phaseToggle.setBounds(strip.getX(), strip.getY(), 60, strip.getHeight());
+    phaseMinusButton.setBounds(strip.getX() + 66, strip.getY(), 30, strip.getHeight());
+    phaseSlider.setBounds(strip.getX() + 102, strip.getY(), 500, strip.getHeight());
+    phasePlusButton.setBounds(strip.getX() + 608, strip.getY(), 30, strip.getHeight());
+    phaseMatchButton.setBounds(strip.getX() + 650, strip.getY(), 70, strip.getHeight());
+    matchFreqSlider.setBounds(strip.getX() + 732, strip.getY(), strip.getWidth() - 732, strip.getHeight());
+
+    rateBox.setBounds(Layout::rateCombo);
+    phasePanel.setBounds(Layout::bottomContent);
+}
+
+//==============================================================================
+void NDuckAudioProcessorEditor::updateCenterView()
+{
+    const bool scope = isScopeView();
+    curveEditor.setVisible(!scope);
+    scopeView.setVisible(scope);
+
+    for (auto* b : { &undoButton, &redoButton, &invertButton, &flipButton })
+        b->setVisible(!scope);
+    rateBox.setVisible(!scope);
+    for (auto* c : std::initializer_list<juce::Component*> { &phaseToggle, &phaseSlider, &phaseMinusButton, &phasePlusButton, &phaseMatchButton, &matchFreqSlider })
+        c->setVisible(!scope);
+    for (auto* b : { &scopeScButton, &scopePostButton, &scopeShapeButton, &freezeButton })
+        b->setVisible(scope);
+    for (auto& b : scopeWindowButtons)
+        b.setVisible(scope);
+
+    repaint();
+}
+
+void NDuckAudioProcessorEditor::setScopeWindow(int index)
+{
+    index = juce::jlimit(0, 3, index);
+    setUiProperty("uiScopeWindow", index);
+    const auto& window = kScopeWindows[static_cast<size_t>(index)];
+    duckProcessor.getAnalysis().setScopeWindow(window.quarterNotes);
+    scopeView.setBeatsInWindow(window.quarterNotes);
+    scopeView.setWindowLabel(window.longLabel);
+    for (int i = 0; i < 4; ++i)
+        scopeWindowButtons[static_cast<size_t>(i)].setToggleState(i == index, juce::dontSendNotification);
+}
+
+void NDuckAudioProcessorEditor::updateHistoryButtons()
+{
+    undoButton.setEnabled(curveEditor.canUndo());
+    redoButton.setEnabled(curveEditor.canRedo());
+}
+
+//==============================================================================
+void NDuckAudioProcessorEditor::timerCallback()
+{
+    curveEditor.setDepth(duckProcessor.getParam(P::depth) * 0.01f * duckProcessor.getParam(P::mix) * 0.01f);
+    if (scopeView.isVisible())
+        scopeView.refresh();
+
+    // Phase: live correlation, Phase Match progress and result.
+    phaseStats = duckProcessor.getAnalysis().getPhaseStats();
+    repaint(Layout::corrReadout);
+    if (const auto result = duckProcessor.updatePhaseMatch(); result.isNotEmpty())
+    {
+        showMatchMessage(result);
+        phasePanel.setMessage(result);
+    }
+    const bool listening = duckProcessor.isPhaseMatchListening();
+    phaseMatchButton.setButtonText(listening ? juce::String(juce::roundToInt(duckProcessor.getPhaseMatchProgress() * 100.0f)) + " %" : juce::String("MATCH"));
+    if (listening || matchMessage.isNotEmpty())
+        repaint(Layout::matchOverlay.expanded(2));
+
+    // Kick and bass behind the curve: averaged cycles, current rotation, gliding picture.
+    curveBackground.update(duckProcessor.getAnalysis().getCurveScope(),
+                           duckProcessor.getParam(P::rotateOn) > 0.5f, duckProcessor.getParam(P::rotateAngle));
+    if (curveEditor.isVisible())
+        curveEditor.repaint();
+
+    duckProcessor.consumeTriggerFlash();
+    duckProcessor.consumePeakDuckGain();
+    phasePanel.refresh();
+
+    refreshPresetDisplay();
+}
+
+void NDuckAudioProcessorEditor::changeListenerCallback(juce::ChangeBroadcaster*)
+{
+    curveEditor.setCurve(duckProcessor.getCurve());
+    refreshPresetDisplay();
+}
+
+//==============================================================================
+void NDuckAudioProcessorEditor::rebuildPresetMenu()
+{
+    const juce::ScopedValueSetter<bool> guard(syncingPresetBox, true);
+    presetBox.clear(juce::dontSendNotification);
+
+    presetBox.addSectionHeading("Factory");
+    for (int i = 0; i < static_cast<int>(NDuck::kFactoryPresets.size()); ++i)
+        presetBox.addItem(NDuck::kFactoryPresets[static_cast<size_t>(i)].name, i + 1);
+
+    userPresetFiles = duckProcessor.getUserPresetFiles();
+    if (!userPresetFiles.empty())
+    {
+        presetBox.addSeparator();
+        presetBox.addSectionHeading("User");
+        for (int i = 0; i < static_cast<int>(userPresetFiles.size()); ++i)
+            presetBox.addItem(userPresetFiles[static_cast<size_t>(i)].getFileNameWithoutExtension(), kUserPresetIdBase + i);
+    }
+}
+
+void NDuckAudioProcessorEditor::refreshPresetDisplay()
+{
+    auto name = duckProcessor.getCurrentPresetName();
+    if (duckProcessor.isCurrentPresetDirty())
+        name << " *";
+
+    if (presetBox.getText() != name)
+    {
+        const juce::ScopedValueSetter<bool> guard(syncingPresetBox, true);
+        presetBox.setText(name, juce::dontSendNotification);
+    }
+
+    const int slot = duckProcessor.getCurrentABSlot();
+    abAButton.setToggleState(slot == 0, juce::dontSendNotification);
+    abBButton.setToggleState(slot == 1, juce::dontSendNotification);
+    abCopyButton.setButtonText(slot == 0 ? ">" : "<");
+}
+
+void NDuckAudioProcessorEditor::stepPreset(int direction)
+{
+    rebuildPresetMenu();
+
+    std::vector<int> ids;
+    for (int i = 0; i < presetBox.getNumItems(); ++i)
+        ids.push_back(presetBox.getItemId(i));
+
+    if (ids.empty())
+        return;
+
+    int currentId = -1;
+    if (duckProcessor.isCurrentPresetFactory())
+        currentId = duckProcessor.getCurrentProgram() + 1;
+    else
+        for (size_t i = 0; i < userPresetFiles.size(); ++i)
+            if (userPresetFiles[i] == duckProcessor.getCurrentUserPresetFile())
+                currentId = kUserPresetIdBase + static_cast<int>(i);
+
+    const auto it = std::find(ids.begin(), ids.end(), currentId);
+    int position = it == ids.end() ? (direction > 0 ? -1 : 0) : static_cast<int>(std::distance(ids.begin(), it));
+    position = (position + direction + static_cast<int>(ids.size())) % static_cast<int>(ids.size());
+
+    presetBox.setSelectedId(ids[static_cast<size_t>(position)], juce::sendNotificationSync);
+}
+
+void NDuckAudioProcessorEditor::openPreset()
+{
+    fileChooser = std::make_unique<juce::FileChooser>("Load nDuck preset", duckProcessor.getUserPresetDirectory(), "*.nduckpreset");
+    fileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                             [this] (const juce::FileChooser& chooser)
+    {
+        const auto file = chooser.getResult();
+        if (file == juce::File())
+            return;
+
+        juce::String error;
+        if (!duckProcessor.loadPresetFromFile(file, &error))
+            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "nDuck", error);
+
+        rebuildPresetMenu();
+        refreshPresetDisplay();
+    });
+}
+
+void NDuckAudioProcessorEditor::savePreset()
+{
+    auto initial = duckProcessor.getCurrentUserPresetFile();
+    if (initial == juce::File())
+        initial = duckProcessor.getUserPresetDirectory().getChildFile(duckProcessor.getCurrentPresetName() + ".nduckpreset");
+
+    duckProcessor.getUserPresetDirectory().createDirectory();
+    fileChooser = std::make_unique<juce::FileChooser>("Save nDuck preset", initial, "*.nduckpreset");
+    fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting,
+                             [this] (const juce::FileChooser& chooser)
+    {
+        const auto file = chooser.getResult();
+        if (file == juce::File())
+            return;
+
+        juce::String error;
+        if (!duckProcessor.savePresetToFile(file, &error))
+            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "nDuck", error);
+
+        rebuildPresetMenu();
+        refreshPresetDisplay();
+    });
+}
