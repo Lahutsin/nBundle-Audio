@@ -110,9 +110,16 @@ float Filter2::process (float x, Filter2Type type, float cutoffHz, float res, fl
             if (readPos < 0.0f)
                 readPos += (float) size;
             const int i0 = (int) readPos;
+            const int im1 = i0 > 0 ? i0 - 1 : size - 1;
             const int i1 = i0 + 1 < size ? i0 + 1 : 0;
+            const int i2 = i1 + 1 < size ? i1 + 1 : 0;
             const float frac = readPos - (float) i0;
-            const float delayed = comb[(size_t) i0] + (comb[(size_t) i1] - comb[(size_t) i0]) * frac;
+            // 4-point cubic Hermite interpolation keeps high-pitched comb resonances bright and in tune.
+            const float ym1 = comb[(size_t) im1], y0 = comb[(size_t) i0], y1 = comb[(size_t) i1], y2 = comb[(size_t) i2];
+            const float c1 = 0.5f * (y1 - ym1);
+            const float c2 = ym1 - 2.5f * y0 + 2.0f * y1 - 0.5f * y2;
+            const float c3 = 0.5f * (y2 - ym1) + 1.5f * (y0 - y1);
+            const float delayed = ((c3 * frac + c2) * frac + c1) * frac + y0;
             combLowpass += (delayed - combLowpass) * combDamp;                       // damped loop
             const float y = x + combFeedback * combLowpass;
             comb[(size_t) combWrite] = std::abs (y) < 1.0e-15f ? 0.0f : y;

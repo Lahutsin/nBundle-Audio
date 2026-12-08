@@ -188,30 +188,34 @@ void MsegEditor::rebuildShapeCache()
 void MsegEditor::paint (juce::Graphics& g)
 {
     const auto bounds = getLocalBounds().toFloat();
-    g.setColour (kBackground);
-    g.fillRoundedRectangle (bounds, 5.0f);
+    g.setColour (kSurfaceWell);
+    g.fillRoundedRectangle (bounds, 6.0f);
     g.setColour (kOutline);
-    g.drawRoundedRectangle (bounds.reduced (0.5f), 5.0f, 1.0f);
+    g.drawRoundedRectangle (bounds.reduced (0.5f), 6.0f, 1.0f);
 
     const auto a = plotArea();
     for (int i = 0; i <= kGridX; ++i)
     {
         const float x = a.getX() + a.getWidth() * (float) i / (float) kGridX;
-        g.setColour (kOutline.withAlpha (i % 4 == 0 ? 0.9f : 0.35f));
+        g.setColour (kOutline.withAlpha (i % 4 == 0 ? 0.72f : 0.24f));
         g.drawVerticalLine (juce::roundToInt (x), a.getY(), a.getBottom());
     }
     for (int i = 0; i <= kGridY; ++i)
     {
         const float y = a.getY() + a.getHeight() * (float) i / (float) kGridY;
-        g.setColour (kOutline.withAlpha (i % 4 == 0 ? 0.9f : 0.35f));
+        g.setColour (kOutline.withAlpha (i % 4 == 0 ? 0.72f : 0.24f));
         g.drawHorizontalLine (juce::roundToInt (y), a.getX(), a.getRight());
     }
 
     if (! shapeCacheValid)
         rebuildShapeCache();
-    g.setGradientFill (juce::ColourGradient (accent.withAlpha (0.28f), a.getX(), a.getY(), accent.withAlpha (0.03f), a.getX(), a.getBottom(), false));
+    g.setGradientFill (juce::ColourGradient (accent.withAlpha (0.30f), a.getX(), a.getY(),
+                                             accent.withAlpha (0.02f), a.getX(), a.getBottom(), false));
     g.fillPath (shapeFill);
-    g.setColour (accent);
+    // Subtle luminous outer bloom around the active curve
+    g.setColour (accent.withAlpha (0.22f));
+    g.strokePath (shapeStroke, juce::PathStrokeType (3.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    g.setColour (accent.brighter (0.12f));
     g.fillPath (shapeStroke);
 
     // Play position of the newest voice.
@@ -219,10 +223,12 @@ void MsegEditor::paint (juce::Graphics& g)
     {
         int hint = 0;
         const auto p = toScreen (lastPhase, shape.evaluate (lastPhase, hint));
-        g.setColour (kText.withAlpha (0.35f));
+        g.setColour (accent.withAlpha (0.45f));
         g.drawVerticalLine (juce::roundToInt (p.x), a.getY(), a.getBottom());
+        g.setColour (accent.withAlpha (0.38f));
+        g.fillEllipse (juce::Rectangle<float> (13.0f, 13.0f).withCentre (p));
         g.setColour (kText);
-        g.fillEllipse (juce::Rectangle<float> (7.0f, 7.0f).withCentre (p));
+        g.fillEllipse (juce::Rectangle<float> (6.5f, 6.5f).withCentre (p));
     }
 
     for (int i = 1; i < shape.count; ++i)
@@ -233,19 +239,25 @@ void MsegEditor::paint (juce::Graphics& g)
             continue;
         const bool hot = i == hoverHandle || i == dragHandle;
         const auto h = handlePosition (i);
-        g.setColour (kPanel);
+        g.setColour (kSurfaceWell);
         g.fillEllipse (juce::Rectangle<float> (9.0f, 9.0f).withCentre (h));
-        g.setColour (hot ? kText : accent.withAlpha (0.8f));
+        g.setColour (hot ? kText : accent.withAlpha (0.85f));
         g.drawEllipse (juce::Rectangle<float> (9.0f, 9.0f).withCentre (h), 1.5f);
     }
     for (int i = 0; i < shape.count; ++i)
     {
         const bool hot = i == hoverPoint || i == dragPoint;
         const auto p = toScreen (shape.points[(size_t) i].x, shape.points[(size_t) i].y);
-        g.setColour (hot ? kText : accent);
-        g.fillEllipse (juce::Rectangle<float> (hot ? 12.0f : 9.0f, hot ? 12.0f : 9.0f).withCentre (p));
-        g.setColour (kBackground);
-        g.drawEllipse (juce::Rectangle<float> (hot ? 12.0f : 9.0f, hot ? 12.0f : 9.0f).withCentre (p), 1.5f);
+        const float d = hot ? 12.0f : 9.5f;
+        if (hot)
+        {
+            g.setColour (accent.withAlpha (0.35f));
+            g.fillEllipse (juce::Rectangle<float> (18.0f, 18.0f).withCentre (p));
+        }
+        g.setColour (hot ? kText : accent.brighter (0.15f));
+        g.fillEllipse (juce::Rectangle<float> (d, d).withCentre (p));
+        g.setColour (kSurfaceWell);
+        g.drawEllipse (juce::Rectangle<float> (d, d).withCentre (p), 1.5f);
     }
 }
 
@@ -388,7 +400,7 @@ MsegPanel::MsegPanel (SynthEngine& e, Layer l, int i, juce::Colour a, const Cont
     };
     snapButton.setClickingTogglesState (true);
     snapButton.setToggleState (true, juce::dontSendNotification);
-    snapButton.setColour (juce::TextButton::buttonOnColourId, accent.darker (0.45f));
+    snapButton.setColour (juce::TextButton::buttonOnColourId, accent);
     snapButton.setTooltip ("Snap points to the grid (hold Shift for the opposite)");
     snapButton.onClick = [this] { editor.setSnap (snapButton.getToggleState()); };
     addAndMakeVisible (shapeButton);
@@ -492,7 +504,7 @@ ModSlotRow::ModSlotRow (ModMatrix& m, int index, juce::Colour a)
 
     polarity.setClickingTogglesState (true);
     polarity.setTooltip ("UNI: the source adds 0..amount; BI: it swings -amount..+amount around the knob");
-    polarity.setColour (juce::TextButton::buttonOnColourId, kModAccent.darker (0.5f));
+    polarity.setColour (juce::TextButton::buttonOnColourId, kModAccent);
     polarity.onClick = [this]
     {
         polarity.setButtonText (polarity.getToggleState() ? "BI" : "UNI");
@@ -560,15 +572,18 @@ void ModSlotRow::refresh (const juce::StringArray& macroNames, int msegCount)
 void ModSlotRow::paint (juce::Graphics& g)
 {
     const auto r = getLocalBounds().reduced (0, 2).toFloat();
-    g.setColour (kBackground.withAlpha (0.55f));
-    g.fillRoundedRectangle (r, 4.0f);
+    g.setColour (kSurfaceWell.brighter (0.03f));
+    g.fillRoundedRectangle (r, 4.5f);
+    g.setColour (kOutline.withAlpha (0.55f));
+    g.drawRoundedRectangle (r.reduced (0.5f), 4.5f, 0.8f);
     const bool complete = shown.source >= 0 && shown.destination >= 0;
-    g.setColour (complete && ! juce::exactlyEqual (shown.amount, 0.0f) ? kModAccent : kOutline);
+    const bool active = complete && ! juce::exactlyEqual (shown.amount, 0.0f);
+    g.setColour (active ? kModAccent : kOutline);
     g.fillRoundedRectangle (r.withWidth (3.0f), 1.5f);
-    g.setColour (kTextDim);
-    g.setFont (juce::Font (juce::FontOptions (11.0f)));
+    g.setColour (active ? kTextDim.brighter (0.1f) : kTextDim);
+    g.setFont (juce::Font (juce::FontOptions (10.5f)).boldened());
     g.drawText (juce::String (slotIndex + 1).paddedLeft ('0', 2), getLocalBounds().withX (8).withWidth (20), juce::Justification::centredLeft);
-    g.setColour (kTextDim);
+    g.setColour (active ? kModAccent.withAlpha (0.85f) : kTextDim);
     const auto arrowArea = sourceBox.getBounds().withX (sourceBox.getRight()).withWidth (kListColumnGap * 2 + 6).toFloat();
     juce::Path arrow;
     arrow.addArrow ({ arrowArea.getX() + 3.0f, arrowArea.getCentreY(), arrowArea.getRight() - 3.0f, arrowArea.getCentreY() }, 1.2f, 6.0f, 5.0f);

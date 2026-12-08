@@ -21,9 +21,62 @@ int categoryRank (const juce::String& category)
 bool matchesSearch (const PresetEntry& entry, const juce::StringArray& words)
 {
     for (const auto& word : words)
-        if (! entry.name.containsIgnoreCase (word) && ! entry.category.containsIgnoreCase (word))
+    {
+        bool hit = entry.name.containsIgnoreCase (word) || entry.category.containsIgnoreCase (word);
+        for (int i = 0; ! hit && i < entry.tags.size(); ++i)
+            hit = entry.tags[i].containsIgnoreCase (word);
+        if (! hit)
             return false;
+    }
     return true;
+}
+
+juce::StringArray extractTags (const juce::XmlElement& root, PresetKind kind)
+{
+    juce::StringArray tags;
+    bool binaural = false, superSaw = false, analog = false, fx = false, mod = false, filter2 = false;
+    int kbdMode = 0;
+    for (auto* child : root.getChildIterator())
+    {
+        if (child->hasTagName ("MOD_MATRIX"))
+        {
+            if (child->getNumChildElements() > 0)
+                mod = true;
+            continue;
+        }
+        if (! child->hasTagName ("PARAM"))
+            continue;
+        const auto id = child->getStringAttribute ("id");
+        const float v = (float) child->getDoubleAttribute ("value", 0.0);
+        if (id == "perf_kbd_mode")
+            kbdMode = juce::roundToInt (v * 2.0f);
+        else if (id.endsWith ("_binaural") && v > 0.25f)
+            binaural = true;
+        else if (id.endsWith ("_super_mode") && v > 0.25f)
+            superSaw = true;
+        else if ((id.endsWith ("_analog") && v > 0.1f) || (id.endsWith ("_drift") && v > 0.15f))
+            analog = true;
+        else if (id.endsWith ("_f2_routing") && v > 0.25f)
+            filter2 = true;
+        else if (id.endsWith ("_cross_mod") && v > 0.1f)
+            mod = true;
+        else if ((id.endsWith ("_reverb_on") || id.endsWith ("_delay_on") || id.endsWith ("_chorus")
+                  || id.endsWith ("_dist_on") || id.endsWith ("_phaser_on") || id.endsWith ("_flanger_on"))
+                 && v > 0.25f)
+            fx = true;
+    }
+    if (kind == PresetKind::performance)
+    {
+        if (kbdMode == 1)      tags.add ("Dual");
+        else if (kbdMode == 2) tags.add ("Split");
+    }
+    if (binaural) tags.add ("Binaural");
+    if (superSaw) tags.add ("Super");
+    if (analog)   tags.add ("Analog");
+    if (filter2)  tags.add ("F2");
+    if (mod)      tags.add ("Mod");
+    if (fx)       tags.add ("FX");
+    return tags;
 }
 } // namespace
 
@@ -126,9 +179,8 @@ const std::vector<PresetEntry>& PresetLibrary::getFactoryEntries()
         if (data == nullptr || size <= 0)
             continue;
 
-        // Only the root element is needed for the index.
-        juce::XmlDocument document (juce::String::fromUTF8 (data, size));
-        const auto root = document.getDocumentElement (true);
+        // Parse the embedded XML once per process so the browser can display & search character tags.
+        const auto root = juce::XmlDocument::parse (juce::String::fromUTF8 (data, size));
         if (root == nullptr)
             continue;
 
@@ -140,6 +192,7 @@ const std::vector<PresetEntry>& PresetLibrary::getFactoryEntries()
         const auto stem = fileName.upToLastOccurrenceOf (".", false, false);
         entry.name = root->getStringAttribute ("name", displayNameFromFileName (stem));
         entry.category = root->getStringAttribute ("category", isPatch ? "Patches" : "Performances");
+        entry.tags = extractTags (*root, entry.kind);
         entry.order = stem.initialSectionContainingOnly ("0123456789").getIntValue();
         entries.push_back (std::move (entry));
     }

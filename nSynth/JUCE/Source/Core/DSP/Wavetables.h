@@ -20,6 +20,7 @@ public:
     static constexpr int kTableSize = 4096;      // 4096-point single-cycle .ws6 format
     static constexpr int kNumLevels = 22;        // 2048, 1448, 1024, ..., 2, 1 harmonics
     static constexpr int kGuard = 3;             // extra points for 4-point interpolation
+    static constexpr int kLevelStride = kTableSize + kGuard + 1; // 4100 (16-byte aligned stride)
     // Must stay below the smallest ratio between neighbouring levels (4 -> 3: 0.415 octave),
     // otherwise the fade would not be finished when the next level takes over.
     static constexpr double kFadeOctaves = 0.25;
@@ -48,11 +49,11 @@ public:
     float read (int level, double phase) const noexcept;
     float read (const Blend& blend, double phase) const noexcept;
 
-    const float* levelData (int level) const noexcept { return levels[(size_t) level].data(); }
+    const float* levelData (int level) const noexcept { return storage.data() + (size_t) level * kLevelStride; }
     int highestHarmonic (int level) const noexcept { return harmonicsAt (level); }
 
 private:
-    std::array<std::vector<float>, kNumLevels> levels;
+    std::vector<float> storage; // contiguous flat slab: kNumLevels * kLevelStride floats
 };
 
 // Owns the classic DDS1 tables (sine/saw/square/triangle) and the 32 alternative

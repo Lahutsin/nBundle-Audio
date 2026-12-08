@@ -181,23 +181,51 @@ void FxCard::refresh()
 void FxCard::paint (juce::Graphics& g)
 {
     const auto bounds = getLocalBounds().toFloat().reduced (0.5f);
-    g.setColour (kPanel);
-    g.fillRoundedRectangle (bounds, 5.0f);
-    g.setColour (dropHover ? accent : kOutline);
-    g.drawRoundedRectangle (bounds, 5.0f, dropHover ? 2.0f : 1.0f);
-    g.setColour (shownOn ? accent : kOutline);
-    g.fillRect (bounds.withHeight (2.5f).reduced (5.0f, 0.0f));
+    const float corner = 6.0f;
+
+    // Elevated anodized module card
+    g.setGradientFill (juce::ColourGradient (kPanelTop, bounds.getX(), bounds.getY(),
+                                             kPanel, bounds.getX(), bounds.getBottom(), false));
+    g.fillRoundedRectangle (bounds, corner);
+
+    // Header band & top accent rail clipped cleanly to card corners
+    {
+        juce::Graphics::ScopedSaveState clipState (g);
+        juce::Path clip;
+        clip.addRoundedRectangle (bounds, corner);
+        g.reduceClipRegion (clip);
+
+        const auto railColour = shownOn ? accent : kOutlineLight.withAlpha (0.45f);
+        if (shownOn)
+        {
+            const auto headerBand = bounds.withHeight ((float) kHeaderHeight);
+            g.setGradientFill (juce::ColourGradient (accent.withAlpha (0.10f), headerBand.getX(), headerBand.getY(),
+                                                     juce::Colours::transparentBlack, headerBand.getX(), headerBand.getBottom(), false));
+            g.fillRect (headerBand);
+            g.setColour (accent.withAlpha (0.22f));
+            g.fillRect (bounds.withHeight (4.5f));
+        }
+        g.setColour (railColour);
+        g.fillRect (bounds.withHeight (2.0f));
+        g.setColour (kOutline.withAlpha (0.45f));
+        g.drawHorizontalLine (juce::roundToInt (bounds.getY() + (float) kHeaderHeight - 1.0f), bounds.getX() + 6.0f, bounds.getRight() - 6.0f);
+    }
+
+    g.setColour (dropHover ? accent : shownOn ? kOutlineLight.withAlpha (0.7f) : kOutline);
+    g.drawRoundedRectangle (bounds, corner, dropHover ? 2.0f : 1.0f);
 
     auto header = getLocalBounds().reduced (8, 0).removeFromTop (kHeaderHeight).withTrimmedTop (3);
     const auto badge = header.removeFromLeft (20).withSizeKeepingCentre (20, 18).toFloat();
-    g.setColour (shownOn ? accent.withAlpha (0.22f) : kBackground);
+    g.setColour (shownOn ? accent.withAlpha (0.20f) : kSurfaceWell);
     g.fillRoundedRectangle (badge, 4.0f);
-    g.setColour (shownOn ? accent : kTextDim);
-    g.setFont (juce::Font (juce::FontOptions (11.0f)).boldened());
+    g.setColour (shownOn ? accent.withAlpha (0.55f) : kOutline);
+    g.drawRoundedRectangle (badge, 4.0f, 0.8f);
+    g.setColour (shownOn ? accent.brighter (0.25f) : kTextDim);
+    g.setFont (juce::Font (juce::FontOptions (10.5f)).boldened());
     g.drawText (juce::String (chainPosition + 1), badge, juce::Justification::centred);
     header.removeFromLeft (30);
     g.setColour (shownOn ? kText : kTextDim);
-    g.setFont (juce::Font (juce::FontOptions (12.5f)).boldened());
+    g.setFont (juce::Font (juce::FontOptions (12.0f)).boldened());
     g.drawText (juce::String (ModMatrix::getFxModuleName (module)).toUpperCase(), header, juce::Justification::centredLeft);
 
     if (visual.isEmpty())
@@ -209,18 +237,25 @@ void FxCard::paint (juce::Graphics& g)
         paintReductionMeter (g, area);
     else if (module == FxModule::distortion)
     {
-        // Transfer curve of the shaper at the current drive.
-        g.setColour (kBackground);
-        g.fillRoundedRectangle (area, 4.0f);
-        g.setColour (kOutline);
-        g.drawHorizontalLine (juce::roundToInt (area.getCentreY()), area.getX(), area.getRight());
-        g.drawVerticalLine (juce::roundToInt (area.getCentreX()), area.getY(), area.getBottom());
+        // Transfer curve of the shaper at the current drive in a recessed OLED well.
+        g.setColour (kSurfaceWell);
+        g.fillRoundedRectangle (area, 5.0f);
+        g.setColour (kOutline.withAlpha (0.75f));
+        g.drawRoundedRectangle (area.reduced (0.5f), 5.0f, 1.0f);
+
+        const auto plot = area.reduced (6.0f, 6.0f);
+        g.setColour (kOutline.withAlpha (0.45f));
+        g.drawHorizontalLine (juce::roundToInt (plot.getCentreY()), plot.getX(), plot.getRight());
+        g.drawVerticalLine (juce::roundToInt (plot.getCentreX()), plot.getY(), plot.getBottom());
+        // Linear unity reference diagonal
+        g.setColour (kOutlineLight.withAlpha (0.25f));
+        g.drawLine (plot.getBottomLeft().x, plot.getBottomLeft().y, plot.getTopRight().x, plot.getTopRight().y, 1.0f);
+
         const auto type = (DistortionType) juce::roundToInt (raw (pid::distType));
         const float drive = raw (pid::distDrive);
         const float gain = juce::Decibels::decibelsToGain (36.0f * drive), makeup = 1.0f / (1.0f + 1.5f * drive);
         const float steps = std::exp2 (15.0f - 13.0f * drive);
         juce::Path path;
-        const auto plot = area.reduced (6.0f, 6.0f);
         for (int i = 0; i <= 120; ++i)
         {
             const float x = -1.0f + 2.0f * (float) i / 120.0f;
@@ -238,21 +273,30 @@ void FxCard::paint (juce::Graphics& g)
             if (i == 0) path.startNewSubPath (p);
             else        path.lineTo (p);
         }
-        g.setColour (shownOn ? accent : kTextDim);
-        g.strokePath (path, juce::PathStrokeType (1.8f));
+        const auto trace = shownOn ? accent : kTextDim;
+        if (shownOn)
+        {
+            g.setColour (trace.withAlpha (0.24f));
+            g.strokePath (path, juce::PathStrokeType (4.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        }
+        g.setColour (trace);
+        g.strokePath (path, juce::PathStrokeType (1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
     }
 }
 
 void FxCard::paintEqCurve (juce::Graphics& g, juce::Rectangle<float> area) const
 {
-    g.setColour (kBackground);
-    g.fillRoundedRectangle (area, 4.0f);
-    const auto plot = area.reduced (6.0f, 6.0f);
-    g.setColour (kOutline);
+    g.setColour (kSurfaceWell);
+    g.fillRoundedRectangle (area, 5.0f);
+    g.setColour (kOutline.withAlpha (0.75f));
+    g.drawRoundedRectangle (area.reduced (0.5f), 5.0f, 1.0f);
+    const auto plot = area.reduced (6.0f, 5.0f);
+    g.setColour (kOutline.withAlpha (0.55f));
     g.drawHorizontalLine (juce::roundToInt (plot.getCentreY()), plot.getX(), plot.getRight());
     for (double hz : { 100.0, 1000.0, 10000.0 })
     {
         const float x = plot.getX() + plot.getWidth() * (float) (std::log (hz / 20.0) / std::log (1000.0));
+        g.setColour (kOutline.withAlpha (0.35f));
         g.drawVerticalLine (juce::roundToInt (x), plot.getY(), plot.getBottom());
     }
     ThreeBandEq::Settings s { raw (pid::eqLowFreq), raw (pid::eqLowGain), raw (pid::eqMidFreq), raw (pid::eqMidGain),
@@ -269,24 +313,50 @@ void FxCard::paintEqCurve (juce::Graphics& g, juce::Rectangle<float> area) const
         if (i == 0) path.startNewSubPath (p);
         else        path.lineTo (p);
     }
-    g.setColour (shownOn ? accent : kTextDim);
-    g.strokePath (path, juce::PathStrokeType (1.8f));
+    const auto trace = shownOn ? accent : kTextDim;
+    // Translucent area fill between 0 dB axis and EQ curve
+    juce::Path fill = path;
+    fill.lineTo (plot.getRight(), plot.getCentreY());
+    fill.lineTo (plot.getX(), plot.getCentreY());
+    fill.closeSubPath();
+    g.setColour (trace.withAlpha (shownOn ? 0.18f : 0.08f));
+    g.fillPath (fill);
+
+    if (shownOn)
+    {
+        g.setColour (trace.withAlpha (0.25f));
+        g.strokePath (path, juce::PathStrokeType (4.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    }
+    g.setColour (trace);
+    g.strokePath (path, juce::PathStrokeType (1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 }
 
 void FxCard::paintReductionMeter (juce::Graphics& g, juce::Rectangle<float> area) const
 {
     auto r = area;
     g.setColour (kTextDim);
-    g.setFont (juce::Font (juce::FontOptions (10.5f)));
+    g.setFont (juce::Font (juce::FontOptions (10.5f)).boldened());
     g.drawText ("GR", r.removeFromLeft (24.0f), juce::Justification::centredLeft);
     auto value = r.removeFromRight (52.0f);
-    const auto bar = r.withSizeKeepingCentre (r.getWidth(), 8.0f);
-    g.setColour (kBackground);
-    g.fillRoundedRectangle (bar, 3.0f);
+    const auto bar = r.withSizeKeepingCentre (r.getWidth(), 9.0f);
+    g.setColour (kSurfaceWell);
+    g.fillRoundedRectangle (bar, 4.0f);
+    g.setColour (kOutline.withAlpha (0.75f));
+    g.drawRoundedRectangle (bar, 4.0f, 0.8f);
+    // Subtle 6 dB scale ticks
+    g.setColour (kOutline.withAlpha (0.45f));
+    for (int t = 1; t < 4; ++t)
+        g.drawVerticalLine (juce::roundToInt (bar.getX() + bar.getWidth() * (float) t * 0.25f), bar.getY() + 1.5f, bar.getBottom() - 1.5f);
     const float fraction = juce::jlimit (0.0f, 1.0f, -shownReduction / 24.0f);
-    g.setColour (accent);
-    g.fillRoundedRectangle (bar.withWidth (bar.getWidth() * fraction), 3.0f);
+    if (fraction > 0.005f)
+    {
+        const auto fill = bar.reduced (1.0f).withWidth ((bar.getWidth() - 2.0f) * fraction);
+        g.setGradientFill (juce::ColourGradient (accent.brighter (0.15f), fill.getX(), fill.getY(),
+                                                 kNegative, bar.getRight(), fill.getY(), false));
+        g.fillRoundedRectangle (fill, 3.0f);
+    }
     g.setColour (kText);
+    g.setFont (juce::Font (juce::FontOptions (10.5f)));
     g.drawText (juce::String (shownReduction, 1) + " dB", value, juce::Justification::centredRight);
 }
 
@@ -294,9 +364,9 @@ void FxCard::paintOverChildren (juce::Graphics& g)
 {
     if (shownOn)
         return;
-    // Bypassed: the controls stay editable, dimmed.
-    g.setColour (kPanel.withAlpha (0.45f));
-    g.fillRect (getLocalBounds().withTrimmedTop (kHeaderHeight).reduced (2));
+    // Bypassed: the controls stay editable, dimmed cleanly inside the rounded card body.
+    g.setColour (kBackground.withAlpha (0.48f));
+    g.fillRoundedRectangle (getLocalBounds().withTrimmedTop (kHeaderHeight).toFloat().reduced (1.5f), 5.0f);
 }
 
 void FxCard::resized()

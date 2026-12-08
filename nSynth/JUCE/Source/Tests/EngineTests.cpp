@@ -209,6 +209,24 @@ public:
                                 + juce::String (juce::jmax (settled, firstOnset), 5));
                 }
             }
+            // DDS2 mixed in (mix = 0.5) + SUPER 1/2 + resonant filter: stacked unison voices must stay
+            // decorrelated and clear of hard phase-lock spikes on note-on and voice stealing.
+            {
+                Rig rig;
+                rig.setLayer (Layer::upper, pid::dds1Wave, (float) toInt (Dds1Wave::saw));
+                rig.setLayer (Layer::upper, pid::dds2Wave, (float) toInt (Dds2Wave::saw));
+                rig.setLayer (Layer::upper, pid::mix, 0.5f);
+                rig.setLayer (Layer::upper, pid::superMode, (float) toInt (SuperMode::half));
+                rig.setLayer (Layer::upper, pid::res, 0.45f);
+                rig.setLayer (Layer::upper, pid::unison, 1.0f);
+                rig.setLayer (Layer::upper, pid::env2Attack, 0.005f);
+                const auto out = rig.render (28800, { { 0, on (60) }, { 9600, on (64) }, { 19200, on (67) } });
+                expect (allFinite (out.l));
+                expectLessThan (peak (out.l), 0.97f);
+                const float firstAttack = peak ({ out.l.begin(), out.l.begin() + 2400 });
+                const float sustained = (float) rms ({ out.l.begin() + 2400, out.l.begin() + 9600 });
+                expectLessThan (firstAttack, sustained * 4.5f);
+            }
         }
 
         beginTest ("no notes -> digital silence");

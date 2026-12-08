@@ -95,7 +95,7 @@ juce_add_plugin(nSynth
   VERSION ${PROJECT_VERSION}
   COMPANY_NAME "nBundle Audio"
   COMPANY_COPYRIGHT "nBundle Audio"
-  BUNDLE_ID com.opensource.nsynth
+  BUNDLE_ID com.nbundleaudio.nsynth
   PLUGIN_MANUFACTURER_CODE NSYA
   PLUGIN_CODE nSyn
   FORMATS ${NSYNTH_PLUGIN_FORMATS}

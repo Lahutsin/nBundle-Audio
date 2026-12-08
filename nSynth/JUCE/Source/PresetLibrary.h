@@ -18,6 +18,7 @@ struct PresetEntry
     const char* data { nullptr };    // factory presets (embedded XML)
     int dataSize { 0 };
     int order { 0 };                 // factory: position inside its category
+    juce::StringArray tags;          // auto-extracted character tags (Binaural, Super, Analog, FX, Mod, Dual, Split...)
 
     // Stable identity used for favourites and to highlight the loaded preset.
     juce::String key() const;

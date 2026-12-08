@@ -4,6 +4,7 @@
 #include <array>
 #include <vector>
 #include "../Params/Enums.h"
+#include "Halfband.h"
 
 namespace nsynth
 {
@@ -137,9 +138,14 @@ private:
     std::array<std::vector<float>, kLines> lines;
     int lineWrite { 0 };
     std::array<float, kLines> dampState {};
+    std::array<float, kLines> lowDampState {}; // per-line low-frequency feedback damping
     std::array<float, kLines> modCurrent {}, modStep {};
     std::array<double, kLines> modPhase {}, lineBaseSamples {};
     int lineSize { 1 };
+    static constexpr int kErTaps = 4;
+    std::array<std::vector<float>, 2> erBuffer;
+    std::array<std::array<int, kErTaps>, 2> erTapSamples {};
+    int erWrite { 0 };
     float lowCutState[2] {};
     int modCounter { 0 };
     float smoothedMix { -1.0f }, smoothedSize { -1.0f }, smoothedPreDelay { -1.0f };
@@ -150,7 +156,7 @@ private:
 // Returns the wet gain for the current dry sample (1 = no ducking).
 float duckGain (float& envelope, float dryL, float dryR, float duck, double sampleRate) noexcept;
 
-// Distortion with first-order anti-derivative anti-aliasing for the Soft, Hard and Fold curves.
+// Distortion with 2x polyphase half-band oversampling and first-order ADAA for Soft, Hard, Fold and Tube curves.
 class Distortion
 {
 public:
@@ -167,7 +173,10 @@ public:
 
 private:
     double sr { 44100.0 };
-    float lastInput[2] {}, toneState[2] {}, dcIn[2] {}, dcOut[2] {}, held[2] {};
+    HalfbandResampler upsampler[2], downsampler[2];
+    float lastInput[2] {}, lastIntegral[2] {}, toneState[2] {}, dcIn[2] {}, dcOut[2] {}, held[2] {};
+    bool integralValid[2] {};
+    DistortionType lastType { DistortionType::soft };
     int holdCounter { 0 };
 };
 
@@ -286,5 +295,23 @@ public:
 private:
     float b0 { 1.0f }, b1 { 0.0f }, b2 { 0.0f }, a1 { 0.0f }, a2 { 0.0f };
     float z1[2] {}, z2[2] {};
+};
+
+// Analog summing bus stage: subtle transformer/console asymmetric saturation (warm H2/H3 glue),
+// gentle 65 Hz low-end weight (+0.8 dB), and natural 16.5 kHz analog output buffer roll-off.
+class AnalogSummingBus
+{
+public:
+    void prepare (double sampleRate);
+    void reset();
+    void process (juce::AudioBuffer<float>& buffer, int start, int num) noexcept;
+
+private:
+    double lb0 { 1.0 }, lb1 { 0.0 }, lb2 { 0.0 }, la1 { 0.0 }, la2 { 0.0 };
+    double lz1[2] {}, lz2[2] {};
+    double hb0 { 1.0 }, hb1 { 0.0 }, hb2 { 0.0 }, ha1 { 0.0 }, ha2 { 0.0 };
+    double hz1[2] {}, hz2[2] {};
+    double hfG { 0.5 }, hfState[2] {};
+    double dcR { 0.999 }, dcIn[2] {}, dcOut[2] {};
 };
 } // namespace nsynth
