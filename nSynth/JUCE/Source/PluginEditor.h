@@ -71,6 +71,7 @@ private:
         std::unique_ptr<ModPage> modPage;
         std::unique_ptr<FxPage> fxPage;
         std::array<std::vector<ParamControl*>, 3> pageControls;   // the layer's controls per Page
+        std::vector<HeaderMiniView*> miniViews;                   // inline SYNTH header visualizers
     };
 
     struct SwitchedCell
@@ -109,7 +110,19 @@ private:
     nsynth::Layer bottomLayer { nsynth::Layer::upper };
     Page page { Page::synth };
 
+    struct StereoMeter final : public juce::Component,
+                               public juce::SettableTooltipClient
+    {
+        void push (float peakL, float peakR, bool limiting) noexcept;
+        void paint (juce::Graphics& g) override;
+
+        float levelL { 0.0f }, levelR { 0.0f };
+        float holdL { 0.0f }, holdR { 0.0f };
+        int limTicks { 0 };
+    };
+
     juce::Label title, voiceMeter, layerHint;
+    StereoMeter outputMeter;
     PresetDisplay presetDisplay;
     juce::TextButton prevPreset { "<" }, nextPreset { ">" }, savePreset { "SAVE" };
     juce::TextButton upperSelect { "UPPER" }, lowerSelect { "LOWER" };

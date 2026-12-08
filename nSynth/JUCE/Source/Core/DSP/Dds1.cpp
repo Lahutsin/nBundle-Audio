@@ -1,4 +1,5 @@
 #include "Dds1.h"
+#include "Simd4.h"
 
 namespace nsynth
 {
@@ -141,7 +142,8 @@ float Dds1::process (double frequencyHz, const Settings& s, juce::Random& noise,
         return readWave (s.wave, blendFor (kCentroid, centreInc), phase, s, noiseSample);
     }
 
-    float out = 0.0f;
+    alignas (16) float coreOut[8] {};
+    alignas (16) float coreGain[8] {};
     for (int core = 0; core < kNumCores; ++core)
     {
         const bool isCentroid = core == kCentroid;
@@ -155,15 +157,17 @@ float Dds1::process (double frequencyHz, const Settings& s, juce::Random& noise,
         advance (phase, inc, isCentroid ? &centroidWrap : nullptr);
 
         const float gain = isCentroid ? centroidGain : sisterGain;
+        coreGain[core] = gain;
         if (gain > 0.0f)
-        {
-            out += gain * readWave (s.wave, blendFor (core, inc), phase, s, noiseSample);
-        }
+            coreOut[core] = readWave (s.wave, blendFor (core, inc), phase, s, noiseSample);
     }
 
     if (s.wave == Dds1Wave::noise && s.morph <= 0.0f)
         return noiseSample; // seven noise cores are still white noise
 
-    return out;
+    // 4-wide SIMD dot product across the 7 super-saw cores (padded to 8).
+    const auto sum4 = simd::Float4::fma (simd::Float4::load (coreOut), simd::Float4::load (coreGain),
+                                         simd::Float4::load (coreOut + 4) * simd::Float4::load (coreGain + 4));
+    return sum4.hsum();
 }
 } // namespace nsynth

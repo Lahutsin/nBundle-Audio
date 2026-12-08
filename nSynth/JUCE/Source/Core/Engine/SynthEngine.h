@@ -28,6 +28,12 @@ public:
                   const juce::MidiBuffer& midi, double hostBpm);
 
     int getActiveVoices (Layer l) const noexcept { return layer (l).getActiveVoiceCount(); }
+    void consumeOutputMeter (float& peakL, float& peakR, bool& limiting) noexcept
+    {
+        peakL = outputPeakL.exchange (0.0f, std::memory_order_relaxed);
+        peakR = outputPeakR.exchange (0.0f, std::memory_order_relaxed);
+        limiting = limiterEngaged.exchange (false, std::memory_order_relaxed);
+    }
     const SynthLayer& layer (Layer l) const noexcept { return l == Layer::upper ? upper : lower; }
     SynthLayer& layer (Layer l) noexcept { return l == Layer::upper ? upper : lower; }
     ModMatrix& modMatrix (Layer l) noexcept { return layer (l).getModMatrix(); }
@@ -164,6 +170,8 @@ private:
 
     juce::AudioBuffer<float> upperBuffer, lowerBuffer;
     OutputLimiter limiter;
+    std::atomic<float> outputPeakL { 0.0f }, outputPeakR { 0.0f };
+    std::atomic<bool> limiterEngaged { false };
     float lastMasterGain { -1.0f };
     std::vector<ParameterBinding> parameterBindings;
     std::array<std::atomic<int>, 128> learnedCCBinding;

@@ -94,11 +94,22 @@ void VoiceFilter::setParameters (float hpfHz, float lpfHz, float res, Drive newD
 float VoiceFilter::processLadder (float u0) noexcept
 {
     const bool ota = type == FilterType::cascade24;
+    // Subtle asymmetric transistor/OTA bias adds warm even harmonics (H2/H4) alongside odd ones.
+    const float bias = drive == Drive::two ? 0.11f : drive == Drive::one ? 0.065f : 0.022f;
+    const float biasDc = softClip (bias);
+    const float u0Asym = u0 + bias - biasDc;
+    // Signal-dependent cutoff loading ("analog sag") on driven signals gives bass and leads extra weight.
+    const float sagScale = drive == Drive::two ? 0.045f : drive == Drive::one ? 0.022f : 0.0f;
+    const float gEff = sagScale > 0.0f ? g / (1.0f + sagScale * juce::jmin (2.0f, std::abs (lastInput))) : g;
+
     float u = lastInput;
     float est[4] { y[0], y[1], y[2], y[3] };
 
     float a[4], b[4];
-    for (int pass = 0; pass < 2; ++pass)
+    // Adaptive linearization: in the clean linear region (Drive OFF, small signal, low resonance)
+    // tanh(x)/x is within 1e-3 of 1.0, so 1 pass is indistinguishable from 2 passes and halves divisions.
+    const int passes = (drive == Drive::off && k < 1.2f && std::abs (u0) < 0.12f) ? 1 : 2;
+    for (int pass = 0; pass < passes; ++pass)
     {
         // Linearised stage coefficients around the current estimate: y_i = a_i * y_(i-1) + b_i.
         const float tIn = softClipRatio (u);
@@ -122,15 +133,19 @@ float VoiceFilter::processLadder (float u0) noexcept
                 d = softClipRatio (est[i]);
                 previousD = d;
             }
-            const float denominator = 1.0f / (1.0f + g * d);
-            a[i] = g * c * denominator;
+            const float denominator = 1.0f / (1.0f + gEff * d);
+            a[i] = gEff * c * denominator;
             b[i] = s[i] * denominator;
         }
 
+        // Gentle soft-compression in the resonance feedback path above 0.25 leaves small-signal
+        // self-oscillation untouched while making driven resonance bloom organically.
+        const float fbExcess = juce::jmax (0.0f, std::abs (est[3]) - 0.25f);
+        const float kEff = k * (1.0f / (1.0f + 0.045f * fbExcess * fbExcess));
         const float A = a[0] * a[1] * a[2] * a[3];
         const float B = ((b[0] * a[1] + b[1]) * a[2] + b[2]) * a[3] + b[3];
-        const float y4 = (A * u0 + B) / (1.0f + k * A);
-        u = u0 - k * y4;
+        const float y4 = (A * u0Asym + B) / (1.0f + kEff * A);
+        u = u0Asym - kEff * y4;
         est[0] = a[0] * u + b[0];
         est[1] = a[1] * est[0] + b[1];
         est[2] = a[2] * est[1] + b[2];
@@ -148,12 +163,13 @@ float VoiceFilter::processLadder (float u0) noexcept
 
 float VoiceFilter::processSvf (float x) noexcept
 {
-    // TPT state-variable filter; the band-pass integrator saturates, which bounds the
-    // self-oscillation and gives the SVF its round, vocal resonance.
+    // TPT state-variable filter; asymmetric band-pass saturation on Drive 1/2 bounds self-oscillation
+    // and adds warm even harmonics while keeping unit small-signal gain at Drive OFF for 220 Hz self-oscillation.
+    const float bias = drive == Drive::two ? 0.09f : drive == Drive::one ? 0.05f : 0.0f;
     const float hp = (x - (svfDamping + g) * s[0] - s[1]) / (1.0f + svfDamping * g + g * g);
     const float bp = g * hp + s[0];
     const float lp = g * bp + s[1];
-    s[0] = 2.0f * softClip (bp - 0.5f * s[0]);
+    s[0] = 2.0f * (softClip (bp - 0.5f * s[0] + bias) - softClip (bias));
     s[1] = 2.0f * lp - s[1];
     return lp;
 }

@@ -134,6 +134,15 @@ void Voice::setSampleRate (double sr)
     openTopHz = (float) (0.45 * 2.0 * sr); // of the filter rate
     openExponent = openTopHz > kLpfMaxHz ? std::log (openTopHz / kOpenStretchHz) / std::log (kLpfMaxHz / kOpenStretchHz) : 1.0f;
     stretchInput = -1.0f;
+    // AC-coupling / analog buffer phase dispersion all-pass coefficients (~140 Hz and ~4.2 kHz).
+    auto apCoef = [sr] (double hz) noexcept
+    {
+        const double t = std::tan (juce::MathConstants<double>::pi * juce::jmin (hz, 0.45 * sr) / sr);
+        return (float) ((t - 1.0) / (t + 1.0));
+    };
+    ap1Coef = apCoef (140.0);
+    ap2Coef = apCoef (4200.0);
+    ap1X = ap1Y = ap2X = ap2Y = 0.0f;
 }
 
 void Voice::applyEnvelopeSettings (const LayerSnapshot& p) noexcept
@@ -233,6 +242,17 @@ void Voice::begin (const StartInfo& info, const LayerSnapshot& p, bool fromSilen
         env1.reset();
         env2.reset();
         fixedEnv.reset();
+        // Clear residual state from the stolen voice so nothing pops out once stealGain turns off.
+        filter.reset();
+        filter2.reset();
+        upsampler.reset();
+        downsampler.reset();
+        dds2.reset();
+        dds1Delay.fill (0.0f);
+        dds1DelayIndex = 0;
+        lastDds1 = 0.0f;
+        prevCrossMod = 0.0f;
+        ap1X = ap1Y = ap2X = ap2Y = 0.0f;
     }
     const bool keepPhases = ! fromSilence && isAudible();
     note = info.note;
@@ -278,8 +298,23 @@ void Voice::begin (const StartInfo& info, const LayerSnapshot& p, bool fromSilen
     {
         if (! keepPhases)
         {
-            dds1.noteOn (p.superMode);
-            dds2.noteOn();
+            if (info.randomiseOscPhase)
+            {
+                dds1.randomisePhases (rng);
+                dds2.setPhase (rng.nextDouble());
+            }
+            else
+            {
+                dds1.noteOn (p.superMode);
+                dds2.noteOn();
+            }
+            // Wait Dds2::kLatency samples before opening the envelopes so attack starts from 0.0
+            // on the exact sample the aligned oscillators emerge from their 12-sample delay lines.
+            envDelayCountdown = Dds2::kLatency;
+        }
+        else
+        {
+            envDelayCountdown = 0;
         }
         if (info.lfo1Phase >= 0.0)
             lfo1.setPhase (info.lfo1Phase);
@@ -374,6 +409,8 @@ void Voice::kill() noexcept
     stealPending = false;
     active = false;
     gate = false;
+    envDelayCountdown = 0;
+    ap1X = ap1Y = ap2X = ap2Y = 0.0f;
     env1.reset();
     env2.reset();
     fixedEnv.reset();
@@ -496,6 +533,7 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
     int slotCount = 0, destinationCount = 0;
     LayerSnapshot scratch;
     const bool modulating = matrix.anyVoiceDestination;
+    bool audioRateMod = false;
     if (modulating)
     {
         scratch = p;
@@ -505,6 +543,9 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
             const int s = matrix.activeSlots[(size_t) k];
             if (matrix.slotOnLayer[(size_t) s])
                 continue;
+            const auto src = (ModSource) matrix.slots[(size_t) s].source;
+            if (src == ModSource::dds2 || (lfo1Hf && src == ModSource::lfo1))
+                audioRateMod = true;
             const int destination = matrix.slots[(size_t) s].destination;
             auto& position = destinationPosition[(size_t) destination];
             if (position < 0)
@@ -586,21 +627,39 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
         };
     };
 
-    for (int i = startSample; i < startSample + numSamples; ++i)
+    // Slow modulators (ENV/MSEG/LFO/Macro/CC) evaluate on a 16-sample control grid (3 kHz at 48 kHz),
+    // eliminating 16x per-sample pow() calls in convertFrom0to1(); audio-rate sources (DDS2, HF LFO1)
+    // stay strictly per-sample.
+    constexpr int kModControlMask = 15;
+    bool forceModEval = true;
+    const int endSample = startSample + numSamples;
+
+    for (int i = startSample; i < endSample; ++i)
     {
         // ---- modulators ----------------------------------------------------
-        const float e1raw = env1.process();
+        float e1raw = 0.0f, e2 = 0.0f, ampLevel = 0.0f;
+        const bool envDelayed = ! stealPending && envDelayCountdown > 0;
+        if (envDelayed)
+        {
+            --envDelayCountdown;
+        }
+        else
+        {
+            e1raw = env1.process();
+            e2 = env2.process();
+            if (! ampEnvUsesEnv2)
+                fixedEnv.process();
+            ampLevel = ampEnv.getValue();
+        }
         const float e1 = p.env1Mode == Env1Mode::inverted ? -e1raw : e1raw;
-        const float e2 = env2.process();
-        if (! ampEnvUsesEnv2)
-            fixedEnv.process();
-        const float ampLevel = ampEnv.getValue();
 
+        const bool evalMod = modulating && (audioRateMod || forceModEval || ((i - startSample) & kModControlMask) == 0);
+        const bool evalMsegNow = evalMod || i == endSample - 1;
         for (size_t m = 0; m < msegCount; ++m)
         {
-            if (msegTimeModulated[m])
+            if (msegTimeModulated[m] && evalMod)
                 msegIncrement[m] = 1.0 / (msegSeconds (e, (int) m, ctx.bpm) * sampleRate);
-            if (msegUsed[m])
+            if (msegUsed[m] && evalMsegNow)
                 lastMseg[m] = matrix.msegs[m].evaluate ((float) msegPhase[m], msegHint[m]);
             msegPhase[m] += msegIncrement[m];
             if (msegPhase[m] >= 1.0)
@@ -609,8 +668,9 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
 
         lastE1 = e1;
         lastE2 = e2;
-        if (modulating)
+        if (evalMod)
         {
+            forceModEval = false;
             const auto modSources = makeSources();
             std::fill (offsets.begin(), offsets.begin() + destinationCount, 0.0f);
             for (int k = 0; k < slotCount; ++k)
@@ -621,7 +681,7 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
             for (int d = 0; d < destinationCount; ++d)
                 *destinationField[(size_t) d] = destinationRange[(size_t) d]->convertFrom0to1 (
                     juce::jlimit (0.0f, 1.0f, baseNorm[(size_t) d] + offsets[(size_t) d]));
-            if (envelopeTargets && (i & 7) == 0)
+            if (envelopeTargets)
                 applyEnvelopeSettings (e);
         }
 
@@ -668,9 +728,9 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
         const double base = currentPitch + (double) ctx.layerPitchOffset + (double) ribbon + (double) channelTuning
                           + (double) (twinSign * e.binauralDetune * 0.01f) + (double) unisonDetune;
 
-        // ANALOG: this voice's tuning offsets plus the oscillators' own pitch noise (cents -> semitones).
+        // ANALOG: voice-card tuning offsets, 1/f pitch noise, thermal cutoff walk, and power-supply sag.
         const float analog = e.analog;
-        float analog1 = 0.0f, analog2 = 0.0f;
+        float analog1 = 0.0f, analog2 = 0.0f, analogCutSag = 0.0f, analogNoise = 0.0f;
         if (analog > 0.0f)
         {
             if (--noiseCountdown < 0)
@@ -681,12 +741,20 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
                     noiseFrom[osc] = noiseTo[osc];
                     noiseTo[osc] = pitchNoise (osc);
                 }
+                // Slow independent thermal VCF cutoff drift (~0.15 Hz time constant).
+                thermalCutoff += (noiseTo[0] * 0.03f - thermalCutoff) * 0.002f;
             }
             const float towardsFrom = (float) noiseCountdown * (1.0f / (float) kNoiseInterval);
             const float noise1 = noiseTo[0] + (noiseFrom[0] - noiseTo[0]) * towardsFrom;
             const float noise2 = noiseTo[1] + (noiseFrom[1] - noiseTo[1]) * towardsFrom;
-            analog1 = analog * 0.01f * (kTuneSpreadCents * tolerance.dds1Tune + kPitchNoiseCents * noise1);
-            analog2 = analog * 0.01f * (kTuneSpreadCents * tolerance.dds2Tune + kPitchNoiseCents * noise2);
+            const float psuPitchSag = -0.8f * ctx.activeVoiceLoad; // subtle cents dip under heavy polyphony
+            analog1 = analog * 0.01f * (kTuneSpreadCents * tolerance.dds1Tune + kPitchNoiseCents * noise1 + psuPitchSag);
+            analog2 = analog * 0.01f * (kTuneSpreadCents * tolerance.dds2Tune + kPitchNoiseCents * noise2 + psuPitchSag);
+            const float boardLrOffset = side == Side::right ? 0.025f : side == Side::left ? -0.025f : 0.0f;
+            analogCutSag = analog * (thermalCutoff + boardLrOffset - 0.04f * ctx.activeVoiceLoad);
+            // Faint warm analog circuit floor (~-92 dBFS at full ANALOG, pink-filtered).
+            circuitNoiseLp += (noise1 - circuitNoiseLp) * 0.08f;
+            analogNoise = analog * 2.5e-5f * circuitNoiseLp;
         }
 
         double pitch1 = base + range1 + drift1 + analog1 + (toDds1 ? oscMod : 0.0f) + (perfToDds1 ? perfMod : 0.0f);
@@ -707,8 +775,8 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
 
         const float detune = sDetune.next (e.pwDetune, smooth);
         d1s.detune = detune;
-        d1s.morph = juce::jlimit (0.0f, 1.0f, morph);
-        const float pulseWidth = juce::jlimit (0.02f, 0.98f, 0.5f - 0.45f * (detune + pwm));
+        d1s.morph = juce::jlimit (0.0f, 1.0f, morph + analog * 0.012f * tolerance.cutoff);
+        const float pulseWidth = juce::jlimit (0.02f, 0.98f, 0.5f - 0.45f * (detune + pwm) + analog * 0.015f * tolerance.cutoff);
 
         const float cross = sCross.next (juce::jlimit (0.0f, 1.0f, e.crossMod), smooth);
         double f1 = noteToHz (pitch1);
@@ -732,7 +800,42 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
 
         // ---- oscillators -----------------------------------------------------
         WrapEvent wrap;
-        const float d1 = dds1.process (f1, d1s, rng, wrap);
+        float d1 = 0.0f;
+        if (cross > 0.0f && ! syncMode && ! dds2IsLfo)
+        {
+            // Local 2x oversampled cross-mod: halves FM sideband foldback on rich waveforms & high index
+            // while advancing DDS1 by the exact same total phase per base sample.
+            const float modNow = dds2.getLastOutput();
+            const float modMid = 0.5f * (prevCrossMod + modNow);
+            prevCrossMod = modNow;
+            double f1a = noteToHz (pitch1), f1b = f1a;
+            if (p.crossModMode == CrossModMode::linear)
+            {
+                const float dc = Dds2::naiveMean (p.dds2Wave, pulseWidth);
+                const float index = kMaxLinearIndex * cross * cross;
+                f1a *= 1.0 + (double) (index * (modMid - dc));
+                f1b *= 1.0 + (double) (index * (modNow - dc));
+            }
+            else
+            {
+                const float crossOct = cross * 4.0f;
+                f1a *= (double) fastExp2 (crossOct * modMid);
+                f1b *= (double) fastExp2 (crossOct * modNow);
+            }
+            WrapEvent wrapA, wrapB;
+            const float d1a = dds1.process (0.5 * f1a, d1s, rng, wrapA);
+            const float d1b = dds1.process (0.5 * f1b, d1s, rng, wrapB);
+            d1 = 0.5f * (d1a + d1b);
+            if (wrapB.wrapped)
+                wrap = { true, 0.5f * wrapB.fractionAfter };
+            else if (wrapA.wrapped)
+                wrap = { true, 0.5f + 0.5f * wrapA.fractionAfter };
+        }
+        else
+        {
+            prevCrossMod = dds2.getLastOutput();
+            d1 = dds1.process (f1, d1s, rng, wrap);
+        }
         lastDds1 = d1;
         const float d1Aligned = dds1Delay[(size_t) dds1DelayIndex]; // DDS2 output is kLatency samples late (BLEP)
         dds1Delay[(size_t) dds1DelayIndex] = d1;
@@ -747,7 +850,9 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
         if (lfo1Hf && p.lfo1Mode == Lfo1Mode::resetOrDds2) ch2 += l1Raw;
 
         const float m = juce::jlimit (0.0f, 1.0f, sMix.next (juce::jlimit (0.0f, 1.0f, e.mix), smooth));
-        const float osc = ch1 * (1.0f - m) + ch2 * m;
+        float osc = ch1 * (1.0f - m) + ch2 * m;
+        // Subtle analog mixer pre-drive before the VCF (softens harsh hot sums without clipping).
+        osc = osc / (1.0f + 0.055f * std::abs (osc)) + analogNoise;
 
         // ---- VCF -------------------------------------------------------------
         float envSrc = e1;
@@ -762,7 +867,7 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
                             + e.lfo2Vcf * 4.0f * l2
                             + e.bendVcf * 10.0f * bendTotal
                             + keyTrack * ((float) currentPitch - 60.0f) / 12.0f
-                            + velOct + driftCut + analog * kCutoffSpreadOctaves * tolerance.cutoff;
+                            + velOct + driftCut + analog * kCutoffSpreadOctaves * tolerance.cutoff + analogCutSag;
 
         const float lpfBase = sLpf.next (e.lpfHz, smooth);
         const float hpfBase = sHpf.next (e.hpfHz, smooth);
@@ -813,10 +918,11 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
             filtered = 0.0f;
         }
 
-        // ---- VCA -------------------------------------------------------------
+        // ---- VCA (analog punchy taper + subtle OTA warmth + AC-coupling phase dispersion) ---
         // [ASSUMPTION] LFO/DDS2/LFO2 amounts act as multiplicative CV on the envelope level.
         const float velGain = 1.0f - dyn + dyn * velocity;
-        float gain = sVcaEnv.next (e.vcaEnv, smooth) * ampLevel * velGain;
+        const float ampCurve = ampEnvUsesEnv2 ? ampLevel * (0.78f + 0.22f * ampLevel) : ampLevel;
+        float gain = sVcaEnv.next (e.vcaEnv, smooth) * ampCurve * velGain;
         gain *= juce::jmax (0.0f, 1.0f + e.vcaLfo1 * l1Mod);
         gain *= juce::jmax (0.0f, 1.0f + e.vcaDds2 * d2);
         gain *= juce::jmax (0.0f, 1.0f + e.lfo2Vca * l2);
@@ -830,7 +936,13 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
             }
             gain *= levelGain;
         }
-        float out = filtered * gain * kOutputGain * voiceGain;
+        // Subtle OTA VCA compression & 2-stage all-pass phase dispersion (low-mid body, softer digital peaks).
+        const float vcaWarm = filtered / (1.0f + 0.035f * std::abs (filtered));
+        const float disp1 = ap1Coef * vcaWarm + ap1X - ap1Coef * ap1Y;
+        ap1X = vcaWarm; ap1Y = std::abs (disp1) < 1.0e-15f ? 0.0f : disp1;
+        const float disp2 = ap2Coef * disp1 + ap2X - ap2Coef * ap2Y;
+        ap2X = disp1; ap2Y = std::abs (disp2) < 1.0e-15f ? 0.0f : disp2;
+        float out = disp2 * gain * kOutputGain * voiceGain;
         bool startPending = false;
         if (stealPending)
         {
@@ -852,6 +964,7 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
             if (released)
                 release();
             d1s.mirrorDetune = side == Side::right;
+            forceModEval = true;
             continue;
         }
         if (! ampEnv.isActive())

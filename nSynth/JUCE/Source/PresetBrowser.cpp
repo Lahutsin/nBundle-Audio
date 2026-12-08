@@ -139,9 +139,11 @@ PresetBrowser::PresetBrowser (NSynthAudioProcessor& processor) : synth (processo
     for (auto* tab : { &patchesTab, &performancesTab })
     {
         tab->setClickingTogglesState (false);
-        tab->setColour (juce::TextButton::buttonOnColourId, kPerfAccent.darker (0.5f));
+        tab->setColour (juce::TextButton::buttonOnColourId, kPerfAccent);
         addAndMakeVisible (*tab);
     }
+    patchesTab.setConnectedEdges (juce::Button::ConnectedOnRight);
+    performancesTab.setConnectedEdges (juce::Button::ConnectedOnLeft);
     patchesTab.onClick = [this] { setKind (PresetKind::patch); };
     performancesTab.onClick = [this] { setKind (PresetKind::performance); };
 
@@ -150,16 +152,18 @@ PresetBrowser::PresetBrowser (NSynthAudioProcessor& processor) : synth (processo
     targetCaption.setColour (juce::Label::textColourId, kTextDim);
     targetCaption.setJustificationType (juce::Justification::centredRight);
     addAndMakeVisible (targetCaption);
-    upperTarget.setColour (juce::TextButton::buttonOnColourId, kUpperAccent.darker (0.35f));
-    lowerTarget.setColour (juce::TextButton::buttonOnColourId, kLowerAccent.darker (0.35f));
+    upperTarget.setColour (juce::TextButton::buttonOnColourId, kUpperAccent);
+    lowerTarget.setColour (juce::TextButton::buttonOnColourId, kLowerAccent);
+    upperTarget.setConnectedEdges (juce::Button::ConnectedOnRight);
+    lowerTarget.setConnectedEdges (juce::Button::ConnectedOnLeft);
     upperTarget.onClick = [this] { setTargetLayer (Layer::upper); if (onTargetLayerChanged) onTargetLayerChanged (Layer::upper); };
     lowerTarget.onClick = [this] { setTargetLayer (Layer::lower); if (onTargetLayerChanged) onTargetLayerChanged (Layer::lower); };
     addAndMakeVisible (upperTarget);
     addAndMakeVisible (lowerTarget);
 
-    search.setTextToShowWhenEmpty ("Search name or category...", kTextDim);
+    search.setTextToShowWhenEmpty ("Search name, category or tag (binaural, super, analog, fx, mod)...", kTextDim);
     search.setFont (juce::Font (juce::FontOptions (14.0f)));
-    search.setColour (juce::TextEditor::backgroundColourId, kBackground);
+    search.setColour (juce::TextEditor::backgroundColourId, kSurfaceWell);
     search.setColour (juce::TextEditor::outlineColourId, kOutline);
     search.setColour (juce::TextEditor::focusedOutlineColourId, kPerfAccent);
     search.setColour (juce::TextEditor::textColourId, kText);
@@ -514,7 +518,7 @@ void PresetBrowser::paintListBoxItem (int row, juce::Graphics& g, int width, int
               synth.getPresetLibrary().isFavourite (visible[(size_t) row]));
 
     r.removeFromRight (10);
-    auto right = r.removeFromRight (juce::jmin (220, width / 3));
+    auto right = r.removeFromRight (juce::jmin (320, width / 2));
     if (! entry->factory)
     {
         auto badge = right.removeFromRight (42).withSizeKeepingCentre (40, 16).toFloat();
@@ -527,7 +531,29 @@ void PresetBrowser::paintListBoxItem (int row, juce::Graphics& g, int width, int
     }
     g.setColour (kTextDim);
     g.setFont (juce::Font (juce::FontOptions (12.0f)));
-    g.drawText (entry->category, right, juce::Justification::centredRight);
+    const int catW = juce::jmin (110, juce::GlyphArrangement::getStringWidthInt (g.getCurrentFont(), entry->category) + 8);
+    g.drawText (entry->category, right.removeFromRight (catW), juce::Justification::centredRight);
+    right.removeFromRight (8);
+
+    // Compact character tag pills (up to 3 per row)
+    g.setFont (juce::Font (juce::FontOptions (9.2f)).boldened());
+    const int maxTags = juce::jmin (3, entry->tags.size());
+    for (int t = maxTags - 1; t >= 0; --t)
+    {
+        const auto tag = entry->tags[t].toUpperCase();
+        const int tw = juce::GlyphArrangement::getStringWidthInt (g.getCurrentFont(), tag) + 10;
+        if (right.getWidth() < tw)
+            break;
+        const auto pill = right.removeFromRight (tw).withSizeKeepingCentre (tw, 15).toFloat();
+        const auto tagColour = tag == "MOD" ? kModAccent : tag == "FX" ? accent() : kTextDim;
+        g.setColour (tagColour.withAlpha (0.14f));
+        g.fillRoundedRectangle (pill, 3.0f);
+        g.setColour (tagColour.withAlpha (0.45f));
+        g.drawRoundedRectangle (pill, 3.0f, 0.7f);
+        g.setColour (tagColour.brighter (0.2f));
+        g.drawText (tag, pill, juce::Justification::centred);
+        right.removeFromRight (4);
+    }
 
     g.setColour (current ? kText : kText.withAlpha (0.9f));
     g.setFont (juce::Font (juce::FontOptions (14.5f)).withStyle (current ? juce::Font::bold : juce::Font::plain));
@@ -583,7 +609,10 @@ juce::String PresetBrowser::getTooltipForRow (int row)
     const auto* entry = getVisiblePreset (row);
     if (entry == nullptr)
         return {};
-    return entry->name + " - " + entry->category + (entry->factory ? " (factory)" : " (user: " + entry->file.getFullPathName() + ")");
+    juce::String tip = entry->name + " - " + entry->category + (entry->factory ? " (factory)" : " (user: " + entry->file.getFullPathName() + ")");
+    if (! entry->tags.isEmpty())
+        tip << "\nTags: " << entry->tags.joinIntoString (", ");
+    return tip;
 }
 
 void PresetBrowser::textEditorTextChanged (juce::TextEditor&)
@@ -667,15 +696,24 @@ juce::Rectangle<int> PresetBrowser::getPanelBounds() const
 
 void PresetBrowser::paint (juce::Graphics& g)
 {
-    g.fillAll (juce::Colours::black.withAlpha (0.55f));
+    g.fillAll (juce::Colours::black.withAlpha (0.64f));
     const auto panel = getPanelBounds().toFloat();
-    juce::DropShadow (juce::Colours::black.withAlpha (0.6f), 18, {}).drawForRectangle (g, panel.toNearestInt());
-    g.setColour (kPanel);
+    juce::DropShadow (juce::Colours::black.withAlpha (0.72f), 24, { 0, 6 }).drawForRectangle (g, panel.toNearestInt());
+    g.setGradientFill (juce::ColourGradient (kPanelTop, panel.getX(), panel.getY(),
+                                             kPanel, panel.getX(), panel.getBottom(), false));
     g.fillRoundedRectangle (panel, 8.0f);
-    g.setColour (kOutline);
+    {
+        juce::Graphics::ScopedSaveState clipState (g);
+        juce::Path clip;
+        clip.addRoundedRectangle (panel, 8.0f);
+        g.reduceClipRegion (clip);
+        g.setColour (accent().withAlpha (0.24f));
+        g.fillRect (panel.withHeight (5.0f));
+        g.setColour (accent());
+        g.fillRect (panel.withHeight (2.5f));
+    }
+    g.setColour (kOutlineLight.withAlpha (0.75f));
     g.drawRoundedRectangle (panel.reduced (0.5f), 8.0f, 1.0f);
-    g.setColour (accent());
-    g.fillRect (panel.withHeight (3.0f).reduced (8.0f, 0.0f));
 }
 
 void PresetBrowser::resized()

@@ -99,6 +99,11 @@ ParamControl::ParamControl (juce::AudioProcessorValueTreeState& state, const juc
                     button->setTooltip (spec.choices[i]);
                     button->setClickingTogglesState (true);
                     button->setRadioGroupId (kChoiceRadioGroup);
+                    button->setColour (juce::TextButton::buttonOnColourId, accent);
+                    int edges = 0;
+                    if (i > 0) edges |= juce::Button::ConnectedOnLeft;
+                    if (i + 1 < spec.choices.size()) edges |= juce::Button::ConnectedOnRight;
+                    button->setConnectedEdges (edges);
                     button->onClick = [this, i]
                     {
                         combo->setSelectedId (i + 1, juce::sendNotificationSync);
@@ -258,6 +263,23 @@ void ParamControl::setModulationDisplay (bool modulated, float rangeLow, float r
     slider->repaint();
 }
 
+void ParamControl::setModulationTooltip (const juce::String& routesText)
+{
+    if (routesText == modTooltip)
+        return;
+    modTooltip = routesText;
+    updateTooltip();
+}
+
+void ParamControl::updateTooltip()
+{
+    juce::String tip = baseTooltip;
+    if (shownMidiCC >= 0)
+        tip << " [MIDI CC " << shownMidiCC << "]";
+    if (modTooltip.isNotEmpty())
+        tip << "\nMod: " << modTooltip;
+    setTooltip (tip);
+}
 void ParamControl::setCaptionVisible (bool shouldShow)
 {
     captionVisible = shouldShow;
@@ -353,7 +375,7 @@ void ParamControl::refresh (uint32_t midiLearnGeneration)
         midiLearnShown = true;
         shownMidiLearnGeneration = midiLearnGeneration;
         shownMidiCC = getAssignedMidiCC != nullptr ? getAssignedMidiCC() : -1;
-        setTooltip (baseTooltip + (shownMidiCC >= 0 ? " [MIDI CC " + juce::String (shownMidiCC) + "]" : juce::String()));
+        updateTooltip();
         captionChanged = true;
     }
     if (getCaptionText != nullptr && ! caption.isBeingEdited())
@@ -416,21 +438,31 @@ ModSourceChip::ModSourceChip (ModSource s, juce::Colour a)
 
 int ModSourceChip::getPreferredWidth() const
 {
-    return juce::GlyphArrangement::getStringWidthInt (juce::Font (juce::FontOptions (10.5f)).boldened(), label) + 22;
+    return juce::GlyphArrangement::getStringWidthInt (juce::Font (juce::FontOptions (10.5f)).boldened(), label) + 19;
 }
 
 void ModSourceChip::paint (juce::Graphics& g)
 {
     const auto r = getLocalBounds().toFloat().reduced (0.5f);
     const bool hot = isMouseOver() || dragging;
-    g.setColour (inUse ? kModAccent.withAlpha (hot ? 0.35f : 0.22f) : kBackground.withAlpha (hot ? 1.0f : 0.7f));
-    g.fillRoundedRectangle (r, r.getHeight() * 0.5f);
-    g.setColour (inUse ? kModAccent : hot ? kTextDim : kOutline);
-    g.drawRoundedRectangle (r, r.getHeight() * 0.5f, 1.0f);
+    const float radius = r.getHeight() * 0.5f;
+    if (inUse)
+    {
+        g.setGradientFill (juce::ColourGradient (kModAccent.withAlpha (hot ? 0.38f : 0.24f), r.getX(), r.getY(),
+                                                 kModAccent.withAlpha (hot ? 0.22f : 0.12f), r.getX(), r.getBottom(), false));
+    }
+    else
+    {
+        g.setGradientFill (juce::ColourGradient ((hot ? kPanelRaised : kSurfaceWell.brighter (0.04f)), r.getX(), r.getY(),
+                                                 kSurfaceWell, r.getX(), r.getBottom(), false));
+    }
+    g.fillRoundedRectangle (r, radius);
+    g.setColour (inUse ? kModAccent.withAlpha (hot ? 1.0f : 0.85f) : hot ? kOutlineLight : kOutline);
+    g.drawRoundedRectangle (r, radius, 1.0f);
     // Grip dots: this is something to drag.
-    g.setColour (inUse ? kModAccent : kTextDim);
+    g.setColour (inUse ? kModAccent : hot ? kText : kTextDim);
     for (int i = 0; i < 3; ++i)
-        g.fillEllipse (r.getX() + 7.0f, r.getCentreY() - 4.5f + 3.5f * (float) i, 2.2f, 2.2f);
+        g.fillEllipse (r.getX() + 7.0f, r.getCentreY() - 4.5f + 3.5f * (float) i, 2.0f, 2.0f);
     g.setColour (inUse || hot ? kText : kTextDim);
     g.setFont (juce::Font (juce::FontOptions (10.5f)).boldened());
     g.drawText (label, r.withTrimmedLeft (13.0f), juce::Justification::centred);
@@ -459,6 +491,202 @@ void ModSourceChip::mouseUp (const juce::MouseEvent& event)
         onClick();
     dragging = false;
     repaint();
+}
+
+//==============================================================================
+HeaderMiniView::HeaderMiniView (juce::AudioProcessorValueTreeState& state, Layer layer, Mode m, juce::Colour a)
+    : mode (m), accent (a)
+{
+    auto watch = [&] (const char* suffix)
+    {
+        watched.push_back (state.getRawParameterValue (layerParamId (layer, suffix)));
+    };
+    switch (mode)
+    {
+        case Mode::dds1:
+            watch (pid::dds1Wave);
+            watch (pid::pwmWave);
+            break;
+        case Mode::filter:
+            watch (pid::hpf);
+            watch (pid::lpf);
+            watch (pid::res);
+            watch (pid::vcfType);
+            break;
+        case Mode::env1:
+            watch (pid::env1AttackHold);
+            watch (pid::env1Attack);
+            watch (pid::env1DecayHold);
+            watch (pid::env1Decay);
+            watch (pid::env1Sustain);
+            watch (pid::env1Release);
+            watch (pid::env1Mode);
+            break;
+        case Mode::env2:
+            watch (pid::env2Attack);
+            watch (pid::env2DecayHold);
+            watch (pid::env2Decay);
+            watch (pid::env2Sustain);
+            watch (pid::env2Release);
+            break;
+    }
+    cached.assign (watched.size(), 0.0f);
+    refresh();
+}
+
+void HeaderMiniView::refresh()
+{
+    bool dirty = ! initialized;
+    for (size_t i = 0; i < watched.size(); ++i)
+    {
+        const float v = watched[i] != nullptr ? watched[i]->load (std::memory_order_relaxed) : 0.0f;
+        if (! initialized || std::abs (v - cached[i]) > 1.0e-4f)
+        {
+            cached[i] = v;
+            dirty = true;
+        }
+    }
+    initialized = true;
+    if (dirty)
+        repaint();
+}
+
+void HeaderMiniView::paint (juce::Graphics& g)
+{
+    const auto r = getLocalBounds().toFloat().reduced (0.5f);
+    g.setColour (kSurfaceWell);
+    g.fillRoundedRectangle (r, 3.5f);
+    g.setColour (kOutline.withAlpha (0.75f));
+    g.drawRoundedRectangle (r, 3.5f, 0.8f);
+
+    const auto plot = r.reduced (3.0f, 2.0f);
+    if (plot.getWidth() < 6.0f || plot.getHeight() < 4.0f)
+        return;
+
+    juce::Path path;
+    if (mode == Mode::dds1)
+    {
+        const int wave = juce::roundToInt (cached[0]);
+        const float morph = juce::jlimit (0.0f, 1.0f, cached[1]);
+        auto sampleClassic = [] (int w, float p) noexcept -> float
+        {
+            switch (w)
+            {
+                case 0: return std::sin (juce::MathConstants<float>::twoPi * p);
+                case 1: return 2.0f * p - 1.0f;
+                case 2: return p < 0.5f ? 0.92f : -0.92f;
+                case 3: return p < 0.25f ? 4.0f * p : p < 0.75f ? 2.0f - 4.0f * p : 4.0f * p - 4.0f;
+                default: return std::sin (juce::MathConstants<float>::twoPi * p) * 0.7f
+                              + std::sin (juce::MathConstants<float>::twoPi * 3.0f * p) * 0.3f;
+            }
+        };
+        const int pts = 40;
+        for (int i = 0; i <= pts; ++i)
+        {
+            const float p = (float) i / (float) pts;
+            float y = 0.0f;
+            if (wave <= 3)
+            {
+                const float a = sampleClassic (wave, p);
+                const float b = wave < 3 ? sampleClassic (wave + 1, p) : std::sin (p * 37.0f) * 0.75f;
+                y = a + (b - a) * morph;
+            }
+            else if (wave == 4)
+            {
+                const float n = std::sin (p * 53.0f) * std::cos (p * 19.0f);
+                y = n + (sampleClassic (5, p) - n) * morph;
+            }
+            else
+            {
+                const float a = sampleClassic (5, p);
+                const float b = std::sin (juce::MathConstants<float>::twoPi * 2.0f * p) * 0.65f
+                              + std::cos (juce::MathConstants<float>::twoPi * 5.0f * p) * 0.35f;
+                y = a + (b - a) * morph;
+            }
+            const float x = plot.getX() + p * plot.getWidth();
+            const float py = plot.getCentreY() - juce::jlimit (-1.0f, 1.0f, y) * (plot.getHeight() * 0.46f);
+            if (i == 0) path.startNewSubPath (x, py);
+            else        path.lineTo (x, py);
+        }
+        g.setColour (accent.withAlpha (0.28f));
+        g.strokePath (path, juce::PathStrokeType (2.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        g.setColour (accent.brighter (0.15f));
+        g.strokePath (path, juce::PathStrokeType (1.25f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        return;
+    }
+
+    if (mode == Mode::filter)
+    {
+        const float hpfHz = juce::jmax (10.0f, cached[0]);
+        const float lpfHz = juce::jmax (20.0f, cached[1]);
+        const float res = juce::jlimit (0.0f, 1.0f, cached[2]);
+        const int type = juce::roundToInt (cached[3]);
+        const float poles = (type == 0 || type == 2) ? 4.0f : 2.0f;
+        const int pts = 48;
+        for (int i = 0; i <= pts; ++i)
+        {
+            const float normX = (float) i / (float) pts;
+            const float hz = 20.0f * std::pow (1000.0f, normX); // 20 Hz .. 20 kHz
+            // 1-pole HPF magnitude
+            const float rh = hpfHz / hz;
+            const float hpMag = 1.0f / std::sqrt (1.0f + rh * rh);
+            // Lowpass + resonance peak
+            const float rl = hz / lpfHz;
+            const float rl2 = rl * rl;
+            const float q = 0.707f + res * res * 7.0f;
+            const float lpDen = std::sqrt (std::pow (1.0f - rl2, 2.0f) + rl2 / (q * q));
+            const float lpMag = (poles > 3.0f) ? (1.0f / (lpDen * std::sqrt (1.0f + rl2))) : (1.0f / lpDen);
+            const float db = juce::jlimit (-24.0f, 12.0f, 20.0f * std::log10 (juce::jmax (1.0e-4f, hpMag * lpMag)));
+            const float normY = (db + 24.0f) / 36.0f;
+            const float x = plot.getX() + normX * plot.getWidth();
+            const float py = plot.getBottom() - normY * plot.getHeight();
+            if (i == 0) path.startNewSubPath (x, py);
+            else        path.lineTo (x, py);
+        }
+    }
+    else
+    {
+        const bool isEnv1 = mode == Mode::env1;
+        const float ah = isEnv1 ? cached[0] : 0.0f;
+        const float atk = isEnv1 ? cached[1] : cached[0];
+        const float dh = isEnv1 ? cached[2] : cached[1];
+        const float dec = isEnv1 ? cached[3] : cached[2];
+        const float sus = juce::jlimit (0.0f, 1.0f, isEnv1 ? cached[4] : cached[3]);
+        const float rel = isEnv1 ? cached[5] : cached[4];
+        const bool inv = isEnv1 && juce::roundToInt (cached[6]) == 1;
+
+        auto mapTime = [] (float sec) noexcept { return std::log1p (sec * 25.0f); };
+        const float wAh = ah > 1.0e-4f ? mapTime (ah) * 0.4f : 0.0f;
+        const float wAtk = juce::jmax (0.15f, mapTime (atk));
+        const float wDh = dh > 1.0e-4f ? mapTime (dh) * 0.4f : 0.0f;
+        const float wDec = juce::jmax (0.15f, mapTime (dec));
+        const float wSus = 0.65f;
+        const float wRel = juce::jmax (0.15f, mapTime (rel));
+        const float total = wAh + wAtk + wDh + wDec + wSus + wRel;
+
+        auto pt = [&] (float xNorm, float yNorm) -> juce::Point<float>
+        {
+            const float yVal = inv ? (1.0f - yNorm) : yNorm;
+            return { plot.getX() + xNorm * plot.getWidth(), plot.getBottom() - yVal * plot.getHeight() };
+        };
+        float t = 0.0f;
+        path.startNewSubPath (pt (0.0f, 0.0f));
+        if (wAh > 0.0f) { t += wAh / total; path.lineTo (pt (t, 0.0f)); }
+        t += wAtk / total; path.lineTo (pt (t, 1.0f));
+        if (wDh > 0.0f) { t += wDh / total; path.lineTo (pt (t, 1.0f)); }
+        t += wDec / total; path.lineTo (pt (t, sus));
+        t += wSus / total; path.lineTo (pt (t, sus));
+        path.lineTo (pt (1.0f, 0.0f));
+    }
+
+    juce::Path fill = path;
+    fill.lineTo (plot.getRight(), plot.getBottom());
+    fill.lineTo (plot.getX(), plot.getBottom());
+    fill.closeSubPath();
+    g.setColour (accent.withAlpha (0.20f));
+    g.fillPath (fill);
+    g.setColour (accent.brighter (0.15f));
+    g.strokePath (path, juce::PathStrokeType (1.25f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 }
 
 //==============================================================================
@@ -497,15 +725,50 @@ juce::String SectionPanel::titleFor (Section section)
 void SectionPanel::paintFrame (juce::Graphics& g, juce::Rectangle<int> bounds, juce::Colour accent, const juce::String& title)
 {
     auto r = bounds.toFloat().reduced (0.5f);
-    g.setColour (kPanel);
-    g.fillRoundedRectangle (r, 5.0f);
+    const float corner = 6.0f;
+
+    // Subtle elevation gradient for anodized chassis depth
+    g.setGradientFill (juce::ColourGradient (kPanelTop, r.getX(), r.getY(),
+                                             kPanel, r.getX(), r.getBottom(), false));
+    g.fillRoundedRectangle (r, corner);
+
+    // Subtle header band tint
+    {
+        juce::Graphics::ScopedSaveState clipState (g);
+        juce::Path clip;
+        clip.addRoundedRectangle (r, corner);
+        g.reduceClipRegion (clip);
+
+        const auto headerBand = r.withHeight (23.0f);
+        g.setGradientFill (juce::ColourGradient (accent.withAlpha (0.09f), headerBand.getX(), headerBand.getY(),
+                                                 juce::Colours::transparentBlack, headerBand.getX(), headerBand.getBottom(), false));
+        g.fillRect (headerBand);
+
+        // Luminous top accent rail with soft glow
+        g.setColour (accent.withAlpha (0.20f));
+        g.fillRect (r.withHeight (4.5f));
+        g.setGradientFill (juce::ColourGradient (accent.withAlpha (0.95f), r.getX(), r.getY(),
+                                                 accent.withAlpha (0.55f), r.getRight(), r.getY(), false));
+        g.fillRect (r.withHeight (2.0f));
+
+        // Hairline header divider
+        g.setColour (kOutline.withAlpha (0.45f));
+        g.drawHorizontalLine (juce::roundToInt (r.getY() + 22.0f), r.getX() + 6.0f, r.getRight() - 6.0f);
+    }
+
+    // Crisp outer hairline border
     g.setColour (kOutline);
-    g.drawRoundedRectangle (r, 5.0f, 1.0f);
+    g.drawRoundedRectangle (r, corner, 1.0f);
+
+    // Section title with subtle accent pip
+    auto titleArea = bounds.reduced (8, 3).removeFromTop (16);
+    const auto pip = titleArea.removeFromLeft (3).toFloat().withSizeKeepingCentre (3.0f, 9.0f);
     g.setColour (accent);
-    g.fillRect (r.removeFromTop (2.5f).reduced (5.0f, 0.0f));
-    g.setColour (kText);
-    g.setFont (juce::Font (juce::FontOptions (12.0f)).boldened());
-    g.drawText (title.toUpperCase(), bounds.reduced (8, 3).removeFromTop (15), juce::Justification::centredLeft);
+    g.fillRoundedRectangle (pip, 1.5f);
+    titleArea.removeFromLeft (4);
+    g.setColour (kText.withAlpha (0.94f));
+    g.setFont (juce::Font (juce::FontOptions (11.5f)).boldened());
+    g.drawText (title.toUpperCase(), titleArea, juce::Justification::centredLeft);
 }
 
 void SectionPanel::paint (juce::Graphics& g)
@@ -521,7 +784,7 @@ void SectionPanel::resized()
     {
         auto* chip = dynamic_cast<ModSourceChip*> (headerComponents[i].get());
         headerComponents[i]->setBounds (header.removeFromRight (chip != nullptr ? chip->getPreferredWidth() : headerWidths[i]));
-        header.removeFromRight (4);
+        header.removeFromRight (3);
     }
     const int n = (int) cells.size();
     const int rows = juce::jmax (1, (n + columns - 1) / columns);

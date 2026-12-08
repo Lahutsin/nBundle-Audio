@@ -21,12 +21,21 @@ void paintPageFrame (juce::Graphics& g, juce::Rectangle<int> bounds, juce::Colou
 {
     g.fillAll (kBackground);
     const auto panel = bounds.reduced (12).toFloat();
-    g.setColour (kPanel);
+    g.setGradientFill (juce::ColourGradient (kPanelTop, panel.getX(), panel.getY(),
+                                             kPanel, panel.getX(), panel.getBottom(), false));
     g.fillRoundedRectangle (panel, 8.0f);
-    g.setColour (kOutline);
+    {
+        juce::Graphics::ScopedSaveState clipState (g);
+        juce::Path clip;
+        clip.addRoundedRectangle (panel, 8.0f);
+        g.reduceClipRegion (clip);
+        g.setColour (accent.withAlpha (0.22f));
+        g.fillRect (panel.withHeight (5.0f));
+        g.setColour (accent);
+        g.fillRect (panel.withHeight (2.5f));
+    }
+    g.setColour (kOutlineLight.withAlpha (0.7f));
     g.drawRoundedRectangle (panel.reduced (0.5f), 8.0f, 1.0f);
-    g.setColour (accent);
-    g.fillRect (panel.withHeight (3.0f).reduced (8.0f, 0.0f));
 }
 
 // Page name followed by a tag chip (e.g. the edited layer).
@@ -48,11 +57,11 @@ void paintPageTitle (juce::Graphics& g, juce::Rectangle<int> header, const juce:
     g.drawText (tag, chip, juce::Justification::centred);
 }
 
-// One waveform cycle scaled into the area, over a zero line.
+// One waveform cycle scaled into the area, over a zero line, with subtle studio glow.
 void paintCycle (juce::Graphics& g, const std::vector<float>& cycle, juce::Rectangle<float> area,
-                 juce::Colour colour, float thickness, int points)
+                 juce::Colour colour, float thickness, int points, bool glow = false)
 {
-    g.setColour (kOutline);
+    g.setColour (kOutline.withAlpha (0.55f));
     g.drawHorizontalLine (juce::roundToInt (area.getCentreY()), area.getX(), area.getRight());
     if (cycle.empty() || area.getHeight() < 4.0f)
         return;
@@ -66,6 +75,17 @@ void paintCycle (juce::Graphics& g, const std::vector<float>& cycle, juce::Recta
         const float y = area.getCentreY() - juce::jlimit (-1.0f, 1.0f, cycle[idx]) * (area.getHeight() * 0.48f);
         if (i == 0) path.startNewSubPath (x, y);
         else        path.lineTo (x, y);
+    }
+    if (glow)
+    {
+        juce::Path fill = path;
+        fill.lineTo (area.getRight(), area.getCentreY());
+        fill.lineTo (area.getX(), area.getCentreY());
+        fill.closeSubPath();
+        g.setColour (colour.withAlpha (0.12f));
+        g.fillPath (fill);
+        g.setColour (colour.withAlpha (0.25f));
+        g.strokePath (path, juce::PathStrokeType (thickness * 2.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
     }
     g.setColour (colour);
     g.strokePath (path, juce::PathStrokeType (thickness, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
@@ -124,10 +144,10 @@ void WaveSlotGrid::paint (juce::Graphics& g)
         if (! r.intersects (clip))
             continue;
         const bool isSelected = slot == selected, hot = slot == hovered;
-        g.setColour (isSelected ? kPerfAccent.withAlpha (0.14f) : kBackground.withAlpha (hot ? 0.9f : 0.5f));
+        g.setColour (isSelected ? kPerfAccent.withAlpha (0.15f) : hot ? kPanelRaised.withAlpha (0.75f) : kSurfaceWell.withAlpha (0.82f));
         g.fillRoundedRectangle (r.toFloat(), 5.0f);
-        g.setColour (isSelected ? kPerfAccent : hot ? kTextDim : kOutline);
-        g.drawRoundedRectangle (r.toFloat().reduced (0.5f), 5.0f, isSelected ? 1.5f : 1.0f);
+        g.setColour (isSelected ? kPerfAccent : hot ? kOutlineLight : kOutline);
+        g.drawRoundedRectangle (r.toFloat().reduced (0.5f), 5.0f, isSelected ? 1.4f : 1.0f);
 
         auto inner = r.reduced (9, 6);
         auto top = inner.removeFromTop (16);
@@ -138,7 +158,7 @@ void WaveSlotGrid::paint (juce::Graphics& g)
         g.setColour (kText);
         g.drawFittedText (names[slot], top, juce::Justification::centredLeft, 1, 0.8f);
         paintCycle (g, bank->altCycle (slot), inner.toFloat().reduced (0.0f, 4.0f),
-                    isSelected ? kPerfAccent : kTextDim, 1.5f, 128);
+                    isSelected ? kPerfAccent : kTextDim, 1.5f, 128, isSelected);
     }
 }
 
@@ -275,11 +295,15 @@ void WaveBrowserPage::paint (juce::Graphics& g)
 
     r.removeFromTop (kPreviewGap);
     const auto box = r.toFloat();
-    g.setColour (kBackground);
+    g.setColour (kSurfaceWell);
     g.fillRoundedRectangle (box, 8.0f);
     g.setColour (kOutline);
     g.drawRoundedRectangle (box.reduced (0.5f), 8.0f, 1.0f);
-    paintCycle (g, engine.getWaveBank (layer)->altCycle (slot), box.reduced (18.0f, 24.0f), kPerfAccent, 2.5f, 512);
+    // Subtle oscilloscope grid
+    g.setColour (kOutline.withAlpha (0.28f));
+    for (int i = 1; i < 4; ++i)
+        g.drawVerticalLine (juce::roundToInt (box.getX() + box.getWidth() * (float) i * 0.25f), box.getY() + 8.0f, box.getBottom() - 8.0f);
+    paintCycle (g, engine.getWaveBank (layer)->altCycle (slot), box.reduced (18.0f, 24.0f), kPerfAccent, 2.4f, 512, true);
 }
 
 void WaveBrowserPage::resized()

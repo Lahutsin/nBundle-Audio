@@ -63,6 +63,7 @@ public:
     int getParameterIndex() const noexcept { return parameterIndex; }
     // Modulation ring, in fractions of the parameter's normalised range. Repaints when it changes.
     void setModulationDisplay (bool modulated, float rangeLow, float rangeHigh, float live);
+    void setModulationTooltip (const juce::String& routesText);
 
     // Only the control itself (power switches in card headers).
     void setCaptionVisible (bool shouldShow);
@@ -86,11 +87,12 @@ private:
     };
 
     void updateCaption();
+    void updateTooltip();
     void setValueAsGesture (float newValue);
 
     juce::String paramId;
     juce::RangedAudioParameter& parameter;
-    juce::String captionText, baseTooltip;
+    juce::String captionText, baseTooltip, modTooltip;
     juce::Label caption;
     ContextMenuTrigger contextMenuTrigger { *this };
     bool captionVisible { true };
@@ -137,6 +139,25 @@ private:
     juce::Colour accent;
     juce::String label;
     bool inUse { false }, dragging { false };
+};
+
+// Compact inline visualizer pill embedded in SYNTH section headers (DDS1 wave, Filter curve, ENV1/ENV2 ADSR).
+// Repaints only when one of its watched parameters changes.
+class HeaderMiniView final : public juce::Component
+{
+public:
+    enum class Mode { dds1, filter, env1, env2 };
+
+    HeaderMiniView (juce::AudioProcessorValueTreeState& state, nsynth::Layer layer, Mode mode, juce::Colour accent);
+    void refresh();
+    void paint (juce::Graphics& g) override;
+
+private:
+    Mode mode;
+    juce::Colour accent;
+    std::vector<std::atomic<float>*> watched;
+    std::vector<float> cached;
+    bool initialized { false };
 };
 
 // Titled panel laying its controls out on a grid (columns x rows). A control added with

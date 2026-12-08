@@ -23,6 +23,7 @@ struct VoiceContext
     float modLever { 0.0f };          // bender pushed up / CC1, 0..1
     float channelPressure { 0.0f };   // 0..1
     float expression { 0.0f };        // 0..1
+    float activeVoiceLoad { 0.0f };   // 0..1: total engine voice load for subtle analog power-supply sag
 };
 
 struct SmoothedValue
@@ -56,6 +57,7 @@ public:
         double lfo1Phase { -1.0 };    // < 0: keep the free-running phase
         double lfo2Phase { 0.0 };     // layer LFO2 phase => voices start in sync
         bool retrigger { true };      // false: legato (no envelope retrigger)
+        bool randomiseOscPhase { false }; // decorrelate unison stacks so stacked voices do not phase-lock pop at t=0
         uint64_t age { 0 };
         float twinSign { 0.0f };      // binaural x2: -1 / +1 x BINAURAL DETUNE
         float detuneSemitones { 0.0f }; // unison spread of this stacked voice
@@ -168,6 +170,13 @@ private:
     float panL { 0.70710678f }, panR { 0.70710678f };
     uint64_t age { 0 };
     float envTimeScale { 1.0f };
+    float prevCrossMod { 0.0f };
+    int envDelayCountdown { 0 }; // aligns envelope attack=0 with the 12-sample DDS1/DDS2 BLEP latency
+    // Two 1st-order all-pass stages for analog AC-coupling / buffer phase dispersion (unity magnitude).
+    float ap1Coef { 0.0f }, ap1X { 0.0f }, ap1Y { 0.0f };
+    float ap2Coef { 0.0f }, ap2X { 0.0f }, ap2Y { 0.0f };
+    float thermalCutoff { 0.0f };
+    float circuitNoiseLp { 0.0f };
     float lastDds1 { 0.0f };
     std::array<float, Dds2::kLatency> dds1Delay {}; // aligns DDS1 with the BLEP-delayed DDS2
     int dds1DelayIndex { 0 };

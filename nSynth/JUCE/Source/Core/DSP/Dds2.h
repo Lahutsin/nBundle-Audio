@@ -42,6 +42,7 @@ public:
 
     void setSampleRate (double sr) noexcept { sampleRate = sr; }
     void noteOn() noexcept { phase = 0.0; }
+    void setPhase (double p) noexcept { phase = p - std::floor (p); }
     void reset() noexcept { phase = 0.0; blep.reset(); subBlep.reset(); subFlip = false; lastOutput = 0.0f; }
 
     // Output is delayed by kLatency samples (BLEP look-ahead). Pass the DDS1 centroid

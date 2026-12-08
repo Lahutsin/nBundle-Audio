@@ -171,6 +171,7 @@ void SynthEngine::process (juce::AudioBuffer<float>& mix, juce::AudioBuffer<floa
     ctx.modLever = midiModLever;
     ctx.expression = midiExpression;
     ctx.layerPitchOffset = (float) perf.transpose + perf.perfDetune + perf.fineCents / 100.0f;
+    ctx.activeVoiceLoad = juce::jlimit (0.0f, 1.0f, (float) (upper.getActiveVoiceCount() + lower.getActiveVoiceCount()) / 48.0f);
 
     VoiceContext lowerCtx = ctx;
     lowerCtx.layerPitchOffset += perf.lowerDetune; // LOWER LAYER DETUNE
@@ -196,8 +197,32 @@ void SynthEngine::process (juce::AudioBuffer<float>& mix, juce::AudioBuffer<floa
     // Both dry layer signals first: either compressor may key on the other layer.
     upper.finishVoices (n);
     lower.finishVoices (n);
-    upper.applyEffects (upperBuffer, n, &lower.getKeyBuffer());
-    lower.applyEffects (lowerBuffer, n, &upper.getKeyBuffer());
+    if (! upper.isSilenced() && ! lower.isSilenced() && n >= kMinParallelSamples && renderPool.getNumWorkers() >= 1)
+    {
+        struct FxParallelTask
+        {
+            SynthLayer* layers[2];
+            juce::AudioBuffer<float>* dests[2];
+            const juce::AudioBuffer<float>* keys[2];
+            int numSamples;
+        };
+        FxParallelTask fxTask {
+            { &upper, &lower },
+            { &upperBuffer, &lowerBuffer },
+            { &lower.getKeyBuffer(), &upper.getKeyBuffer() },
+            n
+        };
+        renderPool.renderItems (2, 1, &fxTask, [] (void* raw, int idx, int) noexcept
+        {
+            auto& t = *static_cast<FxParallelTask*> (raw);
+            t.layers[idx]->applyEffects (*t.dests[idx], t.numSamples, t.keys[idx]);
+        });
+    }
+    else
+    {
+        upper.applyEffects (upperBuffer, n, &lower.getKeyBuffer());
+        lower.applyEffects (lowerBuffer, n, &upper.getKeyBuffer());
+    }
 
     // MASTER VOLUME ramps across the block: automation never steps.
     const float master = juce::Decibels::decibelsToGain (perf.masterDb, -60.0f);
@@ -210,7 +235,20 @@ void SynthEngine::process (juce::AudioBuffer<float>& mix, juce::AudioBuffer<floa
         mix.addFromWithRamp (ch, 0, lowerBuffer.getReadPointer (ch), n, startMaster, master);
     }
     if (mix.getNumChannels() >= 2)
+    {
         limiter.process (mix.getWritePointer (0), mix.getWritePointer (1), n);
+        const float pL = mix.getMagnitude (0, 0, n);
+        const float pR = mix.getMagnitude (1, 0, n);
+        auto updatePeak = [] (std::atomic<float>& dst, float v) noexcept
+        {
+            float prev = dst.load (std::memory_order_relaxed);
+            while (v > prev && ! dst.compare_exchange_weak (prev, v, std::memory_order_relaxed)) {}
+        };
+        updatePeak (outputPeakL, pL);
+        updatePeak (outputPeakR, pR);
+        if (limiter.getGain() < 0.995f)
+            limiterEngaged.store (true, std::memory_order_relaxed);
+    }
     for (int ch = 2; ch < mix.getNumChannels(); ++ch)
         mix.clear (ch, 0, n);
 
@@ -305,10 +343,12 @@ namespace
 {
 struct CombinedVoiceTask
 {
+    static constexpr int kMaxGroup = 4; // groups Binaural x2 (4 voices/note) onto one worker lane for L1 cache locality
     struct Item
     {
         SynthLayer* layer { nullptr };
-        Voice* voice { nullptr };
+        std::array<Voice*, kMaxGroup> voices {};
+        int voiceCount { 0 };
         int startSample { 0 };
         int numSamples { 0 };
     };
@@ -324,8 +364,9 @@ void SynthEngine::renderCombinedVoiceItem (void* rawContext, int itemIndex, int 
     auto& layer = *item.layer;
     float* left = layer.parallelScratch.getWritePointer (lane * 2);
     float* right = layer.parallelScratch.getWritePointer (lane * 2 + 1);
-    item.voice->render (left, right, item.startSample, item.numSamples,
-                        layer.snap, layer.ctx, *layer.blockModMatrix);
+    for (int k = 0; k < item.voiceCount; ++k)
+        item.voices[(size_t) k]->render (left, right, item.startSample, item.numSamples,
+                                         layer.snap, layer.ctx, *layer.blockModMatrix);
 }
 
 void SynthEngine::renderSegmentsCombined (int hostStart, int hostNum) noexcept
@@ -341,12 +382,22 @@ void SynthEngine::renderSegmentsCombined (int hostStart, int hostNum) noexcept
         const int idx = toInt (layerPtr->getId());
         if (layerPtr->isSilenced())
             continue;
+        // Group up to 4 consecutive active voices (matches Binaural x2 twin pairs) when many voices are active.
+        const int groupSize = layerPtr->getActiveVoiceCount() >= 8 ? CombinedVoiceTask::kMaxGroup : 1;
+        CombinedVoiceTask::Item current { layerPtr, {}, 0, hostStart, hostNum };
         for (auto* voice : layerPtr->voices)
             if (voice->isActive())
             {
-                task.items[(size_t) task.itemCount++] = { layerPtr, voice, hostStart, hostNum };
+                current.voices[(size_t) current.voiceCount++] = voice;
                 ++layerVoiceCounts[(size_t) idx];
+                if (current.voiceCount >= groupSize)
+                {
+                    task.items[(size_t) task.itemCount++] = current;
+                    current.voiceCount = 0;
+                }
             }
+        if (current.voiceCount > 0)
+            task.items[(size_t) task.itemCount++] = current;
     }
 
     if (task.itemCount == 0)
@@ -363,8 +414,9 @@ void SynthEngine::renderSegmentsCombined (int hostStart, int hostNum) noexcept
             auto& layer = *item.layer;
             float* left = layer.hostScratch.getWritePointer (0);
             float* right = layer.hostScratch.getWritePointer (1);
-            item.voice->render (left, right, item.startSample, item.numSamples,
-                                layer.snap, layer.ctx, *layer.blockModMatrix);
+            for (int k = 0; k < item.voiceCount; ++k)
+                item.voices[(size_t) k]->render (left, right, item.startSample, item.numSamples,
+                                                 layer.snap, layer.ctx, *layer.blockModMatrix);
         }
         return;
     }

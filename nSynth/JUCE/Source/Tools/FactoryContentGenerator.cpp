@@ -87,7 +87,7 @@ std::vector<Category> buildCategories()
           { "env2_attack", 0.6f }, { "env2_decay", 1.5f }, { "env2_sustain", 0.85f }, { "env2_release", 2.8f },
           { "lpf", 3000.0f }, { "res", 0.1f }, { "vcf_env", 0.15f },
           { "env1_attack", 1.2f }, { "env1_decay", 3.0f }, { "env1_sustain", 0.4f }, { "env1_release", 3.0f },
-          { "binaural_detune", 9.0f }, { "stereo_width", 0.55f }, { "vca_dynamics", 0.3f }, { "drift", 0.2f }, { "hpf", 90.0f },
+          { "binaural_detune", 9.0f }, { "stereo_width", 0.55f }, { "vca_dynamics", 0.3f }, { "drift", 0.2f }, { "analog", 0.45f }, { "hpf", 90.0f },
           { "chorus", chI }, { "chorus_rate", 0.4f }, { "chorus_depth", 0.5f }, { "chorus_mix", 0.4f },
           { "reverb_mix", 0.3f }, { "reverb_size", 0.85f }, { "reverb_decay", 5.0f }, { "reverb_predelay", 30.0f },
           { "reverb_damp", 7000.0f }, { "reverb_lowcut", 200.0f },
@@ -150,7 +150,7 @@ std::vector<Category> buildCategories()
           { "lpf", 3500.0f }, { "res", 0.2f }, { "vcf_env", 0.35f },
           { "env1_attack", 0.002f }, { "env1_decay", 0.6f }, { "env1_sustain", 0.4f }, { "env1_release", 0.3f },
           { "lfo1_rate", 0.71f }, { "lfo1_delay", 0.6f }, { "mod_lfo1", 0.07f }, { "lfo2_dds", 0.14f },
-          { "vca_dynamics", 0.4f }, { "hpf", 60.0f },
+          { "vca_dynamics", 0.4f }, { "analog", 0.25f }, { "hpf", 60.0f },
           { "delay_div", d8D }, { "delay_mix", 0.14f }, { "delay_fb", 0.35f }, { "delay_pingpong", 1.0f },
           { "reverb_mix", 0.12f }, { "reverb_size", 0.55f }, { "reverb_decay", 2.0f } },
         {
@@ -196,7 +196,7 @@ std::vector<Category> buildCategories()
           { "env2_attack", 0.001f }, { "env2_decay", 0.6f }, { "env2_sustain", 0.8f }, { "env2_release", 0.12f },
           { "lpf", 960.0f }, { "res", 0.2f }, { "vcf_env", 0.4f },
           { "env1_attack", 0.001f }, { "env1_decay", 0.35f }, { "env1_sustain", 0.15f }, { "env1_release", 0.15f },
-          { "vca_dynamics", 0.5f }, { "hpf", 25.0f }, { "drift", 0.08f }, { "lfo2_dds", 0.0f } },
+          { "vca_dynamics", 0.5f }, { "hpf", 25.0f }, { "drift", 0.08f }, { "analog", 0.35f }, { "lfo2_dds", 0.0f } },
         {
             { "Anchor Point", { { "dds1_wave", saw }, { "dds2_range", rLfo }, { "dds2_mode", subSquare }, { "mix", 0.4f },
                                 { "lpf", 830.0f }, { "vcf_env", 0.45f }, { "res", 0.25f } } },
@@ -246,7 +246,7 @@ std::vector<Category> buildCategories()
           { "env2_attack", 0.002f }, { "env2_decay", 2.2f }, { "env2_sustain", 0.35f }, { "env2_release", 0.5f },
           { "lpf", 3000.0f }, { "res", 0.05f }, { "vcf_env", 0.3f },
           { "env1_attack", 0.001f }, { "env1_decay", 1.2f }, { "env1_sustain", 0.2f }, { "env1_release", 0.5f },
-          { "vca_dynamics", 0.7f }, { "hpf", 60.0f },
+          { "vca_dynamics", 0.7f }, { "analog", 0.30f }, { "hpf", 60.0f },
           { "chorus", chI }, { "chorus_mix", 0.35f }, { "chorus_rate", 0.6f },
           { "reverb_mix", 0.14f }, { "reverb_size", 0.6f }, { "reverb_decay", 2.2f } },
         {
@@ -311,7 +311,7 @@ std::vector<Category> buildCategories()
           { "env2_attack", 0.001f }, { "env2_decay", 0.45f }, { "env2_sustain", 0.0f }, { "env2_release", 0.3f },
           { "lpf", 500.0f }, { "res", 0.25f }, { "vcf_env", 0.55f },
           { "env1_attack", 0.001f }, { "env1_decay", 0.25f }, { "env1_sustain", 0.0f }, { "env1_release", 0.25f },
-          { "vca_dynamics", 0.6f }, { "hpf", 80.0f },
+          { "vca_dynamics", 0.6f }, { "analog", 0.20f }, { "hpf", 80.0f },
           { "delay_div", d8D }, { "delay_mix", 0.18f }, { "delay_fb", 0.4f }, { "delay_pingpong", 1.0f },
           { "reverb_mix", 0.18f }, { "reverb_size", 0.7f } },
         {
@@ -358,7 +358,7 @@ std::vector<Category> buildCategories()
           { "lpf", 3000.0f }, { "res", 0.05f }, { "vcf_env", 0.2f },
           { "env1_attack", 0.3f }, { "env1_decay", 1.0f }, { "env1_sustain", 0.6f }, { "env1_release", 1.0f },
           { "lfo1_rate", 0.7f }, { "lfo1_delay", 0.7f }, { "mod_lfo1", 0.05f },
-          { "vca_dynamics", 0.45f }, { "hpf", 100.0f }, { "drift", 0.25f },
+          { "vca_dynamics", 0.45f }, { "hpf", 100.0f }, { "drift", 0.25f }, { "analog", 0.50f },
           { "chorus", chI }, { "chorus_mix", 0.3f },
           { "reverb_mix", 0.25f }, { "reverb_size", 0.8f }, { "reverb_decay", 3.5f } },
         {
@@ -413,7 +413,7 @@ std::vector<Category> buildCategories()
     c.push_back ({ "FX", "FX",
         { { "binaural_detune", 10.0f }, { "stereo_width", 0.6f }, { "vcf_type", svf12 },
           { "env2_attack", 0.01f }, { "env2_decay", 1.5f }, { "env2_sustain", 0.8f }, { "env2_release", 1.5f },
-          { "lpf", 4000.0f }, { "vca_dynamics", 0.3f }, { "hpf", 60.0f },
+          { "lpf", 4000.0f }, { "vca_dynamics", 0.3f }, { "analog", 0.35f }, { "hpf", 60.0f },
           { "delay_div", d8D }, { "delay_mix", 0.2f }, { "delay_fb", 0.5f }, { "delay_pingpong", 1.0f },
           { "reverb_mix", 0.35f }, { "reverb_size", 0.9f }, { "reverb_decay", 6.0f } },
         {

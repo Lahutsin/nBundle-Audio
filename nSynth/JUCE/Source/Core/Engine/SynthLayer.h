@@ -144,7 +144,7 @@ private:
     double lfo2MasterPhase { 0.0 };
     std::array<double, kMaxMsegs> msegMasterPhase {};
 
-    AirShelf air;
+    AnalogSummingBus analogBus;
     StereoChorus chorus;
     StereoDelay delay;
     StereoReverb reverb;

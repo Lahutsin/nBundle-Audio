@@ -70,7 +70,7 @@ void SynthLayer::prepare (double hostSampleRate, int maxBlockSize, VoiceRenderPo
     keyBuffer.clear();
     fxDry.setSize (2, maxBlockSize);
     parallelScratch.setSize (2 * (pool.getNumWorkers() + 1), maxBlockSize);
-    air.prepare (hostSampleRate);
+    analogBus.prepare (hostSampleRate);
     chorus.prepare (hostSampleRate, maxBlockSize);
     delay.prepare (hostSampleRate, maxBlockSize);
     reverb.prepare (hostSampleRate, maxBlockSize);
@@ -141,7 +141,7 @@ void SynthLayer::beginBlock (int numHostSamples, const VoiceContext& context, ui
 void SynthLayer::restart() noexcept
 {
     allNotesOff (true);
-    air.reset();
+    analogBus.reset();
     for (int m = 0; m < ModMatrixData::kFxModules; ++m)
         resetFxModule ((FxModule) m);
     fxFade.fill (-1.0f);
@@ -207,7 +207,7 @@ void SynthLayer::finishVoices (int numHostSamples)
     if (! finite)
     {
         hostScratch.clear (0, numHostSamples);
-        air.reset();
+        analogBus.reset();
         for (int m = 0; m < ModMatrixData::kFxModules; ++m)
             resetFxModule ((FxModule) m);
     }
@@ -216,7 +216,7 @@ void SynthLayer::finishVoices (int numHostSamples)
     const int panIndex = tables().pan;
     if (blockModMatrix == nullptr || ! blockModMatrix->modulated[(size_t) panIndex])
         applyPanGain (snap.pan, numHostSamples);
-    air.process (hostScratch, 0, numHostSamples);
+    analogBus.process (hostScratch, 0, numHostSamples);
     for (int ch = 0; ch < 2; ++ch)
         keyBuffer.copyFrom (ch, 0, hostScratch, ch, 0, numHostSamples);
 
@@ -352,7 +352,7 @@ void SynthLayer::updateSleep (const juce::AudioBuffer<float>& output, int numHos
     if (quietSamples < (int) (0.25 * hostRate))
         return;
     asleep = true;
-    air.reset();
+    analogBus.reset();
     for (int m = 0; m < ModMatrixData::kFxModules; ++m)
         resetFxModule ((FxModule) m);
     fxFade.fill (-1.0f);
@@ -666,13 +666,14 @@ void SynthLayer::startUnit (int unit, int note, float velocity, float pitchOffse
     info.lfo2Phase = lfo2MasterPhase;
     info.msegPhase = msegMasterPhase;
 
-    // UNISON stacks are spread evenly over +/- 1.5 x DETUNE and scaled to about the level of a
-    // single voice (slightly above the power-preserving 1/sqrt(n), which the detune and stereo
-    // fan-out lose again), so stacking thickens the sound instead of just phasing and clipping.
+    // UNISON stacks are spread evenly over +/- 1.5 x DETUNE and power-matched (1/sqrt(n)) to a
+    // single voice; stacked voices beyond the first start with decorrelated oscillator phases so
+    // DDS2 / SUPER 1/2 never produce a coherent phase-locked attack click.
     const bool stacked = snap.unison && stackSize > 1;
     const float stackPosition = stacked ? 2.0f * (float) stackIndex / (float) (stackSize - 1) - 1.0f : 0.0f;
-    const float stackGain = stacked ? std::pow ((float) stackSize, -0.4f) : 1.0f;
+    const float stackGain = stacked ? 1.0f / std::sqrt ((float) stackSize) : 1.0f;
     info.detuneSemitones = stackPosition * snap.binauralDetune * 0.015f;
+    info.randomiseOscPhase = stacked && stackIndex > 0;
 
     if (snap.binaural != BinauralMode::off)
     {

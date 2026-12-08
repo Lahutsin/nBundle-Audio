@@ -23,9 +23,9 @@ const std::array<double, MipWavetable::kNumLevels> kLevelOctaves = []
     return octaves;
 }();
 
-float hermite (const std::vector<float>& t, int i, float frac) noexcept
+inline float hermite (const float* t, int i, float frac) noexcept
 {
-    const float y0 = t[(size_t) i], y1 = t[(size_t) i + 1], y2 = t[(size_t) i + 2], y3 = t[(size_t) i + 3];
+    const float y0 = t[i], y1 = t[i + 1], y2 = t[i + 2], y3 = t[i + 3];
     // 4-point, 3rd-order Hermite (x-form)
     const float c1 = 0.5f * (y2 - y0);
     const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
@@ -57,7 +57,7 @@ uint64_t hashCycle (const std::vector<float>& cycle) noexcept
     return hash;
 }
 
-void inverseToTable (const std::vector<std::complex<float>>& harmonics, int maxHarmonic, std::vector<float>& out)
+void inverseToTable (const std::vector<std::complex<float>>& harmonics, int maxHarmonic, float* out)
 {
     juce::dsp::FFT fft (kFftOrder);
     std::vector<juce::dsp::Complex<float>> spec ((size_t) N), time ((size_t) N);
@@ -74,30 +74,34 @@ void inverseToTable (const std::vector<std::complex<float>>& harmonics, int maxH
 
     fft.perform (spec.data(), time.data(), true); // JUCE's inverse is scaled by 1/N
 
-    out.assign ((size_t) (N + MipWavetable::kGuard), 0.0f);
     for (int n = 0; n < N; ++n)
-        out[(size_t) n + 1] = time[(size_t) n].real();
-    out[0] = out[(size_t) N];
-    out[(size_t) N + 1] = out[1];
-    out[(size_t) N + 2] = out[2];
+        out[n + 1] = time[(size_t) n].real();
+    out[0] = out[N];
+    out[N + 1] = out[1];
+    out[N + 2] = out[2];
+    out[N + 3] = 0.0f;
 }
 } // namespace
 
 void MipWavetable::buildFromHarmonics (const std::vector<std::complex<float>>& harmonics, bool normalisePeak)
 {
+    storage.assign ((size_t) kNumLevels * (size_t) kLevelStride, 0.0f);
     for (int level = 0; level < kNumLevels; ++level)
-        inverseToTable (harmonics, kLevelHarmonics[level], levels[(size_t) level]);
+        inverseToTable (harmonics, kLevelHarmonics[level], storage.data() + (size_t) level * kLevelStride);
 
     if (normalisePeak)
     {
         float peak = 0.0f;
-        for (auto v : levels[0])
-            peak = juce::jmax (peak, std::abs (v));
+        const float* level0 = storage.data();
+        for (int i = 0; i < kTableSize + kGuard; ++i)
+            peak = juce::jmax (peak, std::abs (level0[i]));
 
         if (peak > 1.0e-9f)
-            for (auto& level : levels)
-                for (auto& v : level)
-                    v /= peak;
+        {
+            const float inv = 1.0f / peak;
+            for (auto& v : storage)
+                v *= inv;
+        }
     }
 }
 
@@ -159,7 +163,7 @@ float MipWavetable::read (int level, double phase) const noexcept
 {
     const double pos = phase * (double) kTableSize;
     const auto i = (int) pos;
-    return hermite (levels[(size_t) level], i & (kTableSize - 1), (float) (pos - (double) i));
+    return hermite (levelData (level), i & (kTableSize - 1), (float) (pos - (double) i));
 }
 
 float MipWavetable::read (const Blend& blend, double phase) const noexcept
@@ -168,10 +172,11 @@ float MipWavetable::read (const Blend& blend, double phase) const noexcept
     const auto i = (int) pos;
     const auto frac = (float) (pos - (double) i);
     const int index = i & (kTableSize - 1);
-    const float bright = hermite (levels[(size_t) blend.level], index, frac);
+    const float* brightPtr = levelData (blend.level);
+    const float bright = hermite (brightPtr, index, frac);
     if (blend.weight >= 1.0f)
         return bright;
-    const float dark = hermite (levels[(size_t) blend.level + 1], index, frac);
+    const float dark = hermite (brightPtr + kLevelStride, index, frac);
     return dark + (bright - dark) * blend.weight;
 }
 

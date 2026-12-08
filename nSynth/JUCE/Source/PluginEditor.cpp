@@ -88,7 +88,7 @@ NSynthAudioProcessorEditor::NSynthAudioProcessorEditor (NSynthAudioProcessor& p)
     {
         button->setRadioGroupId (0x5a6e);
         button->setClickingTogglesState (true);
-        button->setColour (juce::TextButton::buttonOnColourId, kOutline.brighter (0.25f));
+        button->setColour (juce::TextButton::buttonOnColourId, kUpperAccent);
         button->onClick = [this, target = target] { showPage (target); };
     }
     synthTab.setConnectedEdges (juce::Button::ConnectedOnRight);
@@ -118,6 +118,8 @@ NSynthAudioProcessorEditor::NSynthAudioProcessorEditor (NSynthAudioProcessor& p)
     voiceMeter.setJustificationType (juce::Justification::centredRight);
     voiceMeter.setColour (juce::Label::textColourId, kTextDim);
     content.addAndMakeVisible (voiceMeter);
+    outputMeter.setTooltip ("Main stereo output peak meter (-60..0 dBFS; red pip = safety limiter active)");
+    content.addAndMakeVisible (outputMeter);
 
     // SYNTH page: three rows in signal-flow order. Columns are chosen so every section fits in
     // two rows of controls; the weight is the section's share of the row width (the oscillators'
@@ -157,8 +159,9 @@ NSynthAudioProcessorEditor::NSynthAudioProcessorEditor (NSynthAudioProcessor& p)
 
     upperSelect.setTooltip ("Edit the UPPER layer (the patch name is shown on the tab)");
     lowerSelect.setTooltip ("Edit the LOWER layer (used by Dual and Split keyboard modes)");
-    upperSelect.setColour (juce::TextButton::buttonOnColourId, kUpperAccent.darker (0.45f));
-    lowerSelect.setColour (juce::TextButton::buttonOnColourId, kLowerAccent.darker (0.45f));
+    upperSelect.setColour (juce::TextButton::buttonOnColourId, kUpperAccent);
+    lowerSelect.setColour (juce::TextButton::buttonOnColourId, kLowerAccent);
+    comparePatch.setColour (juce::TextButton::buttonOnColourId, kFavourite);
     initLayer.setTooltip ("Reset the selected layer to the init patch");
     comparePatch.setTooltip ("Toggle between the edited and the saved version of the patch");
     copyUpToLow.setTooltip ("Copy the UPPER layer into LOWER");
@@ -199,6 +202,7 @@ NSynthAudioProcessorEditor::NSynthAudioProcessorEditor (NSynthAudioProcessor& p)
 
     synthTab.setToggleState (true, juce::dontSendNotification);
     selectBottomLayer (Layer::upper);
+    // Keep page tab accent synced with active layer in selectBottomLayer.
     updateSwitchedControls();
     updateUndoButtons();
     layoutContent();
@@ -270,8 +274,16 @@ std::unique_ptr<SectionPanel> NSynthAudioProcessorEditor::makeSection (Layer lay
         auto chip = std::make_unique<ModSourceChip> (source, accent);
         panel->addHeaderComponent (std::move (chip));
     };
-    if (section == Section::env1)        addChip (ModSource::env1);
-    if (section == Section::env2)        addChip (ModSource::env2);
+    auto addMiniView = [&] (HeaderMiniView::Mode mode, int width)
+    {
+        auto mini = std::make_unique<HeaderMiniView> (synth.getState(), layer, mode, accent);
+        layers[(size_t) toInt (layer)].miniViews.push_back (mini.get());
+        panel->addHeaderComponent (std::move (mini), width);
+    };
+    if (section == Section::dds1)        addMiniView (HeaderMiniView::Mode::dds1, 52);
+    if (section == Section::vcf)         addMiniView (HeaderMiniView::Mode::filter, 88);
+    if (section == Section::env1)        { addMiniView (HeaderMiniView::Mode::env1, 64); addChip (ModSource::env1); }
+    if (section == Section::env2)        { addMiniView (HeaderMiniView::Mode::env2, 54); addChip (ModSource::env2); }
     if (section == Section::lfo1)        addChip (ModSource::lfo1);
     if (section == Section::perfControl) addChip (ModSource::lfo2);
     if (section == Section::macros)
@@ -327,6 +339,9 @@ void NSynthAudioProcessorEditor::updatePageVisibility()
 void NSynthAudioProcessorEditor::selectBottomLayer (Layer layer)
 {
     bottomLayer = layer;
+    const auto activeAccent = accentForLayer (layer);
+    for (auto* tab : { &synthTab, &modTab, &fxTab })
+        tab->setColour (juce::TextButton::buttonOnColourId, activeAccent);
     if (presetBrowser != nullptr && presetBrowser->getTargetLayer() != layer)
         presetBrowser->setTargetLayer (layer);
     if (waveBrowserPage != nullptr)
@@ -334,6 +349,7 @@ void NSynthAudioProcessorEditor::selectBottomLayer (Layer layer)
     updatePageVisibility();
     upperSelect.setToggleState (layer == Layer::upper, juce::dontSendNotification);
     lowerSelect.setToggleState (layer == Layer::lower, juce::dontSendNotification);
+    repaint();
 }
 
 //==============================================================================
@@ -407,8 +423,10 @@ void NSynthAudioProcessorEditor::updateModulationDisplay()
     const auto& engineLayer = synth.getEngine().layer (bottomLayer);
     const auto data = synth.getEngine().modMatrix (bottomLayer).snapshot();
 
-    // Reachable range per parameter (sum of the slots' swings).
+    // Reachable range per parameter (sum of the slots' swings) and route summary for tooltips.
+    auto& matrix = synth.getEngine().modMatrix (bottomLayer);
     std::array<float, kLayerParamCount> low {}, high {};
+    std::array<juce::String, kLayerParamCount> routeSummaries;
     for (const auto& slot : data->slots)
     {
         if (! slot.isActive())
@@ -422,6 +440,12 @@ void NSynthAudioProcessorEditor::updateModulationDisplay()
         }
         else if (slot.amount > 0.0f) hi += slot.amount;
         else                         lo += slot.amount;
+
+        auto& summary = routeSummaries[(size_t) slot.destination];
+        if (summary.isNotEmpty())
+            summary << ", ";
+        summary << sourceName (matrix, slot.source) << " "
+                << (slot.amount > 0.0f ? "+" : "") << juce::roundToInt (slot.amount * 100.0f) << "%";
     }
     for (auto* control : layerUi.pageControls[(size_t) page])
     {
@@ -436,6 +460,7 @@ void NSynthAudioProcessorEditor::updateModulationDisplay()
         const bool modulated = data->modulated[(size_t) index];
         control->setModulationDisplay (modulated, low[(size_t) index], high[(size_t) index],
                                        modulated ? engineLayer.getModulationOffset (index) : 0.0f);
+        control->setModulationTooltip (modulated ? routeSummaries[(size_t) index] : juce::String());
     }
 }
 
@@ -462,7 +487,9 @@ void NSynthAudioProcessorEditor::layoutContent()
     header.removeFromRight (8);
     waveBrowserButton.setBounds (header.removeFromRight (94).withSizeKeepingCentre (94, kHeaderButtonHeight));
     header.removeFromRight (8);
-    voiceMeter.setBounds (header.removeFromRight (140));
+    outputMeter.setBounds (header.removeFromRight (64).withSizeKeepingCentre (64, 24));
+    header.removeFromRight (6);
+    voiceMeter.setBounds (header.removeFromRight (116));
     auto bar = header.withSizeKeepingCentre (juce::jmin (kPresetBarMaxWidth, header.getWidth() - 16), 30);
     prevPreset.setBounds (bar.removeFromLeft (30));
     savePreset.setBounds (bar.removeFromRight (62));
@@ -526,7 +553,19 @@ void NSynthAudioProcessorEditor::layoutContent()
 
 void NSynthAudioProcessorEditor::paint (juce::Graphics& g)
 {
-    g.fillAll (kBackground);
+    const auto bounds = getLocalBounds().toFloat();
+    // Subtle obsidian studio chassis gradient
+    g.setGradientFill (juce::ColourGradient (kBackground.brighter (0.04f), 0.0f, 0.0f,
+                                             kSurfaceWell, 0.0f, bounds.getBottom(), false));
+    g.fillRect (bounds);
+
+    // Subtle elevated top header bar strip
+    const float headerH = (float) (kHeaderHeight + 9) * scale;
+    g.setGradientFill (juce::ColourGradient (kPanelTop.darker (0.15f), 0.0f, 0.0f,
+                                             kBackground, 0.0f, headerH, false));
+    g.fillRect (0.0f, 0.0f, bounds.getWidth(), headerH);
+    g.setColour (kOutline.withAlpha (0.65f));
+    g.drawHorizontalLine (juce::roundToInt (headerH), 0.0f, bounds.getWidth());
 }
 
 void NSynthAudioProcessorEditor::resized()
@@ -721,12 +760,86 @@ void NSynthAudioProcessorEditor::refreshControls()
             control->refresh (generation);
     for (auto* control : layers[(size_t) toInt (bottomLayer)].pageControls[(size_t) page])
         control->refresh (generation);
+    if (page == Page::synth)
+        for (auto* mini : layers[(size_t) toInt (bottomLayer)].miniViews)
+            mini->refresh();
+}
+
+void NSynthAudioProcessorEditor::StereoMeter::push (float peakL, float peakR, bool limiting) noexcept
+{
+    auto toNorm = [] (float peak) noexcept
+    {
+        if (peak <= 1.0e-3f)
+            return 0.0f;
+        const float db = juce::Decibels::gainToDecibels (peak, -60.0f);
+        return juce::jlimit (0.0f, 1.0f, (db + 60.0f) / 60.0f);
+    };
+    const float targetL = toNorm (peakL);
+    const float targetR = toNorm (peakR);
+    const float nextL = targetL > levelL ? targetL : levelL * 0.84f;
+    const float nextR = targetR > levelR ? targetR : levelR * 0.84f;
+    const float nextHoldL = targetL > holdL ? targetL : juce::jmax (0.0f, holdL - 0.012f);
+    const float nextHoldR = targetR > holdR ? targetR : juce::jmax (0.0f, holdR - 0.012f);
+    const int nextLim = limiting ? 18 : juce::jmax (0, limTicks - 1);
+
+    const bool dirty = std::abs (nextL - levelL) > 2.0e-3f || std::abs (nextR - levelR) > 2.0e-3f
+                    || std::abs (nextHoldL - holdL) > 2.0e-3f || std::abs (nextHoldR - holdR) > 2.0e-3f
+                    || (nextLim > 0) != (limTicks > 0);
+    levelL = nextL < 1.0e-3f ? 0.0f : nextL;
+    levelR = nextR < 1.0e-3f ? 0.0f : nextR;
+    holdL = nextHoldL < 1.0e-3f ? 0.0f : nextHoldL;
+    holdR = nextHoldR < 1.0e-3f ? 0.0f : nextHoldR;
+    limTicks = nextLim;
+    if (dirty)
+        repaint();
+}
+
+void NSynthAudioProcessorEditor::StereoMeter::paint (juce::Graphics& g)
+{
+    const auto r = getLocalBounds().toFloat().reduced (0.5f);
+    g.setColour (kSurfaceWell);
+    g.fillRoundedRectangle (r, 4.0f);
+    g.setColour (limTicks > 0 ? kNegative.withAlpha (0.85f) : kOutline);
+    g.drawRoundedRectangle (r, 4.0f, 1.0f);
+
+    auto inner = r.reduced (4.0f, 4.0f);
+    const auto pipArea = inner.removeFromRight (5.0f);
+    inner.removeFromRight (3.0f);
+    g.setColour (limTicks > 0 ? kNegative : kOutline.withAlpha (0.55f));
+    g.fillRoundedRectangle (pipArea.withSizeKeepingCentre (3.5f, inner.getHeight() - 2.0f), 1.5f);
+
+    const float barH = (inner.getHeight() - 3.0f) * 0.5f;
+    auto drawBar = [&] (juce::Rectangle<float> bar, float lvl, float hold)
+    {
+        g.setColour (kPanel.darker (0.25f));
+        g.fillRoundedRectangle (bar, 1.5f);
+        if (lvl > 0.0f)
+        {
+            juce::ColourGradient grad (kPerfAccent, bar.getX(), bar.getY(), kNegative, bar.getRight(), bar.getY(), false);
+            grad.addColour (0.72, kFavourite);
+            g.setGradientFill (grad);
+            g.fillRoundedRectangle (bar.withWidth (bar.getWidth() * lvl), 1.5f);
+        }
+        if (hold > 0.02f)
+        {
+            const float x = bar.getX() + bar.getWidth() * hold;
+            g.setColour (hold > 0.92f ? kNegative : kText.withAlpha (0.8f));
+            g.fillRect (x - 1.0f, bar.getY(), 1.5f, bar.getHeight());
+        }
+    };
+    drawBar (inner.removeFromTop (barH), levelL, holdL);
+    inner.removeFromTop (3.0f);
+    drawBar (inner.removeFromTop (barH), levelR, holdR);
 }
 
 void NSynthAudioProcessorEditor::timerCallback()
 {
-    // Modulation rings at the full timer rate, everything else at 10 Hz, undo points every ~270 ms.
+    // Modulation rings and output peak meter at the full timer rate, everything else at 10 Hz.
     updateModulationDisplay();
+    float peakL = 0.0f, peakR = 0.0f;
+    bool limiting = false;
+    synth.getEngine().consumeOutputMeter (peakL, peakR, limiting);
+    outputMeter.push (peakL, peakR, limiting);
     ++timerTicks;
     if (timerTicks % kUndoCaptureDivider == 0)
     {

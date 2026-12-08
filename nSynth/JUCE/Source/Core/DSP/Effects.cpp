@@ -1,10 +1,28 @@
 #include "Effects.h"
+#include "FastMath.h"
+#include "Simd4.h"
 #include <complex>
 
 namespace nsynth
 {
 namespace
 {
+// 4-point, 3rd-order cubic Hermite interpolation (preserves high-frequency sheen in modulated delays).
+inline float hermite4 (float ym1, float y0, float y1, float y2, float frac) noexcept
+{
+    const float c1 = 0.5f * (y1 - ym1);
+    const float c2 = ym1 - 2.5f * y0 + 2.0f * y1 - 0.5f * y2;
+    const float c3 = 0.5f * (y2 - ym1) + 1.5f * (y0 - y1);
+    return ((c3 * frac + c2) * frac + c1) * frac + y0;
+}
+
+inline float duckGainWithCoefs (float& envelope, float dryL, float dryR, float duck, float attack, float release) noexcept
+{
+    const float level = juce::jmax (std::abs (dryL), std::abs (dryR));
+    envelope += (level - envelope) * (level > envelope ? attack : release);
+    envelope = std::abs (envelope) < 1.0e-15f ? 0.0f : envelope;
+    return 1.0f - juce::jlimit (0.0f, 1.0f, duck) * juce::jmin (1.0f, envelope * 4.0f);
+}
 // Topology-preserving one-pole coefficient G = g / (1 + g).
 float onePoleCoefficient (float hz, double sampleRate) noexcept
 {
@@ -44,8 +62,8 @@ void StereoChorus::prepare (double sampleRate, int)
 {
     sr = sampleRate;
     line.setSize (2, (int) std::ceil (sr * kMaxDelayMs * 0.001) + 4);
-    // Wet anti-imaging low-pass kept high so the chorus stays bright.
-    lpCoef = (float) (1.0 - std::exp (-juce::MathConstants<double>::twoPi * juce::jmin (14000.0, 0.4 * sr) / sr));
+    // Authentic BBD anti-imaging low-pass (~9.5 kHz): warm Juno-style sheen without digital fizz.
+    lpCoef = (float) (1.0 - std::exp (-juce::MathConstants<double>::twoPi * juce::jmin (9500.0, 0.35 * sr) / sr));
     reset();
 }
 
@@ -64,7 +82,7 @@ double StereoChorus::lfoShape (double p) noexcept
 {
     // Smooth BBD-style LFO (75 % triangle + 25 % sine): organic, without turnaround corners.
     const double tri = p < 0.5 ? 4.0 * p - 1.0 : 3.0 - 4.0 * p;
-    return 0.75 * tri + 0.25 * std::sin (juce::MathConstants<double>::twoPi * p);
+    return 0.75 * tri + 0.25 * fastmath::sin2pi (p);
 }
 
 float StereoChorus::readDelay (int channel, double delaySamples) const noexcept
@@ -73,11 +91,13 @@ float StereoChorus::readDelay (int channel, double delaySamples) const noexcept
     double readPos = (double) writePos - delaySamples;
     while (readPos < 0.0)
         readPos += size;
-    const int i0 = (int) readPos;
-    const float frac = (float) (readPos - i0);
+    const int i0 = (int) readPos % size;
+    const float frac = (float) (readPos - std::floor (readPos));
     const float* d = line.getReadPointer (channel);
-    const float a = d[i0 % size], b = d[(i0 + 1) % size];
-    return a + (b - a) * frac;
+    const int im1 = i0 > 0 ? i0 - 1 : size - 1;
+    const int i1 = i0 + 1 < size ? i0 + 1 : 0;
+    const int i2 = i1 + 1 < size ? i1 + 1 : 0;
+    return hermite4 (d[im1], d[i0], d[i1], d[i2], frac);
 }
 
 void StereoChorus::process (juce::AudioBuffer<float>& buffer, int start, int num, const Settings& s) noexcept
@@ -133,9 +153,9 @@ void StereoChorus::process (juce::AudioBuffer<float>& buffer, int start, int num
         phase += increment;
         phase -= std::floor (phase);
 
-        // Subtle bucket-brigade soft saturation before the anti-imaging low-pass.
-        wetL = wetL * (1.0f - 0.03f * wetL * wetL / (1.0f + wetL * wetL));
-        wetR = wetR * (1.0f - 0.03f * wetR * wetR / (1.0f + wetR * wetR));
+        // Warm MN3009 bucket-brigade compander saturation before the anti-imaging low-pass.
+        wetL = wetL * (1.0f - 0.09f * wetL * wetL / (1.0f + wetL * wetL));
+        wetR = wetR * (1.0f - 0.09f * wetR * wetR / (1.0f + wetR * wetR));
         lpState[0] += (wetL - lpState[0]) * lpCoef;
         lpState[1] += (wetR - lpState[1]) * lpCoef;
         feedbackState[0] = flushDenormal (lpState[0]);
@@ -186,6 +206,8 @@ void StereoDelay::process (juce::AudioBuffer<float>& buffer, int start, int num,
     const double slew = 1.0 - std::exp (-1.0 / (0.05 * sr)); // ~50 ms tape-like time glide
     const float lowG = onePoleCoefficient (s.lowCutHz, sr);
     const float highG = onePoleCoefficient (s.highCutHz, sr);
+    const float duckAtk = (float) (1.0 - std::exp (-1.0 / (0.002 * sr)));
+    const float duckRel = (float) (1.0 - std::exp (-1.0 / (0.25 * sr)));
 
     for (int i = start; i < start + num; ++i)
     {
@@ -232,7 +254,7 @@ void StereoDelay::process (juce::AudioBuffer<float>& buffer, int start, int num,
         }
 
         const float dryGain = dryGainForMix (smoothedMix);
-        const float wetGain = wetGainForMix (smoothedMix) * (s.duck > 0.0f ? duckGain (duckEnvelope, dryL, dryR, s.duck, sr) : 1.0f);
+        const float wetGain = wetGainForMix (smoothedMix) * (s.duck > 0.0f ? duckGainWithCoefs (duckEnvelope, dryL, dryR, s.duck, duckAtk, duckRel) : 1.0f);
         buffer.setSample (0, i, dryL * dryGain + delayed[0] * wetGain);
         buffer.setSample (1, i, dryR * dryGain + delayed[1] * wetGain);
         writePos = (writePos + 1) % size;
@@ -258,6 +280,16 @@ void StereoReverb::prepare (double sampleRate, int)
         for (int d = 0; d < kDiffusers; ++d)
             diffusers[(size_t) ch][(size_t) d].buffer.assign ((size_t) juce::jmax (1, (int) std::lround (diffuserMs[ch][d] * 0.001 * sr)), 0.0f);
 
+    // Early reflections (4 decorrelated stereo taps per side, 4..19 ms after pre-delay).
+    static constexpr double erMs[2][kErTaps] = { { 4.3, 8.7, 13.1, 18.7 }, { 5.1, 9.4, 14.3, 19.3 } };
+    const int erSize = (int) std::ceil (0.024 * sr) + 4;
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        erBuffer[(size_t) ch].assign ((size_t) erSize, 0.0f);
+        for (int t = 0; t < kErTaps; ++t)
+            erTapSamples[(size_t) ch][(size_t) t] = juce::jlimit (1, erSize - 2, (int) std::lround (erMs[ch][t] * 0.001 * sr));
+    }
+
     // One shared write index: every line gets the length of the longest one (+ modulation headroom).
     lineSize = (int) std::ceil ((lineSeconds (kLines - 1, 1.0f) + 0.003) * sr) + 4;
     for (int i = 0; i < kLines; ++i)
@@ -280,8 +312,11 @@ void StereoReverb::reset()
         }
     for (auto& l : lines)
         std::fill (l.begin(), l.end(), 0.0f);
-    preDelayWrite = lineWrite = 0;
+    for (auto& channel : erBuffer)
+        std::fill (channel.begin(), channel.end(), 0.0f);
+    preDelayWrite = lineWrite = erWrite = 0;
     dampState.fill (0.0f);
+    lowDampState.fill (0.0f);
     modCurrent.fill (0.0f);
     modStep.fill (0.0f);
     for (int i = 0; i < kLines; ++i)
@@ -300,9 +335,11 @@ float StereoReverb::readLine (int index, double delaySamples) const noexcept
     if (readPos < 0.0)
         readPos += lineSize;
     const int i0 = (int) readPos;
-    const int i1 = i0 + 1 < lineSize ? i0 + 1 : 0;
     const float frac = (float) (readPos - i0);
-    return l[(size_t) i0] + (l[(size_t) i1] - l[(size_t) i0]) * frac;
+    const int im1 = i0 > 0 ? i0 - 1 : lineSize - 1;
+    const int i1 = i0 + 1 < lineSize ? i0 + 1 : 0;
+    const int i2 = i1 + 1 < lineSize ? i1 + 1 : 0;
+    return hermite4 (l[(size_t) im1], l[(size_t) i0], l[(size_t) i1], l[(size_t) i2], frac);
 }
 
 void StereoReverb::process (juce::AudioBuffer<float>& buffer, int start, int num, const Settings& s) noexcept
@@ -334,13 +371,16 @@ void StereoReverb::process (juce::AudioBuffer<float>& buffer, int start, int num
 
     const float dampG = onePoleCoefficient (s.dampingHz, sr);
     const float lowG = onePoleCoefficient (s.lowCutHz, sr);
+    // Gentle independent low-frequency feedback damping when lowCutHz > 25 Hz (keeps long tails tight).
+    const float bassDampG = s.lowCutHz > 25.0f ? onePoleCoefficient (juce::jlimit (30.0f, 400.0f, s.lowCutHz * 0.45f), sr) : 0.0f;
+    const float duckAtk = (float) (1.0 - std::exp (-1.0 / (0.002 * sr)));
+    const float duckRel = (float) (1.0 - std::exp (-1.0 / (0.25 * sr)));
     const float modDepth = (float) (juce::jlimit (0.0f, 1.0f, s.modulation) * 0.0012 * sr);
     const float widthAmount = juce::jlimit (0.0f, 1.0f, s.width);
     constexpr float diffusion = 0.62f;
     constexpr float inputGain = 0.3f, outputGain = 1.0f;
     constexpr int modInterval = 16;
     static constexpr double modRatios[kLines] = { 1.0, 1.13, 0.87, 1.29, 0.71, 1.41, 0.93, 1.19 };
-    static constexpr float injectSign[kLines] = { 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f };
     const int preSize = (int) preDelay[0].size();
 
     for (int i = start; i < start + num; ++i)
@@ -364,9 +404,26 @@ void StereoReverb::process (juce::AudioBuffer<float>& buffer, int start, int num
         float inR = preDelay[1][(size_t) p0] + (preDelay[1][(size_t) p1] - preDelay[1][(size_t) p0]) * pf;
         preDelayWrite = preDelayWrite + 1 < preSize ? preDelayWrite + 1 : 0;
 
-        // ---- low cut + input diffusion ---------------------------------------
+        // ---- low cut + early reflections + input diffusion -------------------
         inL -= onePoleLowpass (inL, lowCutState[0], lowG);
         inR -= onePoleLowpass (inR, lowCutState[1], lowG);
+
+        const int erSize = (int) erBuffer[0].size();
+        erBuffer[0][(size_t) erWrite] = inL;
+        erBuffer[1][(size_t) erWrite] = inR;
+        static constexpr float erGain[kErTaps] = { 0.42f, -0.32f, 0.24f, -0.16f };
+        float erL = 0.0f, erR = 0.0f;
+        for (int t = 0; t < kErTaps; ++t)
+        {
+            int idxL = erWrite - erTapSamples[0][(size_t) t];
+            if (idxL < 0) idxL += erSize;
+            int idxR = erWrite - erTapSamples[1][(size_t) t];
+            if (idxR < 0) idxR += erSize;
+            erL += erBuffer[0][(size_t) idxL] * erGain[t];
+            erR += erBuffer[1][(size_t) idxR] * erGain[t];
+        }
+        erWrite = erWrite + 1 < erSize ? erWrite + 1 : 0;
+
         for (int d = 0; d < kDiffusers; ++d)
         {
             inL = diffusers[0][(size_t) d].process (inL, diffusion);
@@ -389,39 +446,70 @@ void StereoReverb::process (juce::AudioBuffer<float>& buffer, int start, int num
             }
         }
 
-        // ---- feedback delay network -----------------------------------------
+        // ---- feedback delay network (2 x 4-wide SIMD) -----------------------
         const double scale = 0.35 + 1.25 * (double) smoothedSize;
-        std::array<float, kLines> y {};
-        float sum = 0.0f;
+        alignas (16) float rawLine[kLines];
         for (int l = 0; l < kLines; ++l)
         {
             modCurrent[(size_t) l] += modStep[(size_t) l];
-            const double delaySamples = juce::jlimit (2.0, (double) lineSize - 3.0,
+            const double delaySamples = juce::jlimit (2.0, (double) lineSize - 4.0,
                                                       lineBaseSamples[(size_t) l] * scale + (double) modCurrent[(size_t) l]);
-            float v = readLine (l, delaySamples);
-            v = onePoleLowpass (v, dampState[(size_t) l], dampG);                 // HIGH CUT damping
-            dampState[(size_t) l] = flushDenormal (dampState[(size_t) l]);
-            y[(size_t) l] = v * loopGain[(size_t) l];
-            sum += y[(size_t) l];
+            rawLine[l] = readLine (l, delaySamples);
         }
 
-        const float householder = sum * (2.0f / (float) kLines);
-        for (int l = 0; l < kLines; ++l)
+        const auto vDampG = simd::Float4::set1 (dampG);
+        const auto vBassG = simd::Float4::set1 (bassDampG);
+        const auto vBassScale = simd::Float4::set1 (bassDampG > 0.0f ? 0.35f : 0.0f);
+        auto processBank = [&] (int offset) noexcept -> simd::Float4
         {
-            const float input = (l & 1) == 0 ? inL : inR;
-            lines[(size_t) l][(size_t) lineWrite] = flushDenormal (y[(size_t) l] - householder + injectSign[l] * input);
+            const auto x = simd::Float4::load (rawLine + offset);
+            // High-cut TPT 1-pole damping
+            const auto st = simd::Float4::load (dampState.data() + offset);
+            const auto v = (x - st) * vDampG;
+            auto y = v + st;
+            (y + v).flushDenormal().store (dampState.data() + offset);
+            // Independent low-frequency bass damping inside the FDN feedback loop
+            if (bassDampG > 0.0f)
+            {
+                const auto lst = simd::Float4::load (lowDampState.data() + offset);
+                const auto lv = (y - lst) * vBassG;
+                const auto lp = lv + lst;
+                (lp + lv).flushDenormal().store (lowDampState.data() + offset);
+                y = y - lp * vBassScale;
+            }
+            return y * simd::Float4::load (loopGain.data() + offset);
+        };
+
+        const auto yLo = processBank (0);
+        const auto yHi = processBank (4);
+        alignas (16) float y[kLines];
+        yLo.store (y);
+        yHi.store (y + 4);
+
+        const auto vHouse = simd::Float4::set1 ((yLo + yHi).hsum() * (2.0f / (float) kLines));
+        const auto vInLo = simd::Float4::set (inL, inR, -inL, -inR);
+        const auto vInHi = simd::Float4::set (inL, inR, -inL, -inR);
+        alignas (16) float fbLo[4], fbHi[4];
+        ((yLo - vHouse) + vInLo).flushDenormal().store (fbLo);
+        ((yHi - vHouse) + vInHi).flushDenormal().store (fbHi);
+        for (int l = 0; l < 4; ++l)
+        {
+            // Subtle vintage FDN feedback saturation keeps dense reverb tails warm and organic.
+            const float a = fbLo[l], b = fbHi[l];
+            lines[(size_t) l][(size_t) lineWrite] = a / (1.0f + 0.04f * std::abs (a));
+            lines[(size_t) (l + 4)][(size_t) lineWrite] = b / (1.0f + 0.04f * std::abs (b));
         }
         lineWrite = lineWrite + 1 < lineSize ? lineWrite + 1 : 0;
 
-        // ---- output taps, width, mix --------------------------------------------
-        float wetL = (y[0] + y[2] + y[4] + y[6]) * outputGain;
-        float wetR = (y[1] + y[3] + y[5] + y[7]) * outputGain;
+        // ---- output taps, early reflections, width, mix -------------------------
+        float wetL = (y[0] + y[2] + y[4] + y[6]) * outputGain + erL * 0.16f;
+        float wetR = (y[1] + y[3] + y[5] + y[7]) * outputGain + erR * 0.16f;
         const float mid = 0.5f * (wetL + wetR), side = 0.5f * (wetL - wetR) * widthAmount;
         wetL = mid + side;
         wetR = mid - side;
 
         const float dryGain = dryGainForMix (smoothedMix);
-        const float wetGain = wetGainForMix (smoothedMix) * (s.duck > 0.0f ? duckGain (duckEnvelope, dryL, dryR, s.duck, sr) : 1.0f);
+        const float wetGain = wetGainForMix (smoothedMix) * (s.duck > 0.0f ? duckGainWithCoefs (duckEnvelope, dryL, dryR, s.duck, duckAtk, duckRel) : 1.0f);
         buffer.setSample (0, i, dryL * dryGain + wetL * wetGain);
         buffer.setSample (1, i, dryR * dryGain + wetR * wetGain);
     }
@@ -436,6 +524,9 @@ void OutputLimiter::prepare (double sampleRate)
 
 void OutputLimiter::process (float* left, float* right, int num) noexcept
 {
+    // C1-smooth soft-knee saturation above -1.4 dBFS leading cleanly into the -0.3 dBFS ceiling.
+    constexpr float kKneeStart = 0.85f;
+    constexpr float kKneeHeadroom = kCeiling - kKneeStart;
     for (int i = 0; i < num; ++i)
     {
         if (! std::isfinite (left[i]) || ! std::isfinite (right[i]))
@@ -444,8 +535,19 @@ void OutputLimiter::process (float* left, float* right, int num) noexcept
         gain += (1.0f - gain) * releaseCoef;
         if (level * gain > kCeiling)
             gain = kCeiling / level;
-        left[i] *= gain;
-        right[i] *= gain;
+        float l = left[i] * gain;
+        float r = right[i] * gain;
+        const float postLevel = juce::jmax (std::abs (l), std::abs (r));
+        if (postLevel > kKneeStart)
+        {
+            const float excess = (postLevel - kKneeStart) / kKneeHeadroom;
+            const float shaped = kKneeStart + kKneeHeadroom * (excess / (1.0f + excess));
+            const float scale = shaped / postLevel;
+            l *= scale;
+            r *= scale;
+        }
+        left[i] = l;
+        right[i] = r;
     }
 }
 
@@ -492,15 +594,103 @@ void AirShelf::process (juce::AudioBuffer<float>& buffer, int start, int num) no
 }
 
 //==============================================================================
+void AnalogSummingBus::prepare (double sampleRate)
+{
+    // 1. Subtle analog transformer low-end weight: +0.8 dB low shelf at 65 Hz (slope S = 1).
+    {
+        const double f0 = juce::jmin (65.0, 0.25 * sampleRate);
+        const double A = std::pow (10.0, 0.8 / 40.0);
+        const double w0 = juce::MathConstants<double>::twoPi * f0 / sampleRate;
+        const double cosw = std::cos (w0), alpha = std::sin (w0) / 2.0 * std::sqrt (2.0);
+        const double sqrtA2alpha = 2.0 * std::sqrt (A) * alpha;
+        const double a0 = (A + 1.0) + (A - 1.0) * cosw + sqrtA2alpha;
+        lb0 = A * ((A + 1.0) - (A - 1.0) * cosw + sqrtA2alpha) / a0;
+        lb1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cosw) / a0;
+        lb2 = A * ((A + 1.0) - (A - 1.0) * cosw - sqrtA2alpha) / a0;
+        la1 = -2.0 * ((A - 1.0) + (A + 1.0) * cosw) / a0;
+        la2 = ((A + 1.0) + (A - 1.0) * cosw - sqrtA2alpha) / a0;
+    }
+    // 2. Silky analog presence lift (+1.9 dB at 9 kHz) paired with natural 22 kHz buffer roll-off.
+    {
+        const double f0 = juce::jmin (9000.0, 0.4 * sampleRate);
+        const double A = std::pow (10.0, 1.9 / 40.0);
+        const double w0 = juce::MathConstants<double>::twoPi * f0 / sampleRate;
+        const double cosw = std::cos (w0), alpha = std::sin (w0) / 2.0 * std::sqrt (2.0);
+        const double sqrtA2alpha = 2.0 * std::sqrt (A) * alpha;
+        const double a0 = (A + 1.0) - (A - 1.0) * cosw + sqrtA2alpha;
+        hb0 = A * ((A + 1.0) + (A - 1.0) * cosw + sqrtA2alpha) / a0;
+        hb1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cosw) / a0;
+        hb2 = A * ((A + 1.0) + (A - 1.0) * cosw - sqrtA2alpha) / a0;
+        ha1 = 2.0 * ((A - 1.0) - (A + 1.0) * cosw) / a0;
+        ha2 = ((A + 1.0) - (A - 1.0) * cosw - sqrtA2alpha) / a0;
+    }
+
+    // Gentle natural analog output buffer roll-off at ~22 kHz (softens harsh top edge while keeping 11 kHz open).
+    const double fHf = juce::jmin (22000.0, 0.46 * sampleRate);
+    const double g = std::tan (juce::MathConstants<double>::pi * fHf / sampleRate);
+    hfG = g / (1.0 + g);
+    dcR = 1.0 - juce::MathConstants<double>::twoPi * 8.0 / sampleRate;
+    reset();
+}
+
+void AnalogSummingBus::reset()
+{
+    lz1[0] = lz1[1] = lz2[0] = lz2[1] = 0.0;
+    hz1[0] = hz1[1] = hz2[0] = hz2[1] = 0.0;
+    hfState[0] = hfState[1] = 0.0;
+    dcIn[0] = dcIn[1] = dcOut[0] = dcOut[1] = 0.0;
+}
+
+void AnalogSummingBus::process (juce::AudioBuffer<float>& buffer, int start, int num) noexcept
+{
+    constexpr double kBias = 0.045;
+    constexpr double kBiasOut = kBias / (1.0 + 0.14 * kBias);
+    auto flushD = [] (double v) noexcept { return std::abs (v) < 1.0e-18 ? 0.0 : v; };
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        float* d = buffer.getWritePointer (ch);
+        double ls1 = lz1[ch], ls2 = lz2[ch];
+        double hs1 = hz1[ch], hs2 = hz2[ch];
+        double hf = hfState[ch];
+        double dIn = dcIn[ch], dOut = dcOut[ch];
+        for (int i = start; i < start + num; ++i)
+        {
+            const double x = (double) d[i];
+            // 1. Subtle 65 Hz transformer weight
+            const double low = lb0 * x + ls1;
+            ls1 = lb1 * x - la1 * low + ls2;
+            ls2 = lb2 * x - la2 * low;
+            // 2. Silky presence shelf
+            const double air = hb0 * low + hs1;
+            hs1 = hb1 * low - ha1 * air + hs2;
+            hs2 = hb2 * low - ha2 * air;
+            // 3. Asymmetric console/transformer saturation (warm H2/H3 glue) + DC block
+            const double u = air + kBias;
+            const double sat = u / (1.0 + 0.14 * std::abs (u)) - kBiasOut;
+            dOut = sat - dIn + dcR * dOut;
+            dIn = sat;
+            // 4. Natural analog output buffer HF roll-off
+            const double v = (dOut - hf) * hfG;
+            const double y = v + hf;
+            hf = y + v;
+            d[i] = (float) y;
+        }
+        lz1[ch] = flushD (ls1);
+        lz2[ch] = flushD (ls2);
+        hz1[ch] = flushD (hs1);
+        hz2[ch] = flushD (hs2);
+        hfState[ch] = flushD (hf);
+        dcIn[ch] = flushD (dIn);
+        dcOut[ch] = flushD (dOut);
+    }
+}
+
+//==============================================================================
 float duckGain (float& envelope, float dryL, float dryR, float duck, double sampleRate) noexcept
 {
-    const float level = juce::jmax (std::abs (dryL), std::abs (dryR));
     const float attack = (float) (1.0 - std::exp (-1.0 / (0.002 * sampleRate)));
     const float release = (float) (1.0 - std::exp (-1.0 / (0.25 * sampleRate)));
-    envelope += (level - envelope) * (level > envelope ? attack : release);
-    envelope = flushDenormal (envelope);
-    // Full ducking from about -12 dBFS of dry signal.
-    return 1.0f - juce::jlimit (0.0f, 1.0f, duck) * juce::jmin (1.0f, envelope * 4.0f);
+    return duckGainWithCoefs (envelope, dryL, dryR, duck, attack, release);
 }
 
 //==============================================================================
@@ -526,13 +716,31 @@ float foldIntegral (float x) noexcept
     return -std::cos (kFoldScale * x) / kFoldScale;
 }
 
-template <typename Curve, typename Integral>
-float antiAliased (float x, float& previous, Curve curve, Integral integral) noexcept
+constexpr float kTubeBias = 0.35f;
+constexpr float kTubeDc = 0.33637554f; // tanh(0.35)
+
+float tubeIntegral (float x) noexcept
 {
+    return logCosh (x + kTubeBias) - kTubeDc * x;
+}
+
+// First-order ADAA with cached previous antiderivative (halves transcendental evaluations per sample).
+template <typename Curve, typename Integral>
+float antiAliased (float x, float& previous, float& prevIntegral, bool& valid, Curve curve, Integral integral) noexcept
+{
+    const float fx = integral (x);
+    if (! valid)
+    {
+        previous = x;
+        prevIntegral = fx;
+        valid = true;
+        return curve (x);
+    }
     const float dx = x - previous;
-    const float y = std::abs (dx) > 1.0e-4f ? (integral (x) - integral (previous)) / dx
+    const float y = std::abs (dx) > 1.0e-4f ? (fx - prevIntegral) / dx
                                              : curve (0.5f * (x + previous));
     previous = x;
+    prevIntegral = fx;
     return y;
 }
 } // namespace
@@ -540,27 +748,71 @@ float antiAliased (float x, float& previous, Curve curve, Integral integral) noe
 void Distortion::prepare (double sampleRate)
 {
     sr = sampleRate;
+    const auto halfband = Halfband::designFor (sampleRate);
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        upsampler[ch].setDesign (halfband);
+        downsampler[ch].setDesign (halfband);
+    }
     reset();
 }
 
 void Distortion::reset()
 {
     for (int ch = 0; ch < 2; ++ch)
-        lastInput[ch] = toneState[ch] = dcIn[ch] = dcOut[ch] = held[ch] = 0.0f;
+    {
+        upsampler[ch].reset();
+        downsampler[ch].reset();
+        lastInput[ch] = lastIntegral[ch] = toneState[ch] = dcIn[ch] = dcOut[ch] = held[ch] = 0.0f;
+        integralValid[ch] = false;
+    }
     holdCounter = 0;
 }
 
 void Distortion::process (juce::AudioBuffer<float>& buffer, int start, int num, const Settings& s) noexcept
 {
+    if (s.type != lastType)
+    {
+        lastType = s.type;
+        integralValid[0] = integralValid[1] = false;
+    }
     const float drive = juce::jlimit (0.0f, 1.0f, s.drive);
     const float gain = juce::Decibels::decibelsToGain (36.0f * drive);
     const float makeup = 1.0f / (1.0f + 1.5f * drive);
     const float mix = juce::jlimit (0.0f, 1.0f, s.mix);
     const float toneG = onePoleCoefficient (800.0f * std::exp2 (4.6f * juce::jlimit (0.0f, 1.0f, s.tone)), sr);
-    const float dcR = 1.0f - (float) (juce::MathConstants<double>::twoPi * 10.0 / sr);
+    const float dcR = 1.0f - (float) (juce::MathConstants<double>::twoPi * 10.0 / (2.0 * sr));
     // CRUSH: 16 -> 3 bits and a sample-and-hold of up to 32 samples.
     const float steps = std::exp2 (15.0f - 13.0f * drive);
     const int holdLength = 1 + (int) std::lround (31.0f * drive * drive);
+
+    auto shapeAt2x = [&] (int ch, float inSample) noexcept -> float
+    {
+        switch (s.type)
+        {
+            case DistortionType::soft:
+                return antiAliased (inSample * gain, lastInput[ch], lastIntegral[ch], integralValid[ch],
+                                    [] (float v) { return std::tanh (v); }, logCosh);
+            case DistortionType::hard:
+                return antiAliased (inSample * gain, lastInput[ch], lastIntegral[ch], integralValid[ch],
+                                    [] (float v) { return juce::jlimit (-1.0f, 1.0f, v); }, hardClipIntegral);
+            case DistortionType::fold:
+                return antiAliased (inSample * (1.0f + 0.25f * (gain - 1.0f)), lastInput[ch], lastIntegral[ch], integralValid[ch],
+                                    [] (float v) { return std::sin (kFoldScale * v); }, foldIntegral);
+            case DistortionType::tube:
+            {
+                // Biased (asymmetric, even harmonics) ADAA tanh at 2x rate, DC removed afterwards.
+                const float v = antiAliased (inSample * gain, lastInput[ch], lastIntegral[ch], integralValid[ch],
+                                             [] (float u) { return std::tanh (u + kTubeBias) - kTubeDc; }, tubeIntegral);
+                dcOut[ch] = v - dcIn[ch] + dcR * dcOut[ch];
+                dcIn[ch] = v;
+                return dcOut[ch] = flushDenormal (dcOut[ch]);
+            }
+            case DistortionType::crush:
+                break;
+        }
+        return inSample;
+    };
 
     for (int i = start; i < start + num; ++i)
     {
@@ -571,35 +823,21 @@ void Distortion::process (juce::AudioBuffer<float>& buffer, int start, int num, 
         {
             const float dry = buffer.getSample (ch, i);
             float y = 0.0f;
-            switch (s.type)
+            if (s.type == DistortionType::crush)
             {
-                case DistortionType::soft:
-                    y = antiAliased (dry * gain, lastInput[ch], [] (float v) { return std::tanh (v); }, logCosh);
-                    break;
-                case DistortionType::hard:
-                    y = antiAliased (dry * gain, lastInput[ch], [] (float v) { return juce::jlimit (-1.0f, 1.0f, v); }, hardClipIntegral);
-                    break;
-                case DistortionType::fold:
-                    y = antiAliased (dry * (1.0f + 0.25f * (gain - 1.0f)), lastInput[ch],
-                                     [] (float v) { return std::sin (kFoldScale * v); }, foldIntegral);
-                    break;
-                case DistortionType::tube:
-                {
-                    // Biased (asymmetric, even harmonics) tanh, DC removed afterwards.
-                    const float v = std::tanh (dry * gain + 0.35f) - 0.33637554f;
-                    dcOut[ch] = v - dcIn[ch] + dcR * dcOut[ch];
-                    dcIn[ch] = v;
-                    y = dcOut[ch] = flushDenormal (dcOut[ch]);
-                    break;
-                }
-                case DistortionType::crush:
-                    if (sampleNow)
-                        held[ch] = std::round (juce::jlimit (-1.0f, 1.0f, dry * (1.0f + drive)) * steps) / steps;
-                    y = held[ch];
-                    break;
+                if (sampleNow)
+                    held[ch] = std::round (juce::jlimit (-1.0f, 1.0f, dry * (1.0f + drive)) * steps) / steps;
+                y = held[ch];
             }
-            if (s.type != DistortionType::crush)
-                y *= makeup;
+            else
+            {
+                // 2x polyphase half-band oversampling + 1st-order ADAA suppresses harmonic foldback.
+                float s0 = 0.0f, s1 = 0.0f;
+                upsampler[ch].up (dry, s0, s1);
+                s0 = shapeAt2x (ch, s0);
+                s1 = shapeAt2x (ch, s1);
+                y = downsampler[ch].down (s0, s1) * makeup;
+            }
             y = onePoleLowpass (y, toneState[ch], toneG);
             toneState[ch] = flushDenormal (toneState[ch]);
             buffer.setSample (ch, i, dry + (y - dry) * mix);
@@ -737,14 +975,17 @@ void Compressor::process (juce::AudioBuffer<float>& buffer, int start, int num, 
     const float mix = juce::jlimit (0.0f, 1.0f, s.mix);
     const auto& detector = key != nullptr ? *key : buffer;
 
+    constexpr double kLog2ToDb = 6.020599913279624;      // 20 / log2(10)
+    constexpr float kDbToLog2 = 0.16609640474436812f;    // log2(10) / 20
     for (int i = start; i < start + num; ++i)
     {
         const float level = juce::jmax (std::abs (detector.getSample (0, i)), std::abs (detector.getSample (1, i)));
-        const float targetDb = staticCurveDb (juce::Decibels::gainToDecibels (level, -120.0f), s);   // <= 0
+        const float levelDb = level > 1.0e-6f ? (float) (kLog2ToDb * fastmath::log2 ((double) level)) : -120.0f;
+        const float targetDb = staticCurveDb (levelDb, s);   // <= 0
         // More reduction = attack, less = release.
         reductionDb += (targetDb - reductionDb) * (targetDb < reductionDb ? attack : release);
         reductionDb = flushDenormal (reductionDb);
-        const float gain = juce::Decibels::decibelsToGain (reductionDb) * makeup;
+        const float gain = fastmath::exp2 (reductionDb * kDbToLog2) * makeup;
         for (int ch = 0; ch < 2; ++ch)
         {
             const float dry = buffer.getSample (ch, i);

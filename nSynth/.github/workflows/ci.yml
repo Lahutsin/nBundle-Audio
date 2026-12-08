@@ -1,0 +1,62 @@
+name: nSynth CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            name: macOS
+            cmake_args: -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+            test_bin: JUCE/build/nSynthTests_artefacts/Release/nSynthTests
+            analysis_bin: JUCE/build/nSynthAnalysis_artefacts/Release/nSynthAnalysis
+          - os: ubuntu-24.04
+            name: Linux
+            cmake_args: ""
+            test_bin: JUCE/build/nSynthTests_artefacts/Release/nSynthTests
+            analysis_bin: JUCE/build/nSynthAnalysis_artefacts/Release/nSynthAnalysis
+          - os: windows-2022
+            name: Windows
+            cmake_args: -A x64
+            test_bin: JUCE/build/nSynthTests_artefacts/Release/nSynthTests.exe
+            analysis_bin: JUCE/build/nSynthAnalysis_artefacts/Release/nSynthAnalysis.exe
+
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.name }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux audio/GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libjack-jackd2-dev libfreetype6-dev \
+            libx11-dev libxext-dev libxinerama-dev libxrandr-dev \
+            libxcursor-dev libxcomposite-dev libxrender-dev libglu1-mesa-dev
+
+      - name: Configure CMake
+        run: cmake -S JUCE -B JUCE/build -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_args }}
+
+      - name: Build plugins, tests, and analysis tool
+        run: cmake --build JUCE/build --config Release --target nSynthTests nSynthAnalysis nSynth_VST3 --parallel
+
+      - name: Build AU (macOS)
+        if: runner.os == 'macOS'
+        run: cmake --build JUCE/build --config Release --target nSynth_AU --parallel
+
+      - name: Run nSynthTests
+        run: ./${{ matrix.test_bin }}
+
+      - name: Run nSynthAnalysis regression report
+        run: ./${{ matrix.analysis_bin }} --output analysis-report.md
+
+      - name: Validate AU with auval (macOS)
+        if: runner.os == 'macOS'
+        run: auval -v aumu nSyn NSYA
