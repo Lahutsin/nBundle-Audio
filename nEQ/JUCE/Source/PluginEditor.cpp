@@ -1,890 +1,1418 @@
 #include "PluginEditor.h"
 
 #include <cmath>
-#include "Parameters.h"
 
 namespace
 {
-constexpr float kUiScale = 0.9f;
-constexpr int kGlobalYOffset = 5;
-constexpr int kEditorWidth = 418;
-constexpr int kEditorHeight = 638;
-constexpr int kGainKnobBoundsSize = 67;
-constexpr int kQKnobBoundsSize = 67;
-constexpr int kFreqKnobBoundsSize = 67;
-constexpr int kCenterKnobBoundsSize = 42;
-constexpr float kWhiteKnobBodySize = 28.0f;
-constexpr float kKnobBodySize = 32.4f;
-constexpr int kSquareButtonSize = 28;
-constexpr int kMiniButtonSize = 17;
-constexpr int kInButtonWidth = 49;
-constexpr int kInButtonHeight = 28;
-constexpr int kLinkButtonWidth = 49;
-constexpr float kKnobInset = 1.0f;
-constexpr float kRotaryStart = juce::degreesToRadians(-150.0f);
-constexpr float kRotaryEnd = juce::degreesToRadians(150.0f);
-constexpr int kModelButtonSpacing = 30;
-constexpr int kModelButtonStartY = 273;
-constexpr int kVerticalLogoTop = 15;
-constexpr int kVerticalLogoHeight = 132;
-constexpr int kVerticalLogoWidth = 20;
-constexpr int kModelButtonRadioGroup = 0x51514d42;
-constexpr int kLayoutOffsetY = -50;
-constexpr int kSectionCompactY = 30;
-constexpr int kGlobalColumnCentreX = 209;
-constexpr std::array<int, NEQ::params::pathCount> kStripOffsetX { 6, 232 };
-constexpr int kStripWidth = 180;
-constexpr int kStripHeight = 605;
+constexpr int kBaseWidth = 1120;
+constexpr int kBaseHeight = 680;
+constexpr float kRotaryStart = juce::degreesToRadians(-138.0f);
+constexpr float kRotaryEnd = juce::degreesToRadians(138.0f);
 
-struct GridPoint
-{
-    int x;
-    int y;
+const juce::Colour kBgChassis     = juce::Colour::fromRGB(16, 18, 22);
+const juce::Colour kBgHeader      = juce::Colour::fromRGB(20, 23, 29);
+const juce::Colour kBgCard        = juce::Colour::fromRGB(23, 27, 34);
+const juce::Colour kBgSubCard     = juce::Colour::fromRGB(17, 20, 26);
+const juce::Colour kBgOled        = juce::Colour::fromRGB(10, 12, 16);
+const juce::Colour kBorderSubtle  = juce::Colour::fromRGBA(255, 255, 255, 20);
+const juce::Colour kBorderStrong  = juce::Colour::fromRGBA(255, 255, 255, 40);
+const juce::Colour kGold          = juce::Colour::fromRGB(226, 176, 94);
+const juce::Colour kGoldSoft      = juce::Colour::fromRGB(196, 148, 74);
+const juce::Colour kIceBlue       = juce::Colour::fromRGB(107, 168, 217);
+const juce::Colour kTextPrimary   = juce::Colour::fromRGB(234, 237, 242);
+const juce::Colour kTextSecondary = juce::Colour::fromRGB(142, 150, 164);
+const juce::Colour kTextMuted     = juce::Colour::fromRGB(92, 100, 114);
+const juce::Colour kAmberDyn      = juce::Colour::fromRGB(235, 148, 68);
+const juce::Colour kEmeraldDyn    = juce::Colour::fromRGB(82, 188, 136);
+
+const std::array<juce::Colour, 4> kBandColours {
+    juce::Colour::fromRGB(217, 133, 85),  // LF  - Warm Copper
+    juce::Colour::fromRGB(91, 155, 213),  // LMF - Sapphire
+    juce::Colour::fromRGB(82, 183, 136),  // HMF - Emerald
+    juce::Colour::fromRGB(226, 176, 94)   // HF  - Champagne Gold
 };
 
-constexpr int layoutY(int y, int compactSteps = 0)
+const std::array<const char*, 4> kBandNames { "LF", "LMF", "HMF", "HF" };
+const std::array<float, 4> kScaleFactors { 0.75f, 1.0f, 1.25f, 1.5f };
+const std::array<const char*, 4> kScaleLabels { "75%", "100%", "125%", "150%" };
+
+juce::Rectangle<int> bandCardRect(int bandIdx)
 {
-    return y + kLayoutOffsetY - compactSteps * kSectionCompactY + kGlobalYOffset;
+    constexpr int startX = 196;
+    constexpr int gap = 10;
+    constexpr int cardW = 220;
+    return { startX + bandIdx * (cardW + gap), 340, cardW, 326 };
 }
 
-constexpr int stripX(int pathIndex, int localX)
+juce::Rectangle<int> endFilterCardRect()
 {
-    return kStripOffsetX[static_cast<size_t>(pathIndex)] + localX;
+    return { 14, 340, 172, 326 };
+}
+} // namespace
+
+// ============================================================================
+// NEQLookAndFeel — Obsidian & Champagne Gold Hardware Styling
+// ============================================================================
+NEQLookAndFeel::NEQLookAndFeel()
+{
+    setColour(juce::PopupMenu::backgroundColourId, juce::Colour::fromRGB(20, 24, 31));
+    setColour(juce::PopupMenu::textColourId, kTextPrimary);
+    setColour(juce::PopupMenu::highlightedBackgroundColourId, kGold.withAlpha(0.22f));
+    setColour(juce::PopupMenu::highlightedTextColourId, kGold);
 }
 
-constexpr int mirroredLocalX(int pathIndex, int localX)
+void NEQLookAndFeel::drawRotarySlider(juce::Graphics& g, int x, int y, int width, int height,
+                                      float sliderPos, float rotaryStartAngle, float rotaryEndAngle,
+                                      juce::Slider& slider)
 {
-    return pathIndex == 0 ? (kStripWidth - localX) : localX;
-}
+    const auto bounds = juce::Rectangle<float>(static_cast<float>(x), static_cast<float>(y),
+                                               static_cast<float>(width), static_cast<float>(height));
+    const float size = juce::jmin(bounds.getWidth(), bounds.getHeight()) - 4.0f;
+    const auto centre = bounds.getCentre();
+    const float outerRadius = size * 0.5f;
+    const float arcRadius = outerRadius - 2.0f;
+    const float knobRadius = outerRadius - 7.0f;
 
-// red
-constexpr GridPoint kHfGainCentre { 51, layoutY(111) };
-constexpr GridPoint kHfFreqCentre { 141, layoutY(164) };
+    const auto accentStr = slider.getProperties()["accent"].toString();
+    const auto accent = accentStr.isNotEmpty() ? juce::Colour::fromString(accentStr) : kGold;
+    const bool bipolar = static_cast<bool>(slider.getProperties()["bipolar"]);
+    const bool enabled = slider.isEnabled();
+    const float alphaMul = enabled ? 1.0f : 0.35f;
 
-// green
-constexpr GridPoint kHmfGainCentre { 51, layoutY(238, 1) };
-constexpr GridPoint kHmfFreqCentre { 141, layoutY(288, 1) };
-constexpr GridPoint kHmfQCentre { 51, layoutY(334, 1) };
+    const float angle = rotaryStartAngle + sliderPos * (rotaryEndAngle - rotaryStartAngle);
+    const float midAngle = 0.5f * (rotaryStartAngle + rotaryEndAngle);
 
-// blue
-constexpr GridPoint kLmfGainCentre { 51, layoutY(469, 2) };
-constexpr GridPoint kLmfFreqCentre { 141, layoutY(511, 2) };
-constexpr GridPoint kLmfQCentre { 51, layoutY(573, 2) };
+    // Background track arc
+    juce::Path trackArc;
+    trackArc.addCentredArc(centre.x, centre.y, arcRadius, arcRadius, 0.0f, rotaryStartAngle, rotaryEndAngle, true);
+    g.setColour(juce::Colours::white.withAlpha(0.08f * alphaMul));
+    g.strokePath(trackArc, juce::PathStrokeType(2.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
-// brown
-constexpr GridPoint kLfFreqCentre { 141, layoutY(636, 3) };
-constexpr GridPoint kLfGainCentre { 51, layoutY(704, 3) };
-
-// buttons
-constexpr GridPoint kHfBellButtonCentre { 140, layoutY(98) };
-constexpr GridPoint kHfEnableButtonCentre { 96, layoutY(134) };
-constexpr GridPoint kBlackButtonCentre { 140, layoutY(370, 1) };
-constexpr GridPoint kHmfEnableButtonCentre { 96, layoutY(288, 1) };
-constexpr GridPoint kLmfEnableButtonCentre { 96, layoutY(512, 2) };
-constexpr GridPoint kLfBellButtonCentre { 140, layoutY(718, 3) };
-constexpr GridPoint kLfEnableButtonCentre { 96, layoutY(666, 3) };
-constexpr GridPoint kLinkButtonCentre { kGlobalColumnCentreX, 170 + kGlobalYOffset };
-constexpr GridPoint kModeButtonCentre { kGlobalColumnCentreX, 200 + kGlobalYOffset };
-constexpr GridPoint kEqInButtonCentre { kGlobalColumnCentreX, 230 + kGlobalYOffset };
-constexpr GridPoint kStereoWidthKnobCentre { kGlobalColumnCentreX, 450 + kGlobalYOffset };
-constexpr GridPoint kInputGainKnobCentre { kGlobalColumnCentreX, 518 + kGlobalYOffset };
-constexpr GridPoint kOutputGainKnobCentre { kGlobalColumnCentreX, 586 + kGlobalYOffset };
-
-juce::Colour panelShadow() { return juce::Colour::fromRGBA(0, 0, 0, 110); }
-juce::Colour knobBase() { return juce::Colour::fromRGB(42, 42, 42); }
-juce::Colour knobEdge() { return juce::Colour::fromRGB(14, 14, 14); }
-juce::Colour knobRim() { return juce::Colour::fromRGB(90, 90, 90); }
-juce::Colour knobHighlight() { return juce::Colour::fromRGBA(255, 255, 255, 95); }
-juce::Colour buttonFace() { return juce::Colour::fromRGB(216, 216, 214); }
-juce::Colour buttonShadow() { return juce::Colour::fromRGBA(0, 0, 0, 95); }
-juce::Colour buttonOutline() { return juce::Colour::fromRGB(60, 60, 60); }
-juce::Colour buttonText() { return juce::Colour::fromRGB(28, 28, 28); }
-juce::Colour stripPanel() { return juce::Colour::fromRGBA(18, 18, 18, 180); }
-juce::Colour stripOutline() { return juce::Colour::fromRGBA(255, 255, 255, 24); }
-juce::Colour stripHeader() { return juce::Colour::fromRGBA(255, 255, 255, 214); }
-juce::Colour backgroundFill() { return juce::Colour::fromRGB(22, 22, 22); }
-juce::Colour modeBadgeFill() { return juce::Colour::fromRGB(36, 36, 36); }
-juce::Colour modeBadgeOutline() { return juce::Colour::fromRGBA(255, 255, 255, 42); }
-juce::Colour logoColour() { return juce::Colour::fromRGBA(255, 255, 255, 165); }
-juce::Colour activeWarmTint() { return juce::Colour::fromRGB(255, 214, 112); }
-
-const std::array<const char*, NEQ::params::kEqModelCount> kEqModelButtonLabels { "A", "B", "C", "D", "F" };
-
-struct EqModelPalette
-{
-    juce::Colour hf;
-    juce::Colour hmf;
-    juce::Colour lmf;
-    juce::Colour lf;
-};
-
-EqModelPalette paletteForModel(int modelIndex)
-{
-    switch (modelIndex)
+    // Illuminated value arc
+    juce::Path valueArc;
+    if (bipolar)
     {
-        case NEQ::params::modelB:
-            return {
-                juce::Colour::fromRGB(214, 96, 54),
-                juce::Colour::fromRGB(122, 177, 56),
-                juce::Colour::fromRGB(58, 145, 208),
-                juce::Colour::fromRGB(181, 120, 70)
-            };
-
-        case NEQ::params::modelC:
-            return {
-                juce::Colour::fromRGB(162, 74, 58),
-                juce::Colour::fromRGB(96, 131, 72),
-                juce::Colour::fromRGB(74, 110, 166),
-                juce::Colour::fromRGB(124, 94, 84)
-            };
-
-        case NEQ::params::modelD:
-            return {
-                juce::Colour::fromRGB(238, 136, 60),
-                juce::Colour::fromRGB(88, 168, 118),
-                juce::Colour::fromRGB(72, 174, 214),
-                juce::Colour::fromRGB(204, 142, 90)
-            };
-
-        case NEQ::params::modelF:
-            return {
-                juce::Colour::fromRGB(214, 112, 82),
-                juce::Colour::fromRGB(138, 158, 78),
-                juce::Colour::fromRGB(86, 132, 188),
-                juce::Colour::fromRGB(156, 108, 92)
-            };
-
-        case NEQ::params::modelA:
-        default:
-            return {
-                juce::Colour::fromRGB(196, 78, 72),
-                juce::Colour::fromRGB(85, 158, 84),
-                juce::Colour::fromRGB(83, 141, 199),
-                juce::Colour::fromRGB(146, 108, 90)
-            };
-    }
-}
-
-juce::Colour knobColour(const juce::Slider& slider)
-{
-    return juce::Colour::fromString(slider.getProperties()["accent"].toString());
-}
-
-juce::Point<int> point(int x, int y)
-{
-    return { x, y };
-}
-
-juce::Rectangle<int> centeredRect(int centreX, int centreY, int width, int height)
-{
-    const auto centre = point(centreX, centreY);
-    return { centre.x - width / 2, centre.y - height / 2, width, height };
-}
-
-juce::Rectangle<int> stripBounds(int pathIndex)
-{
-    return { kStripOffsetX[static_cast<size_t>(pathIndex)], 1 + kGlobalYOffset, kStripWidth, 624 };
-}
-
-juce::Path stripOutlinePath(int pathIndex)
-{
-    const auto bounds = stripBounds(pathIndex).toFloat();
-    constexpr float cornerRadius = 8.0f;
-    constexpr float insetDepth = 16.0f;
-    constexpr float insetTop = 133.0f + static_cast<float>(kGlobalYOffset);
-    constexpr float insetBottom = 289.0f + static_cast<float>(kGlobalYOffset);
-
-    juce::Path path;
-
-    if (pathIndex == 0)
-    {
-        path.startNewSubPath(bounds.getX() + cornerRadius, bounds.getY());
-        path.lineTo(bounds.getRight() - cornerRadius, bounds.getY());
-        path.quadraticTo(bounds.getRight(), bounds.getY(), bounds.getRight(), bounds.getY() + cornerRadius);
-        path.lineTo(bounds.getRight(), insetTop);
-        path.lineTo(bounds.getRight() - insetDepth, insetTop + 12.0f);
-        path.lineTo(bounds.getRight() - insetDepth, insetBottom - 12.0f);
-        path.lineTo(bounds.getRight(), insetBottom);
-        path.lineTo(bounds.getRight(), bounds.getBottom() - cornerRadius);
-        path.quadraticTo(bounds.getRight(), bounds.getBottom(), bounds.getRight() - cornerRadius, bounds.getBottom());
-        path.lineTo(bounds.getX() + cornerRadius, bounds.getBottom());
-        path.quadraticTo(bounds.getX(), bounds.getBottom(), bounds.getX(), bounds.getBottom() - cornerRadius);
-        path.lineTo(bounds.getX(), bounds.getY() + cornerRadius);
-        path.quadraticTo(bounds.getX(), bounds.getY(), bounds.getX() + cornerRadius, bounds.getY());
+        const float a0 = juce::jmin(midAngle, angle);
+        const float a1 = juce::jmax(midAngle, angle);
+        if (a1 - a0 > 0.01f)
+            valueArc.addCentredArc(centre.x, centre.y, arcRadius, arcRadius, 0.0f, a0, a1, true);
     }
     else
     {
-        path.startNewSubPath(bounds.getX() + cornerRadius, bounds.getY());
-        path.lineTo(bounds.getRight() - cornerRadius, bounds.getY());
-        path.quadraticTo(bounds.getRight(), bounds.getY(), bounds.getRight(), bounds.getY() + cornerRadius);
-        path.lineTo(bounds.getRight(), bounds.getBottom() - cornerRadius);
-        path.quadraticTo(bounds.getRight(), bounds.getBottom(), bounds.getRight() - cornerRadius, bounds.getBottom());
-        path.lineTo(bounds.getX() + cornerRadius, bounds.getBottom());
-        path.quadraticTo(bounds.getX(), bounds.getBottom(), bounds.getX(), bounds.getBottom() - cornerRadius);
-        path.lineTo(bounds.getX(), insetBottom);
-        path.lineTo(bounds.getX() + insetDepth, insetBottom - 12.0f);
-        path.lineTo(bounds.getX() + insetDepth, insetTop + 12.0f);
-        path.lineTo(bounds.getX(), insetTop);
-        path.lineTo(bounds.getX(), bounds.getY() + cornerRadius);
-        path.quadraticTo(bounds.getX(), bounds.getY(), bounds.getX() + cornerRadius, bounds.getY());
+        if (angle - rotaryStartAngle > 0.01f)
+            valueArc.addCentredArc(centre.x, centre.y, arcRadius, arcRadius, 0.0f, rotaryStartAngle, angle, true);
     }
+    g.setColour(accent.withAlpha(0.92f * alphaMul));
+    g.strokePath(valueArc, juce::PathStrokeType(2.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
-    path.closeSubPath();
-    return path;
-}
+    // Drop shadow
+    g.setColour(juce::Colours::black.withAlpha(0.55f));
+    g.fillEllipse(centre.x - knobRadius, centre.y - knobRadius + 2.5f, knobRadius * 2.0f, knobRadius * 2.0f);
 
-juce::Point<float> pointOnArc(juce::Point<float> centre, float angle, float radius)
-{
-    return { centre.x + std::cos(angle) * radius, centre.y + std::sin(angle) * radius };
-}
+    // Machined anodized knob body
+    juce::ColourGradient bodyGrad(juce::Colour::fromRGB(54, 59, 68),
+                                  centre.x - knobRadius * 0.6f, centre.y - knobRadius * 0.8f,
+                                  juce::Colour::fromRGB(22, 25, 30),
+                                  centre.x + knobRadius * 0.6f, centre.y + knobRadius * 0.9f,
+                                  false);
+    g.setGradientFill(bodyGrad);
+    g.fillEllipse(centre.x - knobRadius, centre.y - knobRadius, knobRadius * 2.0f, knobRadius * 2.0f);
 
-juce::Colour brighten(juce::Colour colour, float amount)
-{
-    return colour.interpolatedWith(juce::Colours::white, amount);
-}
+    // Subtle specular rim
+    g.setColour(juce::Colours::white.withAlpha(0.14f * alphaMul));
+    g.drawEllipse(centre.x - knobRadius + 0.5f, centre.y - knobRadius + 0.5f,
+                  knobRadius * 2.0f - 1.0f, knobRadius * 2.0f - 1.0f, 1.0f);
 
-juce::Colour darken(juce::Colour colour, float amount)
-{
-    return colour.interpolatedWith(juce::Colours::black, amount);
-}
+    // Inner recessed cap
+    const float capR = knobRadius * 0.72f;
+    juce::ColourGradient capGrad(juce::Colour::fromRGB(36, 40, 48),
+                                 centre.x, centre.y - capR,
+                                 juce::Colour::fromRGB(24, 27, 33),
+                                 centre.x, centre.y + capR,
+                                 false);
+    g.setGradientFill(capGrad);
+    g.fillEllipse(centre.x - capR, centre.y - capR, capR * 2.0f, capR * 2.0f);
 
-bool isGainKnob(const juce::Slider& slider)
-{
-    return slider.getProperties()["suffix"].toString() == "dB";
-}
-
-bool isQKnob(const juce::Slider& slider)
-{
-    return slider.getProperties()["valueStyle"].toString() == "q";
-}
-
-bool isFrequencyKnob(const juce::Slider& slider)
-{
-    return slider.getProperties()["contourUnit"].toString().isNotEmpty();
-}
-
-void drawContourLabel(juce::Graphics& g, juce::Point<float> centre, const juce::String& text, float fontHeight)
-{
-    auto textArea = juce::Rectangle<float>(14.0f * kUiScale, 12.0f * kUiScale).withCentre(centre);
-    g.setColour(juce::Colours::white.withAlpha(0.95f));
-    g.setFont(juce::FontOptions(fontHeight, juce::Font::bold));
-    g.drawFittedText(text, textArea.toNearestInt(), juce::Justification::centred, 1);
-}
-
-void drawKnobContour(juce::Graphics& g, juce::Rectangle<float> area, float rotaryStartAngle, float rotaryEndAngle, bool drawZeroLabel, bool drawEdgeLabels, const juce::String& bottomLabel)
-{
-    const auto centre = area.getCentre();
-    const auto radius = area.getWidth() * 0.5f + 9.0f * kUiScale;
-    constexpr float contourRotation = -juce::MathConstants<float>::halfPi;
-    constexpr int markerCount = 11;
-
-    for (int index = 0; index < markerCount; ++index)
-    {
-        const auto proportion = static_cast<float>(index) / static_cast<float>(markerCount - 1);
-        const auto angle = rotaryStartAngle + proportion * (rotaryEndAngle - rotaryStartAngle) + contourRotation;
-        const auto markerCentre = pointOnArc(centre, angle, radius);
-
-        if (index == 0 || index == markerCount / 2 || index == markerCount - 1)
-        {
-            if (drawEdgeLabels && index == 0)
-            {
-                drawContourLabel(g, markerCentre, "-", 11.0f * kUiScale);
-                continue;
-            }
-
-            if (drawEdgeLabels && index == markerCount - 1)
-            {
-                drawContourLabel(g, markerCentre, "+", 11.0f * kUiScale);
-                continue;
-            }
-
-            if (drawZeroLabel)
-            {
-                drawContourLabel(g, markerCentre, "0", 12.0f * kUiScale);
-                continue;
-            }
-        }
-
-        auto dotArea = juce::Rectangle<float>(5.0f * kUiScale, 5.0f * kUiScale).withCentre(markerCentre);
-        g.setColour(juce::Colours::white.withAlpha(0.9f));
-        g.fillEllipse(dotArea);
-    }
-
-    auto dbArea = juce::Rectangle<float>(20.0f * kUiScale, 10.0f * kUiScale).withCentre({ centre.x, centre.y + radius + 2.5f * kUiScale });
-    g.setColour(juce::Colours::white.withAlpha(0.92f));
-    g.setFont(juce::FontOptions(9.5f * kUiScale, juce::Font::bold));
-    g.drawFittedText(bottomLabel, dbArea.toNearestInt(), juce::Justification::centred, 1);
-}
-}
-
-void NEQLookAndFeel::drawRotarySlider(juce::Graphics& g, int x, int y, int width, int height, float sliderPos, float rotaryStartAngle, float rotaryEndAngle, juce::Slider& slider)
-{
-    auto area = juce::Rectangle<float>(static_cast<float>(x), static_cast<float>(y), static_cast<float>(width), static_cast<float>(height)).reduced(kKnobInset);
-    const auto angle = rotaryStartAngle + sliderPos * (rotaryEndAngle - rotaryStartAngle);
-    const auto accent = knobColour(slider);
-    const auto isWhiteKnob = static_cast<bool>(slider.getProperties()["whiteKnob"]);
-    const auto outerSize = isWhiteKnob ? kWhiteKnobBodySize : kKnobBodySize;
-
-    const auto centre = isWhiteKnob
-        ? juce::Point<float>(area.getCentreX(), area.getY() + outerSize * 0.5f + 1.0f)
-        : area.getCentre();
-
-    const auto outer = juce::Rectangle<float>(outerSize, outerSize).withCentre(centre);
-
-    if (isWhiteKnob)
-    {
-        juce::ColourGradient faceGradient(juce::Colour::fromRGB(242, 242, 240),
-                                          outer.getTopLeft(),
-                                          juce::Colour::fromRGB(194, 194, 192),
-                                          outer.getBottomRight(),
-                                          false);
-        g.setGradientFill(faceGradient);
-        g.fillEllipse(outer);
-
-        g.setColour(buttonOutline());
-        g.drawEllipse(outer, 1.2f);
-
-        const auto pointerLength = outer.getHeight() * 0.36f;
-        juce::Path pointer;
-        pointer.startNewSubPath(0.0f, 0.0f);
-        pointer.lineTo(0.0f, -pointerLength);
-        g.setColour(juce::Colours::black.withAlpha(0.9f));
-        g.strokePath(pointer,
-                     juce::PathStrokeType(1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded),
-                     juce::AffineTransform::rotation(angle).translated(centre.x, centre.y));
-
-        const auto caption = slider.getProperties()["caption"].toString();
-        if (caption.isNotEmpty())
-        {
-            auto captionArea = juce::Rectangle<float>(32.0f * kUiScale, 10.0f * kUiScale)
-                .withCentre({ area.getCentreX(), area.getBottom() - 5.0f });
-            g.setColour(juce::Colours::white.withAlpha(0.95f));
-            g.setFont(juce::FontOptions(9.0f * kUiScale, juce::Font::bold));
-            g.drawFittedText(caption, captionArea.toNearestInt(), juce::Justification::centred, 1);
-        }
-
-        return;
-    }
-
-    if (isGainKnob(slider))
-        drawKnobContour(g, outer, rotaryStartAngle, rotaryEndAngle, true, true, "dB");
-    else if (isQKnob(slider))
-        drawKnobContour(g, outer, rotaryStartAngle, rotaryEndAngle, false, false, "Q");
-    else if (isFrequencyKnob(slider))
-        drawKnobContour(g, outer, rotaryStartAngle, rotaryEndAngle, false, false, slider.getProperties()["contourUnit"].toString());
-
-    g.setColour(darken(accent, 0.18f));
-    g.fillEllipse(outer);
-
-    g.setColour(juce::Colour::fromRGB(24, 24, 24));
-    g.drawEllipse(outer, 1.5f);
-
-    const auto pointerLength = outer.getHeight() * 0.38f;
+    // Crisp pointer indicator
     juce::Path pointer;
-    pointer.startNewSubPath(0.0f, 0.0f);
-    pointer.lineTo(0.0f, -pointerLength);
-    g.setColour(juce::Colours::white.withAlpha(0.95f));
+    pointer.startNewSubPath(0.0f, -knobRadius * 0.25f);
+    pointer.lineTo(0.0f, -knobRadius * 0.86f);
+    g.setColour(enabled ? kTextPrimary : kTextMuted);
     g.strokePath(pointer,
-                 juce::PathStrokeType(1.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded),
+                 juce::PathStrokeType(2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded),
                  juce::AffineTransform::rotation(angle).translated(centre.x, centre.y));
 }
 
-void NEQLookAndFeel::drawToggleButton(juce::Graphics& g, juce::ToggleButton& button, bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown)
+void NEQLookAndFeel::drawButtonBackground(juce::Graphics& g, juce::Button& button,
+                                          const juce::Colour&, bool highlighted, bool down)
 {
-    juce::ignoreUnused(shouldDrawButtonAsHighlighted, shouldDrawButtonAsDown);
+    auto area = button.getLocalBounds().toFloat().reduced(0.5f);
+    const bool active = button.getToggleState();
+    const bool isGoldPill = static_cast<bool>(button.getProperties()["goldPill"]);
+    const auto customAccentStr = button.getProperties()["accent"].toString();
+    const auto accent = customAccentStr.isNotEmpty() ? juce::Colour::fromString(customAccentStr) : kGold;
 
-    auto area = button.getLocalBounds().toFloat();
-    const auto active = button.getToggleState();
-    const auto style = button.getProperties()["style"].toString();
-
-    for (int shadowIndex = 0; shadowIndex < 4; ++shadowIndex)
+    if (active)
     {
-        const auto shadowArea = area.translated(0.0f, 2.0f + static_cast<float>(shadowIndex))
-                                     .expanded(static_cast<float>(shadowIndex) * 0.35f);
-        g.setColour(buttonShadow().withAlpha(0.2f - static_cast<float>(shadowIndex) * 0.03f));
-        g.fillRoundedRectangle(shadowArea, style == "in" ? 3.0f : 2.4f);
+        if (isGoldPill)
+        {
+            g.setColour(accent);
+            g.fillRoundedRectangle(area, 4.0f);
+        }
+        else
+        {
+            g.setColour(accent.withAlpha(0.18f));
+            g.fillRoundedRectangle(area, 4.0f);
+            g.setColour(accent.withAlpha(0.9f));
+            g.drawRoundedRectangle(area, 4.0f, 1.1f);
+        }
+    }
+    else
+    {
+        g.setColour(down ? juce::Colour::fromRGB(38, 43, 52)
+                         : (highlighted ? juce::Colour::fromRGB(34, 39, 48) : juce::Colour::fromRGB(26, 30, 38)));
+        g.fillRoundedRectangle(area, 4.0f);
+        g.setColour(kBorderSubtle);
+        g.drawRoundedRectangle(area, 4.0f, 1.0f);
+    }
+}
+
+void NEQLookAndFeel::drawToggleButton(juce::Graphics& g, juce::ToggleButton& button,
+                                      bool highlighted, bool down)
+{
+    auto area = button.getLocalBounds().toFloat().reduced(0.5f);
+    const bool active = button.getToggleState();
+    const bool isPower = static_cast<bool>(button.getProperties()["powerBtn"]);
+    const auto customAccentStr = button.getProperties()["accent"].toString();
+    const auto accent = customAccentStr.isNotEmpty() ? juce::Colour::fromString(customAccentStr) : kGold;
+
+    if (isPower)
+    {
+        g.setColour(active ? kGold : juce::Colour::fromRGB(32, 36, 44));
+        g.fillRoundedRectangle(area, 6.0f);
+        g.setColour(active ? kGold.brighter(0.2f) : kBorderStrong);
+        g.drawRoundedRectangle(area, 6.0f, 1.0f);
+
+        const auto c = area.getCentre();
+        const float r = juce::jmin(area.getWidth(), area.getHeight()) * 0.28f;
+        juce::Path icon;
+        icon.addCentredArc(c.x, c.y + 0.5f, r, r, 0.0f, 0.6f, juce::MathConstants<float>::twoPi - 0.6f, true);
+        g.setColour(active ? juce::Colour::fromRGB(18, 20, 24) : kTextSecondary);
+        g.strokePath(icon, juce::PathStrokeType(2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        g.drawLine(c.x, c.y - r - 1.5f, c.x, c.y - 1.0f, 2.0f);
+        return;
     }
 
-    auto face = area.reduced(0.5f);
-    const auto activeTop = juce::Colour::fromRGB(242, 242, 240).interpolatedWith(activeWarmTint(), 0.05f);
-    const auto activeBottom = juce::Colour::fromRGB(194, 194, 192).interpolatedWith(activeWarmTint(), 0.05f);
+    const bool isGoldPill = static_cast<bool>(button.getProperties()["goldPill"]);
+    if (active)
+    {
+        if (isGoldPill)
+        {
+            g.setColour(accent);
+            g.fillRoundedRectangle(area, 4.0f);
+        }
+        else
+        {
+            g.setColour(accent.withAlpha(0.18f));
+            g.fillRoundedRectangle(area, 4.0f);
+            g.setColour(accent.withAlpha(0.95f));
+            g.drawRoundedRectangle(area, 4.0f, 1.1f);
+        }
+    }
+    else
+    {
+        g.setColour(down ? juce::Colour::fromRGB(38, 43, 52)
+                         : (highlighted ? juce::Colour::fromRGB(34, 39, 48) : juce::Colour::fromRGB(26, 30, 38)));
+        g.fillRoundedRectangle(area, 4.0f);
+        g.setColour(kBorderSubtle);
+        g.drawRoundedRectangle(area, 4.0f, 1.0f);
+    }
 
-    juce::ColourGradient faceGradient(active ? activeTop : juce::Colour::fromRGB(192, 192, 190),
-                                      face.getTopLeft(),
-                                      active ? activeBottom : juce::Colour::fromRGB(142, 142, 140),
-                                      face.getBottomRight(),
-                                      false);
-    g.setGradientFill(faceGradient);
-    g.fillRoundedRectangle(face, style == "in" ? 3.0f : 2.4f);
-
-    g.setColour(buttonOutline());
-    g.drawRoundedRectangle(face, style == "in" ? 3.0f : 2.4f, 1.0f);
-
-    g.setColour(buttonText());
-    g.setFont(juce::FontOptions(15.0f * kUiScale, juce::Font::bold));
+    g.setColour(active ? (isGoldPill ? juce::Colour::fromRGB(18, 20, 24) : accent.brighter(0.15f))
+                       : kTextSecondary);
+    g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
     g.drawFittedText(button.getButtonText(), button.getLocalBounds(), juce::Justification::centred, 1);
 }
 
-NEQAudioProcessorEditor::NEQAudioProcessorEditor(NEQAudioProcessor& processorToEdit)
-    : juce::AudioProcessorEditor(&processorToEdit)
-    , processor(processorToEdit)
+// ============================================================================
+// EqOledDisplay — Interactive Mastering EQ Curve + Live RTA + Dynamic Curve
+// ============================================================================
+EqOledDisplay::EqOledDisplay(NEQAudioProcessor& proc, std::function<int()> getEditPathFn)
+    : processor(proc), getEditPath(std::move(getEditPathFn))
+{
+    preSpectrumDb.fill(-90.0f);
+    postSpectrumDb.fill(-90.0f);
+}
+
+juce::Rectangle<float> EqOledDisplay::getPlotArea() const noexcept
+{
+    return getLocalBounds().toFloat().reduced(34.0f, 22.0f).withTrimmedRight(10.0f).withTrimmedBottom(6.0f);
+}
+
+float EqOledDisplay::freqToX(float freqHz, juce::Rectangle<float> plot) const noexcept
+{
+    constexpr float minF = 18.0f;
+    constexpr float maxF = 24000.0f;
+    const float norm = std::log(juce::jlimit(minF, maxF, freqHz) / minF) / std::log(maxF / minF);
+    return plot.getX() + norm * plot.getWidth();
+}
+
+float EqOledDisplay::xToFreq(float x, juce::Rectangle<float> plot) const noexcept
+{
+    constexpr float minF = 18.0f;
+    constexpr float maxF = 24000.0f;
+    const float norm = juce::jlimit(0.0f, 1.0f, (x - plot.getX()) / juce::jmax(1.0f, plot.getWidth()));
+    return minF * std::pow(maxF / minF, norm);
+}
+
+float EqOledDisplay::dbToY(float db, juce::Rectangle<float> plot) const noexcept
+{
+    const float norm = juce::jlimit(0.0f, 1.0f, (18.0f - db) / 36.0f);
+    return plot.getY() + norm * plot.getHeight();
+}
+
+float EqOledDisplay::yToDb(float y, juce::Rectangle<float> plot) const noexcept
+{
+    const float norm = juce::jlimit(0.0f, 1.0f, (y - plot.getY()) / juce::jmax(1.0f, plot.getHeight()));
+    return 18.0f - norm * 36.0f;
+}
+
+void EqOledDisplay::updateData(const NEQ::MeterSnapshot& meters)
+{
+    latestMeters = meters;
+
+    if (showRta)
+    {
+        processor.getDsp().copyRtaBuffers(preRaw, postRaw);
+
+        auto computeSpectrum = [&](const std::array<float, NEQ::Processor::kRtaFftSize>& src,
+                                   std::array<float, NEQ::Processor::kRtaFftSize / 2>& dst)
+        {
+            fftWork.fill(0.0f);
+            std::copy(src.begin(), src.end(), fftWork.begin());
+            rtaWindow.multiplyWithWindowingTable(fftWork.data(), NEQ::Processor::kRtaFftSize);
+            rtaFft.performFrequencyOnlyForwardTransform(fftWork.data());
+
+            constexpr float norm = 2.0f / static_cast<float>(NEQ::Processor::kRtaFftSize);
+            for (size_t i = 0; i < dst.size(); ++i)
+            {
+                const float mag = fftWork[i] * norm;
+                const float db = juce::Decibels::gainToDecibels(mag, -90.0f);
+                const float smooth = (db > dst[i]) ? 0.45f : 0.14f;
+                dst[i] = dst[i] + smooth * (db - dst[i]);
+            }
+        };
+
+        computeSpectrum(preRaw, preSpectrumDb);
+        computeSpectrum(postRaw, postSpectrumDb);
+    }
+
+    repaint();
+}
+
+void EqOledDisplay::paint(juce::Graphics& g)
+{
+    const auto bounds = getLocalBounds().toFloat();
+    g.setColour(kBgOled);
+    g.fillRoundedRectangle(bounds, 7.0f);
+
+    // Subtle OLED glass vignette
+    juce::ColourGradient oledGrad(juce::Colour::fromRGBA(255, 255, 255, 7), bounds.getTopLeft(),
+                                  juce::Colours::transparentBlack, bounds.getBottomLeft(), false);
+    g.setGradientFill(oledGrad);
+    g.fillRoundedRectangle(bounds, 7.0f);
+
+    g.setColour(kBorderSubtle);
+    g.drawRoundedRectangle(bounds.reduced(0.5f), 7.0f, 1.0f);
+
+    const auto plot = getPlotArea();
+    const auto params = NEQ::Processor::readParameters(processor.getState());
+    const double fs = processor.getActiveSampleRate();
+    const int editPath = getEditPath();
+
+    // Frequency grid lines
+    constexpr std::array<float, 10> gridFreqs { 20.0f, 50.0f, 100.0f, 200.0f, 500.0f, 1000.0f, 2000.0f, 5000.0f, 10000.0f, 20000.0f };
+    constexpr std::array<const char*, 10> gridLabels { "20", "50", "100", "200", "500", "1k", "2k", "5k", "10k", "20k" };
+    g.setFont(juce::FontOptions(9.5f, juce::Font::plain));
+
+    for (size_t i = 0; i < gridFreqs.size(); ++i)
+    {
+        const float x = freqToX(gridFreqs[i], plot);
+        g.setColour(juce::Colours::white.withAlpha(0.055f));
+        g.drawVerticalLine(juce::roundToInt(x), plot.getY(), plot.getBottom());
+        g.setColour(kTextMuted);
+        g.drawText(gridLabels[i], juce::roundToInt(x - 16), juce::roundToInt(plot.getBottom() + 2), 32, 14, juce::Justification::centred);
+    }
+
+    // dB grid lines
+    constexpr std::array<float, 7> gridDbs { -15.0f, -10.0f, -5.0f, 0.0f, 5.0f, 10.0f, 15.0f };
+    for (float db : gridDbs)
+    {
+        const float y = dbToY(db, plot);
+        g.setColour(db == 0.0f ? juce::Colours::white.withAlpha(0.14f) : juce::Colours::white.withAlpha(0.05f));
+        g.drawHorizontalLine(juce::roundToInt(y), plot.getX(), plot.getRight());
+        g.setColour(kTextMuted);
+        const juce::String lbl = (db > 0.0f ? "+" : "") + juce::String(static_cast<int>(db));
+        g.drawText(lbl, 4, juce::roundToInt(y - 6), 26, 12, juce::Justification::centredRight);
+    }
+
+    // Clip all curves & RTA to plot area
+    g.saveState();
+    g.reduceClipRegion(plot.toNearestInt());
+
+    // Live RTA Spectrum (Pre = slate, Post = warm champagne)
+    if (showRta)
+    {
+        auto drawRta = [&](const std::array<float, NEQ::Processor::kRtaFftSize / 2>& spec, juce::Colour fillCol, juce::Colour strokeCol)
+        {
+            juce::Path path;
+            bool started = false;
+            const int numBins = static_cast<int>(spec.size());
+            const float binHz = static_cast<float>(fs) / static_cast<float>(NEQ::Processor::kRtaFftSize);
+
+            for (int px = 0; px < static_cast<int>(plot.getWidth()); px += 2)
+            {
+                const float x = plot.getX() + static_cast<float>(px);
+                const float f = xToFreq(x, plot);
+                const float binF = f / juce::jmax(1.0f, binHz);
+                const int b0 = juce::jlimit(1, numBins - 2, static_cast<int>(binF));
+                const float frac = binF - static_cast<float>(b0);
+                // Add gentle +3 dB/oct visual tilt for musical mastering readability
+                const float tiltDb = 3.0f * std::log2(juce::jmax(20.0f, f) / 1000.0f);
+                const float db = juce::jmap(frac, spec[static_cast<size_t>(b0)], spec[static_cast<size_t>(b0 + 1)]) + tiltDb;
+                const float norm = juce::jlimit(0.0f, 1.0f, (db + 78.0f) / 72.0f);
+                const float y = plot.getBottom() - norm * plot.getHeight();
+
+                if (!started)
+                {
+                    path.startNewSubPath(x, plot.getBottom());
+                    path.lineTo(x, y);
+                    started = true;
+                }
+                else
+                {
+                    path.lineTo(x, y);
+                }
+            }
+
+            if (started)
+            {
+                juce::Path strokePath = path;
+                path.lineTo(plot.getRight(), plot.getBottom());
+                path.closeSubPath();
+                g.setColour(fillCol);
+                g.fillPath(path);
+                g.setColour(strokeCol);
+                g.strokePath(strokePath, juce::PathStrokeType(1.0f));
+            }
+        };
+
+        drawRta(preSpectrumDb, juce::Colour::fromRGBA(130, 145, 170, 22), juce::Colour::fromRGBA(130, 145, 170, 55));
+        drawRta(postSpectrumDb, kGold.withAlpha(0.11f), kGold.withAlpha(0.28f));
+    }
+
+    // Draw inactive path curve softly if unlinked or M/S
+    const bool showDualCurves = params.midSideMode || !params.linkChannels;
+    if (showDualCurves)
+    {
+        const int otherPath = 1 - editPath;
+        juce::Path otherCurve;
+        for (int px = 0; px <= static_cast<int>(plot.getWidth()); px += 2)
+        {
+            const float x = plot.getX() + static_cast<float>(px);
+            const double f = static_cast<double>(xToFreq(x, plot));
+            const double db = NEQ::Processor::computePathMagnitudeDb(
+                params.path[static_cast<size_t>(otherPath)], params.eqModel, f, fs,
+                &latestMeters.dynGainDb[static_cast<size_t>(otherPath)]);
+            const float y = dbToY(static_cast<float>(db), plot);
+            if (px == 0) otherCurve.startNewSubPath(x, y);
+            else         otherCurve.lineTo(x, y);
+        }
+        g.setColour((otherPath == 0 ? kGold : kIceBlue).withAlpha(0.32f));
+        g.strokePath(otherCurve, juce::PathStrokeType(1.4f));
+    }
+
+    // Draw Static Curve and Live Dynamic Curve for active edit path
+    const auto& activePath = params.path[static_cast<size_t>(editPath)];
+    const auto& activeDyn = latestMeters.dynGainDb[static_cast<size_t>(editPath)];
+    const auto curveColour = (editPath == 0) ? kGold : kIceBlue;
+
+    juce::Path staticCurve;
+    juce::Path dynamicCurve;
+    juce::Path fillArea;
+    const float zeroY = dbToY(0.0f, plot);
+
+    for (int px = 0; px <= static_cast<int>(plot.getWidth()); px += 2)
+    {
+        const float x = plot.getX() + static_cast<float>(px);
+        const double f = static_cast<double>(xToFreq(x, plot));
+        const double staticDb = NEQ::Processor::computePathMagnitudeDb(activePath, params.eqModel, f, fs, nullptr);
+        const double dynDb = NEQ::Processor::computePathMagnitudeDb(activePath, params.eqModel, f, fs, &activeDyn);
+
+        const float yS = dbToY(static_cast<float>(staticDb), plot);
+        const float yD = dbToY(static_cast<float>(dynDb), plot);
+
+        if (px == 0)
+        {
+            staticCurve.startNewSubPath(x, yS);
+            dynamicCurve.startNewSubPath(x, yD);
+            fillArea.startNewSubPath(x, zeroY);
+            fillArea.lineTo(x, yD);
+        }
+        else
+        {
+            staticCurve.lineTo(x, yS);
+            dynamicCurve.lineTo(x, yD);
+            fillArea.lineTo(x, yD);
+        }
+    }
+
+    fillArea.lineTo(plot.getRight(), zeroY);
+    fillArea.closeSubPath();
+    g.setColour(curveColour.withAlpha(0.10f));
+    g.fillPath(fillArea);
+
+    // Static reference curve (subtle dashed-like lower opacity if dynamic modulation active)
+    g.setColour(curveColour.withAlpha(0.45f));
+    g.strokePath(staticCurve, juce::PathStrokeType(1.3f));
+
+    // Live Dynamic EQ curve (bright crisp trace)
+    g.setColour(curveColour);
+    g.strokePath(dynamicCurve, juce::PathStrokeType(2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+    // Interactive Band Nodes + Dynamic Range Indicator Whiskers
+    for (int b = 0; b < NEQ::params::bandCount; ++b)
+    {
+        const auto& bs = activePath.bands[static_cast<size_t>(b)];
+        const float x = freqToX(bs.freqHz, plot);
+        const float yStatic = dbToY(bs.gainDb, plot);
+        const float dynOff = activeDyn[static_cast<size_t>(b)];
+        const float yDyn = dbToY(bs.gainDb + dynOff, plot);
+        const auto col = kBandColours[static_cast<size_t>(b)];
+
+        // Dynamic range potential whisker (subtle vertical guide)
+        if (bs.enabled && std::abs(bs.dynRangeDb) >= 0.1f)
+        {
+            const float yRangeEnd = dbToY(bs.gainDb + bs.dynRangeDb, plot);
+            g.setColour(col.withAlpha(0.28f));
+            g.drawLine(x, yStatic, x, yRangeEnd, 2.0f);
+
+            // Live dynamic excursion bar
+            if (std::abs(dynOff) > 0.05f)
+            {
+                g.setColour(dynOff < 0.0f ? kAmberDyn : kEmeraldDyn);
+                g.drawLine(x, yStatic, x, yDyn, 3.0f);
+            }
+        }
+
+        const float r = (draggedBand == b) ? 8.0f : 6.5f;
+        g.setColour(bs.enabled ? col.withAlpha(0.25f) : kTextMuted.withAlpha(0.12f));
+        g.fillEllipse(x - r - 3.0f, yStatic - r - 3.0f, (r + 3.0f) * 2.0f, (r + 3.0f) * 2.0f);
+
+        g.setColour(bs.enabled ? kBgOled : kBgCard);
+        g.fillEllipse(x - r, yStatic - r, r * 2.0f, r * 2.0f);
+
+        g.setColour(bs.enabled ? col : kTextMuted);
+        g.drawEllipse(x - r, yStatic - r, r * 2.0f, r * 2.0f, 2.0f);
+
+        g.setFont(juce::FontOptions(8.5f, juce::Font::bold));
+        g.drawText(juce::String(b + 1), juce::roundToInt(x - r), juce::roundToInt(yStatic - r),
+                   juce::roundToInt(r * 2.0f), juce::roundToInt(r * 2.0f), juce::Justification::centred);
+    }
+
+    g.restoreState();
+
+    // Top status strip inside OLED
+    g.setFont(juce::FontOptions(10.0f, juce::Font::bold));
+    juce::String modeLabel = params.midSideMode
+        ? (editPath == 0 ? "M/S  •  EDITING MID" : "M/S  •  EDITING SIDE")
+        : (params.linkChannels ? "STEREO LINKED" : (editPath == 0 ? "DUAL MONO  •  EDITING LEFT" : "DUAL MONO  •  EDITING RIGHT"));
+    g.setColour(curveColour.withAlpha(0.9f));
+    g.drawText(modeLabel, 12, 4, 240, 14, juce::Justification::centredLeft);
+
+    if (params.autoGain)
+    {
+        const juce::String agText = "AUTO " + juce::String(latestMeters.autoGainDb >= 0.0f ? "+" : "")
+                                  + juce::String(latestMeters.autoGainDb, 1) + " dB";
+        g.setColour(kGold);
+        g.drawText(agText, juce::roundToInt(bounds.getWidth() - 180), 4, 110, 14, juce::Justification::centredRight);
+    }
+
+    // Active drag readout badge
+    if (draggedBand >= 0 && draggedBand < NEQ::params::bandCount)
+    {
+        const auto& bs = activePath.bands[static_cast<size_t>(draggedBand)];
+        const float dynOff = activeDyn[static_cast<size_t>(draggedBand)];
+        const juce::String fStr = bs.freqHz >= 1000.0f ? juce::String(bs.freqHz / 1000.0f, 2) + " kHz"
+                                                       : juce::String(juce::roundToInt(bs.freqHz)) + " Hz";
+        juce::String tip = juce::String(kBandNames[static_cast<size_t>(draggedBand)]) + "  " + fStr + "  "
+                         + (bs.gainDb >= 0.0f ? "+" : "") + juce::String(bs.gainDb, 1) + " dB";
+        if (draggedBand == 1 || draggedBand == 2)
+            tip += "  Q " + juce::String(bs.q, 2);
+        if (std::abs(bs.dynRangeDb) >= 0.1f)
+            tip += "  DYN " + juce::String(dynOff, 1) + " dB";
+
+        auto tipRect = juce::Rectangle<float>(bounds.getCentreX() - 130.0f, 4.0f, 260.0f, 16.0f);
+        g.setColour(juce::Colour::fromRGBA(18, 22, 28, 220));
+        g.fillRoundedRectangle(tipRect, 4.0f);
+        g.setColour(kBandColours[static_cast<size_t>(draggedBand)]);
+        g.drawText(tip, tipRect.toNearestInt(), juce::Justification::centred);
+    }
+}
+
+int EqOledDisplay::hitTestBand(juce::Point<float> pos, juce::Rectangle<float> plot) const noexcept
+{
+    const auto params = NEQ::Processor::readParameters(processor.getState());
+    const auto& path = params.path[static_cast<size_t>(getEditPath())];
+    int best = -1;
+    float bestDist = 18.0f;
+
+    for (int b = 0; b < NEQ::params::bandCount; ++b)
+    {
+        const auto& bs = path.bands[static_cast<size_t>(b)];
+        const juce::Point<float> pt(freqToX(bs.freqHz, plot), dbToY(bs.gainDb, plot));
+        const float d = pos.getDistanceFrom(pt);
+        if (d < bestDist)
+        {
+            bestDist = d;
+            best = b;
+        }
+    }
+    return best;
+}
+
+void EqOledDisplay::setBandParam(int pathIdx, int bandIdx, float freqHz, float gainDb)
+{
+    auto& state = processor.getState();
+    const auto ids = NEQ::params::idsForPath(pathIdx);
+    const juce::String freqIds[4] { ids.lfFreq, ids.lmfFreq, ids.hmfFreq, ids.hfFreq };
+    const juce::String gainIds[4] { ids.lfGain, ids.lmfGain, ids.hmfGain, ids.hfGain };
+
+    auto setParam = [&](const juce::String& id, float val)
+    {
+        if (auto* p = state.getParameter(id))
+            p->setValueNotifyingHost(p->convertTo0to1(val));
+    };
+
+    setParam(freqIds[bandIdx], freqHz);
+    setParam(gainIds[bandIdx], gainDb);
+}
+
+void EqOledDisplay::adjustBandQOrDyn(int pathIdx, int bandIdx, float delta, bool adjustDyn)
+{
+    auto& state = processor.getState();
+    const auto ids = NEQ::params::idsForPath(pathIdx);
+
+    if (adjustDyn)
+    {
+        const juce::String dynIds[4] { ids.lfDynRange, ids.lmfDynRange, ids.hmfDynRange, ids.hfDynRange };
+        if (auto* p = state.getParameter(dynIds[bandIdx]))
+        {
+            const float cur = p->convertFrom0to1(p->getValue());
+            p->setValueNotifyingHost(p->convertTo0to1(juce::jlimit(-12.0f, 12.0f, cur + delta * 1.5f)));
+        }
+    }
+    else if (bandIdx == 1 || bandIdx == 2)
+    {
+        const juce::String qId = (bandIdx == 1) ? ids.lmfQ : ids.hmfQ;
+        if (auto* p = state.getParameter(qId))
+        {
+            const float cur = p->convertFrom0to1(p->getValue());
+            p->setValueNotifyingHost(p->convertTo0to1(juce::jlimit(0.2f, 10.0f, cur * (1.0f + delta * 0.15f))));
+        }
+    }
+}
+
+void EqOledDisplay::toggleBandEnable(int pathIdx, int bandIdx)
+{
+    auto& state = processor.getState();
+    const auto ids = NEQ::params::idsForPath(pathIdx);
+    const juce::String enIds[4] { ids.lfEnable, ids.lmfEnable, ids.hmfEnable, ids.hfEnable };
+    if (auto* p = state.getParameter(enIds[bandIdx]))
+        p->setValueNotifyingHost(p->getValue() >= 0.5f ? 0.0f : 1.0f);
+}
+
+void EqOledDisplay::mouseDown(const juce::MouseEvent& e)
+{
+    const auto plot = getPlotArea();
+    const int hit = hitTestBand(e.position, plot);
+    if (hit < 0)
+        return;
+
+    if (e.mods.isRightButtonDown())
+    {
+        toggleBandEnable(getEditPath(), hit);
+        return;
+    }
+
+    draggedBand = hit;
+    repaint();
+}
+
+void EqOledDisplay::mouseDrag(const juce::MouseEvent& e)
+{
+    if (draggedBand < 0)
+        return;
+
+    const auto plot = getPlotArea();
+    const float freq = xToFreq(e.position.x, plot);
+    const float gain = juce::jlimit(-15.0f, 15.0f, yToDb(e.position.y, plot));
+    setBandParam(getEditPath(), draggedBand, freq, gain);
+    repaint();
+}
+
+void EqOledDisplay::mouseUp(const juce::MouseEvent&)
+{
+    draggedBand = -1;
+    repaint();
+}
+
+void EqOledDisplay::mouseDoubleClick(const juce::MouseEvent& e)
+{
+    const auto plot = getPlotArea();
+    const int hit = hitTestBand(e.position, plot);
+    if (hit >= 0)
+    {
+        const auto params = NEQ::Processor::readParameters(processor.getState());
+        const float curFreq = params.path[static_cast<size_t>(getEditPath())].bands[static_cast<size_t>(hit)].freqHz;
+        setBandParam(getEditPath(), hit, curFreq, 0.0f);
+    }
+}
+
+void EqOledDisplay::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel)
+{
+    const auto plot = getPlotArea();
+    const int hit = hitTestBand(e.position, plot);
+    if (hit >= 0)
+        adjustBandQOrDyn(getEditPath(), hit, wheel.deltaY * 4.0f, e.mods.isAltDown());
+}
+
+// ============================================================================
+// StereoLedMeter — Vertical Segmented Peak-Hold Mastering Meter
+// ============================================================================
+void StereoLedMeter::setLevels(float inL, float inR, float outL, float outR)
+{
+    auto smooth = [](float cur, float target)
+    {
+        return (target > cur) ? target : (cur - 1.2f);
+    };
+    auto hold = [](float cur, float target)
+    {
+        return (target > cur) ? target : (cur - 0.35f);
+    };
+
+    const float iL = juce::Decibels::gainToDecibels(inL, -60.0f);
+    const float iR = juce::Decibels::gainToDecibels(inR, -60.0f);
+    const float oL = juce::Decibels::gainToDecibels(outL, -60.0f);
+    const float oR = juce::Decibels::gainToDecibels(outR, -60.0f);
+
+    inDbL = juce::jmax(-60.0f, smooth(inDbL, iL));
+    inDbR = juce::jmax(-60.0f, smooth(inDbR, iR));
+    outDbL = juce::jmax(-60.0f, smooth(outDbL, oL));
+    outDbR = juce::jmax(-60.0f, smooth(outDbR, oR));
+
+    peakInL = juce::jmax(-60.0f, hold(peakInL, iL));
+    peakInR = juce::jmax(-60.0f, hold(peakInR, iR));
+    peakOutL = juce::jmax(-60.0f, hold(peakOutL, oL));
+    peakOutR = juce::jmax(-60.0f, hold(peakOutR, oR));
+    repaint();
+}
+
+void StereoLedMeter::drawBar(juce::Graphics& g, juce::Rectangle<float> r, float levelDb, float peakDb)
+{
+    g.setColour(kBgOled);
+    g.fillRoundedRectangle(r, 2.0f);
+
+    constexpr int segments = 28;
+    const float segH = (r.getHeight() - 4.0f) / static_cast<float>(segments);
+
+    for (int i = 0; i < segments; ++i)
+    {
+        const float frac = static_cast<float>(i) / static_cast<float>(segments - 1);
+        const float segDb = -54.0f + frac * 57.0f; // -54 dB to +3 dB
+        const float y = r.getBottom() - 2.0f - static_cast<float>(i + 1) * segH;
+        const auto segRect = juce::Rectangle<float>(r.getX() + 1.0f, y + 0.5f, r.getWidth() - 2.0f, segH - 1.2f);
+
+        juce::Colour col = kEmeraldDyn;
+        if (segDb >= -0.5f)      col = juce::Colour::fromRGB(235, 76, 76);
+        else if (segDb >= -6.0f) col = kGold;
+
+        const bool lit = (levelDb >= segDb) || (std::abs(peakDb - segDb) < 2.2f && peakDb > -52.0f);
+        g.setColour(lit ? col : col.withAlpha(0.10f));
+        g.fillRect(segRect);
+    }
+}
+
+void StereoLedMeter::paint(juce::Graphics& g)
+{
+    const auto b = getLocalBounds().toFloat();
+    g.setColour(kBgCard);
+    g.fillRoundedRectangle(b, 6.0f);
+    g.setColour(kBorderSubtle);
+    g.drawRoundedRectangle(b.reduced(0.5f), 6.0f, 1.0f);
+
+    const float topY = 18.0f;
+    const float barH = b.getHeight() - 36.0f;
+    drawBar(g, { 6.0f, topY, 7.0f, barH }, inDbL, peakInL);
+    drawBar(g, { 15.0f, topY, 7.0f, barH }, inDbR, peakInR);
+
+    drawBar(g, { b.getWidth() - 22.0f, topY, 7.0f, barH }, outDbL, peakOutL);
+    drawBar(g, { b.getWidth() - 13.0f, topY, 7.0f, barH }, outDbR, peakOutR);
+
+    g.setFont(juce::FontOptions(9.0f, juce::Font::bold));
+    g.setColour(kTextMuted);
+    g.drawText("IN", 2, juce::roundToInt(b.getHeight() - 16), 24, 12, juce::Justification::centred);
+    g.drawText("OUT", juce::roundToInt(b.getWidth() - 26), juce::roundToInt(b.getHeight() - 16), 24, 12, juce::Justification::centred);
+}
+
+// ============================================================================
+// NEQAudioProcessorEditor — Flagship Mastering Dynamic EQ Interface
+// ============================================================================
+NEQAudioProcessorEditor::NEQAudioProcessorEditor(NEQAudioProcessor& p)
+    : juce::AudioProcessorEditor(&p), processor(p)
 {
     setLookAndFeel(&lookAndFeel);
     setOpaque(true);
-    setSize(kEditorWidth, kEditorHeight);
-
-    for (auto& strip : strips)
-    {
-        configureStrip(strip);
-        addAndRegisterStrip(strip);
-    }
-
-    configureButton(eqInButton, "in");
-    eqInButton.setButtonText("IN");
-    addAndMakeVisible(eqInButton);
-
-    configureButton(msModeButton, "in");
-    msModeButton.setButtonText("M/S");
-    addAndMakeVisible(msModeButton);
-
-    configureButton(linkButton, "in");
-    linkButton.setButtonText("LINK");
-    addAndMakeVisible(linkButton);
-
-    configureKnob(stereoWidthSlider, juce::Colour::fromRGB(220, 220, 220), "V", true);
-    stereoWidthSlider.getProperties().set("caption", "V");
-    addAndMakeVisible(stereoWidthSlider);
-
-    configureKnob(inputGainSlider, juce::Colour::fromRGB(220, 220, 220), "dB", true);
-    inputGainSlider.getProperties().set("caption", "In");
-    addAndMakeVisible(inputGainSlider);
-
-    configureKnob(outputGainSlider, juce::Colour::fromRGB(220, 220, 220), "dB", true);
-    outputGainSlider.getProperties().set("caption", "Out");
-    addAndMakeVisible(outputGainSlider);
-
-    for (int modelIndex = 0; modelIndex < NEQ::params::kEqModelCount; ++modelIndex)
-    {
-        auto& button = eqModelButtons[static_cast<size_t>(modelIndex)];
-        configureButton(button, "rect");
-        button.setButtonText(kEqModelButtonLabels[static_cast<size_t>(modelIndex)]);
-        button.setRadioGroupId(kModelButtonRadioGroup);
-        button.onClick = [this, modelIndex, &button]
-        {
-            if (button.getToggleState())
-                setEqModelIndex(modelIndex);
-            else
-                refreshEqModelButtons();
-        };
-        addAndMakeVisible(button);
-    }
 
     auto& state = processor.getState();
-    state.addParameterListener(NEQ::params::eqModel, this);
 
-    for (int pathIndex = 0; pathIndex < NEQ::params::pathCount; ++pathIndex)
+    // Header bar
+    powerButton.getProperties().set("powerBtn", true);
+    addAndMakeVisible(powerButton);
+    globalButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, NEQ::params::eqIn, powerButton));
+
+    prevPresetBtn.onClick = [this]
     {
-        auto ids = NEQ::params::idsForPath(pathIndex);
-        auto& strip = strips[static_cast<size_t>(pathIndex)];
+        const int count = processor.getNumPrograms();
+        if (count > 0)
+        {
+            processor.setCurrentProgram((processor.getCurrentProgram() - 1 + count) % count);
+            refreshHeaderState();
+        }
+    };
+    nextPresetBtn.onClick = [this]
+    {
+        const int count = processor.getNumPrograms();
+        if (count > 0)
+        {
+            processor.setCurrentProgram((processor.getCurrentProgram() + 1) % count);
+            refreshHeaderState();
+        }
+    };
+    presetNameBtn.onClick = [this] { showPresetMenu(); };
 
-        sliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.hfGain, strip.hfGainSlider));
-        sliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.hfFreq, strip.hfFreqSlider));
-        sliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.hmfGain, strip.hmfGainSlider));
-        sliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.hmfFreq, strip.hmfFreqSlider));
-        sliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.hmfQ, strip.hmfQSlider));
-        sliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.lmfGain, strip.lmfGainSlider));
-        sliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.lmfFreq, strip.lmfFreqSlider));
-        sliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.lmfQ, strip.lmfQSlider));
-        sliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.lfGain, strip.lfGainSlider));
-        sliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.lfFreq, strip.lfFreqSlider));
+    loadPresetBtn.onClick = [this]
+    {
+        fileChooser = std::make_unique<juce::FileChooser>("Load nEQ Preset", juce::File(), "*.neqpreset;*.xml");
+        fileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+            [this](const juce::FileChooser& fc)
+            {
+                const auto f = fc.getResult();
+                if (f.existsAsFile())
+                {
+                    processor.loadPresetFromFile(f);
+                    refreshHeaderState();
+                }
+            });
+    };
 
-        buttonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, ids.hfBell, strip.hfBellButton));
-        buttonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, ids.hfEnable, strip.hfEnableButton));
-        buttonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, ids.blackMode, strip.blackButton));
-        buttonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, ids.hmfEnable, strip.hmfEnableButton));
-        buttonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, ids.lmfEnable, strip.lmfEnableButton));
-        buttonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, ids.lfBell, strip.lfBellButton));
-        buttonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, ids.lfEnable, strip.lfEnableButton));
+    savePresetBtn.onClick = [this]
+    {
+        fileChooser = std::make_unique<juce::FileChooser>("Save nEQ Preset", juce::File(), "*.neqpreset");
+        fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
+            [this](const juce::FileChooser& fc)
+            {
+                auto f = fc.getResult();
+                if (f != juce::File())
+                {
+                    if (!f.hasFileExtension("neqpreset"))
+                        f = f.withFileExtension("neqpreset");
+                    processor.savePresetToFile(f);
+                }
+            });
+    };
+
+    slotABtn.getProperties().set("goldPill", true);
+    slotBBtn.getProperties().set("goldPill", true);
+    slotABtn.onClick = [this] { processor.selectSlot(false); refreshHeaderState(); };
+    slotBBtn.onClick = [this] { processor.selectSlot(true); refreshHeaderState(); };
+    copyABBtn.onClick = [this] { processor.copyActiveToInactive(); };
+
+    undoBtn.onClick = [this] { processor.getUndoManager().undo(); };
+    redoBtn.onClick = [this] { processor.getUndoManager().redo(); };
+
+    deltaBtn.getProperties().set("accent", kAmberDyn.toString());
+    clipBtn.getProperties().set("accent", juce::Colour::fromRGB(235, 92, 92).toString());
+    globalButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, NEQ::params::delta, deltaBtn));
+    globalButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, NEQ::params::softClip, clipBtn));
+
+    phaseBtn.onClick = [this]
+    {
+        if (auto* param = processor.getState().getParameter(NEQ::params::phaseMode))
+        {
+            const int cur = juce::roundToInt(param->convertFrom0to1(param->getValue()));
+            const int next = (cur + 1) % NEQ::params::kPhaseModeCount;
+            param->setValueNotifyingHost(param->convertTo0to1(static_cast<float>(next)));
+            refreshHeaderState();
+        }
+    };
+
+    osBtn.onClick = [this]
+    {
+        if (auto* param = processor.getState().getParameter(NEQ::params::oversampling))
+        {
+            const int cur = juce::roundToInt(param->convertFrom0to1(param->getValue()));
+            const int next = (cur + 1) % NEQ::params::kOversamplingCount;
+            param->setValueNotifyingHost(param->convertTo0to1(static_cast<float>(next)));
+            refreshHeaderState();
+        }
+    };
+
+    scaleBtn.onClick = [this]
+    {
+        applyUiScale((scaleIndex + 1) % static_cast<int>(kScaleFactors.size()));
+    };
+
+    for (auto* b : std::initializer_list<juce::Component*>{
+             &prevPresetBtn, &presetNameBtn, &nextPresetBtn, &loadPresetBtn, &savePresetBtn,
+             &slotABtn, &copyABBtn, &slotBBtn, &undoBtn, &redoBtn, &deltaBtn, &clipBtn,
+             &phaseBtn, &osBtn, &scaleBtn })
+        addAndMakeVisible(*b);
+
+    // OLED Display & RTA Toggle & Meter
+    oledDisplay = std::make_unique<EqOledDisplay>(processor, [this] { return activeEditPath; });
+    addAndMakeVisible(*oledDisplay);
+
+    rtaToggleBtn.setClickingTogglesState(true);
+    rtaToggleBtn.setToggleState(true, juce::dontSendNotification);
+    rtaToggleBtn.onClick = [this] { oledDisplay->setShowRta(rtaToggleBtn.getToggleState()); };
+    addAndMakeVisible(rtaToggleBtn);
+    addAndMakeVisible(ledMeter);
+
+    // Topology Buttons (6)
+    for (int i = 0; i < NEQ::params::kEqModelCount; ++i)
+    {
+        auto& btn = modelButtons[static_cast<size_t>(i)];
+        btn.setButtonText(NEQ::params::kEqModelNames[static_cast<size_t>(i)]);
+        btn.onClick = [this, i]
+        {
+            if (auto* param = processor.getState().getParameter(NEQ::params::eqModel))
+                param->setValueNotifyingHost(param->convertTo0to1(static_cast<float>(i)));
+            refreshHeaderState();
+            repaint();
+        };
+        addAndMakeVisible(btn);
     }
 
-    buttonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, NEQ::params::eqIn, eqInButton));
-    buttonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, NEQ::params::msMode, msModeButton));
-    buttonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, NEQ::params::linkChannels, linkButton));
-    sliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, NEQ::params::stereoWidth, stereoWidthSlider));
-    sliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, NEQ::params::inputGain, inputGainSlider));
-    sliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, NEQ::params::outputGain, outputGainSlider));
+    // Routing & Global Toggles
+    linkBtn.getProperties().set("goldPill", true);
+    msModeBtn.getProperties().set("accent", kIceBlue.toString());
+    autoGainBtn.getProperties().set("accent", kEmeraldDyn.toString());
+    blackBtn.getProperties().set("accent", kAmberDyn.toString());
+    pathABtn.getProperties().set("goldPill", true);
+    pathBBtn.getProperties().set("goldPill", true);
+    pathBBtn.getProperties().set("accent", kIceBlue.toString());
 
-    auto attachLinkedSliderPair = [this] (juce::Slider& first, juce::Slider& second)
+    pathABtn.onClick = [this]
     {
-        attachSliderHandlers(first, &second);
-        attachSliderHandlers(second, &first);
+        activeEditPath = 0;
+        rebuildPathAttachments();
+        refreshHeaderState();
+    };
+    pathBBtn.onClick = [this]
+    {
+        activeEditPath = 1;
+        rebuildPathAttachments();
+        refreshHeaderState();
     };
 
-    auto attachLinkedButtonPair = [this] (juce::ToggleButton& first, juce::ToggleButton& second)
+    for (auto* c : std::initializer_list<juce::Component*>{ &msModeBtn, &linkBtn, &autoGainBtn, &blackBtn, &pathABtn, &pathBBtn })
+        addAndMakeVisible(*c);
+
+    globalButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, NEQ::params::msMode, msModeBtn));
+    globalButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, NEQ::params::linkChannels, linkBtn));
+    globalButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, NEQ::params::autoGain, autoGainBtn));
+
+    // Global Knobs
+    configureRotary(inputGainSlider, kGold.toString(), true, 0.0);
+    configureRotary(outputGainSlider, kGold.toString(), true, 0.0);
+    configureRotary(driveSlider, kAmberDyn.toString(), false, 0.0);
+    configureRotary(widthSlider, kIceBlue.toString(), true, 100.0);
+
+    for (auto* s : { &inputGainSlider, &outputGainSlider, &driveSlider, &widthSlider })
+        addAndMakeVisible(*s);
+
+    globalSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, NEQ::params::inputGain, inputGainSlider));
+    globalSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, NEQ::params::outputGain, outputGainSlider));
+    globalSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, NEQ::params::drive, driveSlider));
+    globalSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, NEQ::params::stereoWidth, widthSlider));
+
+    // HPF / LPF End Filters
+    configureRotary(hpfFreqSlider, kTextPrimary.toString(), false, 25.0);
+    configureRotary(lpfFreqSlider, kTextPrimary.toString(), false, 22000.0);
+    hpfSlopeBtn.onClick = [this]
     {
-        attachButtonHandlers(first, &second);
-        attachButtonHandlers(second, &first);
+        const auto ids = NEQ::params::idsForPath(activeEditPath);
+        if (auto* param = processor.getState().getParameter(ids.hpfSlope))
+        {
+            const int cur = juce::roundToInt(param->convertFrom0to1(param->getValue()));
+            param->setValueNotifyingHost(param->convertTo0to1(static_cast<float>((cur + 1) % NEQ::params::kSlopeCount)));
+            refreshHeaderState();
+        }
     };
+    lpfSlopeBtn.onClick = [this]
+    {
+        const auto ids = NEQ::params::idsForPath(activeEditPath);
+        if (auto* param = processor.getState().getParameter(ids.lpfSlope))
+        {
+            const int cur = juce::roundToInt(param->convertFrom0to1(param->getValue()));
+            param->setValueNotifyingHost(param->convertTo0to1(static_cast<float>((cur + 1) % NEQ::params::kSlopeCount)));
+            refreshHeaderState();
+        }
+    };
+    for (auto* c : std::initializer_list<juce::Component*>{ &hpfEnableBtn, &hpfFreqSlider, &hpfSlopeBtn, &lpfEnableBtn, &lpfFreqSlider, &lpfSlopeBtn })
+        addAndMakeVisible(*c);
 
-    attachLinkedSliderPair(strips[0].hfGainSlider, strips[1].hfGainSlider);
-    attachLinkedSliderPair(strips[0].hfFreqSlider, strips[1].hfFreqSlider);
-    attachLinkedSliderPair(strips[0].hmfGainSlider, strips[1].hmfGainSlider);
-    attachLinkedSliderPair(strips[0].hmfFreqSlider, strips[1].hmfFreqSlider);
-    attachLinkedSliderPair(strips[0].hmfQSlider, strips[1].hmfQSlider);
-    attachLinkedSliderPair(strips[0].lmfGainSlider, strips[1].lmfGainSlider);
-    attachLinkedSliderPair(strips[0].lmfFreqSlider, strips[1].lmfFreqSlider);
-    attachLinkedSliderPair(strips[0].lmfQSlider, strips[1].lmfQSlider);
-    attachLinkedSliderPair(strips[0].lfGainSlider, strips[1].lfGainSlider);
-    attachLinkedSliderPair(strips[0].lfFreqSlider, strips[1].lfFreqSlider);
+    // 4 Parametric + Dynamic EQ Bands
+    const std::array<double, 4> defFreqs { 80.0, 450.0, 2400.0, 8000.0 };
+    for (int b = 0; b < NEQ::params::bandCount; ++b)
+    {
+        auto& bc = bands[static_cast<size_t>(b)];
+        const auto colStr = kBandColours[static_cast<size_t>(b)].toString();
 
-    attachLinkedButtonPair(strips[0].hfBellButton, strips[1].hfBellButton);
-    attachLinkedButtonPair(strips[0].hfEnableButton, strips[1].hfEnableButton);
-    attachLinkedButtonPair(strips[0].blackButton, strips[1].blackButton);
-    attachLinkedButtonPair(strips[0].hmfEnableButton, strips[1].hmfEnableButton);
-    attachLinkedButtonPair(strips[0].lmfEnableButton, strips[1].lmfEnableButton);
-    attachLinkedButtonPair(strips[0].lfBellButton, strips[1].lfBellButton);
-    attachLinkedButtonPair(strips[0].lfEnableButton, strips[1].lfEnableButton);
+        bc.enableButton.setButtonText("ON");
+        bc.enableButton.getProperties().set("accent", colStr);
+        bc.bellButton.setButtonText("BELL");
+        bc.bellButton.getProperties().set("accent", colStr);
+        bc.soloButton.getProperties().set("accent", kAmberDyn.toString());
+        bc.soloButton.onClick = [this, b]
+        {
+            if (auto* param = processor.getState().getParameter(NEQ::params::soloBand))
+            {
+                const int cur = juce::roundToInt(param->convertFrom0to1(param->getValue()));
+                const int next = (cur == b + 1) ? 0 : (b + 1);
+                param->setValueNotifyingHost(param->convertTo0to1(static_cast<float>(next)));
+                refreshHeaderState();
+            }
+        };
 
-    attachButtonHandlers(eqInButton);
-    attachButtonHandlers(msModeButton);
-    attachButtonHandlers(linkButton);
-    attachSliderHandlers(stereoWidthSlider);
-    attachSliderHandlers(inputGainSlider);
-    attachSliderHandlers(outputGainSlider);
+        configureRotary(bc.gainSlider, colStr, true, 0.0);
+        configureRotary(bc.freqSlider, colStr, false, defFreqs[static_cast<size_t>(b)]);
+        configureRotary(bc.qSlider, colStr, false, 1.0);
+        configureRotary(bc.dynThreshSlider, kAmberDyn.toString(), false, -18.0);
+        configureRotary(bc.dynRangeSlider, kEmeraldDyn.toString(), true, 0.0);
 
-    pendingEqModelIndex.store(currentEqModelIndex());
-    refreshEqModelButtons();
-    applyEqModelPalette();
+        addAndMakeVisible(bc.enableButton);
+        addAndMakeVisible(bc.soloButton);
+        addAndMakeVisible(bc.gainSlider);
+        addAndMakeVisible(bc.freqSlider);
+        addAndMakeVisible(bc.dynThreshSlider);
+        addAndMakeVisible(bc.dynRangeSlider);
+
+        if (b == 0 || b == 3)
+            addAndMakeVisible(bc.bellButton);
+        else
+            addAndMakeVisible(bc.qSlider);
+    }
+
+    rebuildPathAttachments();
+    refreshHeaderState();
+    setSize(kBaseWidth, kBaseHeight);
+    startTimerHz(30);
 }
 
 NEQAudioProcessorEditor::~NEQAudioProcessorEditor()
 {
-    processor.getState().removeParameterListener(NEQ::params::eqModel, this);
-    cancelPendingUpdate();
+    stopTimer();
     setLookAndFeel(nullptr);
+}
+
+void NEQAudioProcessorEditor::configureRotary(juce::Slider& s, const juce::String& accentHex, bool bipolar, double defaultVal)
+{
+    s.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
+    s.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+    s.setRotaryParameters(kRotaryStart, kRotaryEnd, true);
+    s.setMouseDragSensitivity(160);
+    s.setDoubleClickReturnValue(true, defaultVal);
+    s.getProperties().set("accent", accentHex);
+    s.getProperties().set("bipolar", bipolar);
+}
+
+void NEQAudioProcessorEditor::rebuildPathAttachments()
+{
+    pathSliderAttachments.clear();
+    pathButtonAttachments.clear();
+
+    auto& state = processor.getState();
+    const auto ids = NEQ::params::idsForPath(activeEditPath);
+
+    pathButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, ids.blackMode, blackBtn));
+    pathButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, ids.hpfEnable, hpfEnableBtn));
+    pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.hpfFreq, hpfFreqSlider));
+    pathButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, ids.lpfEnable, lpfEnableBtn));
+    pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.lpfFreq, lpfFreqSlider));
+
+    // Band 0: LF
+    pathButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, ids.lfEnable, bands[0].enableButton));
+    pathButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, ids.lfBell, bands[0].bellButton));
+    pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.lfGain, bands[0].gainSlider));
+    pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.lfFreq, bands[0].freqSlider));
+    pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.lfDynThresh, bands[0].dynThreshSlider));
+    pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.lfDynRange, bands[0].dynRangeSlider));
+
+    // Band 1: LMF
+    pathButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, ids.lmfEnable, bands[1].enableButton));
+    pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.lmfGain, bands[1].gainSlider));
+    pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.lmfFreq, bands[1].freqSlider));
+    pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.lmfQ, bands[1].qSlider));
+    pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.lmfDynThresh, bands[1].dynThreshSlider));
+    pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.lmfDynRange, bands[1].dynRangeSlider));
+
+    // Band 2: HMF
+    pathButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, ids.hmfEnable, bands[2].enableButton));
+    pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.hmfGain, bands[2].gainSlider));
+    pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.hmfFreq, bands[2].freqSlider));
+    pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.hmfQ, bands[2].qSlider));
+    pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.hmfDynThresh, bands[2].dynThreshSlider));
+    pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.hmfDynRange, bands[2].dynRangeSlider));
+
+    // Band 3: HF
+    pathButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, ids.hfEnable, bands[3].enableButton));
+    pathButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, ids.hfBell, bands[3].bellButton));
+    pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.hfGain, bands[3].gainSlider));
+    pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.hfFreq, bands[3].freqSlider));
+    pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.hfDynThresh, bands[3].dynThreshSlider));
+    pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.hfDynRange, bands[3].dynRangeSlider));
+}
+
+void NEQAudioProcessorEditor::applyUiScale(int newScaleIndex)
+{
+    scaleIndex = juce::jlimit(0, static_cast<int>(kScaleFactors.size()) - 1, newScaleIndex);
+    setScaleFactor(kScaleFactors[static_cast<size_t>(scaleIndex)]);
+    scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
+}
+
+void NEQAudioProcessorEditor::showPresetMenu()
+{
+    juce::PopupMenu root;
+    std::map<juce::String, juce::PopupMenu> categories;
+
+    for (size_t i = 0; i < NEQ::presets::kFactoryPresets.size(); ++i)
+    {
+        const auto& pr = NEQ::presets::kFactoryPresets[i];
+        const bool isCurrent = (static_cast<int>(i) == processor.getCurrentProgram());
+        categories[pr.category].addItem(static_cast<int>(i + 1), pr.name, true, isCurrent);
+    }
+
+    for (auto& [cat, sub] : categories)
+        root.addSubMenu(cat, sub);
+
+    root.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&presetNameBtn),
+        [this](int result)
+        {
+            if (result > 0)
+            {
+                processor.setCurrentProgram(result - 1);
+                refreshHeaderState();
+            }
+        });
+}
+
+void NEQAudioProcessorEditor::refreshHeaderState()
+{
+    const auto p = NEQ::Processor::readParameters(processor.getState());
+
+    presetNameBtn.setButtonText(processor.getCurrentPresetName());
+    slotABtn.setToggleState(!processor.isSlotBActive(), juce::dontSendNotification);
+    slotBBtn.setToggleState(processor.isSlotBActive(), juce::dontSendNotification);
+
+    phaseBtn.setButtonText(NEQ::params::kPhaseModeNames[static_cast<size_t>(p.phaseMode)]);
+    osBtn.setButtonText(NEQ::params::kOversamplingNames[static_cast<size_t>(p.oversamplingIndex)]);
+
+    for (int i = 0; i < NEQ::params::kEqModelCount; ++i)
+        modelButtons[static_cast<size_t>(i)].setToggleState(p.eqModel == i, juce::dontSendNotification);
+
+    pathABtn.setButtonText(p.midSideMode ? "MID" : "L");
+    pathBBtn.setButtonText(p.midSideMode ? "SIDE" : "R");
+    if (p.linkChannels && !p.midSideMode && activeEditPath != 0)
+    {
+        activeEditPath = 0;
+        rebuildPathAttachments();
+    }
+    pathABtn.setToggleState(activeEditPath == 0, juce::dontSendNotification);
+    pathBBtn.setToggleState(activeEditPath == 1, juce::dontSendNotification);
+    pathBBtn.setEnabled(p.midSideMode || !p.linkChannels);
+
+    const auto& ap = p.path[static_cast<size_t>(activeEditPath)];
+    hpfSlopeBtn.setButtonText(NEQ::params::kSlopeNames[static_cast<size_t>(ap.hpfSlope)]);
+    lpfSlopeBtn.setButtonText(NEQ::params::kSlopeNames[static_cast<size_t>(ap.lpfSlope)]);
+
+    for (int b = 0; b < NEQ::params::bandCount; ++b)
+        bands[static_cast<size_t>(b)].soloButton.setToggleState(p.soloBand == b + 1, juce::dontSendNotification);
+}
+
+void NEQAudioProcessorEditor::timerCallback()
+{
+    currentMeters = processor.getDsp().getMeterSnapshot();
+    ledMeter.setLevels(currentMeters.inPeakL, currentMeters.inPeakR, currentMeters.outPeakL, currentMeters.outPeakR);
+    oledDisplay->updateData(currentMeters);
+    refreshHeaderState();
+    repaint();
+}
+
+juce::String NEQAudioProcessorEditor::fmtFreq(double hz)
+{
+    if (hz >= 10000.0) return juce::String(hz / 1000.0, 1) + " kHz";
+    if (hz >= 1000.0)  return juce::String(hz / 1000.0, 2) + " kHz";
+    return juce::String(juce::roundToInt(hz)) + " Hz";
+}
+
+juce::String NEQAudioProcessorEditor::fmtDb(double db, bool showPlus)
+{
+    const juce::String sign = (showPlus && db > 0.04) ? "+" : "";
+    return sign + juce::String(db, 1) + " dB";
+}
+
+juce::String NEQAudioProcessorEditor::fmtQ(double q)
+{
+    return "Q " + juce::String(q, 2);
+}
+
+juce::String NEQAudioProcessorEditor::fmtPct(double pct)
+{
+    return juce::String(juce::roundToInt(pct)) + "%";
+}
+
+void NEQAudioProcessorEditor::drawKnobReadout(juce::Graphics& g, const juce::Slider& s,
+                                              const juce::String& label, const juce::String& valueText)
+{
+    const auto b = s.getBounds();
+    g.setFont(juce::FontOptions(9.0f, juce::Font::bold));
+    g.setColour(kTextMuted);
+    g.drawText(label, b.getX() - 6, b.getY() - 13, b.getWidth() + 12, 12, juce::Justification::centred);
+
+    g.setFont(juce::FontOptions(10.0f, juce::Font::plain));
+    g.setColour(s.isEnabled() ? kTextPrimary : kTextMuted);
+    g.drawText(valueText, b.getX() - 8, b.getBottom() + 1, b.getWidth() + 16, 13, juce::Justification::centred);
+}
+
+void NEQAudioProcessorEditor::drawBandCard(juce::Graphics& g, juce::Rectangle<int> area, int bandIndex,
+                                           const juce::String& title, juce::Colour accent, float dynGainDb)
+{
+    const auto af = area.toFloat();
+    g.setColour(kBgCard);
+    g.fillRoundedRectangle(af, 7.0f);
+    g.setColour(kBorderSubtle);
+    g.drawRoundedRectangle(af.reduced(0.5f), 7.0f, 1.0f);
+
+    // Subtle top accent bar
+    g.setColour(accent.withAlpha(0.85f));
+    g.fillRoundedRectangle(af.getX() + 12.0f, af.getY() + 1.0f, af.getWidth() - 24.0f, 2.5f, 1.2f);
+
+    // Band header title
+    g.setFont(juce::FontOptions(13.0f, juce::Font::bold));
+    g.setColour(accent);
+    g.drawText(title, area.getX() + 12, area.getY() + 10, 52, 20, juce::Justification::centredLeft);
+
+    // Lower Dynamic EQ recessed sub-panel
+    auto dynPanel = juce::Rectangle<float>(af.getX() + 8.0f, af.getY() + 196.0f, af.getWidth() - 16.0f, 122.0f);
+    g.setColour(kBgSubCard);
+    g.fillRoundedRectangle(dynPanel, 5.0f);
+    g.setColour(kBorderSubtle);
+    g.drawRoundedRectangle(dynPanel.reduced(0.5f), 5.0f, 1.0f);
+
+    g.setFont(juce::FontOptions(9.5f, juce::Font::bold));
+    g.setColour(kTextSecondary);
+    g.drawText("DYNAMIC EQ", static_cast<int>(dynPanel.getX()) + 8, static_cast<int>(dynPanel.getY()) + 5, 86, 13, juce::Justification::centredLeft);
+
+    // Live Bipolar Dynamic Gain Meter Bar
+    auto barRect = juce::Rectangle<float>(dynPanel.getX() + 92.0f, dynPanel.getY() + 8.0f, dynPanel.getWidth() - 102.0f, 7.0f);
+    g.setColour(kBgOled);
+    g.fillRoundedRectangle(barRect, 3.0f);
+    const float midX = barRect.getCentreX();
+    g.setColour(juce::Colours::white.withAlpha(0.18f));
+    g.drawVerticalLine(juce::roundToInt(midX), barRect.getY(), barRect.getBottom());
+
+    const float frac = juce::jlimit(-1.0f, 1.0f, dynGainDb / 12.0f);
+    if (std::abs(frac) > 0.01f)
+    {
+        const float w = std::abs(frac) * (barRect.getWidth() * 0.5f);
+        const float x0 = frac < 0.0f ? (midX - w) : midX;
+        g.setColour(frac < 0.0f ? kAmberDyn : kEmeraldDyn);
+        g.fillRoundedRectangle(x0, barRect.getY() + 1.0f, w, barRect.getHeight() - 2.0f, 2.0f);
+    }
+
+    // Readouts for this band's knobs
+    const auto& bc = bands[static_cast<size_t>(bandIndex)];
+    drawKnobReadout(g, bc.gainSlider, "GAIN", fmtDb(bc.gainSlider.getValue()));
+    drawKnobReadout(g, bc.freqSlider, "FREQ", fmtFreq(bc.freqSlider.getValue()));
+    if (bandIndex == 1 || bandIndex == 2)
+        drawKnobReadout(g, bc.qSlider, "Q", fmtQ(bc.qSlider.getValue()));
+
+    drawKnobReadout(g, bc.dynThreshSlider, "THRESH", fmtDb(bc.dynThreshSlider.getValue(), false));
+    drawKnobReadout(g, bc.dynRangeSlider, "RANGE", fmtDb(bc.dynRangeSlider.getValue()));
 }
 
 void NEQAudioProcessorEditor::paint(juce::Graphics& g)
 {
-    g.fillAll(backgroundFill());
+    g.fillAll(kBgChassis);
 
-    auto logoArea = juce::Rectangle<int>(kGlobalColumnCentreX - kVerticalLogoWidth / 2,
-                                         kVerticalLogoTop,
-                                         kVerticalLogoWidth,
-                                         kVerticalLogoHeight);
-    g.setColour(logoColour());
-    g.setFont(juce::FontOptions(13.0f, juce::Font::bold));
-    g.drawFittedText("Q\n2\nM\nB\nR\n-\nE\nQ", logoArea, juce::Justification::centred, 8);
+    // Header Bar background
+    g.setColour(kBgHeader);
+    g.fillRect(0, 0, getWidth(), 48);
+    g.setColour(kBorderSubtle);
+    g.drawHorizontalLine(48, 0.0f, static_cast<float>(getWidth()));
 
-    for (int pathIndex = 0; pathIndex < NEQ::params::pathCount; ++pathIndex)
+    // Wordmark
+    g.setFont(juce::FontOptions(19.0f, juce::Font::bold));
+    g.setColour(kTextPrimary);
+    g.drawText("nEQ", 16, 7, 56, 20, juce::Justification::centredLeft);
+    g.setFont(juce::FontOptions(8.5f, juce::Font::bold));
+    g.setColour(kGold);
+    g.drawText("MASTERING", 16, 28, 72, 12, juce::Justification::centredLeft);
+
+    // Right Control Deck Card (Topology + Global)
+    auto rightCard = juce::Rectangle<float>(800.0f, 56.0f, 250.0f, 274.0f);
+    g.setColour(kBgCard);
+    g.fillRoundedRectangle(rightCard, 7.0f);
+    g.setColour(kBorderSubtle);
+    g.drawRoundedRectangle(rightCard.reduced(0.5f), 7.0f, 1.0f);
+
+    const auto p = NEQ::Processor::readParameters(processor.getState());
+    g.setFont(juce::FontOptions(9.5f, juce::Font::bold));
+    g.setColour(kTextSecondary);
+    g.drawText("CIRCUIT TOPOLOGY", 812, 62, 140, 12, juce::Justification::centredLeft);
+    g.setFont(juce::FontOptions(9.0f, juce::Font::bold));
+    g.setColour(kGold);
+    g.drawText(NEQ::params::kEqModelDescriptions[static_cast<size_t>(p.eqModel)], 812, 74, 226, 12, juce::Justification::centredLeft);
+
+    // Global Knob Readouts
+    drawKnobReadout(g, inputGainSlider, "INPUT", fmtDb(inputGainSlider.getValue()));
+    drawKnobReadout(g, outputGainSlider, "OUTPUT", fmtDb(outputGainSlider.getValue()));
+    drawKnobReadout(g, driveSlider, "DRIVE", fmtPct(driveSlider.getValue()));
+    drawKnobReadout(g, widthSlider, "WIDTH", fmtPct(widthSlider.getValue()));
+
+    // End-Filters Card (HPF / LPF)
+    const auto efRect = endFilterCardRect().toFloat();
+    g.setColour(kBgCard);
+    g.fillRoundedRectangle(efRect, 7.0f);
+    g.setColour(kBorderSubtle);
+    g.drawRoundedRectangle(efRect.reduced(0.5f), 7.0f, 1.0f);
+    g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
+    g.setColour(kTextSecondary);
+    g.drawText("FILTERS", 26, 350, 120, 16, juce::Justification::centredLeft);
+
+    drawKnobReadout(g, hpfFreqSlider, "HPF FREQ", fmtFreq(hpfFreqSlider.getValue()));
+    drawKnobReadout(g, lpfFreqSlider, "LPF FREQ", fmtFreq(lpfFreqSlider.getValue()));
+
+    // 4 Band Cards
+    for (int b = 0; b < NEQ::params::bandCount; ++b)
     {
-        g.setColour(stripOutline());
-        g.strokePath(stripOutlinePath(pathIndex), juce::PathStrokeType(1.0f));
-
-        const auto badgeCentreX = stripX(pathIndex, mirroredLocalX(pathIndex, kBlackButtonCentre.x));
-        const auto badgeCentreY = kBlackButtonCentre.y + 40;
-        auto badgeArea = juce::Rectangle<float>(22.0f, 22.0f).withCentre({ static_cast<float>(badgeCentreX), static_cast<float>(badgeCentreY) });
-        g.setColour(modeBadgeFill());
-        g.fillEllipse(badgeArea);
-        g.setColour(modeBadgeOutline());
-        g.drawEllipse(badgeArea, 1.0f);
-        g.setColour(stripHeader());
-        g.setFont(juce::FontOptions(12.5f, juce::Font::bold));
-        g.drawFittedText(stripTitle(pathIndex), badgeArea.toNearestInt().translated(0, -1), juce::Justification::centred, 1);
-    }
-
-    if (activeSlider != nullptr)
-    {
-        auto valueArea = activeSlider->getBounds().withY(activeSlider->getBottom() + 6).withHeight(18).expanded(8, 0);
-        valueArea = valueArea.withX(juce::jlimit(8, getWidth() - valueArea.getWidth() - 8, valueArea.getX()));
-
-        g.setColour(juce::Colours::black.withAlpha(0.28f));
-        g.fillRoundedRectangle(valueArea.toFloat(), 5.0f);
-
-        g.setColour(juce::Colour::fromRGB(228, 228, 228));
-        g.setFont(juce::FontOptions(14.0f, juce::Font::bold));
-        g.drawFittedText(formatSliderValue(*activeSlider), valueArea, juce::Justification::centred, 1);
+        const float dynDb = currentMeters.dynGainDb[static_cast<size_t>(activeEditPath)][static_cast<size_t>(b)];
+        drawBandCard(g, bandCardRect(b), b, kBandNames[static_cast<size_t>(b)], kBandColours[static_cast<size_t>(b)], dynDb);
     }
 }
 
 void NEQAudioProcessorEditor::resized()
 {
-    eqInButton.setBounds(centeredRect(kEqInButtonCentre.x, kEqInButtonCentre.y, kInButtonWidth, kInButtonHeight));
-    msModeButton.setBounds(centeredRect(kModeButtonCentre.x, kModeButtonCentre.y, kInButtonWidth, kInButtonHeight));
-    linkButton.setBounds(centeredRect(kLinkButtonCentre.x, kLinkButtonCentre.y, kLinkButtonWidth, kInButtonHeight));
+    // Header Bar (y = 10, h = 28)
+    powerButton.setBounds(96, 10, 30, 28);
+    prevPresetBtn.setBounds(136, 10, 24, 28);
+    presetNameBtn.setBounds(164, 10, 232, 28);
+    nextPresetBtn.setBounds(400, 10, 24, 28);
+    loadPresetBtn.setBounds(432, 10, 48, 28);
+    savePresetBtn.setBounds(484, 10, 48, 28);
 
-    for (int modelIndex = 0; modelIndex < NEQ::params::kEqModelCount; ++modelIndex)
+    slotABtn.setBounds(546, 10, 26, 28);
+    copyABBtn.setBounds(575, 10, 22, 28);
+    slotBBtn.setBounds(600, 10, 26, 28);
+
+    undoBtn.setBounds(640, 10, 48, 28);
+    redoBtn.setBounds(692, 10, 48, 28);
+
+    deltaBtn.setBounds(796, 10, 56, 28);
+    clipBtn.setBounds(858, 10, 48, 28);
+    phaseBtn.setBounds(912, 10, 48, 28);
+    osBtn.setBounds(966, 10, 42, 28);
+    scaleBtn.setBounds(1014, 10, 92, 28);
+
+    // Upper Deck: OLED Display (14..790), Right Control Deck (800..1050), Stereo Meter (1058..1106)
+    if (oledDisplay != nullptr)
+        oledDisplay->setBounds(14, 56, 776, 274);
+    rtaToggleBtn.setBounds(742, 62, 40, 18);
+    ledMeter.setBounds(1058, 56, 48, 274);
+
+    // Topology 2x3 buttons inside Right Deck
+    for (int i = 0; i < NEQ::params::kEqModelCount; ++i)
     {
-        eqModelButtons[static_cast<size_t>(modelIndex)].setBounds(centeredRect(kGlobalColumnCentreX,
-                                                                                kModelButtonStartY + modelIndex * kModelButtonSpacing,
-                                                                                kSquareButtonSize,
-                                                                                kSquareButtonSize));
+        const int col = i % 3;
+        const int row = i / 3;
+        modelButtons[static_cast<size_t>(i)].setBounds(812 + col * 77, 92 + row * 28, 72, 23);
     }
 
-    stereoWidthSlider.setBounds(centeredRect(kStereoWidthKnobCentre.x, kStereoWidthKnobCentre.y, kCenterKnobBoundsSize, kCenterKnobBoundsSize));
-    inputGainSlider.setBounds(centeredRect(kInputGainKnobCentre.x, kInputGainKnobCentre.y, kCenterKnobBoundsSize, kCenterKnobBoundsSize));
-    outputGainSlider.setBounds(centeredRect(kOutputGainKnobCentre.x, kOutputGainKnobCentre.y, kCenterKnobBoundsSize, kCenterKnobBoundsSize));
+    // Routing toggles row
+    msModeBtn.setBounds(812, 152, 46, 22);
+    linkBtn.setBounds(862, 152, 46, 22);
+    autoGainBtn.setBounds(912, 152, 46, 22);
+    blackBtn.setBounds(962, 152, 36, 22);
+    pathABtn.setBounds(1002, 152, 18, 22);
+    pathBBtn.setBounds(1022, 152, 18, 22);
 
-    for (int pathIndex = 0; pathIndex < NEQ::params::pathCount; ++pathIndex)
+    // Global Knobs (row of 4 at bottom of Right Deck, or 2x2)
+    inputGainSlider.setBounds(814, 194, 48, 48);
+    outputGainSlider.setBounds(874, 194, 48, 48);
+    driveSlider.setBounds(934, 194, 48, 48);
+    widthSlider.setBounds(994, 194, 48, 48);
+
+    // Shift pathABtn / pathBBtn to clean wide pills right below knobs
+    pathABtn.setBounds(812, 276, 110, 22);
+    pathBBtn.setBounds(928, 276, 110, 22);
+    msModeBtn.setBounds(812, 152, 54, 22);
+    linkBtn.setBounds(870, 152, 54, 22);
+    autoGainBtn.setBounds(928, 152, 54, 22);
+    blackBtn.setBounds(986, 152, 52, 22);
+
+    // End Filters Card (14, 340, 172, 326)
+    hpfEnableBtn.setBounds(26, 376, 68, 22);
+    hpfSlopeBtn.setBounds(102, 376, 72, 22);
+    hpfFreqSlider.setBounds(68, 418, 64, 64);
+
+    lpfEnableBtn.setBounds(26, 520, 68, 22);
+    lpfSlopeBtn.setBounds(102, 520, 72, 22);
+    lpfFreqSlider.setBounds(68, 562, 64, 64);
+
+    // 4 Band Cards
+    for (int b = 0; b < NEQ::params::bandCount; ++b)
     {
-        auto& strip = strips[static_cast<size_t>(pathIndex)];
+        const auto card = bandCardRect(b);
+        auto& bc = bands[static_cast<size_t>(b)];
 
-        strip.hfGainSlider.setBounds(centeredRect(stripX(pathIndex, mirroredLocalX(pathIndex, kHfGainCentre.x)), kHfGainCentre.y, kGainKnobBoundsSize, kGainKnobBoundsSize));
-        strip.hfFreqSlider.setBounds(centeredRect(stripX(pathIndex, mirroredLocalX(pathIndex, kHfFreqCentre.x)), kHfFreqCentre.y, kFreqKnobBoundsSize, kFreqKnobBoundsSize));
+        if (b == 0 || b == 3)
+        {
+            bc.enableButton.setBounds(card.getRight() - 110, card.getY() + 10, 32, 20);
+            bc.soloButton.setBounds(card.getRight() - 74, card.getY() + 10, 24, 20);
+            bc.bellButton.setBounds(card.getRight() - 46, card.getY() + 10, 36, 20);
+        }
+        else
+        {
+            bc.enableButton.setBounds(card.getRight() - 74, card.getY() + 10, 34, 20);
+            bc.soloButton.setBounds(card.getRight() - 36, card.getY() + 10, 26, 20);
+        }
 
-        strip.hmfGainSlider.setBounds(centeredRect(stripX(pathIndex, mirroredLocalX(pathIndex, kHmfGainCentre.x)), kHmfGainCentre.y, kGainKnobBoundsSize, kGainKnobBoundsSize));
-        strip.hmfFreqSlider.setBounds(centeredRect(stripX(pathIndex, mirroredLocalX(pathIndex, kHmfFreqCentre.x)), kHmfFreqCentre.y, kFreqKnobBoundsSize, kFreqKnobBoundsSize));
-        strip.hmfQSlider.setBounds(centeredRect(stripX(pathIndex, mirroredLocalX(pathIndex, kHmfQCentre.x)), kHmfQCentre.y, kQKnobBoundsSize, kQKnobBoundsSize));
+        if (b == 0 || b == 3)
+        {
+            bc.gainSlider.setBounds(card.getX() + 26, card.getY() + 62, 74, 74);
+            bc.freqSlider.setBounds(card.getX() + 120, card.getY() + 62, 74, 74);
+        }
+        else
+        {
+            bc.gainSlider.setBounds(card.getX() + 14, card.getY() + 66, 60, 60);
+            bc.freqSlider.setBounds(card.getX() + 80, card.getY() + 66, 60, 60);
+            bc.qSlider.setBounds(card.getX() + 146, card.getY() + 66, 60, 60);
+        }
 
-        strip.lmfGainSlider.setBounds(centeredRect(stripX(pathIndex, mirroredLocalX(pathIndex, kLmfGainCentre.x)), kLmfGainCentre.y, kGainKnobBoundsSize, kGainKnobBoundsSize));
-        strip.lmfFreqSlider.setBounds(centeredRect(stripX(pathIndex, mirroredLocalX(pathIndex, kLmfFreqCentre.x)), kLmfFreqCentre.y, kFreqKnobBoundsSize, kFreqKnobBoundsSize));
-        strip.lmfQSlider.setBounds(centeredRect(stripX(pathIndex, mirroredLocalX(pathIndex, kLmfQCentre.x)), kLmfQCentre.y, kQKnobBoundsSize, kQKnobBoundsSize));
-
-        strip.lfFreqSlider.setBounds(centeredRect(stripX(pathIndex, mirroredLocalX(pathIndex, kLfFreqCentre.x)), kLfFreqCentre.y, kFreqKnobBoundsSize, kFreqKnobBoundsSize));
-        strip.lfGainSlider.setBounds(centeredRect(stripX(pathIndex, mirroredLocalX(pathIndex, kLfGainCentre.x)), kLfGainCentre.y, kGainKnobBoundsSize, kGainKnobBoundsSize));
-
-        strip.hfBellButton.setBounds(centeredRect(stripX(pathIndex, mirroredLocalX(pathIndex, kHfBellButtonCentre.x)), kHfBellButtonCentre.y, kSquareButtonSize, kSquareButtonSize));
-        strip.hfEnableButton.setBounds(centeredRect(stripX(pathIndex, mirroredLocalX(pathIndex, kHfEnableButtonCentre.x)), kHfEnableButtonCentre.y, kMiniButtonSize, kMiniButtonSize));
-        strip.blackButton.setBounds(centeredRect(stripX(pathIndex, mirroredLocalX(pathIndex, kBlackButtonCentre.x)), kBlackButtonCentre.y, kSquareButtonSize, kSquareButtonSize));
-        strip.hmfEnableButton.setBounds(centeredRect(stripX(pathIndex, mirroredLocalX(pathIndex, kHmfEnableButtonCentre.x)), kHmfEnableButtonCentre.y, kMiniButtonSize, kMiniButtonSize));
-        strip.lmfEnableButton.setBounds(centeredRect(stripX(pathIndex, mirroredLocalX(pathIndex, kLmfEnableButtonCentre.x)), kLmfEnableButtonCentre.y, kMiniButtonSize, kMiniButtonSize));
-        strip.lfBellButton.setBounds(centeredRect(stripX(pathIndex, mirroredLocalX(pathIndex, kLfBellButtonCentre.x)), kLfBellButtonCentre.y, kSquareButtonSize, kSquareButtonSize));
-        strip.lfEnableButton.setBounds(centeredRect(stripX(pathIndex, mirroredLocalX(pathIndex, kLfEnableButtonCentre.x)), kLfEnableButtonCentre.y, kMiniButtonSize, kMiniButtonSize));
+        // Dynamic EQ sub-panel knobs
+        bc.dynThreshSlider.setBounds(card.getX() + 34, card.getY() + 236, 56, 56);
+        bc.dynRangeSlider.setBounds(card.getX() + 130, card.getY() + 236, 56, 56);
     }
-}
-
-void NEQAudioProcessorEditor::configureKnob(juce::Slider& slider, juce::Colour colour, const juce::String& suffix, bool whiteStyle)
-{
-    slider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
-    slider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-    slider.setRotaryParameters(kRotaryStart, kRotaryEnd, true);
-    slider.setMouseDragSensitivity(170);
-    slider.setPopupDisplayEnabled(false, false, nullptr);
-    slider.getProperties().set("accent", colour.toString());
-    slider.getProperties().set("suffix", suffix);
-    slider.getProperties().set("whiteKnob", whiteStyle);
-}
-
-void NEQAudioProcessorEditor::configureButton(juce::ToggleButton& button, const juce::String& style)
-{
-    button.setClickingTogglesState(true);
-    button.getProperties().set("style", style);
-}
-
-void NEQAudioProcessorEditor::configureStrip(StripControls& strip)
-{
-    configureKnob(strip.hfGainSlider, juce::Colour::fromRGB(196, 78, 72), "dB");
-    configureKnob(strip.hfFreqSlider, juce::Colour::fromRGB(196, 78, 72));
-    strip.hfFreqSlider.getProperties().set("contourUnit", "kHz");
-
-    configureKnob(strip.hmfGainSlider, juce::Colour::fromRGB(85, 158, 84), "dB");
-    configureKnob(strip.hmfFreqSlider, juce::Colour::fromRGB(85, 158, 84));
-    strip.hmfFreqSlider.getProperties().set("contourUnit", "kHz");
-    configureKnob(strip.hmfQSlider, juce::Colour::fromRGB(85, 158, 84));
-    strip.hmfQSlider.getProperties().set("valueStyle", "q");
-
-    configureKnob(strip.lmfGainSlider, juce::Colour::fromRGB(83, 141, 199), "dB");
-    configureKnob(strip.lmfFreqSlider, juce::Colour::fromRGB(83, 141, 199));
-    strip.lmfFreqSlider.getProperties().set("contourUnit", "kHz");
-    configureKnob(strip.lmfQSlider, juce::Colour::fromRGB(83, 141, 199));
-    strip.lmfQSlider.getProperties().set("valueStyle", "q");
-
-    configureKnob(strip.lfGainSlider, juce::Colour::fromRGB(146, 108, 90), "dB");
-    configureKnob(strip.lfFreqSlider, juce::Colour::fromRGB(146, 108, 90));
-    strip.lfFreqSlider.getProperties().set("contourUnit", "Hz");
-
-    configureButton(strip.hfBellButton, "rect");
-    strip.hfBellButton.setButtonText("BL");
-    configureButton(strip.hfEnableButton, "rect");
-    strip.hfEnableButton.setButtonText({});
-
-    configureButton(strip.blackButton, "rect");
-    strip.blackButton.setButtonText("BK");
-
-    configureButton(strip.hmfEnableButton, "rect");
-    strip.hmfEnableButton.setButtonText({});
-
-    configureButton(strip.lmfEnableButton, "rect");
-    strip.lmfEnableButton.setButtonText({});
-
-    configureButton(strip.lfBellButton, "rect");
-    strip.lfBellButton.setButtonText("BL");
-    configureButton(strip.lfEnableButton, "rect");
-    strip.lfEnableButton.setButtonText({});
-}
-
-void NEQAudioProcessorEditor::applyEqModelPalette()
-{
-    const auto palette = paletteForModel(pendingEqModelIndex.load());
-
-    for (auto& strip : strips)
-    {
-        strip.hfGainSlider.getProperties().set("accent", palette.hf.toString());
-        strip.hfFreqSlider.getProperties().set("accent", palette.hf.toString());
-        strip.hmfGainSlider.getProperties().set("accent", palette.hmf.toString());
-        strip.hmfFreqSlider.getProperties().set("accent", palette.hmf.toString());
-        strip.hmfQSlider.getProperties().set("accent", palette.hmf.toString());
-        strip.lmfGainSlider.getProperties().set("accent", palette.lmf.toString());
-        strip.lmfFreqSlider.getProperties().set("accent", palette.lmf.toString());
-        strip.lmfQSlider.getProperties().set("accent", palette.lmf.toString());
-        strip.lfGainSlider.getProperties().set("accent", palette.lf.toString());
-        strip.lfFreqSlider.getProperties().set("accent", palette.lf.toString());
-    }
-}
-
-void NEQAudioProcessorEditor::addAndRegisterStrip(StripControls& strip)
-{
-    for (auto* slider : { &strip.hfGainSlider, &strip.hfFreqSlider, &strip.hmfGainSlider, &strip.hmfFreqSlider, &strip.hmfQSlider,
-                          &strip.lmfGainSlider, &strip.lmfFreqSlider, &strip.lmfQSlider, &strip.lfGainSlider, &strip.lfFreqSlider })
-        addAndMakeVisible(*slider);
-
-    for (auto* button : { &strip.hfBellButton, &strip.hfEnableButton, &strip.blackButton, &strip.hmfEnableButton,
-                          &strip.lmfEnableButton, &strip.lfBellButton, &strip.lfEnableButton })
-        addAndMakeVisible(*button);
-}
-
-bool NEQAudioProcessorEditor::isLinkEnabled() const
-{
-    if (auto* value = processor.getState().getRawParameterValue(NEQ::params::linkChannels))
-        return value->load() >= 0.5f;
-
-    return false;
-}
-
-bool NEQAudioProcessorEditor::isMidSideMode() const
-{
-    if (auto* value = processor.getState().getRawParameterValue(NEQ::params::msMode))
-        return value->load() >= 0.5f;
-
-    return false;
-}
-
-juce::String NEQAudioProcessorEditor::stripTitle(int stripIndex) const
-{
-    if (isMidSideMode())
-        return stripIndex == 0 ? "M" : "S";
-
-    return stripIndex == 0 ? "L" : "R";
-}
-
-void NEQAudioProcessorEditor::attachSliderHandlers(juce::Slider& slider, juce::Slider* linkedSlider)
-{
-    slider.onDragStart = [this, &slider]
-    {
-        activeSlider = &slider;
-        repaint();
-    };
-
-    slider.onDragEnd = [this, &slider]
-    {
-        if (activeSlider == &slider)
-            activeSlider = nullptr;
-
-        repaint();
-    };
-
-    slider.onValueChange = [this, &slider, linkedSlider]
-    {
-        if (activeSlider == &slider)
-            repaint();
-
-        if (linkedSlider == nullptr || !isLinkEnabled() || isApplyingLinkedChange)
-            return;
-
-        if (!slider.isMouseButtonDown() && activeSlider != &slider)
-            return;
-
-        const juce::ScopedValueSetter<bool> guard(isApplyingLinkedChange, true);
-        linkedSlider->setValue(slider.getValue(), juce::sendNotificationSync);
-    };
-}
-
-void NEQAudioProcessorEditor::attachButtonHandlers(juce::ToggleButton& button, juce::ToggleButton* linkedButton)
-{
-    button.onClick = [this, &button, linkedButton]
-    {
-        repaint();
-
-        if (linkedButton == nullptr || !isLinkEnabled() || isApplyingLinkedChange)
-            return;
-
-        const juce::ScopedValueSetter<bool> guard(isApplyingLinkedChange, true);
-        linkedButton->setToggleState(button.getToggleState(), juce::sendNotificationSync);
-    };
-}
-
-juce::String NEQAudioProcessorEditor::formatFrequency(float value)
-{
-    if (value >= 1000.0f)
-        return juce::String(value / 1000.0f, 2) + " kHz";
-
-    return juce::String(value, 2) + " Hz";
-}
-
-juce::String NEQAudioProcessorEditor::formatQ(float value)
-{
-    return "Q " + juce::String(value, 1);
-}
-
-juce::String NEQAudioProcessorEditor::formatGain(float value)
-{
-    return juce::String(value, 2) + " dB";
-}
-
-juce::String NEQAudioProcessorEditor::formatSliderValue(const juce::Slider& slider)
-{
-    if (slider.getProperties()["caption"].toString() == "V")
-        return juce::String(static_cast<float>(slider.getValue()), 2) + " V";
-
-    if (slider.getProperties()["suffix"].toString() == "dB")
-        return formatGain(static_cast<float>(slider.getValue()));
-
-    if (slider.getProperties()["valueStyle"].toString() == "q")
-        return formatQ(static_cast<float>(slider.getValue()));
-
-    return formatFrequency(static_cast<float>(slider.getValue()));
-}
-
-int NEQAudioProcessorEditor::currentEqModelIndex() const
-{
-    if (auto* value = processor.getState().getRawParameterValue(NEQ::params::eqModel))
-        return juce::jlimit(0, NEQ::params::kEqModelCount - 1, juce::roundToInt(value->load()));
-
-    return NEQ::params::kEqModelDefault;
-}
-
-void NEQAudioProcessorEditor::setEqModelIndex(int modelIndex)
-{
-    modelIndex = juce::jlimit(0, NEQ::params::kEqModelCount - 1, modelIndex);
-
-    if (auto* parameter = dynamic_cast<juce::RangedAudioParameter*>(processor.getState().getParameter(NEQ::params::eqModel)))
-    {
-        parameter->beginChangeGesture();
-        parameter->setValueNotifyingHost(parameter->convertTo0to1(static_cast<float>(modelIndex)));
-        parameter->endChangeGesture();
-    }
-}
-
-void NEQAudioProcessorEditor::refreshEqModelButtons()
-{
-    const auto modelIndex = pendingEqModelIndex.load();
-
-    for (int index = 0; index < NEQ::params::kEqModelCount; ++index)
-        eqModelButtons[static_cast<size_t>(index)].setToggleState(index == modelIndex, juce::dontSendNotification);
-}
-
-void NEQAudioProcessorEditor::parameterChanged(const juce::String& parameterID, float newValue)
-{
-    if (parameterID == NEQ::params::eqModel)
-    {
-        pendingEqModelIndex.store(juce::jlimit(0, NEQ::params::kEqModelCount - 1, juce::roundToInt(newValue)));
-        triggerAsyncUpdate();
-    }
-}
-
-void NEQAudioProcessorEditor::handleAsyncUpdate()
-{
-    refreshEqModelButtons();
-    applyEqModelPalette();
-    repaint();
 }

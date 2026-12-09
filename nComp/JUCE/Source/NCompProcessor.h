@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <cassert>
 #include <juce_dsp/juce_dsp.h>
 #include <vector>
@@ -10,9 +12,11 @@ namespace NComp
 class NCompProcessor
 {
 public:
+    static constexpr int kHistorySize = 128;
+
     void prepare(const juce::dsp::ProcessSpec& spec);
     void reset() noexcept;
-    int getLatencySamples() const noexcept { return lookaheadSamples + parallelDelaySamples; }
+    int getLatencySamples() const noexcept { return currentLookaheadSamples + currentOversamplerLatencySamples; }
     void process(juce::AudioBuffer<float>& mainBuffer,
                  const juce::AudioBuffer<float>* sideChainBuffer,
                  juce::AudioProcessorValueTreeState& state,
@@ -22,6 +26,25 @@ public:
                  std::atomic<float>& transferOutputDb,
                  std::atomic<float>& transferReductionDb);
 
+    // Additional UI telemetry (lock-free, audio-thread written, UI-thread read)
+    float getInputLevelL() const noexcept { return uiInputLevelL.load(std::memory_order_relaxed); }
+    float getInputLevelR() const noexcept { return uiInputLevelR.load(std::memory_order_relaxed); }
+    float getOutputLevelL() const noexcept { return uiOutputLevelL.load(std::memory_order_relaxed); }
+    float getOutputLevelR() const noexcept { return uiOutputLevelR.load(std::memory_order_relaxed); }
+    float getGrLevelL() const noexcept { return uiGrLevelL.load(std::memory_order_relaxed); }
+    float getGrLevelR() const noexcept { return uiGrLevelR.load(std::memory_order_relaxed); }
+    void copyHistory(std::array<float, kHistorySize>& grOut,
+                     std::array<float, kHistorySize>& inOut,
+                     int& writePosOut) const noexcept;
+
+    // Static curve evaluation helper for UI OLED Transfer Curve display
+    static double evaluateStaticReductionDb(double inputDb,
+                                            double threshDb,
+                                            double ratio,
+                                            double kneeDb,
+                                            double rangeDb,
+                                            int characterMode) noexcept;
+
 private:
     using SmoothedValue = juce::SmoothedValue<double, juce::ValueSmoothingTypes::Linear>;
 
@@ -30,7 +53,9 @@ private:
     static double getParamValue(juce::AudioProcessorValueTreeState& state, const char* id, double fallback = 0.0) noexcept;
     void prepareLookahead(double sr);
     void resetLookahead() noexcept;
-    void prepareParallelDelay(int latencySamples);
+    void setActiveLookaheadSamples(int samples) noexcept;
+    void prepareParallelDelay(int maxLatencySamples);
+    void setActiveParallelDelaySamples(int latencySamples) noexcept;
     void resetParallelDelay() noexcept;
     void processParallelDelaySample(double inL, double inR, double& outL, double& outR) noexcept;
     void ensureScratchCapacity(int numSamples);
@@ -39,7 +64,7 @@ private:
     void resetSidechainListenMonitor() noexcept;
     double applySidechainListenSafetyGain(double left, double right) noexcept;
     void prepareAutoGainTracking(double sr) noexcept;
-    void updateAutoGainTiming(double attackL, double attackR, double releaseL, double releaseR, double mix) noexcept;
+    void updateAutoGainTiming(double attackL, double attackR, double releaseL, double releaseR, double mix, bool transparentMode) noexcept;
     void resetAutoGainTracking() noexcept;
     double updateAutoGainCompensation(double referenceL,
                                       double referenceR,
@@ -64,28 +89,60 @@ private:
         double coef { 0.0 };
     };
 
+    class KWeightFilter
+    {
+    public:
+        void setSampleRate(double sr) noexcept;
+        void reset() noexcept;
+        double processSample(double in) noexcept;
+
+    private:
+        double sampleRate { 44100.0 };
+        // Stage 1: High-shelf (+4 dB @ 1681 Hz)
+        double b0s { 1.0 }, b1s { 0.0 }, b2s { 0.0 }, a1s { 0.0 }, a2s { 0.0 };
+        double s1z1 { 0.0 }, s1z2 { 0.0 };
+        // Stage 2: High-pass (38 Hz, Butterworth-like)
+        double b0h { 1.0 }, b1h { 0.0 }, b2h { 0.0 }, a1h { 0.0 }, a2h { 0.0 };
+        double s2z1 { 0.0 }, s2z2 { 0.0 };
+    };
+
     class DetectorEq
     {
     public:
         void setSampleRate(double sr) noexcept;
         void setHighPass(double hz) noexcept;
         void setTilt(double db) noexcept;
+        void setFocus(double db) noexcept;
         void reset() noexcept;
         double processSample(double in) noexcept;
 
     private:
         void updateCoefficients() noexcept;
 
-        static constexpr double tiltPivotHz = 1800.0;
+        static constexpr double tiltPivotHz = 1200.0;
+        static constexpr double focusCenterHz = 2500.0;
         double sampleRate { 44100.0 };
-        double highPassHz { 90.0 };
+        double highPassHz { 80.0 };
         double tiltDb { 0.0 };
-        double highPassCoef { 0.0 };
+        double focusDb { 0.0 };
+        bool hpfBypassed { false };
+        bool focusBypassed { true };
+
+        // 2nd-order SVF HPF (12 dB/oct Butterworth)
+        double hpfG { 0.0 };
+        double hpfK { 1.4142135623730951 };
+        double hpfA1 { 0.0 }, hpfA2 { 0.0 }, hpfA3 { 0.0 };
+        double hpfIc1 { 0.0 }, hpfIc2 { 0.0 };
+
+        // 1st-order Tilt crossover
         double tiltCoef { 0.0 };
-        double lowState { 0.0 };
         double tiltState { 0.0 };
         double lowBandGain { 1.0 };
         double highBandGain { 1.0 };
+
+        // 2nd-order Bell Focus filter at 2.5 kHz
+        double fB0 { 1.0 }, fB1 { 0.0 }, fB2 { 0.0 }, fA1 { 0.0 }, fA2 { 0.0 };
+        double fZ1 { 0.0 }, fZ2 { 0.0 };
     };
 
     class AttRelEnvelope
@@ -104,7 +161,7 @@ private:
         EnvelopeDetector release;
     };
 
-    class SimpleComp : public AttRelEnvelope
+    class SimpleComp
     {
     public:
         SimpleComp();
@@ -115,69 +172,81 @@ private:
         void setRelease(double ms);
         void setThresh(double db);
         void setRatio(double ratioIn);
+        void setKnee(double kneeDbIn);
+        void setRange(double rangeDbIn);
         void setDetectorHighPass(double hz);
         void setDetectorTilt(double db);
+        void setDetectorFocus(double db);
         void initRuntime() noexcept;
-        double detectKeyLevel(double sideIn) noexcept;
+        double detectKeyLevel(double sideIn, bool allowFeedback) noexcept;
         double applyGainFromKeyLevel(double& in, double keyLin) noexcept;
-        double sidechain(double& in, double sideIn);
-        double compression(double& in);
+        double sidechain(double& in, double sideIn, bool allowFeedback);
+        double getCurrentGainLin() const noexcept { return gainLin; }
 
     private:
-        void updateStaticCurve() noexcept;
-        void updateGainSmoothing() noexcept;
+        void updateTimingCoefficients() noexcept;
         double coefFromMs(double ms) const noexcept;
 
         static constexpr double dcOffset = 1.0E-25;
-        static constexpr double rmsWindowMs = 8.0;
-        static constexpr double minTwoStageRecoveryDb = 0.5;
-        static constexpr double releaseHoldMinMs = 1.0;
-        static constexpr double releaseHoldMaxMs = 8.0;
-        static constexpr double minGainAttackMs = 0.03;
-        static constexpr double minGainReleaseMs = 1.0;
-        double threshDb { 0.0 };
-        double ratio { 1.0 };
-        double slope { 0.0 };
-        double kneeWidthDb { 6.0 };
-        double kneeHalfWidthDb { 3.0 };
-        double kneeStartLin { 1.0 };
-        double envDb { dcOffset };
+        static constexpr double rmsWindowMs = 6.5;
+        static constexpr double releaseHoldMinMs = 0.4;
+        static constexpr double releaseHoldMaxMs = 5.0;
+
         double sampleRateHz { 44100.0 };
-        EnvelopeDetector rmsAverage { rmsWindowMs, 44100.0 };
-        DetectorEq detectorEq;
-        double detectorPeakWeight { 0.2 };
-        double detectorRmsWeight { 0.8 };
-        double ratioResponse { 1.0 };
-        double releaseTargetSustainWeight { 0.58 };
-        double releaseTargetCrestWeight { 0.24 };
-        double releaseTargetRiseWeight { 0.18 };
-        double releaseTrackingRate { 0.065 };
-        double releaseFastMinMap { 0.62 };
-        double releaseFastMaxMap { 0.98 };
-        double releaseSlowMinMap { 0.74 };
-        double releaseSlowMaxMap { 1.34 };
-        double fastRecoveryBase { 0.72 };
-        double fastRecoveryProgramInfluence { 0.24 };
+        double threshDb { 0.0 };
+        double ratio { 2.0 };
+        double kneeWidthDb { 6.0 };
+        double rangeDb { 36.0 };
+        double attackMs { 30.0 };
+        double releaseMs { 200.0 };
         int characterMode { 0 };
+
+        // Per-topology parameters
+        double detectorPeakWeight { 0.25 };
+        double detectorRmsWeight { 0.75 };
+        double feedbackBlend { 0.0 };       // 0.0 = pure FF, 0.85-0.90 = classic FB
+        double holdScale { 0.02 };
+        double releaseFastScale { 0.28 };
+        double releaseSlowScale { 1.35 };
+        double fastRecoveryPortionBase { 0.65 };
+        double optoMemoryWeight { 0.0 };    // T4B photo-cell memory strength (OPTO mode)
+
+        EnvelopeDetector rmsAverage { rmsWindowMs, 44100.0 };
+        EnvelopeDetector longRmsAverage { 85.0, 44100.0 };
+        DetectorEq detectorEq;
+        KWeightFilter detectorKWeight;
+
         double rmsState { dcOffset };
+        double longRmsState { dcOffset };
+        double peakCatcherKeyLin { dcOffset };
         double previousKeyLin { dcOffset };
         double releaseProgramState { 0.5 };
+        double optoMemoryState { 0.0 };
+        double optoMemoryAttackCoef { 0.0 };
+        double optoMemoryReleaseCoef { 0.0 };
+
+        double envDb { 0.0 };
+        double levelerEnvDb { 0.0 };
+        double peakEnvDb { 0.0 };
+        double sCurveStage1Db { 0.0 };
+        double sCurveStage2Db { 0.0 };
+        double sCurveCoef { 0.0 };
         double gainLin { 1.0 };
-        double gainAttackCoef { 0.0 };
-        double gainAttackScale { 0.32 };
-        double gainAttackMs { minGainAttackMs };
-        double gainReleaseFastScale { 0.18 };
-        double gainReleaseFastMs { minGainReleaseMs };
-        double gainReleaseSlowScale { 1.28 };
-        double gainReleaseSlowMs { minGainReleaseMs };
-        double holdScale { 0.042 };
+        double attackCoef { 0.0 };
+        double releaseFastMs { 20.0 };
+        double releaseSlowMs { 200.0 };
+        double antiZipperCoef { 0.0 };
         int releaseHoldSamples { 0 };
         int releaseHoldCounter { 0 };
+        int dynamicHoldMaxSamples { 0 };
         bool releasePhasePending { false };
-        double releaseBoundaryGainLin { 1.0 };
+        double releaseBoundaryDb { 0.0 };
+        bool usePerceptualKWeight { false };
+        bool dualStageLeveler { false };
+        double sCurveMs { 0.0 };
     };
 
-    class TapeSaturator
+    class AnalogStage
     {
     public:
         void setSampleRate(double sr) noexcept;
@@ -185,39 +254,68 @@ private:
         double processSample(double in, int channel, double amount, int modeIndex) noexcept;
 
     private:
+        static double adaaTanh(double x, double& prevX, double& prevF1) noexcept;
         double processBand(double in, int band, int channel, double amount, int modeIndex) noexcept;
 
-        double oversampledSampleRate { 44100.0 * 16.0 };
+        double oversampledSampleRate { 44100.0 * 2.0 };
         double splitCoef { 1.0 };
+        double dcCoef { 0.0001 };
+        double toneCoefLow[6] {};
+        double toneCoefHigh[6] {};
+        double slewCoefLow[6] {};
+        double slewCoefHigh[6] {};
+
         double splitState[2] { 0.0, 0.0 };
-        double previousIn[2][2] { { 0.0, 0.0 }, { 0.0, 0.0 } };
+        double slewState[2][2] { { 0.0, 0.0 }, { 0.0, 0.0 } };
         double toneState[2][2] { { 0.0, 0.0 }, { 0.0, 0.0 } };
         double dcState[2][2] { { 0.0, 0.0 }, { 0.0, 0.0 } };
+        double adaaPrevX[2][2][2] {};
+        double adaaPrevF1[2][2][2] {};
     };
 
-    class SampleOversampler
+    class SoftClipper
     {
     public:
-        SampleOversampler();
+        void reset() noexcept;
+        double processSample(double in, int channel) noexcept;
+
+    private:
+        static constexpr double ceilingLin = 0.9660508789898134; // -0.3 dBFS
+        double prevX[2] { 0.0, 0.0 };
+        double prevF1[2] { 0.0, 0.0 };
+    };
+
+    class MultiRateOversampler
+    {
+    public:
+        MultiRateOversampler();
         void prepare(int maxBlockSize);
         void reset();
-        int getLatencySamples() const noexcept;
-        int getOversamplingFactor() const noexcept;
-        void processBlock(double* output, const double* input, const double* amountEnvelope, int numSamples, TapeSaturator& saturator, int channel, int modeIndex);
+        int getLatencySamples(int modeIndex) const noexcept;
+        int getMaxLatencySamples() const noexcept;
+        int getOversamplingFactor(int modeIndex) const noexcept;
+        void processBlock(double* output,
+                          const double* input,
+                          const double* compGainEnvelope,
+                          const double* driveEnvelope,
+                          int numSamples,
+                          AnalogStage& saturator,
+                          int channel,
+                          int characterMode,
+                          int osModeIndex);
 
     private:
         int maxBlockSize { 0 };
-        juce::dsp::Oversampling<double> oversampler { 1,
-                                                      4,
-                                                      juce::dsp::Oversampling<double>::filterHalfBandPolyphaseIIR,
-                                                      true,
-                                                      true };
+        juce::dsp::Oversampling<double> os2x { 1, 1, juce::dsp::Oversampling<double>::filterHalfBandPolyphaseIIR, true, true };
+        juce::dsp::Oversampling<double> os4x { 1, 2, juce::dsp::Oversampling<double>::filterHalfBandPolyphaseIIR, true, true };
+        juce::dsp::Oversampling<double> os8x { 1, 3, juce::dsp::Oversampling<double>::filterHalfBandPolyphaseIIR, true, true };
     };
 
     double sampleRate { 44100.0 };
-    static constexpr double lookaheadMs = 0.3;
+    static constexpr double maxLookaheadMs = 5.0;
     static constexpr double automationSmoothingSeconds = 0.012;
-    static constexpr double stereoLinkPeakBlend = 0.28;
+    static constexpr double modeCrossfadeSeconds = 0.015;
+    static constexpr double stereoLinkPeakBlend = 0.30;
     static constexpr double sidechainListenOutputTrimDb = -6.0;
     static constexpr double sidechainListenHeadroomLin = 0.89;
     static constexpr double sidechainListenAttackMs = 0.12;
@@ -238,27 +336,30 @@ private:
     static constexpr double autoGainMaxResidualCompensationDb = 6.0;
     static constexpr double autoGainFloorPower = 1.0e-12;
     static constexpr double autoGainSilencePower = 1.0e-10;
-    int lookaheadSamples { 0 };
-    int lookaheadReadPos { 0 };
+
+    int maxLookaheadSamples { 1 };
+    int currentLookaheadSamples { 1 };
     int lookaheadWritePos { 0 };
-    std::vector<float> lookaheadL;
-    std::vector<float> lookaheadR;
-    int parallelDelaySamples { 0 };
-    int parallelDelayReadPos { 0 };
+    std::vector<double> lookaheadL;
+    std::vector<double> lookaheadR;
+
+    int maxParallelDelaySamples { 0 };
+    int currentOversamplerLatencySamples { 0 };
     int parallelDelayWritePos { 0 };
     std::vector<double> parallelDelayL;
     std::vector<double> parallelDelayR;
+
     std::vector<double> delayedBlockL;
     std::vector<double> delayedBlockR;
     std::vector<double> dryBlendBlockL;
     std::vector<double> dryBlendBlockR;
     std::vector<double> alignedDryBlockL;
     std::vector<double> alignedDryBlockR;
-    std::vector<double> wetBlockL;
-    std::vector<double> wetBlockR;
+    std::vector<double> wetInputBlockL;
+    std::vector<double> wetInputBlockR;
     std::vector<double> saturatedBlockL;
     std::vector<double> saturatedBlockR;
-    std::vector<double> tapeAmountBlock;
+    std::vector<double> driveAmountBlock;
     std::vector<double> mixBlock;
     std::vector<double> outputGainBlockL;
     std::vector<double> outputGainBlockR;
@@ -267,11 +368,16 @@ private:
 
     SimpleComp comp1;
     SimpleComp comp2;
-    TapeSaturator tapeSaturator;
-    SampleOversampler overSampler1;
-    SampleOversampler overSampler2;
+    AnalogStage analogStage;
+    SoftClipper softClipper;
+    MultiRateOversampler overSampler1;
+    MultiRateOversampler overSampler2;
     DetectorEq detectorMonitorL;
     DetectorEq detectorMonitorR;
+    KWeightFilter kWeightRefL;
+    KWeightFilter kWeightRefR;
+    KWeightFilter kWeightProcL;
+    KWeightFilter kWeightProcR;
 
     SmoothedValue inputDbSmoothedL;
     SmoothedValue inputDbSmoothedR;
@@ -282,15 +388,23 @@ private:
     SmoothedValue mixSmoothed;
     SmoothedValue autoGainBlendSmoothed;
     SmoothedValue linkAmountSmoothed;
+    SmoothedValue bypassBlendSmoothed;
+    SmoothedValue deltaBlendSmoothed;
+    SmoothedValue driveSmoothed;
+
     bool parameterSmoothersReady { false };
     bool modeStateInitialised { false };
     bool wasMsMode { false };
-    bool wasPoweredOn { false };
     bool wasSidechainListening { false };
+    int activeOsMode { 1 };
+    int msCrossfadeSamplesRemaining { 0 };
+    int msCrossfadeTotalSamples { 1 };
+
     double sidechainListenTrimLin { 1.0 };
     double sidechainListenGainLin { 1.0 };
     double sidechainListenAttackCoef { 0.0 };
     double sidechainListenReleaseCoef { 0.0 };
+
     AttRelEnvelope autoGainReferenceAverage { autoGainNeutralAttackMs, autoGainNeutralReleaseMs, 44100.0 };
     AttRelEnvelope autoGainProcessedAverage { autoGainNeutralAttackMs, autoGainNeutralReleaseMs, 44100.0 };
     double autoGainReferencePowerState { 0.0 };
@@ -304,7 +418,30 @@ private:
     double autoGainMinResidualCompensationLin { 1.0 };
     double autoGainMaxResidualCompensationLin { 1.0 };
 
-    double prevMeterL { 0.0 };
-    double prevMeterR { 0.0 };
+    // Sample-rate independent meter ballistics
+    double vuAttackCoef { 0.0 };
+    double vuReleaseCoef { 0.0 };
+    double vuGrStateL { 0.0 };
+    double vuGrStateR { 0.0 };
+    double vuInStateL { 0.0 };
+    double vuInStateR { 0.0 };
+    double vuOutStateL { 0.0 };
+    double vuOutStateR { 0.0 };
+
+    std::atomic<float> uiInputLevelL { 0.0f };
+    std::atomic<float> uiInputLevelR { 0.0f };
+    std::atomic<float> uiOutputLevelL { 0.0f };
+    std::atomic<float> uiOutputLevelR { 0.0f };
+    std::atomic<float> uiGrLevelL { 0.0f };
+    std::atomic<float> uiGrLevelR { 0.0f };
+
+    // Lock-free GR & Input history ring buffer for OLED graph (~60 Hz)
+    std::array<std::atomic<float>, kHistorySize> historyGrDb {};
+    std::array<std::atomic<float>, kHistorySize> historyInDb {};
+    std::atomic<int> historyWriteIndex { 0 };
+    int historySampleCounter { 0 };
+    int historySamplesPerPoint { 735 };
+    double historyAccumGrDb { 0.0 };
+    double historyAccumInLin { 0.0 };
 };
 } // namespace NComp

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(nEQ_JUCE VERSION 0.1.0 LANGUAGES C CXX)
+project(nEQ_JUCE VERSION 1.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -8,6 +8,8 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 option(NEQ_FETCH_JUCE "Fetch JUCE via FetchContent" ON)
 option(NEQ_ENABLE_TESTS "Build nEQ JUCE tests" OFF)
+option(NEQ_BUILD_ANALYSIS "Build the nEQ offline DSP analysis harness" ON)
+option(NEQ_COPY_PLUGIN_AFTER_BUILD "Copy built plug-ins to standard system folders" ON)
 
 include(FetchContent)
 
@@ -43,7 +45,7 @@ juce_add_plugin(nEQ
   NEEDS_MIDI_OUTPUT FALSE
   IS_MIDI_EFFECT FALSE
   EDITOR_WANTS_KEYBOARD_FOCUS FALSE
-  COPY_PLUGIN_AFTER_BUILD TRUE
+  COPY_PLUGIN_AFTER_BUILD ${NEQ_COPY_PLUGIN_AFTER_BUILD}
   PRODUCT_NAME "nEQ"
   VST3_CATEGORIES "Fx" "EQ"
   AU_MAIN_TYPE kAudioUnitType_Effect
@@ -64,6 +66,7 @@ target_sources(nEQ PRIVATE
   Source/Parameters.h
   Source/NEQProcessor.cpp
   Source/NEQProcessor.h
+  Source/PresetLibrary.h
 )
 
 target_compile_definitions(nEQ
@@ -77,6 +80,39 @@ target_link_libraries(nEQ
   PRIVATE
     ${NEQ_PRIVATE_LIBS}
 )
+
+if(NEQ_BUILD_ANALYSIS)
+  juce_add_console_app(nEQAnalysis
+    PRODUCT_NAME "nEQAnalysis"
+  )
+
+  target_sources(nEQAnalysis PRIVATE
+    Analysis/AnalysisMain.cpp
+    Source/Parameters.h
+    Source/NEQProcessor.cpp
+    Source/NEQProcessor.h
+    Source/PluginProcessor.cpp
+    Source/PluginProcessor.h
+    Source/PluginEditor.cpp
+    Source/PluginEditor.h
+    Source/PresetLibrary.h
+  )
+
+  target_include_directories(nEQAnalysis PRIVATE Source)
+
+  target_compile_definitions(nEQAnalysis
+    PRIVATE
+      JUCE_WEB_BROWSER=0
+      JUCE_USE_CURL=0
+  )
+
+  target_link_libraries(nEQAnalysis
+    PRIVATE
+      juce::juce_audio_processors
+      juce::juce_audio_utils
+      juce::juce_dsp
+  )
+endif()
 
 if(NEQ_ENABLE_TESTS)
   enable_testing()

@@ -857,6 +857,97 @@ std::string analyseCpuHeadroom()
     return report.str();
 }
 
+std::string analyseAllTopologies()
+{
+    std::ostringstream report;
+    report << "7-Topology Matrix (48 kHz, 2x OS, 40 Hz sub-retention + 1 kHz THD):";
+
+    const double sr = 48000.0;
+    const int numSamples = kFftSize + 16384;
+
+    for (int mode = 0; mode < 7; ++mode)
+    {
+        AnalysisRig rig;
+        rig.prepare(sr, kBlockSize);
+        rig.configureReferenceBusCompressor();
+        rig.setFloat(NComp::params::character, static_cast<float>(mode));
+        rig.setFloat(NComp::params::drive, 35.0f);
+        rig.setFloat(NComp::params::threshold1, -18.0f);
+        rig.setFloat(NComp::params::threshold2, -18.0f);
+        rig.setFloat(NComp::params::ratio1, 4.0f);
+        rig.setFloat(NComp::params::ratio2, 4.0f);
+
+        const int bin1k = binForFrequency(sr, 1000.0);
+        const double f1k = coherentFrequency(sr, bin1k);
+        auto sig1k = makeStereoSine(sr, f1k, 0.5f, numSamples);
+        processInBlocks(rig, sig1k, kBlockSize);
+
+        const auto spec1k = makeMagnitudeSpectrum(sig1k, 0);
+        const double fundEnergy = magnitudeAt(spec1k, bin1k, 2);
+        double harmEnergy = 0.0;
+        for (int h = 2; h <= 7; ++h)
+            harmEnergy += magnitudeAt(spec1k, bin1k * h, 2);
+        const double thdPct = 100.0 * std::sqrt(harmEnergy / std::max(fundEnergy, 1.0e-18));
+
+        AnalysisRig rigSub;
+        rigSub.prepare(sr, kBlockSize);
+        rigSub.configureReferenceBusCompressor();
+        rigSub.setFloat(NComp::params::character, static_cast<float>(mode));
+        rigSub.setFloat(NComp::params::drive, 50.0f);
+        rigSub.setFloat(NComp::params::threshold1, -12.0f);
+        rigSub.setFloat(NComp::params::threshold2, -12.0f);
+        rigSub.setFloat(NComp::params::sidechainHpf, 120.0f);
+        auto sig40 = makeStereoSine(sr, 40.0, 0.35f, static_cast<int>(sr * 0.5));
+        const double in40Rms = stereoRmsInRange(sig40, static_cast<int>(sr * 0.2), static_cast<int>(sr * 0.45));
+        processInBlocks(rigSub, sig40, kBlockSize);
+        const double out40Rms = stereoRmsInRange(sig40, static_cast<int>(sr * 0.2), static_cast<int>(sr * 0.45));
+        const double subDeltaDb = gainToDb(std::max(out40Rms, 1.0e-9)) - gainToDb(std::max(in40Rms, 1.0e-9));
+
+        report << "\n  - " << NComp::params::kCharacterNames[static_cast<size_t>(mode)]
+               << ": THD=" << std::fixed << std::setprecision(2) << thdPct << "%"
+               << ", 40Hz_delta=" << std::showpos << subDeltaDb << std::noshowpos << " dB"
+               << ", finite=" << (bufferIsFinite(sig1k) && bufferIsFinite(sig40) ? "yes" : "no");
+    }
+
+    // Dedicated 20 dB GR Transparency Stress Test on TRN (mode 6)
+    {
+        AnalysisRig rig20;
+        rig20.prepare(sr, kBlockSize);
+        rig20.configureReferenceBusCompressor();
+        rig20.setFloat(NComp::params::character, 6.0f);
+        rig20.setFloat(NComp::params::threshold1, -38.0f);
+        rig20.setFloat(NComp::params::threshold2, -38.0f);
+        rig20.setFloat(NComp::params::ratio1, 8.0f);
+        rig20.setFloat(NComp::params::ratio2, 8.0f);
+        rig20.setFloat(NComp::params::knee, 22.0f);
+        rig20.setFloat(NComp::params::attack1, 45.0f);
+        rig20.setFloat(NComp::params::attack2, 45.0f);
+        rig20.setFloat(NComp::params::release1, 750.0f);
+        rig20.setFloat(NComp::params::release2, 750.0f);
+        rig20.setFloat(NComp::params::lookahead, 2.5f);
+        rig20.setChoice(NComp::params::oversampling, 2); // 4x
+        rig20.setFloat(NComp::params::drive, 0.0f);
+
+        const int bin1k = binForFrequency(sr, 1000.0);
+        const double f1k = coherentFrequency(sr, bin1k);
+        auto sig20 = makeStereoSine(sr, f1k, 0.5f, kFftSize + 48000);
+        processInBlocks(rig20, sig20, kBlockSize);
+
+        const auto spec20 = makeMagnitudeSpectrum(sig20, 0);
+        const double fund = magnitudeAt(spec20, bin1k, 2);
+        double harm = 0.0;
+        for (int h = 2; h <= 7; ++h)
+            harm += magnitudeAt(spec20, bin1k * h, 2);
+        const double thd20 = 100.0 * std::sqrt(harm / std::max(fund, 1.0e-18));
+        const double actualGrDb = rig20.transferReductionDb.load();
+
+        report << "\n  - Transparent 20dB Stress (TRN @ 4x OS): GR=" << std::fixed << std::setprecision(1) << actualGrDb
+               << " dB, THD=" << std::setprecision(3) << thd20 << "%, finite=" << (bufferIsFinite(sig20) ? "yes" : "no");
+    }
+
+    return report.str();
+}
+
 std::string buildReport()
 {
     std::ostringstream report;
@@ -871,6 +962,7 @@ std::string buildReport()
     report << "- " << analyseAutoGainDynamics() << "\n";
     report << "- " << analyseSampleRateSwitching() << "\n";
     report << "- " << analyseCpuHeadroom() << "\n";
+    report << "- " << analyseAllTopologies() << "\n";
     return report.str();
 }
 }

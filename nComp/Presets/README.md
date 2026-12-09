@@ -1,60 +1,29 @@
-# nComp Presets
+# nComp Curated Studio Presets
 
-This folder contains the user preset library for nComp.
+All **42 factory presets** are embedded directly inside the `nComp` plugin binary and organized into categorized submenus — no manual installation is required.
 
-## Included Folders
+This folder provides the same curated `.ncompreset` files for archival, sharing, or customization.
 
-- `STD`
-- `VCA`
-- `FET`
-- `OPTO`
-- `MU`
-- `TUBE`
+## Categories
 
-Each folder contains 16 presets for common use cases.
+- `01_Mastering` (6 presets) — Transparent glue, Vari-Mu silk, M/S Focus & Width, Analog Finish, Peak Catch, Loudness Polish
+- `02_Mix_Bus` (6 presets) — Classic VCA glue, Open & Punchy, Warm Vari-Mu console, Parallel Tube lift, Modern Pop density, Wide M/S Bus glue
+- `03_Drums` (7 presets) — Bus Punch, Parallel FET Smash, Snare Crack, Room Explode, Kick Tightener, Overhead Smooth, M/S Punch & Air
+- `04_Vocals` (6 presets) — Silky Opto Leveller, Upfront Pop FET, Warm Tube Lead, De-Harsh Air, Aggressive Rap Bite, Gentle Intimate
+- `05_Bass` (5 presets) — DI Bass Lock, Sub-Safe Bus Glue, Thick Tube Weight, Clean Synth Control, Vari-Mu Roundness
+- `06_Instruments` (7 presets) — Acoustic Guitar Tame, Electric Crunch Glue, Dual-Mono Wide Guitars, Piano Body & Sustain, Keys M/S Velvet, Strings & Pads Silk, Funk Guitar Snap
+- `07_Sidechain_Creative` (5 presets) — Clean Kick Duck, Pumping House Groove, Vocal-Keyed Bed Duck, Heavy Transformer Color, Parallel Energy Boost
 
-## Where To Install
+## User Preset Folder
 
-Copy the preset folders into the `Presets` directory used by nComp on your system.
+User presets saved from inside `nComp` are stored in:
 
-### macOS
+- **macOS**: `~/Music/Audio Music Apps/nComp/Presets`
+- **Windows**: `C:\Users\<user>\Music\Audio Music Apps\nComp\Presets`
+- **Linux**: `/home/<user>/Music/Audio Music Apps/nComp/Presets`
 
-Default location:
+To regenerate the `.ncompreset` files in this repository (and optionally copy to the user folder with `--install-user`):
 
-```text
-~/Music/Audio Music Apps/nComp/Presets
+```bash
+ruby scripts/generate_presets.rb
 ```
-
-Expanded example:
-
-```text
-/Users/<your-user-name>/Music/Audio Music Apps/nComp/Presets
-```
-
-### Windows
-
-Default location:
-
-```text
-C:\Users\<your-user-name>\Music\Audio Music Apps\nComp\Presets
-```
-
-### Linux
-
-Default location:
-
-```text
-/home/<your-user-name>/Music/Audio Music Apps/nComp/Presets
-```
-
-## Install Steps
-
-1. Create the destination `Presets` folder if it does not exist.
-2. Copy the preset type folders from this directory into that destination.
-3. Reopen the nComp plugin window, or reload the plugin, so the preset list is refreshed.
-
-## Notes
-
-- nComp now scans preset subfolders recursively.
-- In the preset menu, entries are shown with their relative folder path.
-- Existing presets in the destination folder can live alongside these folders.

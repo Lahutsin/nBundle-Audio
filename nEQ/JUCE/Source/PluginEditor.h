@@ -1,21 +1,89 @@
 #pragma once
 
-#include <atomic>
 #include <array>
+#include <memory>
 #include <vector>
+#include <juce_dsp/juce_dsp.h>
 #include <juce_gui_extra/juce_gui_extra.h>
 #include "PluginProcessor.h"
 
 class NEQLookAndFeel : public juce::LookAndFeel_V4
 {
 public:
-    void drawRotarySlider(juce::Graphics&, int x, int y, int width, int height, float sliderPos, float rotaryStartAngle, float rotaryEndAngle, juce::Slider&) override;
-    void drawToggleButton(juce::Graphics&, juce::ToggleButton&, bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override;
+    NEQLookAndFeel();
+
+    void drawRotarySlider(juce::Graphics&, int x, int y, int width, int height,
+                          float sliderPos, float rotaryStartAngle, float rotaryEndAngle,
+                          juce::Slider&) override;
+
+    void drawButtonBackground(juce::Graphics&, juce::Button&, const juce::Colour& backgroundColour,
+                              bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override;
+
+    void drawToggleButton(juce::Graphics&, juce::ToggleButton&,
+                          bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override;
+};
+
+class EqOledDisplay : public juce::Component
+{
+public:
+    EqOledDisplay(NEQAudioProcessor& proc, std::function<int()> getEditPathFn);
+
+    void updateData(const NEQ::MeterSnapshot& meters);
+    void setShowRta(bool show) { showRta = show; repaint(); }
+    bool isShowingRta() const noexcept { return showRta; }
+
+    void paint(juce::Graphics& g) override;
+    void mouseDown(const juce::MouseEvent& e) override;
+    void mouseDrag(const juce::MouseEvent& e) override;
+    void mouseUp(const juce::MouseEvent& e) override;
+    void mouseDoubleClick(const juce::MouseEvent& e) override;
+    void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override;
+
+private:
+    float freqToX(float freqHz, juce::Rectangle<float> plot) const noexcept;
+    float xToFreq(float x, juce::Rectangle<float> plot) const noexcept;
+    float dbToY(float db, juce::Rectangle<float> plot) const noexcept;
+    float yToDb(float y, juce::Rectangle<float> plot) const noexcept;
+    juce::Rectangle<float> getPlotArea() const noexcept;
+    int hitTestBand(juce::Point<float> pos, juce::Rectangle<float> plot) const noexcept;
+    void setBandParam(int pathIdx, int bandIdx, float freqHz, float gainDb);
+    void adjustBandQOrDyn(int pathIdx, int bandIdx, float delta, bool adjustDyn);
+    void toggleBandEnable(int pathIdx, int bandIdx);
+
+    NEQAudioProcessor& processor;
+    std::function<int()> getEditPath;
+
+    NEQ::MeterSnapshot latestMeters {};
+    bool showRta { true };
+    int draggedBand { -1 };
+    int hoveredBand { -1 };
+
+    juce::dsp::FFT rtaFft { NEQ::Processor::kRtaFftOrder };
+    juce::dsp::WindowingFunction<float> rtaWindow { NEQ::Processor::kRtaFftSize, juce::dsp::WindowingFunction<float>::hann };
+    std::array<float, NEQ::Processor::kRtaFftSize> preRaw {};
+    std::array<float, NEQ::Processor::kRtaFftSize> postRaw {};
+    std::array<float, NEQ::Processor::kRtaFftSize * 2> fftWork {};
+    std::array<float, NEQ::Processor::kRtaFftSize / 2> preSpectrumDb {};
+    std::array<float, NEQ::Processor::kRtaFftSize / 2> postSpectrumDb {};
+};
+
+class StereoLedMeter : public juce::Component
+{
+public:
+    void setLevels(float inL, float inR, float outL, float outR);
+    void paint(juce::Graphics& g) override;
+
+private:
+    void drawBar(juce::Graphics& g, juce::Rectangle<float> r, float levelDb, float peakDb);
+
+    float inDbL { -60.0f }, inDbR { -60.0f };
+    float outDbL { -60.0f }, outDbR { -60.0f };
+    float peakInL { -60.0f }, peakInR { -60.0f };
+    float peakOutL { -60.0f }, peakOutR { -60.0f };
 };
 
 class NEQAudioProcessorEditor : public juce::AudioProcessorEditor,
-                               private juce::AudioProcessorValueTreeState::Listener,
-                               private juce::AsyncUpdater
+                                private juce::Timer
 {
 public:
     explicit NEQAudioProcessorEditor(NEQAudioProcessor&);
@@ -23,71 +91,100 @@ public:
 
     void paint(juce::Graphics&) override;
     void resized() override;
+    void refreshVisualsNow() { timerCallback(); }
 
 private:
     using SliderAttachment = juce::AudioProcessorValueTreeState::SliderAttachment;
     using ButtonAttachment = juce::AudioProcessorValueTreeState::ButtonAttachment;
 
-    struct StripControls
+    struct BandControls
     {
-        juce::Slider hfGainSlider;
-        juce::Slider hfFreqSlider;
-        juce::Slider hmfGainSlider;
-        juce::Slider hmfFreqSlider;
-        juce::Slider hmfQSlider;
-        juce::Slider lmfGainSlider;
-        juce::Slider lmfFreqSlider;
-        juce::Slider lmfQSlider;
-        juce::Slider lfGainSlider;
-        juce::Slider lfFreqSlider;
-
-        juce::ToggleButton hfBellButton;
-        juce::ToggleButton hfEnableButton;
-        juce::ToggleButton blackButton;
-        juce::ToggleButton hmfEnableButton;
-        juce::ToggleButton lmfEnableButton;
-        juce::ToggleButton lfBellButton;
-        juce::ToggleButton lfEnableButton;
+        juce::ToggleButton enableButton;
+        juce::ToggleButton bellButton; // Used on LF & HF
+        juce::TextButton soloButton { "S" };
+        juce::Slider gainSlider;
+        juce::Slider freqSlider;
+        juce::Slider qSlider;          // Used on LMF & HMF
+        juce::Slider dynThreshSlider;
+        juce::Slider dynRangeSlider;
     };
 
-    static void configureKnob(juce::Slider& slider, juce::Colour colour, const juce::String& suffix = {}, bool whiteStyle = false);
-    static void configureButton(juce::ToggleButton& button, const juce::String& style);
-    static juce::String formatFrequency(float value);
-    static juce::String formatQ(float value);
-    static juce::String formatGain(float value);
-    static juce::String formatSliderValue(const juce::Slider& slider);
-    void applyEqModelPalette();
-    int currentEqModelIndex() const;
-    void setEqModelIndex(int modelIndex);
-    void refreshEqModelButtons();
-    void configureStrip(StripControls& strip);
-    void addAndRegisterStrip(StripControls& strip);
-    bool isLinkEnabled() const;
-    bool isMidSideMode() const;
-    juce::String stripTitle(int stripIndex) const;
-    void attachSliderHandlers(juce::Slider& slider, juce::Slider* linkedSlider = nullptr);
-    void attachButtonHandlers(juce::ToggleButton& button, juce::ToggleButton* linkedButton = nullptr);
-    void parameterChanged(const juce::String& parameterID, float newValue) override;
-    void handleAsyncUpdate() override;
+    void timerCallback() override;
+    void configureRotary(juce::Slider& s, const juce::String& accentHex, bool bipolar = false, double defaultVal = 0.0);
+    void rebuildPathAttachments();
+    void applyUiScale(int scaleIndex);
+    void showPresetMenu();
+    void refreshHeaderState();
+    void drawBandCard(juce::Graphics& g, juce::Rectangle<int> area, int bandIndex, const juce::String& title,
+                      juce::Colour accent, float dynGainDb);
+    void drawKnobReadout(juce::Graphics& g, const juce::Slider& s, const juce::String& label, const juce::String& valueText);
+
+    static juce::String fmtFreq(double hz);
+    static juce::String fmtDb(double db, bool showPlus = true);
+    static juce::String fmtQ(double q);
+    static juce::String fmtPct(double pct);
 
     NEQAudioProcessor& processor;
     NEQLookAndFeel lookAndFeel;
-    juce::Slider* activeSlider = nullptr;
-    bool isApplyingLinkedChange = false;
-    std::atomic<int> pendingEqModelIndex { NEQ::params::kEqModelDefault };
+    int activeEditPath { 0 }; // 0 = L/M, 1 = R/S
+    int scaleIndex { 1 };     // 0=75%, 1=100%, 2=125%, 3=150%
+    NEQ::MeterSnapshot currentMeters {};
+    std::unique_ptr<juce::FileChooser> fileChooser;
 
-    std::array<StripControls, NEQ::params::pathCount> strips;
+    // Header bar controls
+    juce::ToggleButton powerButton;
+    juce::TextButton prevPresetBtn { "<" };
+    juce::TextButton presetNameBtn { "Init Mastering Clean" };
+    juce::TextButton nextPresetBtn { ">" };
+    juce::TextButton loadPresetBtn { "LOAD" };
+    juce::TextButton savePresetBtn { "SAVE" };
+    juce::TextButton slotABtn { "A" };
+    juce::TextButton copyABBtn { ">" };
+    juce::TextButton slotBBtn { "B" };
+    juce::TextButton undoBtn { "UNDO" };
+    juce::TextButton redoBtn { "REDO" };
+    juce::ToggleButton deltaBtn { "DELTA" };
+    juce::ToggleButton clipBtn { "CLIP" };
+    juce::TextButton phaseBtn { "MIN" };
+    juce::TextButton osBtn { "2x" };
+    juce::TextButton scaleBtn { "100%" };
 
-    juce::ToggleButton eqInButton;
-    juce::ToggleButton msModeButton;
-    juce::ToggleButton linkButton;
-    std::array<juce::ToggleButton, NEQ::params::kEqModelCount> eqModelButtons;
-    juce::Slider stereoWidthSlider;
+    // OLED Display & Meters
+    std::unique_ptr<EqOledDisplay> oledDisplay;
+    juce::TextButton rtaToggleBtn { "RTA" };
+    StereoLedMeter ledMeter;
+
+    // Right Deck: Topology & Global Controls
+    std::array<juce::TextButton, NEQ::params::kEqModelCount> modelButtons;
+    juce::ToggleButton msModeBtn { "M/S" };
+    juce::ToggleButton linkBtn { "LINK" };
+    juce::ToggleButton autoGainBtn { "AUTO" };
+    juce::ToggleButton blackBtn { "BLK" };
+    juce::TextButton pathABtn { "L" };
+    juce::TextButton pathBBtn { "R" };
+
     juce::Slider inputGainSlider;
     juce::Slider outputGainSlider;
+    juce::Slider driveSlider;
+    juce::Slider widthSlider;
 
-    std::vector<std::unique_ptr<SliderAttachment>> sliderAttachments;
-    std::vector<std::unique_ptr<ButtonAttachment>> buttonAttachments;
+    // End Filters (HPF / LPF)
+    juce::ToggleButton hpfEnableBtn { "HPF" };
+    juce::Slider hpfFreqSlider;
+    juce::TextButton hpfSlopeBtn { "12 dB" };
+
+    juce::ToggleButton lpfEnableBtn { "LPF" };
+    juce::Slider lpfFreqSlider;
+    juce::TextButton lpfSlopeBtn { "12 dB" };
+
+    // 4 Parametric + Dynamic EQ Bands
+    std::array<BandControls, NEQ::params::bandCount> bands;
+
+    // Attachments
+    std::vector<std::unique_ptr<SliderAttachment>> globalSliderAttachments;
+    std::vector<std::unique_ptr<ButtonAttachment>> globalButtonAttachments;
+    std::vector<std::unique_ptr<SliderAttachment>> pathSliderAttachments;
+    std::vector<std::unique_ptr<ButtonAttachment>> pathButtonAttachments;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NEQAudioProcessorEditor)
 };

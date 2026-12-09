@@ -25,6 +25,8 @@ The harness reports:
 - automation robustness under fast parameter moves
 - sample-rate switching stability at 44.1 / 48 / 96 kHz
 - CPU headroom in blocks-per-second / realtime-factor terms
+- 7-topology matrix (`STD`, `VCA`, `FET`, `OPT`, `MU`, `TUB`, `TRN`) measuring 1 kHz THD and 40 Hz sub-bass retention
+- 20+ dB GR transparency stress test on `TRN | DUAL-STAGE` at 4x oversampling
 
 ## Provisional Acceptance Gate
 
@@ -36,6 +38,7 @@ Treat the plug-in as market-ready only if all of these are true at the same time
 - stereo image drift stays at or below `0.50 dB`
 - automation stress remains finite with no obvious zippering bursts
 - CPU headroom stays above `3x realtime` on the reference machine
+- `TRN | DUAL-STAGE` holds `>= 20 dB` GR with `< 0.05%` THD and `0.0 dB` sub-bass loss
 - host QA and blind listening gates both pass
 
 These are engineering gates, not marketing claims. If a listening pass contradicts a metric pass, the listening pass wins and the DSP needs another iteration.

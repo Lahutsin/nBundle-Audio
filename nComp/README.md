@@ -1,168 +1,80 @@
-# nComp Build Guide
+# nComp — Mastering Dual-Channel Compressor
 
-This repository contains the JUCE version of nComp.
+**nComp** is a flagship mastering and bus dynamics processor (VST3 / AU) built in C++17 / JUCE, combining 7 distinct circuit topologies, selectable 1x–8x oversampling with ADAA, and a precision Obsidian & Champagne Gold interface with a live OLED analyzer.
 
-![nComp plugin UI](docs/Plugin.png) 
+![nComp plugin UI](docs/Plugin.png)
 
-The project is configured with CMake and C++17. By default it fetches JUCE from GitHub during configure time.
+## Highlights
+
+- **7 Circuit Topologies**:
+  - `STD` — Clean Mastering Feed-Forward
+  - `VCA` — Punchy Bus Glue (FF + subtle FB blend)
+  - `FET` — Fast Feedback JFET (down to ~20 µs attack, All-Buttons high-ratio inflection)
+  - `OPT` — T4B Optical Cell (Feed-Back + illumination memory hysteresis)
+  - `MU` — Progressive Vari-Mu (Feed-Back with overshoot-dependent ratio curve)
+  - `TUB` — Warm Triode/Pentode Hybrid Stage
+  - `TRN | DUAL-STAGE` — Invisible 20 dB Leveler (Dual-Stage Slow RMS Leveler + Fast Lookahead Peak Catcher, 2nd-order S-curve envelope smoothing, ITU-R BS.1770 K-weighted perceptual detector, dynamic LF hold, 0% saturation)
+- **Precision Controls**:
+  - Dual-channel `L/R` & `M/S` operation (with click-free crossfade and Mono→Mono + Stereo→Stereo bus support)
+  - Extended ranges: `Threshold` (-48..0 dB), `Ratio` (1.1:1..20:1), `Attack` (0.05..300 ms), `Release` (5..4000 ms), `Knee` (0..24 dB), `Range` (0..36 dB / MAX), `Drive` (0..100%), `Mix` (0..100%), `Lookahead` (0..5 ms)
+  - Sidechain EQ: 12 dB/oct SVF HPF (`20..300 Hz`), Tilt (`-6..+6 dB`), Mid/Presence Focus Bell (`-6..+6 dB @ 2.5 kHz`), external sidechain + latency-aligned `SC AUD` audition
+  - Mastering utilities: `DELTA` audition, `-0.3 dBFS` ADAA `CLIP` ceiling, K-weighted `AUTO` gain, `1x / 2x / 4x / 8x` oversampling, `A/B` compare, `UNDO / REDO`, and `75% – 200%` UI scaling
+- **Live OLED Analyzer & Backlit Metering**:
+  - Recessed OLED display toggling between real-time **Transfer Curve** (with live operating point) and **Scrolling GR / Input History**
+  - Dual backlit analog VU meters (`GR / IN / OUT`) flanked by stereo `IN` and `OUT` LED peak bargraphs
+- **43 Embedded Curated Studio Presets**:
+  - Organized into 7 role-based categories (`01 Mastering`, `02 Mix Bus`, `03 Drums`, `04 Vocals`, `05 Bass`, `06 Instruments`, `07 Sidechain & Creative`), built directly into the plugin binary with full User Preset save/load support.
 
 ## Project Layout
 
-- `JUCE/` contains the CMake project.
-- `JUCE/Source/` contains the plug-in source code.
-- `.vscode/tasks.json` contains a ready-to-run VS Code build task.
+- `JUCE/` — CMake project (`nComp` VST3/AU + `nCompAnalysis` offline DSP harness)
+- `JUCE/Source/` — DSP engine (`NCompProcessor.*`), parameters (`Parameters.h`), processor (`PluginProcessor.*`), UI (`PluginEditor.*`)
+- `Presets/` — Archival `.ncompreset` copies of the 43 curated presets
+- `scripts/generate_presets.rb` — Preset library generator
+- `docs/validation-and-qa.md` — Engineering verification gates & host QA matrix
 
 ## Requirements
 
-### All Platforms
-
 - CMake 3.22 or newer
-- A C++17 compiler
-- Git
-- Internet access for the first configure step when `NCOMP_FETCH_JUCE=ON`
+- C++17 compiler (Xcode / Clang on macOS, MSVC 2022 on Windows, GCC/Clang on Linux)
+- Git (when `NCOMP_FETCH_JUCE=ON`)
 
-### macOS
+## Build & Install
 
-- Xcode or Xcode Command Line Tools
-- A recent macOS SDK
-
-### Windows
-
-- Visual Studio 2022 with the Desktop development with C++ workload
-- MSVC v143 toolset
-- Windows 10 or Windows 11 SDK
-
-### Linux
-
-- GCC or Clang with C++17 support
-- `make` or Ninja
-- Development packages for ALSA, X11, and FreeType
-
-Example packages for Ubuntu or Debian:
-
-```bash
-sudo apt update
-sudo apt install build-essential cmake ninja-build pkg-config \
-  libasound2-dev libjack-jackd2-dev libfreetype6-dev \
-  libx11-dev libxext-dev libxinerama-dev libxrandr-dev \
-  libxcursor-dev libxcomposite-dev libxrender-dev libglu1-mesa-dev
-```
-
-## Build Outputs
-
-- macOS: VST3 and AU
-- Windows: VST3
-- Linux: VST3
-
-Build artefacts are generated under `JUCE/build/`.
-
-Typical output locations:
-
-- `JUCE/build/nComp_artefacts/VST3/nComp.vst3`
-- `JUCE/build/nComp_artefacts/AU/nComp.component` on macOS
-
-`COPY_PLUGIN_AFTER_BUILD` is enabled, so JUCE may also copy the plug-in to the standard local plug-in folders after a successful build.
-
-## macOS Build
-
-From the repository root:
+### macOS (VST3 + AU)
 
 ```bash
 cmake -S JUCE -B JUCE/build -DCMAKE_BUILD_TYPE=Release
 cmake --build JUCE/build -j8
 ```
 
-To clean and rebuild from scratch:
+`NCOMP_COPY_PLUGIN_AFTER_BUILD` is `ON` by default, so JUCE automatically installs:
+- `~/Library/Audio/Plug-Ins/VST3/nComp.vst3`
+- `~/Library/Audio/Plug-Ins/Components/nComp.component`
 
-```bash
-rm -rf JUCE/build
-cmake -S JUCE -B JUCE/build -DCMAKE_BUILD_TYPE=Release
-cmake --build JUCE/build -j8
-```
+Pass `-DNCOMP_COPY_PLUGIN_AFTER_BUILD=OFF` to build without copying into system folders.
 
-## Windows Build
-
-Open a Developer PowerShell for Visual Studio or a normal PowerShell with Visual Studio in `PATH`, then run:
+### Windows (VST3)
 
 ```powershell
 cmake -S JUCE -B JUCE/build -G "Visual Studio 17 2022" -A x64
 cmake --build JUCE/build --config Release --parallel
 ```
 
-To clean and rebuild from scratch:
-
-```powershell
-Remove-Item -Recurse -Force JUCE/build
-cmake -S JUCE -B JUCE/build -G "Visual Studio 17 2022" -A x64
-cmake --build JUCE/build --config Release --parallel
-```
-
-If you prefer Ninja on Windows, use a Ninja generator instead of the Visual Studio generator.
-
-## Linux Build
-
-From the repository root:
+### Linux (VST3)
 
 ```bash
 cmake -S JUCE -B JUCE/build -DCMAKE_BUILD_TYPE=Release
 cmake --build JUCE/build -j8
 ```
-
-To clean and rebuild from scratch:
-
-```bash
-rm -rf JUCE/build
-cmake -S JUCE -B JUCE/build -DCMAKE_BUILD_TYPE=Release
-cmake --build JUCE/build -j8
-```
-
-If you use Ninja:
-
-```bash
-cmake -S JUCE -B JUCE/build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build JUCE/build
-```
-
-## Optional: Use a System JUCE Installation
-
-The default configuration fetches JUCE automatically:
-
-```bash
--DNCOMP_FETCH_JUCE=ON
-```
-
-If you already have JUCE 7 installed and exported as a CMake package, you can disable fetching:
-
-```bash
-cmake -S JUCE -B JUCE/build -DNCOMP_FETCH_JUCE=OFF
-```
-
-## VS Code Task
-
-The workspace includes a build task:
-
-- `Build nComp JUCE clean`
-
-This task runs a configure step and then builds the JUCE project.
 
 ## Offline Analysis Harness
 
-The JUCE project now includes an offline validation target named `nCompAnalysis`.
-
-Build and run it from the repository root:
+Build and run `nCompAnalysis` to verify aliasing, THD/THD+N, IMD, release recovery, stereo stability, K-weighted Auto-Gain, CPU headroom, all 7 topologies, and the 20 dB GR transparency stress test:
 
 ```bash
-cmake -S JUCE -B JUCE/build -DCMAKE_BUILD_TYPE=Release
 cmake --build JUCE/build --target nCompAnalysis -j8
-./JUCE/build/nCompAnalysis_artefacts/nCompAnalysis --output JUCE/build/ncomp-analysis-report.md
+./JUCE/build/nCompAnalysis_artefacts/Release/nCompAnalysis --output JUCE/build/ncomp-analysis-report.md
 ```
 
-The harness prints a Markdown report covering alias-fold stress, THD/THD+N, IMD, release recovery, stereo image stability, automation robustness, sample-rate switching, and CPU headroom.
-
-For the remaining host-level QA matrix, see `docs/validation-and-qa.md`.
-
-## Notes
-
-- The current configuration uses the JUCE `master` branch because older JUCE releases can fail on newer macOS SDKs during `juceaide` setup.
-- If a platform-specific plug-in format is not supported, it is not requested in CMake.
-- On macOS, if Logic Pro does not pick up a newly built AU immediately, restart Logic and rescan Audio Units.
+See [docs/validation-and-qa.md](docs/validation-and-qa.md) for acceptance gates and host QA procedures.

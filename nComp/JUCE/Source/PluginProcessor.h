@@ -18,6 +18,12 @@ public:
         user = 2
     };
 
+    struct FactoryPresetMeta
+    {
+        const char* category;
+        const char* name;
+    };
+
     NCompAudioProcessor();
     ~NCompAudioProcessor() override;
 
@@ -49,6 +55,7 @@ public:
     const juce::String getProgramName(int index) override;
     void changeProgramName(int, const juce::String&) override {}
 
+    FactoryPresetMeta getFactoryPresetMeta(int programIndex) const noexcept;
     PresetKind getCurrentPresetKind() const noexcept;
     bool isCurrentPresetDirty() const noexcept { return currentPresetDirty.load(); }
     juce::String getCurrentPresetName() const;
@@ -68,6 +75,8 @@ public:
     void setStateInformation(const void* data, int sizeInBytes) override;
 
     juce::AudioProcessorValueTreeState& getState() noexcept { return apvts; }
+    juce::UndoManager& getUndoManager() noexcept { return undoManager; }
+    const NComp::NCompProcessor& getDsp() const noexcept { return dsp; }
     std::atomic<float>& getMeterL() noexcept { return meterL; }
     std::atomic<float>& getMeterR() noexcept { return meterR; }
     std::atomic<float>& getTransferInputDb() noexcept { return transferInputDb; }
@@ -97,6 +106,7 @@ private:
     std::atomic<float> transferInputDb { -60.0f };
     std::atomic<float> transferOutputDb { -60.0f };
     std::atomic<float> transferReductionDb { 0.0f };
+    std::atomic<int> lastReportedLatency { -1 };
 
     std::array<juce::ValueTree, 2> abSlots;
     int currentABSlot { 0 };

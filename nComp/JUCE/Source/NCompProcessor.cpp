@@ -8,102 +8,7 @@ namespace NComp
 namespace
 {
 constexpr double kMidSideMatrixScale = 0.7071067811865475244;
-
-double gainToReductionDb(double gainLin) noexcept
-{
-    static constexpr double logToDb = 8.6858896380650365530225783783321;
-    return juce::jmax(0.0, -std::log(std::max(gainLin, 1.0e-25)) * logToDb);
-}
-
-double characterAttackMultiplier(int modeIndex) noexcept
-{
-    switch (juce::jlimit(0, 5, modeIndex))
-    {
-        case 1: return 0.72;
-        case 2: return 0.2;
-        case 3: return 1.5;
-        case 4: return 1.12;
-        case 5: return 0.82;
-        default: return 1.0;
-    }
-}
-
-double characterReleaseMultiplier(int modeIndex) noexcept
-{
-    switch (juce::jlimit(0, 5, modeIndex))
-    {
-        case 1: return 0.72;
-        case 2: return 0.42;
-        case 3: return 1.3;
-        case 4: return 1.78;
-        case 5: return 1.26;
-        default: return 1.0;
-    }
-}
-
-double characterDetectorHpfOffset(int modeIndex) noexcept
-{
-    switch (juce::jlimit(0, 5, modeIndex))
-    {
-        case 1: return 12.0;
-        case 2: return 18.0;
-        case 3: return -18.0;
-        case 4: return -10.0;
-        case 5: return -4.0;
-        default: return 0.0;
-    }
-}
-
-double characterDetectorTiltOffset(int modeIndex) noexcept
-{
-    switch (juce::jlimit(0, 5, modeIndex))
-    {
-        case 1: return 0.4;
-        case 2: return 1.85;
-        case 3: return -0.75;
-        case 4: return -1.1;
-        case 5: return -0.2;
-        default: return 0.0;
-    }
-}
-
-double tapeAmountFromReductionDb(double reductionDb, int modeIndex) noexcept
-{
-    static constexpr double baseTapeAmount = 0.16;
-    static constexpr double fullDriveReductionDb = 12.0;
-    const double normalised = juce::jlimit(0.0, 1.0, reductionDb / fullDriveReductionDb);
-
-    double saturationMultiplier = 1.0;
-    double saturationFloor = 0.0;
-
-    switch (juce::jlimit(0, 5, modeIndex))
-    {
-        case 1:
-            saturationMultiplier = 0.7;
-            saturationFloor = 0.008;
-            break;
-        case 2:
-            saturationMultiplier = 1.95;
-            saturationFloor = 0.06;
-            break;
-        case 3:
-            saturationMultiplier = 0.42;
-            saturationFloor = 0.012;
-            break;
-        case 4:
-            saturationMultiplier = 1.28;
-            saturationFloor = 0.028;
-            break;
-        case 5:
-            saturationMultiplier = 1.42;
-            saturationFloor = 0.035;
-            break;
-        default:
-            break;
-    }
-
-    return juce::jlimit(0.0, 1.0, saturationFloor + saturationMultiplier * baseTapeAmount * std::pow(normalised, 0.72));
-}
+constexpr double kLn2 = 0.693147180559945309417;
 
 double lerp(double start, double end, double amount) noexcept
 {
@@ -129,15 +34,218 @@ double decodeRight(double mid, double side) noexcept
 {
     return (mid - side) * kMidSideMatrixScale;
 }
+
+double characterAttackMultiplier(int modeIndex) noexcept
+{
+    switch (juce::jlimit(0, 6, modeIndex))
+    {
+        case 1: return 0.78;  // VCA: crisp bus punch
+        case 2: return 0.25;  // FET: ultra-fast sub-ms (down to ~0.0125 ms)
+        case 3: return 1.45;  // OPTO: gentle T4B cell onset
+        case 4: return 1.15;  // MU: smooth vari-mu onset
+        case 5: return 0.90;  // TUBE: warm triode response
+        case 6: return 1.0;   // TRN: Dual-stage handles slow leveler + fast peak catcher internally
+        default: return 1.0;  // STD: exact calibrated timing
+    }
+}
+
+double characterReleaseMultiplier(int modeIndex) noexcept
+{
+    switch (juce::jlimit(0, 6, modeIndex))
+    {
+        case 1: return 0.80;  // VCA
+        case 2: return 0.48;  // FET
+        case 3: return 1.35;  // OPTO
+        case 4: return 1.65;  // MU
+        case 5: return 1.20;  // TUBE
+        case 6: return 1.0;   // TRN: Dual-stage adaptive release
+        default: return 1.0;  // STD
+    }
+}
+
+double characterDetectorHpfOffset(int modeIndex) noexcept
+{
+    switch (juce::jlimit(0, 6, modeIndex))
+    {
+        case 1: return 8.0;
+        case 2: return 14.0;
+        case 3: return -12.0;
+        case 4: return -8.0;
+        case 5: return -4.0;
+        case 6: return 12.0;  // TRN: sub-bass protection against pumping
+        default: return 0.0;
+    }
+}
+
+double characterDetectorTiltOffset(int modeIndex) noexcept
+{
+    switch (juce::jlimit(0, 6, modeIndex))
+    {
+        case 1: return 0.35;
+        case 2: return 1.45;
+        case 3: return -0.60;
+        case 4: return -0.90;
+        case 5: return -0.25;
+        case 6: return 0.0;   // TRN: K-weighting handles perceptual balance
+        default: return 0.0;
+    }
+}
+
+double computeDriveAmount(double reductionDb, double userDriveNorm, int modeIndex) noexcept
+{
+    // Point 5: Transparent 20dB mode enforces 0% harmonic coloration for invisible mastering
+    if (modeIndex == 6 || userDriveNorm <= 0.0001)
+        return 0.0;
+
+    static constexpr double fullDriveReductionDb = 12.0;
+    const double grNorm = juce::jlimit(0.0, 1.0, reductionDb / fullDriveReductionDb);
+
+    double modeScale = 0.35;
+    double staticFloor = 0.12;
+
+    switch (juce::jlimit(0, 6, modeIndex))
+    {
+        case 0: // STD: ultra-clean mastering
+            modeScale = 0.25;
+            staticFloor = 0.05;
+            break;
+        case 1: // VCA: subtle iron glue
+            modeScale = 0.55;
+            staticFloor = 0.14;
+            break;
+        case 2: // FET: aggressive JFET + transformer bite
+            modeScale = 1.15;
+            staticFloor = 0.28;
+            break;
+        case 3: // OPTO: smooth tube makeup
+            modeScale = 0.50;
+            staticFloor = 0.18;
+            break;
+        case 4: // MU: rich dual-triode + transformer
+            modeScale = 0.90;
+            staticFloor = 0.24;
+            break;
+        case 5: // TUBE: hot triode/pentode warmth
+            modeScale = 1.10;
+            staticFloor = 0.32;
+            break;
+        default:
+            break;
+    }
+
+    const double dynamicMod = staticFloor + (1.0 - staticFloor) * std::pow(grNorm, 0.72);
+    return juce::jlimit(0.0, 1.0, userDriveNorm * modeScale * dynamicMod);
+}
+
+inline double lnCoshStable(double x) noexcept
+{
+    const double ax = std::fabs(x);
+    return ax + std::log1p(std::exp(-2.0 * ax)) - kLn2;
+}
+} // namespace
+
+double NCompProcessor::evaluateStaticReductionDb(double inputDb,
+                                                 double threshDb,
+                                                 double ratio,
+                                                 double kneeDb,
+                                                 double rangeDb,
+                                                 int characterMode) noexcept
+{
+    const double safeRatio = std::max(ratio, 1.0);
+    if (safeRatio <= 1.0001)
+        return 0.0;
+
+    // Character-specific effective knee shaping
+    double effectiveKnee = kneeDb;
+    if (characterMode == 3) // OPTO
+        effectiveKnee = juce::jmax(kneeDb, kneeDb * 1.25 + 2.0);
+    else if (characterMode == 4) // MU
+        effectiveKnee = juce::jmax(kneeDb, kneeDb * 1.35 + 3.0);
+    else if (characterMode == 2) // FET
+        effectiveKnee = kneeDb * 0.65;
+    else if (characterMode == 6) // TRN: ultra-wide transparent soft knee (Point 5)
+        effectiveKnee = juce::jmax(kneeDb, 18.0);
+
+    effectiveKnee = juce::jlimit(0.0, 24.0, effectiveKnee);
+    const double halfKnee = effectiveKnee * 0.5;
+    const double overDb = inputDb - threshDb;
+
+    if (overDb <= -halfKnee)
+        return 0.0;
+
+    double targetReductionDb = 0.0;
+
+    if (characterMode == 4)
+    {
+        // Progressive Vari-Mu transfer curve: ratio ramps smoothly with overshoot
+        const double shiftedOver = std::max(0.0, overDb + halfKnee);
+        const double maxSlope = 1.0 - (1.0 / safeRatio);
+        // Smooth progressive ramp: gentle near threshold, tightening deeper into GR
+        const double progress = shiftedOver / (shiftedOver + std::max(effectiveKnee, 6.0));
+        const double effectiveSlope = maxSlope * (0.28 + 0.72 * progress);
+        if (overDb < halfKnee && effectiveKnee > 0.01)
+        {
+            const double x = overDb + halfKnee;
+            targetReductionDb = effectiveSlope * (x * x) / (2.0 * effectiveKnee);
+        }
+        else
+        {
+            targetReductionDb = effectiveSlope * std::max(0.0, overDb);
+        }
+    }
+    else
+    {
+        double slope = 1.0 - (1.0 / safeRatio);
+
+        // FET "All-Buttons" high-ratio inflection when Ratio >= 12:1
+        if (characterMode == 2 && safeRatio >= 12.0)
+            slope = std::min(0.985, slope * 1.04);
+
+        if (effectiveKnee <= 0.01 || overDb >= halfKnee)
+        {
+            targetReductionDb = slope * std::max(0.0, overDb);
+        }
+        else
+        {
+            const double x = overDb + halfKnee;
+            targetReductionDb = slope * (x * x) / (2.0 * effectiveKnee);
+        }
+    }
+
+    // Smooth Range (Max GR) ceiling when Range < 35.9 dB
+    if (rangeDb < 35.9)
+    {
+        const double safeRange = std::max(0.0, rangeDb);
+        if (safeRange <= 0.001)
+            return 0.0;
+        // Soft hyperbolic ceiling so hitting Range never creates a hard kink
+        const double ratioToRange = targetReductionDb / safeRange;
+        targetReductionDb = safeRange * std::tanh(ratioToRange);
+    }
+
+    return std::max(0.0, targetReductionDb);
+}
+
+void NCompProcessor::copyHistory(std::array<float, kHistorySize>& grOut,
+                                 std::array<float, kHistorySize>& inOut,
+                                 int& writePosOut) const noexcept
+{
+    writePosOut = historyWriteIndex.load(std::memory_order_acquire);
+    for (int i = 0; i < kHistorySize; ++i)
+    {
+        grOut[static_cast<size_t>(i)] = historyGrDb[static_cast<size_t>(i)].load(std::memory_order_relaxed);
+        inOut[static_cast<size_t>(i)] = historyInDb[static_cast<size_t>(i)].load(std::memory_order_relaxed);
+    }
 }
 
 void NCompProcessor::prepare(const juce::dsp::ProcessSpec& spec)
 {
-    sampleRate = spec.sampleRate;
+    sampleRate = std::max(spec.sampleRate, 1.0);
 
     overSampler1.prepare(static_cast<int>(spec.maximumBlockSize));
     overSampler2.prepare(static_cast<int>(spec.maximumBlockSize));
-    prepareParallelDelay(overSampler1.getLatencySamples());
+    prepareParallelDelay(overSampler1.getMaxLatencySamples());
+    setActiveParallelDelaySamples(overSampler1.getLatencySamples(activeOsMode));
     prepareLookahead(sampleRate);
     ensureScratchCapacity(static_cast<int>(spec.maximumBlockSize));
 
@@ -145,32 +253,66 @@ void NCompProcessor::prepare(const juce::dsp::ProcessSpec& spec)
     comp2.initRuntime();
     comp1.setSampleRate(sampleRate);
     comp2.setSampleRate(sampleRate);
-    comp1.setDetectorHighPass(90.0);
-    comp2.setDetectorHighPass(90.0);
+    comp1.setDetectorHighPass(80.0);
+    comp2.setDetectorHighPass(80.0);
     comp1.setDetectorTilt(0.0);
     comp2.setDetectorTilt(0.0);
+    comp1.setDetectorFocus(0.0);
+    comp2.setDetectorFocus(0.0);
+
     detectorMonitorL.setSampleRate(sampleRate);
     detectorMonitorR.setSampleRate(sampleRate);
-    detectorMonitorL.setHighPass(90.0);
-    detectorMonitorR.setHighPass(90.0);
+    detectorMonitorL.setHighPass(80.0);
+    detectorMonitorR.setHighPass(80.0);
     detectorMonitorL.setTilt(0.0);
     detectorMonitorR.setTilt(0.0);
+    detectorMonitorL.setFocus(0.0);
+    detectorMonitorR.setFocus(0.0);
     detectorMonitorL.reset();
     detectorMonitorR.reset();
+
+    kWeightRefL.setSampleRate(sampleRate);
+    kWeightRefR.setSampleRate(sampleRate);
+    kWeightProcL.setSampleRate(sampleRate);
+    kWeightProcR.setSampleRate(sampleRate);
+    kWeightRefL.reset();
+    kWeightRefR.reset();
+    kWeightProcL.reset();
+    kWeightProcR.reset();
+
     prepareSidechainListenMonitor(sampleRate);
     prepareAutoGainTracking(sampleRate);
-    tapeSaturator.setSampleRate(sampleRate * static_cast<double>(overSampler1.getOversamplingFactor()));
-    tapeSaturator.reset();
+
+    analogStage.setSampleRate(sampleRate * static_cast<double>(overSampler1.getOversamplingFactor(activeOsMode)));
+    analogStage.reset();
+    softClipper.reset();
     overSampler1.reset();
     overSampler2.reset();
     resetParameterSmoothers();
+
+    msCrossfadeTotalSamples = std::max(1, static_cast<int>(std::lround(sampleRate * modeCrossfadeSeconds)));
+    msCrossfadeSamplesRemaining = 0;
+
+    vuAttackCoef = std::exp(-1000.0 / (12.0 * sampleRate));
+    vuReleaseCoef = std::exp(-1000.0 / (220.0 * sampleRate));
+    vuGrStateL = vuGrStateR = 0.0;
+    vuInStateL = vuInStateR = 0.0;
+    vuOutStateL = vuOutStateR = 0.0;
+
+    historySamplesPerPoint = std::max(1, static_cast<int>(std::lround(sampleRate / 60.0)));
+    historySampleCounter = 0;
+    historyAccumGrDb = 0.0;
+    historyAccumInLin = 0.0;
+    historyWriteIndex.store(0, std::memory_order_relaxed);
+    for (int i = 0; i < kHistorySize; ++i)
+    {
+        historyGrDb[static_cast<size_t>(i)].store(0.0f, std::memory_order_relaxed);
+        historyInDb[static_cast<size_t>(i)].store(-60.0f, std::memory_order_relaxed);
+    }
+
     modeStateInitialised = false;
     wasMsMode = false;
-    wasPoweredOn = false;
     wasSidechainListening = false;
-
-    prevMeterL = 0.0;
-    prevMeterR = 0.0;
 }
 
 void NCompProcessor::reset() noexcept
@@ -179,19 +321,25 @@ void NCompProcessor::reset() noexcept
     resetParallelDelay();
     comp1.initRuntime();
     comp2.initRuntime();
-    tapeSaturator.reset();
+    analogStage.reset();
+    softClipper.reset();
     overSampler1.reset();
     overSampler2.reset();
     detectorMonitorL.reset();
     detectorMonitorR.reset();
+    kWeightRefL.reset();
+    kWeightRefR.reset();
+    kWeightProcL.reset();
+    kWeightProcR.reset();
     resetSidechainListenMonitor();
     resetAutoGainTracking();
     modeStateInitialised = false;
     wasMsMode = false;
-    wasPoweredOn = false;
     wasSidechainListening = false;
-    prevMeterL = 0.0;
-    prevMeterR = 0.0;
+    msCrossfadeSamplesRemaining = 0;
+    vuGrStateL = vuGrStateR = 0.0;
+    vuInStateL = vuInStateR = 0.0;
+    vuOutStateL = vuOutStateR = 0.0;
 }
 
 double NCompProcessor::dbToLin(double db) noexcept
@@ -216,94 +364,100 @@ double NCompProcessor::getParamValue(juce::AudioProcessorValueTreeState& state, 
 void NCompProcessor::prepareLookahead(double sr)
 {
     const double safeSr = std::max(sr, 1.0);
-    lookaheadSamples = std::max(1, static_cast<int>(std::ceil(safeSr * lookaheadMs * 0.001)));
+    maxLookaheadSamples = std::max(1, static_cast<int>(std::ceil(safeSr * maxLookaheadMs * 0.001)));
+    currentLookaheadSamples = std::max(0, static_cast<int>(std::lround(safeSr * 0.3 * 0.001)));
 
-    const int size = lookaheadSamples + 1;
-    lookaheadL.assign(static_cast<size_t>(size), 0.0f);
-    lookaheadR.assign(static_cast<size_t>(size), 0.0f);
-    lookaheadReadPos = 0;
-    lookaheadWritePos = lookaheadSamples;
+    const int size = maxLookaheadSamples + 2;
+    lookaheadL.assign(static_cast<size_t>(size), 0.0);
+    lookaheadR.assign(static_cast<size_t>(size), 0.0);
+    lookaheadWritePos = 0;
+}
+
+void NCompProcessor::setActiveLookaheadSamples(int samples) noexcept
+{
+    currentLookaheadSamples = juce::jlimit(0, maxLookaheadSamples, samples);
 }
 
 void NCompProcessor::resetLookahead() noexcept
 {
-    std::fill(lookaheadL.begin(), lookaheadL.end(), 0.0f);
-    std::fill(lookaheadR.begin(), lookaheadR.end(), 0.0f);
-    lookaheadReadPos = 0;
-    lookaheadWritePos = lookaheadSamples;
+    std::fill(lookaheadL.begin(), lookaheadL.end(), 0.0);
+    std::fill(lookaheadR.begin(), lookaheadR.end(), 0.0);
+    lookaheadWritePos = 0;
 }
 
-void NCompProcessor::prepareParallelDelay(int latencySamples)
+void NCompProcessor::prepareParallelDelay(int maxLatencySamples)
 {
-    parallelDelaySamples = juce::jmax(0, latencySamples);
+    maxParallelDelaySamples = juce::jmax(0, maxLatencySamples);
+    currentOversamplerLatencySamples = juce::jlimit(0, maxParallelDelaySamples, currentOversamplerLatencySamples);
 
-    const int size = parallelDelaySamples + 1;
+    const int size = maxParallelDelaySamples + 2;
     parallelDelayL.assign(static_cast<size_t>(size), 0.0);
     parallelDelayR.assign(static_cast<size_t>(size), 0.0);
-    parallelDelayReadPos = 0;
-    parallelDelayWritePos = parallelDelaySamples;
+    parallelDelayWritePos = 0;
+}
+
+void NCompProcessor::setActiveParallelDelaySamples(int latencySamples) noexcept
+{
+    currentOversamplerLatencySamples = juce::jlimit(0, maxParallelDelaySamples, latencySamples);
 }
 
 void NCompProcessor::resetParallelDelay() noexcept
 {
     std::fill(parallelDelayL.begin(), parallelDelayL.end(), 0.0);
     std::fill(parallelDelayR.begin(), parallelDelayR.end(), 0.0);
-    parallelDelayReadPos = 0;
-    parallelDelayWritePos = parallelDelaySamples;
+    parallelDelayWritePos = 0;
 }
 
 void NCompProcessor::processParallelDelaySample(double inL, double inR, double& outL, double& outR) noexcept
 {
+    const int size = static_cast<int>(parallelDelayL.size());
+    if (size <= 1 || currentOversamplerLatencySamples <= 0)
+    {
+        outL = inL;
+        outR = inR;
+        return;
+    }
+
     parallelDelayL[static_cast<size_t>(parallelDelayWritePos)] = inL;
     parallelDelayR[static_cast<size_t>(parallelDelayWritePos)] = inR;
 
-    outL = parallelDelayL[static_cast<size_t>(parallelDelayReadPos)];
-    outR = parallelDelayR[static_cast<size_t>(parallelDelayReadPos)];
+    int readPos = parallelDelayWritePos - currentOversamplerLatencySamples;
+    if (readPos < 0)
+        readPos += size;
 
-    ++parallelDelayReadPos;
-    if (parallelDelayReadPos > parallelDelaySamples)
-        parallelDelayReadPos = 0;
+    outL = parallelDelayL[static_cast<size_t>(readPos)];
+    outR = parallelDelayR[static_cast<size_t>(readPos)];
 
     ++parallelDelayWritePos;
-    if (parallelDelayWritePos > parallelDelaySamples)
+    if (parallelDelayWritePos >= size)
         parallelDelayWritePos = 0;
 }
 
 void NCompProcessor::ensureScratchCapacity(int numSamples)
 {
     const auto required = static_cast<size_t>(juce::jmax(0, numSamples));
-    if (delayedBlockL.size() < required)
-        delayedBlockL.resize(required);
-    if (delayedBlockR.size() < required)
-        delayedBlockR.resize(required);
-    if (dryBlendBlockL.size() < required)
-        dryBlendBlockL.resize(required);
-    if (dryBlendBlockR.size() < required)
-        dryBlendBlockR.resize(required);
-    if (alignedDryBlockL.size() < required)
-        alignedDryBlockL.resize(required);
-    if (alignedDryBlockR.size() < required)
-        alignedDryBlockR.resize(required);
-    if (wetBlockL.size() < required)
-        wetBlockL.resize(required);
-    if (wetBlockR.size() < required)
-        wetBlockR.resize(required);
-    if (saturatedBlockL.size() < required)
-        saturatedBlockL.resize(required);
-    if (saturatedBlockR.size() < required)
-        saturatedBlockR.resize(required);
-    if (tapeAmountBlock.size() < required)
-        tapeAmountBlock.resize(required);
-    if (mixBlock.size() < required)
-        mixBlock.resize(required);
-    if (outputGainBlockL.size() < required)
-        outputGainBlockL.resize(required);
-    if (outputGainBlockR.size() < required)
-        outputGainBlockR.resize(required);
-    if (compGainBlockL.size() < required)
-        compGainBlockL.resize(required);
-    if (compGainBlockR.size() < required)
-        compGainBlockR.resize(required);
+    auto ensure = [required](std::vector<double>& vec)
+    {
+        if (vec.size() < required)
+            vec.resize(required);
+    };
+
+    ensure(delayedBlockL);
+    ensure(delayedBlockR);
+    ensure(dryBlendBlockL);
+    ensure(dryBlendBlockR);
+    ensure(alignedDryBlockL);
+    ensure(alignedDryBlockR);
+    ensure(wetInputBlockL);
+    ensure(wetInputBlockR);
+    ensure(saturatedBlockL);
+    ensure(saturatedBlockR);
+    ensure(driveAmountBlock);
+    ensure(mixBlock);
+    ensure(outputGainBlockL);
+    ensure(outputGainBlockR);
+    ensure(compGainBlockL);
+    ensure(compGainBlockR);
 }
 
 void NCompProcessor::resetParameterSmoothers() noexcept
@@ -322,6 +476,9 @@ void NCompProcessor::resetParameterSmoothers() noexcept
     resetSmoother(mixSmoothed);
     resetSmoother(autoGainBlendSmoothed);
     resetSmoother(linkAmountSmoothed);
+    resetSmoother(bypassBlendSmoothed);
+    resetSmoother(deltaBlendSmoothed);
+    resetSmoother(driveSmoothed);
     parameterSmoothersReady = false;
 }
 
@@ -366,35 +523,36 @@ void NCompProcessor::prepareAutoGainTracking(double sr) noexcept
                          autoGainNeutralAttackMs,
                          autoGainNeutralReleaseMs,
                          autoGainNeutralReleaseMs,
-                         1.0);
+                         1.0,
+                         false);
     resetAutoGainTracking();
 }
 
-void NCompProcessor::updateAutoGainTiming(double attackL, double attackR, double releaseL, double releaseR, double mix) noexcept
+void NCompProcessor::updateAutoGainTiming(double attackL, double attackR, double releaseL, double releaseR, double mix, bool transparentMode) noexcept
 {
     const double dynamicsWeight = juce::jlimit(0.35, 1.0, 0.35 + 0.65 * mix);
     const double fastestAttackMs = std::max(0.1, juce::jmin(attackL, attackR));
     const double slowestReleaseMs = std::max(1.0, juce::jmax(releaseL, releaseR));
     const double effectiveAttackMs = lerp(autoGainNeutralAttackMs, fastestAttackMs, dynamicsWeight);
     const double effectiveReleaseMs = lerp(autoGainNeutralReleaseMs, slowestReleaseMs, dynamicsWeight);
-        const double trackerAttackMs = juce::jlimit(autoGainMinTrackerAttackMs,
-                                                                                                autoGainMaxTrackerAttackMs,
-                                                                                                effectiveAttackMs * 0.4);
-        const double trackerReleaseMs = juce::jlimit(autoGainMinTrackerReleaseMs,
-                                                                                                 autoGainMaxTrackerReleaseMs,
-                                                                                                 effectiveReleaseMs * 0.32 + effectiveAttackMs * 0.18);
+    const double trackerAttackMs = juce::jlimit(autoGainMinTrackerAttackMs,
+                                                autoGainMaxTrackerAttackMs,
+                                                transparentMode ? std::max(45.0, effectiveAttackMs * 0.8) : effectiveAttackMs * 0.4);
+    const double trackerReleaseMs = juce::jlimit(autoGainMinTrackerReleaseMs,
+                                                 autoGainMaxTrackerReleaseMs,
+                                                 transparentMode ? std::max(600.0, effectiveReleaseMs * 0.8) : (effectiveReleaseMs * 0.32 + effectiveAttackMs * 0.18));
     const double followAttackMs = juce::jlimit(autoGainMinFollowAttackMs,
                                                autoGainMaxFollowAttackMs,
-                                                                                             effectiveAttackMs * 0.9);
+                                               transparentMode ? std::max(80.0, effectiveAttackMs * 1.4) : effectiveAttackMs * 0.9);
     const double followReleaseMs = juce::jlimit(autoGainMinFollowReleaseMs,
                                                 autoGainMaxFollowReleaseMs,
-                                                                                                effectiveReleaseMs * 0.48 + effectiveAttackMs * 0.28);
+                                                transparentMode ? std::max(700.0, effectiveReleaseMs * 0.9) : (effectiveReleaseMs * 0.48 + effectiveAttackMs * 0.28));
     const double safeSr = std::max(sampleRate, 1.0);
 
-        autoGainReferenceAverage.setAttack(trackerAttackMs);
-        autoGainReferenceAverage.setRelease(trackerReleaseMs);
-        autoGainProcessedAverage.setAttack(trackerAttackMs);
-        autoGainProcessedAverage.setRelease(trackerReleaseMs);
+    autoGainReferenceAverage.setAttack(trackerAttackMs);
+    autoGainReferenceAverage.setRelease(trackerReleaseMs);
+    autoGainProcessedAverage.setAttack(trackerAttackMs);
+    autoGainProcessedAverage.setRelease(trackerReleaseMs);
     autoGainAttackCoef = std::exp(-1000.0 / (followAttackMs * safeSr));
     autoGainReleaseCoef = std::exp(-1000.0 / (followReleaseMs * safeSr));
 }
@@ -413,8 +571,13 @@ double NCompProcessor::updateAutoGainCompensation(double referenceL,
                                                   double processedR,
                                                   double guideCompensationLin) noexcept
 {
-    const double referencePower = 0.5 * (referenceL * referenceL + referenceR * referenceR);
-    const double processedPower = 0.5 * (processedL * processedL + processedR * processedR);
+    const double wRefL = kWeightRefL.processSample(referenceL);
+    const double wRefR = kWeightRefR.processSample(referenceR);
+    const double wProcL = kWeightProcL.processSample(processedL);
+    const double wProcR = kWeightProcR.processSample(processedR);
+
+    const double referencePower = 0.5 * (wRefL * wRefL + wRefR * wRefR);
+    const double processedPower = 0.5 * (wProcL * wProcL + wProcR * wProcR);
     const double guidedProcessedPower = processedPower * guideCompensationLin * guideCompensationLin;
 
     autoGainReferenceAverage.run(referencePower, autoGainReferencePowerState);
@@ -441,6 +604,70 @@ double NCompProcessor::updateAutoGainCompensation(double referenceL,
     return autoGainCompensationLin;
 }
 
+//==============================================================================
+// KWeightFilter (ITU-R BS.1770-4 perceptual loudness weighting)
+//==============================================================================
+void NCompProcessor::KWeightFilter::setSampleRate(double sr) noexcept
+{
+    sampleRate = std::max(sr, 1000.0);
+
+    // Stage 1: +4 dB High-Shelf at 1681.97 Hz, Q = 0.7071
+    {
+        const double fc = std::min(1681.974450955533, sampleRate * 0.45);
+        const double A = std::pow(10.0, 4.0 / 40.0);
+        const double w0 = 2.0 * juce::MathConstants<double>::pi * fc / sampleRate;
+        const double cosW0 = std::cos(w0);
+        const double sinW0 = std::sin(w0);
+        const double alpha = sinW0 / (2.0 * 0.7071067811865476);
+        const double twoSqrtAAlpha = 2.0 * std::sqrt(A) * alpha;
+
+        const double a0 = (A + 1.0) - (A - 1.0) * cosW0 + twoSqrtAAlpha;
+        b0s = (A * ((A + 1.0) + (A - 1.0) * cosW0 + twoSqrtAAlpha)) / a0;
+        b1s = (-2.0 * A * ((A - 1.0) + (A + 1.0) * cosW0)) / a0;
+        b2s = (A * ((A + 1.0) + (A - 1.0) * cosW0 - twoSqrtAAlpha)) / a0;
+        a1s = (2.0 * ((A - 1.0) - (A + 1.0) * cosW0)) / a0;
+        a2s = ((A + 1.0) - (A - 1.0) * cosW0 - twoSqrtAAlpha) / a0;
+    }
+
+    // Stage 2: 2nd-order High-Pass at 38.135 Hz, Q = 0.5003
+    {
+        const double fc = std::min(38.13547087602444, sampleRate * 0.45);
+        const double w0 = 2.0 * juce::MathConstants<double>::pi * fc / sampleRate;
+        const double cosW0 = std::cos(w0);
+        const double sinW0 = std::sin(w0);
+        const double alpha = sinW0 / (2.0 * 0.5003270373238773);
+
+        const double a0 = 1.0 + alpha;
+        b0h = ((1.0 + cosW0) * 0.5) / a0;
+        b1h = (-(1.0 + cosW0)) / a0;
+        b2h = ((1.0 + cosW0) * 0.5) / a0;
+        a1h = (-2.0 * cosW0) / a0;
+        a2h = (1.0 - alpha) / a0;
+    }
+}
+
+void NCompProcessor::KWeightFilter::reset() noexcept
+{
+    s1z1 = s1z2 = 0.0;
+    s2z1 = s2z2 = 0.0;
+}
+
+double NCompProcessor::KWeightFilter::processSample(double in) noexcept
+{
+    const double y1 = b0s * in + s1z1;
+    s1z1 = b1s * in - a1s * y1 + s1z2;
+    s1z2 = b2s * in - a2s * y1;
+
+    const double y2 = b0h * y1 + s2z1;
+    s2z1 = b1h * y1 - a1h * y2 + s2z2;
+    s2z2 = b2h * y1 - a2h * y2;
+
+    return y2;
+}
+
+//==============================================================================
+// EnvelopeDetector
+//==============================================================================
 NCompProcessor::EnvelopeDetector::EnvelopeDetector(double msIn, double sr)
     : sampleRate(sr), ms(msIn)
 {
@@ -477,6 +704,9 @@ void NCompProcessor::EnvelopeDetector::updateCoef() noexcept
     coef = std::exp(-1000.0 / (ms * sampleRate));
 }
 
+//==============================================================================
+// DetectorEq (2nd-order 12 dB/oct SVF HPF + Tilt + 2.5 kHz Focus Bell)
+//==============================================================================
 void NCompProcessor::DetectorEq::setSampleRate(double sr) noexcept
 {
     const double clamped = std::max(sr, 1.0);
@@ -489,7 +719,7 @@ void NCompProcessor::DetectorEq::setSampleRate(double sr) noexcept
 
 void NCompProcessor::DetectorEq::setHighPass(double hz) noexcept
 {
-    const double clamped = juce::jlimit(20.0, 400.0, hz);
+    const double clamped = juce::jlimit(20.0, 350.0, hz);
     if (std::abs(clamped - highPassHz) < 1.0e-12)
         return;
 
@@ -507,39 +737,102 @@ void NCompProcessor::DetectorEq::setTilt(double db) noexcept
     updateCoefficients();
 }
 
+void NCompProcessor::DetectorEq::setFocus(double db) noexcept
+{
+    const double clamped = juce::jlimit(-6.0, 6.0, db);
+    if (std::abs(clamped - focusDb) < 1.0e-12)
+        return;
+
+    focusDb = clamped;
+    updateCoefficients();
+}
+
 void NCompProcessor::DetectorEq::reset() noexcept
 {
-    lowState = 0.0;
+    hpfIc1 = hpfIc2 = 0.0;
     tiltState = 0.0;
+    fZ1 = fZ2 = 0.0;
     updateCoefficients();
 }
 
 double NCompProcessor::DetectorEq::processSample(double in) noexcept
 {
-    lowState += highPassCoef * (in - lowState);
-    const double highPassed = in - lowState;
+    double sig = in;
 
-    tiltState += tiltCoef * (highPassed - tiltState);
-    const double lowBand = tiltState;
-    const double highBand = highPassed - lowBand;
+    // 12 dB/oct TPT SVF High-Pass Filter
+    if (!hpfBypassed)
+    {
+        const double v3 = sig - hpfIc2;
+        const double v1 = hpfA1 * hpfIc1 + hpfA2 * v3;
+        const double v2 = hpfIc2 + hpfA2 * hpfIc1 + hpfA3 * v3;
+        hpfIc1 = 2.0 * v1 - hpfIc1;
+        hpfIc2 = 2.0 * v2 - hpfIc2;
+        sig = sig - hpfK * v1 - v2;
+    }
 
-    return lowBand * lowBandGain + highBand * highBandGain;
+    // Tilt EQ around 1.2 kHz
+    if (std::fabs(tiltDb) > 0.005)
+    {
+        tiltState += tiltCoef * (sig - tiltState);
+        const double lowBand = tiltState;
+        const double highBand = sig - lowBand;
+        sig = lowBand * lowBandGain + highBand * highBandGain;
+    }
+
+    // Mid/Presence Focus Bell at 2.5 kHz
+    if (!focusBypassed)
+    {
+        const double y = fB0 * sig + fZ1;
+        fZ1 = fB1 * sig - fA1 * y + fZ2;
+        fZ2 = fB2 * sig - fA2 * y;
+        sig = y;
+    }
+
+    return sig;
 }
 
 void NCompProcessor::DetectorEq::updateCoefficients() noexcept
 {
-    const double safeSampleRate = std::max(sampleRate, 1.0);
-    const double highPass = juce::jlimit(20.0, safeSampleRate * 0.45, highPassHz);
-    const double tiltPivot = juce::jlimit(200.0, safeSampleRate * 0.45, tiltPivotHz);
+    const double safeSr = std::max(sampleRate, 1000.0);
+    hpfBypassed = (highPassHz <= 20.5);
 
-    highPassCoef = 1.0 - std::exp((-2.0 * juce::MathConstants<double>::pi * highPass) / safeSampleRate);
-    tiltCoef = 1.0 - std::exp((-2.0 * juce::MathConstants<double>::pi * tiltPivot) / safeSampleRate);
+    if (!hpfBypassed)
+    {
+        const double fc = juce::jlimit(20.0, safeSr * 0.42, highPassHz);
+        hpfG = std::tan(juce::MathConstants<double>::pi * fc / safeSr);
+        hpfK = 1.4142135623730951; // Butterworth Q = 0.7071
+        hpfA1 = 1.0 / (1.0 + hpfG * (hpfG + hpfK));
+        hpfA2 = hpfG * hpfA1;
+        hpfA3 = hpfG * hpfA2;
+    }
 
+    const double tiltPivot = juce::jlimit(200.0, safeSr * 0.42, tiltPivotHz);
+    tiltCoef = 1.0 - std::exp((-2.0 * juce::MathConstants<double>::pi * tiltPivot) / safeSr);
     const double halfTiltDb = tiltDb * 0.5;
     lowBandGain = NCompProcessor::dbToLin(-halfTiltDb);
     highBandGain = NCompProcessor::dbToLin(halfTiltDb);
+
+    focusBypassed = (std::fabs(focusDb) <= 0.01);
+    if (!focusBypassed)
+    {
+        const double fc = juce::jlimit(200.0, safeSr * 0.42, focusCenterHz);
+        const double A = std::pow(10.0, focusDb / 40.0);
+        const double w0 = 2.0 * juce::MathConstants<double>::pi * fc / safeSr;
+        const double cosW0 = std::cos(w0);
+        const double sinW0 = std::sin(w0);
+        const double alpha = sinW0 / (2.0 * 0.85);
+        const double a0 = 1.0 + alpha / A;
+        fB0 = (1.0 + alpha * A) / a0;
+        fB1 = (-2.0 * cosW0) / a0;
+        fB2 = (1.0 - alpha * A) / a0;
+        fA1 = (-2.0 * cosW0) / a0;
+        fA2 = (1.0 - alpha / A) / a0;
+    }
 }
 
+//==============================================================================
+// AttRelEnvelope
+//==============================================================================
 NCompProcessor::AttRelEnvelope::AttRelEnvelope(double attackMs, double releaseMs, double sr)
     : attack(attackMs, sr), release(releaseMs, sr)
 {
@@ -569,211 +862,165 @@ void NCompProcessor::AttRelEnvelope::run(double in, double& state) const noexcep
         release.run(in, state);
 }
 
+//==============================================================================
+// SimpleComp (6 Genuine Circuit Topologies: FF / FB / Vari-Mu / T4B Opto / FET / Tube)
+//==============================================================================
 NCompProcessor::SimpleComp::SimpleComp()
-    : AttRelEnvelope(10.0, 100.0)
 {
     setSampleRate(44100.0);
-    setAttack(10.0);
-    setRelease(100.0);
+    setCharacterMode(0);
+    setAttack(30.0);
+    setRelease(200.0);
     setThresh(0.0);
-    setRatio(1.0);
+    setRatio(2.0);
+    setKnee(6.0);
+    setRange(36.0);
 }
 
 void NCompProcessor::SimpleComp::setCharacterMode(int modeIndex)
 {
-    characterMode = juce::jlimit(0, 5, modeIndex);
+    const int clamped = juce::jlimit(0, 6, modeIndex);
+    characterMode = clamped;
+    usePerceptualKWeight = false;
+    dualStageLeveler = false;
+    sCurveMs = 0.0;
 
     switch (characterMode)
     {
-        case 1:
-            detectorPeakWeight = 0.34;
-            ratioResponse = 1.02;
-            kneeWidthDb = 4.0;
-            gainAttackScale = 0.22;
-            gainReleaseFastScale = 0.12;
-            gainReleaseSlowScale = 0.88;
-            holdScale = 0.026;
-            releaseTargetSustainWeight = 0.5;
-            releaseTargetCrestWeight = 0.32;
-            releaseTargetRiseWeight = 0.18;
-            releaseTrackingRate = 0.08;
-            releaseFastMinMap = 0.55;
-            releaseFastMaxMap = 0.9;
-            releaseSlowMinMap = 0.7;
-            releaseSlowMaxMap = 1.14;
-            fastRecoveryBase = 0.68;
-            fastRecoveryProgramInfluence = 0.2;
-            break;
-
-        case 2:
-            detectorPeakWeight = 0.82;
-            ratioResponse = 1.14;
-            kneeWidthDb = 2.2;
-            gainAttackScale = 0.11;
-            gainReleaseFastScale = 0.07;
-            gainReleaseSlowScale = 0.54;
+        case 1: // VCA Glue: tight FF + 15% FB glue
+            detectorPeakWeight = 0.38;
+            feedbackBlend = 0.15;
             holdScale = 0.014;
-            releaseTargetSustainWeight = 0.36;
-            releaseTargetCrestWeight = 0.23;
-            releaseTargetRiseWeight = 0.41;
-            releaseTrackingRate = 0.11;
-            releaseFastMinMap = 0.44;
-            releaseFastMaxMap = 0.74;
-            releaseSlowMinMap = 0.6;
-            releaseSlowMaxMap = 0.96;
-            fastRecoveryBase = 0.8;
-            fastRecoveryProgramInfluence = 0.12;
+            releaseFastScale = 0.24;
+            releaseSlowScale = 1.05;
+            fastRecoveryPortionBase = 0.72;
+            optoMemoryWeight = 0.0;
             break;
 
-        case 3:
-            detectorPeakWeight = 0.09;
-            ratioResponse = 0.86;
-            kneeWidthDb = 10.0;
-            gainAttackScale = 0.42;
-            gainReleaseFastScale = 0.2;
-            gainReleaseSlowScale = 1.45;
+        case 2: // FET Punch: 85% Feed-Back 1176 topology, peak-focused
+            detectorPeakWeight = 0.84;
+            feedbackBlend = 0.85;
+            holdScale = 0.008;
+            releaseFastScale = 0.16;
+            releaseSlowScale = 0.72;
+            fastRecoveryPortionBase = 0.82;
+            optoMemoryWeight = 0.0;
+            break;
+
+        case 3: // OPTO Smooth: 90% Feed-Back + T4B photo-cell memory
+            detectorPeakWeight = 0.10;
+            feedbackBlend = 0.90;
+            holdScale = 0.025;
+            releaseFastScale = 0.22;
+            releaseSlowScale = 1.55;
+            fastRecoveryPortionBase = 0.56;
+            optoMemoryWeight = 1.0;
+            sCurveMs = 1.2;
+            break;
+
+        case 4: // Vari-Mu: 80% Feed-Back + progressive ratio curve
+            detectorPeakWeight = 0.20;
+            feedbackBlend = 0.80;
+            holdScale = 0.032;
+            releaseFastScale = 0.30;
+            releaseSlowScale = 1.70;
+            fastRecoveryPortionBase = 0.58;
+            optoMemoryWeight = 0.25;
+            sCurveMs = 1.5;
+            break;
+
+        case 5: // Tube: 55% Feed-Back warm hybrid
+            detectorPeakWeight = 0.26;
+            feedbackBlend = 0.55;
+            holdScale = 0.024;
+            releaseFastScale = 0.26;
+            releaseSlowScale = 1.38;
+            fastRecoveryPortionBase = 0.64;
+            optoMemoryWeight = 0.15;
+            sCurveMs = 0.8;
+            break;
+
+        case 6: // TRN: 6-Point Transparent 20dB Dual-Stage Leveler
+            detectorPeakWeight = 0.08;
+            feedbackBlend = 0.65;
             holdScale = 0.05;
-            releaseTargetSustainWeight = 0.68;
-            releaseTargetCrestWeight = 0.2;
-            releaseTargetRiseWeight = 0.12;
-            releaseTrackingRate = 0.062;
-            releaseFastMinMap = 0.68;
-            releaseFastMaxMap = 0.98;
-            releaseSlowMinMap = 0.92;
-            releaseSlowMaxMap = 1.55;
-            fastRecoveryBase = 0.64;
-            fastRecoveryProgramInfluence = 0.22;
+            releaseFastScale = 0.25;
+            releaseSlowScale = 2.20;
+            fastRecoveryPortionBase = 0.45;
+            optoMemoryWeight = 0.35;
+            usePerceptualKWeight = true;
+            dualStageLeveler = true;
+            sCurveMs = 6.5; // 2nd-order critically damped S-curve envelope
             break;
 
-        case 4:
-            detectorPeakWeight = 0.18;
-            ratioResponse = 0.76;
-            kneeWidthDb = 12.5;
-            gainAttackScale = 0.34;
-            gainReleaseFastScale = 0.24;
-            gainReleaseSlowScale = 1.78;
-            holdScale = 0.065;
-            releaseTargetSustainWeight = 0.76;
-            releaseTargetCrestWeight = 0.15;
-            releaseTargetRiseWeight = 0.09;
-            releaseTrackingRate = 0.05;
-            releaseFastMinMap = 0.78;
-            releaseFastMaxMap = 1.08;
-            releaseSlowMinMap = 1.0;
-            releaseSlowMaxMap = 1.8;
-            fastRecoveryBase = 0.6;
-            fastRecoveryProgramInfluence = 0.18;
-            break;
-
-        case 5:
+        default: // STD: pure Feed-Forward mastering precision
             detectorPeakWeight = 0.24;
-            ratioResponse = 0.84;
-            kneeWidthDb = 9.5;
-            gainAttackScale = 0.26;
-            gainReleaseFastScale = 0.18;
-            gainReleaseSlowScale = 1.36;
-            holdScale = 0.05;
-            releaseTargetSustainWeight = 0.64;
-            releaseTargetCrestWeight = 0.22;
-            releaseTargetRiseWeight = 0.14;
-            releaseTrackingRate = 0.07;
-            releaseFastMinMap = 0.66;
-            releaseFastMaxMap = 0.96;
-            releaseSlowMinMap = 0.86;
-            releaseSlowMaxMap = 1.46;
-            fastRecoveryBase = 0.66;
-            fastRecoveryProgramInfluence = 0.18;
-            break;
-
-        default:
-            detectorPeakWeight = 0.2;
-            ratioResponse = 1.0;
-            kneeWidthDb = 6.0;
-            gainAttackScale = 0.32;
-            gainReleaseFastScale = 0.18;
-            gainReleaseSlowScale = 1.28;
-            holdScale = 0.042;
-            releaseTargetSustainWeight = 0.58;
-            releaseTargetCrestWeight = 0.24;
-            releaseTargetRiseWeight = 0.18;
-            releaseTrackingRate = 0.065;
-            releaseFastMinMap = 0.62;
-            releaseFastMaxMap = 0.98;
-            releaseSlowMinMap = 0.74;
-            releaseSlowMaxMap = 1.34;
-            fastRecoveryBase = 0.72;
-            fastRecoveryProgramInfluence = 0.24;
+            feedbackBlend = 0.0;
+            holdScale = 0.018;
+            releaseFastScale = 0.28;
+            releaseSlowScale = 1.32;
+            fastRecoveryPortionBase = 0.68;
+            optoMemoryWeight = 0.0;
+            sCurveMs = 0.5;
             break;
     }
 
     detectorRmsWeight = 1.0 - detectorPeakWeight;
-    updateStaticCurve();
-    updateGainSmoothing();
+    updateTimingCoefficients();
 }
 
 void NCompProcessor::SimpleComp::setSampleRate(double sr)
 {
     sampleRateHz = std::max(sr, 1.0);
-    AttRelEnvelope::setSampleRate(sampleRateHz);
     rmsAverage.setSampleRate(sampleRateHz);
+    longRmsAverage.setSampleRate(sampleRateHz);
     detectorEq.setSampleRate(sampleRateHz);
-    updateGainSmoothing();
+    detectorKWeight.setSampleRate(sampleRateHz);
+    optoMemoryAttackCoef = coefFromMs(120.0);
+    optoMemoryReleaseCoef = coefFromMs(1850.0);
+    antiZipperCoef = coefFromMs(0.06);
+    dynamicHoldMaxSamples = std::max(1, static_cast<int>(std::lround(sampleRateHz * 0.022))); // up to 22 ms dynamic LF hold
+    updateTimingCoefficients();
 }
 
 void NCompProcessor::SimpleComp::setAttack(double ms)
 {
-    if (std::abs(ms - getAttack()) < 1.0e-12)
+    const double clamped = std::max(ms, 0.015);
+    if (std::abs(clamped - attackMs) < 1.0e-12)
         return;
 
-    AttRelEnvelope::setAttack(ms);
-    updateGainSmoothing();
+    attackMs = clamped;
+    updateTimingCoefficients();
 }
 
 void NCompProcessor::SimpleComp::setRelease(double ms)
 {
-    if (std::abs(ms - getRelease()) < 1.0e-12)
+    const double clamped = std::max(ms, 2.0);
+    if (std::abs(clamped - releaseMs) < 1.0e-12)
         return;
 
-    AttRelEnvelope::setRelease(ms);
-    updateGainSmoothing();
-}
-
-void NCompProcessor::SimpleComp::updateGainSmoothing() noexcept
-{
-    gainAttackMs = std::max(getAttack() * gainAttackScale, minGainAttackMs);
-    gainReleaseFastMs = std::max(getRelease() * gainReleaseFastScale, minGainReleaseMs);
-    gainReleaseSlowMs = std::max(getRelease() * gainReleaseSlowScale, minGainReleaseMs);
-    const double holdMs = juce::jlimit(releaseHoldMinMs, releaseHoldMaxMs, getRelease() * holdScale);
-
-    gainAttackCoef = coefFromMs(gainAttackMs);
-    releaseHoldSamples = std::max(0, static_cast<int>(std::lround(sampleRateHz * holdMs * 0.001)));
-}
-
-void NCompProcessor::SimpleComp::updateStaticCurve() noexcept
-{
-    kneeWidthDb = juce::jlimit(1.0, 18.0, kneeWidthDb);
-    kneeHalfWidthDb = kneeWidthDb * 0.5;
-    kneeStartLin = NCompProcessor::dbToLin(threshDb - kneeHalfWidthDb);
-    slope = (1.0 - (1.0 / std::max(ratio, 1.0))) * ratioResponse;
+    releaseMs = clamped;
+    updateTimingCoefficients();
 }
 
 void NCompProcessor::SimpleComp::setThresh(double db)
 {
-    if (std::abs(db - threshDb) < 1.0e-12)
-        return;
-
     threshDb = db;
-    updateStaticCurve();
 }
 
 void NCompProcessor::SimpleComp::setRatio(double ratioIn)
 {
-    const double clamped = std::max(ratioIn, 1.0);
-    if (std::abs(clamped - ratio) < 1.0e-12)
-        return;
+    ratio = std::max(ratioIn, 1.0);
+}
 
-    ratio = clamped;
-    updateStaticCurve();
+void NCompProcessor::SimpleComp::setKnee(double kneeDbIn)
+{
+    kneeWidthDb = juce::jlimit(0.0, 24.0, kneeDbIn);
+}
+
+void NCompProcessor::SimpleComp::setRange(double rangeDbIn)
+{
+    rangeDb = juce::jlimit(0.0, 36.0, rangeDbIn);
 }
 
 void NCompProcessor::SimpleComp::setDetectorHighPass(double hz)
@@ -786,29 +1033,75 @@ void NCompProcessor::SimpleComp::setDetectorTilt(double db)
     detectorEq.setTilt(db);
 }
 
+void NCompProcessor::SimpleComp::setDetectorFocus(double db)
+{
+    detectorEq.setFocus(db);
+}
+
+void NCompProcessor::SimpleComp::updateTimingCoefficients() noexcept
+{
+    attackCoef = coefFromMs(attackMs);
+    releaseFastMs = std::max(releaseMs * releaseFastScale, 2.5);
+    releaseSlowMs = std::max(releaseMs * releaseSlowScale, 8.0);
+    const double holdMs = dualStageLeveler
+        ? juce::jlimit(10.0, 22.0, 12.0 + releaseMs * 0.01)
+        : juce::jlimit(releaseHoldMinMs, releaseHoldMaxMs, releaseMs * holdScale);
+    releaseHoldSamples = std::max(0, static_cast<int>(std::lround(sampleRateHz * holdMs * 0.001)));
+    sCurveCoef = sCurveMs > 0.01 ? coefFromMs(sCurveMs) : 0.0;
+}
+
 void NCompProcessor::SimpleComp::initRuntime() noexcept
 {
-    envDb = dcOffset;
+    envDb = 0.0;
+    levelerEnvDb = 0.0;
+    peakEnvDb = 0.0;
+    sCurveStage1Db = 0.0;
+    sCurveStage2Db = 0.0;
     rmsState = dcOffset;
+    longRmsState = dcOffset;
+    peakCatcherKeyLin = dcOffset;
     previousKeyLin = dcOffset;
     releaseProgramState = 0.5;
+    optoMemoryState = 0.0;
     gainLin = 1.0;
     releaseHoldCounter = 0;
     releasePhasePending = false;
-    releaseBoundaryGainLin = 1.0;
+    releaseBoundaryDb = 0.0;
     detectorEq.reset();
+    detectorKWeight.reset();
 }
 
-double NCompProcessor::SimpleComp::detectKeyLevel(double sideIn) noexcept
+double NCompProcessor::SimpleComp::detectKeyLevel(double sideIn, bool allowFeedback) noexcept
 {
-    const double filtered = detectorEq.processSample(sideIn);
-    const double rect = std::fabs(filtered) + dcOffset;
+    // True Feed-Back topology: detector listens to output-weighted signal when internal sidechain
+    double keyInput = sideIn;
+    if (allowFeedback && feedbackBlend > 0.001)
+    {
+        const double fbGain = lerp(1.0, std::sqrt(std::max(gainLin, 0.01)), feedbackBlend);
+        keyInput *= fbGain;
+    }
 
+    double filtered = detectorEq.processSample(keyInput);
+    // Point 3: Perceptual K-weighting in detector for Transparent mode
+    if (usePerceptualKWeight)
+        filtered = detectorKWeight.processSample(filtered);
+
+    const double rect = std::fabs(filtered) + dcOffset;
     const double sq = rect * rect + dcOffset;
     rmsAverage.run(sq, rmsState);
     const double rms = std::sqrt(rmsState);
-    const double keyLin = detectorPeakWeight * rect + detectorRmsWeight * rms;
 
+    if (dualStageLeveler)
+    {
+        longRmsAverage.run(sq, longRmsState);
+        peakCatcherKeyLin = 0.65 * rect + 0.35 * rms;
+    }
+
+    const double keyLin = dualStageLeveler
+        ? std::sqrt(longRmsState)
+        : (detectorPeakWeight * rect + detectorRmsWeight * rms);
+
+    // Program-dependent release intelligence (crest + sustain + transient rise)
     const double sustainRatio = juce::jlimit(0.0, 1.0, rms / std::max(rect, dcOffset));
     const double crestDb = NCompProcessor::linToDb(std::max(rect, dcOffset))
                          - NCompProcessor::linToDb(std::max(rms, dcOffset));
@@ -816,12 +1109,11 @@ double NCompProcessor::SimpleComp::detectKeyLevel(double sideIn) noexcept
     const double riseRatio = juce::jmax(0.0, (keyLin - previousKeyLin) / std::max(previousKeyLin, 1.0e-4));
     const double riseNorm = juce::jlimit(0.0, 1.0, riseRatio * 0.7);
 
-        const double releaseTarget = juce::jlimit(0.0,
-                                                                                            1.0,
-                                                                                            releaseTargetSustainWeight * sustainRatio
-                                                                                                + releaseTargetCrestWeight * (1.0 - crestNorm)
-                                                                                                + releaseTargetRiseWeight * (1.0 - riseNorm));
-        releaseProgramState += releaseTrackingRate * (releaseTarget - releaseProgramState);
+    const double releaseTarget = juce::jlimit(0.0, 1.0,
+                                              0.55 * sustainRatio
+                                            + 0.25 * (1.0 - crestNorm)
+                                            + 0.20 * (1.0 - riseNorm));
+    releaseProgramState += 0.065 * (releaseTarget - releaseProgramState);
     previousKeyLin = keyLin;
 
     return keyLin;
@@ -830,312 +1122,471 @@ double NCompProcessor::SimpleComp::detectKeyLevel(double sideIn) noexcept
 double NCompProcessor::SimpleComp::applyGainFromKeyLevel(double& in, double keyLin) noexcept
 {
     keyLin = std::max(keyLin, dcOffset);
+    const double keyDb = NCompProcessor::linToDb(keyLin);
 
-    double targetReductionDb = 0.0;
-
-    if (keyLin > kneeStartLin)
+    if (dualStageLeveler)
     {
-        const double keyDb = NCompProcessor::linToDb(keyLin);
-        const double overDb = keyDb - threshDb;
+        //======================================================================
+        // Point 1, 2, 4, 5: Dual-Stage Invisible 20dB Leveler + Peak Catcher
+        //======================================================================
+        // Stage 1: Slow Perceptual RMS Leveler (rides 75-85% of deep GR smoothly)
+        const double targetLevelerDb = NCompProcessor::evaluateStaticReductionDb(
+            keyDb, threshDb, ratio, std::max(kneeWidthDb, 18.0), rangeDb, characterMode);
 
-        if (overDb >= kneeHalfWidthDb)
+        const double lvlAttackCoef = coefFromMs(std::max(attackMs, 42.0));
+        // Crest-aware adaptive release: fast on sparse bursts, 700-2400 ms on sustained phrases
+        const double lvlReleaseMs = juce::jlimit(350.0, 2400.0,
+                                                 std::max(releaseMs * 1.8, 550.0) * lerp(0.75, 1.75, releaseProgramState));
+        const double lvlReleaseCoef = coefFromMs(lvlReleaseMs);
+
+        if (targetLevelerDb > levelerEnvDb + 1.0e-9)
         {
-            targetReductionDb = slope * overDb;
+            levelerEnvDb = targetLevelerDb + lvlAttackCoef * (levelerEnvDb - targetLevelerDb);
+            // Dynamic LF Hold (12-22 ms) prevents bass-wave modulation at 20 dB GR
+            releaseHoldCounter = std::min(dynamicHoldMaxSamples, releaseHoldSamples);
         }
-        else if (overDb > -kneeHalfWidthDb)
+        else if (targetLevelerDb < levelerEnvDb - 1.0e-9)
         {
-            const double x = overDb + kneeHalfWidthDb;
-            targetReductionDb = slope * (x * x) / (2.0 * kneeWidthDb);
+            if (releaseHoldCounter > 0)
+                --releaseHoldCounter;
+            else
+                levelerEnvDb = targetLevelerDb + lvlReleaseCoef * (levelerEnvDb - targetLevelerDb);
         }
-    }
 
-    run(targetReductionDb + dcOffset, envDb);
-    const double appliedReductionDb = envDb - dcOffset;
-    const double targetGainLin = NCompProcessor::dbToLin(-appliedReductionDb);
-    const double releaseFastCoef = coefFromMs(gainReleaseFastMs * juce::jmap(releaseProgramState, releaseFastMinMap, releaseFastMaxMap));
-    const double releaseSlowCoef = coefFromMs(gainReleaseSlowMs * juce::jmap(releaseProgramState, releaseSlowMinMap, releaseSlowMaxMap));
-    const double fastRecoveryPortion = juce::jlimit(0.38, 0.84, fastRecoveryBase - fastRecoveryProgramInfluence * releaseProgramState);
+        // Stage 2: Fast Lookahead Peak Catcher (tames residual transient spikes cleanly, max 6 dB)
+        const double residualPeakDb = NCompProcessor::linToDb(std::max(peakCatcherKeyLin, dcOffset)) - levelerEnvDb;
+        const double targetPeakDb = NCompProcessor::evaluateStaticReductionDb(
+            residualPeakDb, threshDb + 3.0, std::max(ratio, 4.0), 6.0, 6.0, 0);
 
-    if (targetGainLin < gainLin - 1.0e-12)
-    {
-        gainLin = targetGainLin + gainAttackCoef * (gainLin - targetGainLin);
-        releaseHoldCounter = releaseHoldSamples;
-        releasePhasePending = true;
+        const double pkAttackCoef = coefFromMs(std::min(attackMs, 2.2));
+        const double pkReleaseCoef = coefFromMs(juce::jlimit(35.0, 95.0, releaseMs * 0.25));
+        if (targetPeakDb > peakEnvDb)
+            peakEnvDb = targetPeakDb + pkAttackCoef * (peakEnvDb - targetPeakDb);
+        else
+            peakEnvDb = targetPeakDb + pkReleaseCoef * (peakEnvDb - targetPeakDb);
+
+        double combinedDb = levelerEnvDb + peakEnvDb;
+        if (rangeDb < 35.9 && rangeDb > 0.001)
+            combinedDb = rangeDb * std::tanh(combinedDb / rangeDb);
+
+        // Point 2: 2nd-order critically damped S-curve envelope filter (eliminates Attack->Release kink IMD)
+        sCurveStage1Db = combinedDb + sCurveCoef * (sCurveStage1Db - combinedDb);
+        sCurveStage2Db = sCurveStage1Db + sCurveCoef * (sCurveStage2Db - sCurveStage1Db);
+        envDb = std::max(0.0, sCurveStage2Db);
     }
-    else if (targetGainLin > gainLin + 1.0e-12)
+    else
     {
-        if (releaseHoldCounter > 0)
+        const double targetReductionDb = NCompProcessor::evaluateStaticReductionDb(
+            keyDb, threshDb, ratio, kneeWidthDb, rangeDb, characterMode);
+
+        // Update T4B optical photo-cell illumination memory (OPTO / MU / TUBE)
+        if (optoMemoryWeight > 0.001)
         {
-            --releaseHoldCounter;
+            const double illumTarget = juce::jlimit(0.0, 1.0, envDb / 12.0);
+            const double memCoef = (illumTarget > optoMemoryState) ? optoMemoryAttackCoef : optoMemoryReleaseCoef;
+            optoMemoryState = illumTarget + memCoef * (optoMemoryState - illumTarget);
+        }
+
+        // Single-stage calibrated log-domain ballistics
+        if (targetReductionDb > envDb + 1.0e-9)
+        {
+            envDb = targetReductionDb + attackCoef * (envDb - targetReductionDb);
+            releaseHoldCounter = releaseHoldSamples;
+            releasePhasePending = true;
+        }
+        else if (targetReductionDb < envDb - 1.0e-9)
+        {
+            if (releaseHoldCounter > 0)
+            {
+                --releaseHoldCounter;
+            }
+            else
+            {
+                if (releasePhasePending)
+                {
+                    const double spanDb = std::max(0.0, envDb - targetReductionDb);
+                    if (spanDb > 0.5)
+                    {
+                        const double fastPortion = juce::jlimit(0.35, 0.85,
+                                                                fastRecoveryPortionBase - 0.18 * releaseProgramState);
+                        releaseBoundaryDb = targetReductionDb + spanDb * (1.0 - fastPortion);
+                    }
+                    else
+                    {
+                        releaseBoundaryDb = targetReductionDb;
+                    }
+                    releasePhasePending = false;
+                }
+
+                const double progFast = releaseFastMs * lerp(0.65, 1.05, releaseProgramState);
+                const double optoTailStretch = 1.0 + optoMemoryWeight * 2.4 * optoMemoryState;
+                const double progSlow = releaseSlowMs * lerp(0.78, 1.45, releaseProgramState) * optoTailStretch;
+
+                const double relCoef = (envDb > releaseBoundaryDb) ? coefFromMs(progFast) : coefFromMs(progSlow);
+                envDb = targetReductionDb + relCoef * (envDb - targetReductionDb);
+            }
+        }
+        else if (envDb < 1.0e-6)
+        {
+            envDb = 0.0;
+            releaseHoldCounter = 0;
+            releasePhasePending = false;
+            releaseBoundaryDb = 0.0;
+        }
+
+        // Subtle 2nd-order S-curve polish for STD/OPTO/MU/TUBE
+        if (sCurveCoef > 0.0)
+        {
+            sCurveStage1Db = envDb + sCurveCoef * (sCurveStage1Db - envDb);
+            sCurveStage2Db = sCurveStage1Db + sCurveCoef * (sCurveStage2Db - sCurveStage1Db);
         }
         else
         {
-            if (releasePhasePending)
-            {
-                const double currentReductionDb = gainToReductionDb(gainLin);
-                const double targetReductionForReleaseDb = gainToReductionDb(targetGainLin);
-                const double recoverySpanDb = juce::jmax(0.0, currentReductionDb - targetReductionForReleaseDb);
-
-                if (recoverySpanDb > minTwoStageRecoveryDb)
-                {
-                    const double boundaryReductionDb = targetReductionForReleaseDb + recoverySpanDb * (1.0 - fastRecoveryPortion);
-                    releaseBoundaryGainLin = NCompProcessor::dbToLin(-boundaryReductionDb);
-                }
-                else
-                {
-                    releaseBoundaryGainLin = targetGainLin;
-                }
-
-                releasePhasePending = false;
-            }
-
-            const double releaseCoef = (gainLin < releaseBoundaryGainLin) ? releaseFastCoef : releaseSlowCoef;
-            gainLin = targetGainLin + releaseCoef * (gainLin - targetGainLin);
+            sCurveStage2Db = envDb;
         }
     }
-    else if (gainLin > 0.999999)
-    {
-        releaseHoldCounter = 0;
-        releasePhasePending = false;
-        releaseBoundaryGainLin = 1.0;
-    }
 
-    const double gr = NCompProcessor::linToDb(std::max(gainLin, dcOffset));
+    const double appliedDb = dualStageLeveler ? envDb : sCurveStage2Db;
+    const double targetGainLin = NCompProcessor::dbToLin(-appliedDb);
+    gainLin = targetGainLin + antiZipperCoef * (gainLin - targetGainLin);
 
     in *= gainLin;
-    return gr;
+    return -appliedDb;
 }
 
-double NCompProcessor::SimpleComp::sidechain(double& in, double sideIn)
+double NCompProcessor::SimpleComp::sidechain(double& in, double sideIn, bool allowFeedback)
 {
-    return applyGainFromKeyLevel(in, detectKeyLevel(sideIn));
-}
-
-double NCompProcessor::SimpleComp::compression(double& in)
-{
-    return sidechain(in, in);
+    return applyGainFromKeyLevel(in, detectKeyLevel(sideIn, allowFeedback));
 }
 
 double NCompProcessor::SimpleComp::coefFromMs(double ms) const noexcept
 {
-    const double safeMs = std::max(ms, 0.01);
+    const double safeMs = std::max(ms, 0.005);
     return std::exp(-1000.0 / (safeMs * sampleRateHz));
 }
 
-void NCompProcessor::TapeSaturator::setSampleRate(double sr) noexcept
+//==============================================================================
+// AnalogStage (Sample-rate independent DC blocker & filters + 1st-order ADAA tanh)
+//==============================================================================
+void NCompProcessor::AnalogStage::setSampleRate(double sr) noexcept
 {
-    static constexpr double splitHz = 200.0;
-    oversampledSampleRate = std::max(sr, 1.0);
-    splitCoef = 1.0 - std::exp((-2.0 * juce::MathConstants<double>::pi * splitHz) / oversampledSampleRate);
+    oversampledSampleRate = std::max(sr, 1000.0);
+
+    auto onePole = [this](double hz) noexcept -> double
+    {
+        const double clamped = juce::jlimit(1.0, oversampledSampleRate * 0.45, hz);
+        return 1.0 - std::exp((-2.0 * juce::MathConstants<double>::pi * clamped) / oversampledSampleRate);
+    };
+
+    splitCoef = onePole(210.0);
+    dcCoef = onePole(5.0); // True 5 Hz subsonic DC blocker at ANY sample rate & oversampling!
+
+    // Sample-rate-invariant per-topology tone & slew cutoffs (Hz)
+    static constexpr double kToneLowHz[6]  = { 14000.0, 12500.0, 16500.0, 10500.0,  9800.0,  9200.0 };
+    static constexpr double kToneHighHz[6] = { 19000.0, 17500.0, 21000.0, 14500.0, 15500.0, 13800.0 };
+    static constexpr double kSlewLowHz[6]  = { 24000.0, 22000.0, 26000.0, 18000.0, 16000.0, 15000.0 };
+    static constexpr double kSlewHighHz[6] = { 26000.0, 24000.0, 28000.0, 19500.0, 19000.0, 17500.0 };
+
+    for (int m = 0; m < 6; ++m)
+    {
+        toneCoefLow[m]  = onePole(kToneLowHz[m]);
+        toneCoefHigh[m] = onePole(kToneHighHz[m]);
+        slewCoefLow[m]  = onePole(kSlewLowHz[m]);
+        slewCoefHigh[m] = onePole(kSlewHighHz[m]);
+    }
 }
 
-void NCompProcessor::TapeSaturator::reset() noexcept
+void NCompProcessor::AnalogStage::reset() noexcept
 {
     std::fill(std::begin(splitState), std::end(splitState), 0.0);
-    std::fill(&previousIn[0][0], &previousIn[0][0] + 4, 0.0);
+    std::fill(&slewState[0][0], &slewState[0][0] + 4, 0.0);
     std::fill(&toneState[0][0], &toneState[0][0] + 4, 0.0);
     std::fill(&dcState[0][0], &dcState[0][0] + 4, 0.0);
+    std::fill(&adaaPrevX[0][0][0], &adaaPrevX[0][0][0] + 8, 0.0);
+    std::fill(&adaaPrevF1[0][0][0], &adaaPrevF1[0][0][0] + 8, 0.0);
 }
 
-double NCompProcessor::TapeSaturator::processBand(double in, int band, int channel, double amount, int modeIndex) noexcept
+double NCompProcessor::AnalogStage::adaaTanh(double x, double& prevX, double& prevF1) noexcept
 {
-    static constexpr double dcCoef = 0.005;
+    const double f1 = lnCoshStable(x);
+    const double dx = x - prevX;
+    double y = 0.0;
 
+    if (std::fabs(dx) < 1.0e-5)
+        y = std::tanh(0.5 * (x + prevX));
+    else
+        y = (f1 - prevF1) / dx;
+
+    prevX = x;
+    prevF1 = f1;
+    return y;
+}
+
+double NCompProcessor::AnalogStage::processBand(double in, int band, int channel, double amount, int modeIndex) noexcept
+{
     const double amountClamped = juce::jlimit(0.0, 1.0, amount);
+    if (amountClamped <= 1.0e-6)
+        return in;
+
     const bool lowBand = (band == 0);
-    const int clampedMode = juce::jlimit(0, 5, modeIndex);
+    const int m = juce::jlimit(0, 5, modeIndex);
 
-    double slewSoftening = lowBand ? 0.06 : 0.045;
-    double bandDriveScale = lowBand ? 1.0 : 0.72;
-    double bandBiasScale = lowBand ? 1.0 : 0.55;
-    double toneCoef = lowBand ? 0.1 : 0.18;
-    double symmetricBlend = lowBand ? 0.8 : 0.88;
-    double shapedBlend = lowBand ? 0.14 : 0.1;
+    double bandDriveScale = lowBand ? 0.95 : 0.72;
+    double bandBiasScale = lowBand ? 0.85 : 0.50;
+    double symmetricBlend = lowBand ? 0.85 : 0.92;
+    double toneBlend = lowBand ? 0.10 : 0.08;
 
-    switch (clampedMode)
+    switch (m)
     {
-        case 1:
-            bandDriveScale *= lowBand ? 0.92 : 0.86;
-            bandBiasScale *= 0.72;
-            toneCoef = lowBand ? 0.085 : 0.14;
-            symmetricBlend = lowBand ? 0.9 : 0.94;
-            shapedBlend = lowBand ? 0.11 : 0.08;
+        case 0: // STD: ultra-clean
+            bandDriveScale = lowBand ? 0.45 : 0.35;
+            bandBiasScale = 0.15;
+            symmetricBlend = 0.96;
+            toneBlend = 0.04;
             break;
 
-        case 2:
-            slewSoftening = lowBand ? 0.035 : 0.02;
-            bandDriveScale *= lowBand ? 1.18 : 1.42;
-            bandBiasScale *= lowBand ? 1.25 : 1.5;
-            toneCoef = lowBand ? 0.13 : 0.24;
-            symmetricBlend = lowBand ? 0.64 : 0.7;
-            shapedBlend = lowBand ? 0.19 : 0.16;
+        case 1: // VCA: tight symmetric odd-harmonic glue
+            bandDriveScale = lowBand ? 0.85 : 0.72;
+            bandBiasScale = 0.40;
+            symmetricBlend = 0.92;
+            toneBlend = lowBand ? 0.08 : 0.06;
             break;
 
-        case 3:
-            slewSoftening = lowBand ? 0.08 : 0.06;
-            bandDriveScale *= lowBand ? 0.78 : 0.72;
-            bandBiasScale *= 0.62;
-            toneCoef = lowBand ? 0.065 : 0.11;
-            symmetricBlend = lowBand ? 0.95 : 0.97;
-            shapedBlend = lowBand ? 0.1 : 0.07;
+        case 2: // FET: bright asymmetric JFET crunch
+            bandDriveScale = lowBand ? 1.15 : 1.38;
+            bandBiasScale = lowBand ? 1.25 : 1.50;
+            symmetricBlend = lowBand ? 0.62 : 0.68;
+            toneBlend = lowBand ? 0.12 : 0.10;
             break;
 
-        case 4:
-            slewSoftening = lowBand ? 0.07 : 0.05;
-            bandDriveScale *= lowBand ? 1.08 : 0.88;
-            bandBiasScale *= lowBand ? 1.18 : 0.82;
-            toneCoef = lowBand ? 0.11 : 0.13;
-            symmetricBlend = lowBand ? 0.72 : 0.9;
-            shapedBlend = lowBand ? 0.22 : 0.09;
+        case 3: // OPTO: warm even-harmonic tube makeup
+            bandDriveScale = lowBand ? 0.78 : 0.65;
+            bandBiasScale = 0.85;
+            symmetricBlend = 0.72;
+            toneBlend = lowBand ? 0.12 : 0.14;
             break;
 
-        case 5:
-            slewSoftening = lowBand ? 0.075 : 0.055;
-            bandDriveScale *= lowBand ? 1.28 : 0.96;
-            bandBiasScale *= lowBand ? 1.42 : 0.95;
-            toneCoef = lowBand ? 0.12 : 0.145;
-            symmetricBlend = lowBand ? 0.66 : 0.84;
-            shapedBlend = lowBand ? 0.26 : 0.12;
+        case 4: // MU: lush transformer low-end + dual triode
+            bandDriveScale = lowBand ? 1.25 : 0.80;
+            bandBiasScale = lowBand ? 1.25 : 0.75;
+            symmetricBlend = lowBand ? 0.68 : 0.86;
+            toneBlend = lowBand ? 0.18 : 0.10;
+            break;
+
+        case 5: // TUBE: hot triode/pentode saturation
+            bandDriveScale = lowBand ? 1.38 : 1.05;
+            bandBiasScale = lowBand ? 1.50 : 1.05;
+            symmetricBlend = lowBand ? 0.60 : 0.76;
+            toneBlend = lowBand ? 0.22 : 0.14;
             break;
 
         default:
             break;
     }
 
-    const double drive = 1.0 + (1.08 * amountClamped * bandDriveScale);
-    const double bias = 0.022 * amountClamped * bandBiasScale;
+    // Sample-rate invariant gentle slew-limiting
+    const double sCoef = lowBand ? slewCoefLow[m] : slewCoefHigh[m];
+    slewState[band][channel] += sCoef * (in - slewState[band][channel]);
+    const double softened = lerp(in, slewState[band][channel], 0.22 * amountClamped);
 
-    const double slew = in - previousIn[band][channel];
-    previousIn[band][channel] = in;
+    const double drive = 1.0 + (1.35 * amountClamped * bandDriveScale);
+    const double bias = 0.032 * amountClamped * bandBiasScale;
 
-    const double softenedInput = in - slewSoftening * slew;
-    const double driven = softenedInput * drive;
-    const double symmetric = std::tanh(driven) / drive;
-    const double asymmetric = (std::tanh(driven + bias) - std::tanh(bias)) / drive;
+    const double drivenSym = softened * drive;
+    const double drivenAsym = drivenSym + bias;
+
+    const double symmetric = adaaTanh(drivenSym, adaaPrevX[band][channel][0], adaaPrevF1[band][channel][0]) / drive;
+    const double asymmetric = (adaaTanh(drivenAsym, adaaPrevX[band][channel][1], adaaPrevF1[band][channel][1]) - std::tanh(bias)) / drive;
 
     double shaped = symmetricBlend * symmetric + (1.0 - symmetricBlend) * asymmetric;
-    toneState[band][channel] += toneCoef * (shaped - toneState[band][channel]);
-    shaped = (1.0 - shapedBlend) * shaped + shapedBlend * toneState[band][channel];
 
+    // Sample-rate invariant warmth/tone filter
+    const double tCoef = lowBand ? toneCoefLow[m] : toneCoefHigh[m];
+    toneState[band][channel] += tCoef * (shaped - toneState[band][channel]);
+    shaped = lerp(shaped, toneState[band][channel], toneBlend);
+
+    // True 5 Hz DC blocker (preserves all bass & sub-bass!)
     dcState[band][channel] += dcCoef * (shaped - dcState[band][channel]);
     shaped -= dcState[band][channel];
 
     return in + amountClamped * (shaped - in);
 }
 
-double NCompProcessor::TapeSaturator::processSample(double in, int channel, double amount, int modeIndex) noexcept
+double NCompProcessor::AnalogStage::processSample(double in, int channel, double amount, int modeIndex) noexcept
 {
     const double amountClamped = juce::jlimit(0.0, 1.0, amount);
-    double highBandMultiplier = 1.35;
+    if (amountClamped <= 1.0e-6)
+        return in;
 
+    double highBandMultiplier = 1.15;
     switch (juce::jlimit(0, 5, modeIndex))
     {
-        case 1: highBandMultiplier = 1.18; break;
-        case 2: highBandMultiplier = 1.7; break;
-        case 3: highBandMultiplier = 1.02; break;
-        case 4: highBandMultiplier = 1.16; break;
-        case 5: highBandMultiplier = 1.06; break;
+        case 0: highBandMultiplier = 0.90; break;
+        case 1: highBandMultiplier = 1.05; break;
+        case 2: highBandMultiplier = 1.45; break;
+        case 3: highBandMultiplier = 0.92; break;
+        case 4: highBandMultiplier = 0.95; break;
+        case 5: highBandMultiplier = 1.02; break;
         default: break;
     }
 
     splitState[channel] += splitCoef * (in - splitState[channel]);
-
     const double lowBand = splitState[channel];
     const double highBand = in - lowBand;
+
     const double lowProcessed = processBand(lowBand, 0, channel, amountClamped, modeIndex);
     const double highProcessed = processBand(highBand, 1, channel, amountClamped * highBandMultiplier, modeIndex);
 
     return lowProcessed + highProcessed;
 }
 
-NCompProcessor::SampleOversampler::SampleOversampler()
+//==============================================================================
+// SoftClipper (Transparent Mastering Ceiling @ -0.3 dBFS with ADAA)
+//==============================================================================
+void NCompProcessor::SoftClipper::reset() noexcept
+{
+    prevX[0] = prevX[1] = 0.0;
+    prevF1[0] = prevF1[1] = 0.0;
+}
+
+double NCompProcessor::SoftClipper::processSample(double in, int channel) noexcept
+{
+    const double x = in / ceilingLin;
+    const double f1 = lnCoshStable(x);
+    const double dx = x - prevX[channel];
+    double y = 0.0;
+
+    if (std::fabs(dx) < 1.0e-5)
+        y = std::tanh(0.5 * (x + prevX[channel]));
+    else
+        y = (f1 - prevF1[channel]) / dx;
+
+    prevX[channel] = x;
+    prevF1[channel] = f1;
+    return y * ceilingLin;
+}
+
+//==============================================================================
+// MultiRateOversampler (1x / 2x / 4x / 8x wrapping BOTH Gain Stage & AnalogStage)
+//==============================================================================
+NCompProcessor::MultiRateOversampler::MultiRateOversampler()
 {
     reset();
 }
 
-void NCompProcessor::SampleOversampler::prepare(int newMaxBlockSize)
+void NCompProcessor::MultiRateOversampler::prepare(int newMaxBlockSize)
 {
     maxBlockSize = juce::jmax(1, newMaxBlockSize);
-    oversampler.initProcessing(static_cast<size_t>(maxBlockSize));
+    os2x.initProcessing(static_cast<size_t>(maxBlockSize));
+    os4x.initProcessing(static_cast<size_t>(maxBlockSize));
+    os8x.initProcessing(static_cast<size_t>(maxBlockSize));
 }
 
-void NCompProcessor::SampleOversampler::reset()
+void NCompProcessor::MultiRateOversampler::reset()
 {
-    oversampler.reset();
+    os2x.reset();
+    os4x.reset();
+    os8x.reset();
 }
 
-int NCompProcessor::SampleOversampler::getLatencySamples() const noexcept
+int NCompProcessor::MultiRateOversampler::getLatencySamples(int modeIndex) const noexcept
 {
-    return static_cast<int>(std::lround(oversampler.getLatencyInSamples()));
+    switch (juce::jlimit(0, 3, modeIndex))
+    {
+        case 1: return static_cast<int>(std::lround(os2x.getLatencyInSamples()));
+        case 2: return static_cast<int>(std::lround(os4x.getLatencyInSamples()));
+        case 3: return static_cast<int>(std::lround(os8x.getLatencyInSamples()));
+        default: return 0;
+    }
 }
 
-int NCompProcessor::SampleOversampler::getOversamplingFactor() const noexcept
+int NCompProcessor::MultiRateOversampler::getMaxLatencySamples() const noexcept
 {
-    return static_cast<int>(oversampler.getOversamplingFactor());
+    return std::max({ getLatencySamples(1), getLatencySamples(2), getLatencySamples(3) });
 }
 
-void NCompProcessor::SampleOversampler::processBlock(double* output,
-                                                    const double* input,
-                                                    const double* amountEnvelope,
-                                                    int numSamples,
-                                                    TapeSaturator& saturator,
-                                                    int channel,
-                                                    int modeIndex)
+int NCompProcessor::MultiRateOversampler::getOversamplingFactor(int modeIndex) const noexcept
+{
+    switch (juce::jlimit(0, 3, modeIndex))
+    {
+        case 1: return 2;
+        case 2: return 4;
+        case 3: return 8;
+        default: return 1;
+    }
+}
+
+void NCompProcessor::MultiRateOversampler::processBlock(double* output,
+                                                        const double* input,
+                                                        const double* compGainEnvelope,
+                                                        const double* driveEnvelope,
+                                                        int numSamples,
+                                                        AnalogStage& saturator,
+                                                        int channel,
+                                                        int characterMode,
+                                                        int osModeIndex)
 {
     if (numSamples <= 0)
         return;
 
+    const int mode = juce::jlimit(0, 3, osModeIndex);
+    if (mode == 0)
+    {
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const double gained = input[i] * compGainEnvelope[i];
+            output[i] = saturator.processSample(gained, channel, driveEnvelope[i], characterMode);
+        }
+        return;
+    }
+
     if (numSamples > maxBlockSize)
         prepare(numSamples);
+
+    auto& activeOs = (mode == 1) ? os2x : (mode == 2 ? os4x : os8x);
 
     const double* inputChannels[] { input };
     double* outputChannels[] { output };
     juce::dsp::AudioBlock<const double> inputBlock(inputChannels, 1u, static_cast<size_t>(numSamples));
     juce::dsp::AudioBlock<double> outputBlock(outputChannels, 1u, static_cast<size_t>(numSamples));
 
-    auto oversampledBlock = oversampler.processSamplesUp(inputBlock);
+    auto oversampledBlock = activeOs.processSamplesUp(inputBlock);
     auto* oversampledData = oversampledBlock.getChannelPointer(0);
     const int oversampledCount = static_cast<int>(oversampledBlock.getNumSamples());
-    const double oversamplingFactor = static_cast<double>(oversampler.getOversamplingFactor());
+    const double factor = static_cast<double>(activeOs.getOversamplingFactor());
 
     for (int i = 0; i < oversampledCount; ++i)
     {
-        double amount = 0.0;
+        const double srcPos = static_cast<double>(i) / factor;
+        const int idx0 = juce::jlimit(0, numSamples - 1, static_cast<int>(srcPos));
+        const int idx1 = juce::jmin(numSamples - 1, idx0 + 1);
+        const double frac = juce::jlimit(0.0, 1.0, srcPos - static_cast<double>(idx0));
 
-        if (amountEnvelope != nullptr)
-        {
-            const double sourcePosition = static_cast<double>(i) / oversamplingFactor;
-            const int sourceIndex = juce::jlimit(0, numSamples - 1, static_cast<int>(sourcePosition));
-            const int nextIndex = juce::jmin(numSamples - 1, sourceIndex + 1);
-            const double fraction = juce::jlimit(0.0, 1.0, sourcePosition - static_cast<double>(sourceIndex));
-            amount = lerp(amountEnvelope[sourceIndex], amountEnvelope[nextIndex], fraction);
-        }
+        const double gainNow = lerp(compGainEnvelope[idx0], compGainEnvelope[idx1], frac);
+        const double driveNow = lerp(driveEnvelope[idx0], driveEnvelope[idx1], frac);
 
-        oversampledData[i] = saturator.processSample(oversampledData[i], channel, amount, modeIndex);
+        const double gained = oversampledData[i] * gainNow;
+        oversampledData[i] = saturator.processSample(gained, channel, driveNow, characterMode);
     }
 
-    oversampler.processSamplesDown(outputBlock);
+    activeOs.processSamplesDown(outputBlock);
 }
 
+//==============================================================================
+// Main Process Loop
+//==============================================================================
 void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
-                            const juce::AudioBuffer<float>* sideChainBuffer,
-                            juce::AudioProcessorValueTreeState& state,
-                            std::atomic<float>& meterL,
-                            std::atomic<float>& meterR,
-                            std::atomic<float>& transferInputDb,
-                            std::atomic<float>& transferOutputDb,
-                            std::atomic<float>& transferReductionDb)
+                             const juce::AudioBuffer<float>* sideChainBuffer,
+                             juce::AudioProcessorValueTreeState& state,
+                             std::atomic<float>& meterL,
+                             std::atomic<float>& meterR,
+                             std::atomic<float>& transferInputDb,
+                             std::atomic<float>& transferOutputDb,
+                             std::atomic<float>& transferReductionDb)
 {
     const int numSamples = mainBuffer.getNumSamples();
     if (numSamples == 0)
-    {
-        meterL.store(0.0f);
-        meterR.store(0.0f);
-        transferInputDb.store(-60.0f);
-        transferOutputDb.store(-60.0f);
-        transferReductionDb.store(0.0f);
         return;
-    }
 
     ensureScratchCapacity(numSamples);
 
@@ -1148,24 +1599,47 @@ void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
 
     const double threshL = getParamValue(state, params::threshold1, 0.0);
     const double threshR = linkOn ? threshL : getParamValue(state, params::threshold2, 0.0);
-    const double ratioL = getParamValue(state, params::ratio1, 1.0);
-    const double ratioR = linkOn ? ratioL : getParamValue(state, params::ratio2, 1.0);
-    const double attackL = getParamValue(state, params::attack1, 80.0);
-    const double attackR = linkOn ? attackL : getParamValue(state, params::attack2, 80.0);
+    const double ratioL = getParamValue(state, params::ratio1, 2.0);
+    const double ratioR = linkOn ? ratioL : getParamValue(state, params::ratio2, 2.0);
+    const double attackL = getParamValue(state, params::attack1, 30.0);
+    const double attackR = linkOn ? attackL : getParamValue(state, params::attack2, 30.0);
     const double releaseL = getParamValue(state, params::release1, 200.0);
     const double releaseR = linkOn ? releaseL : getParamValue(state, params::release2, 200.0);
 
     const double mix = juce::jlimit(0.0, 1.0, getParamValue(state, params::mix, 100.0) / 100.0);
-    const int characterMode = juce::jlimit(0, 5, juce::roundToInt(static_cast<float>(getParamValue(state, params::character, 0.0))));
+    const int characterMode = juce::jlimit(0, 6, juce::roundToInt(static_cast<float>(getParamValue(state, params::character, 0.0))));
     const double linkAmount = juce::jlimit(0.0, 1.0, getParamValue(state, params::linkAmount, 100.0) / 100.0);
-    const double detectorHpf = getParamValue(state, params::sidechainHpf, 90.0) + characterDetectorHpfOffset(characterMode);
+    const double detectorHpf = getParamValue(state, params::sidechainHpf, 80.0) + characterDetectorHpfOffset(characterMode);
     const double detectorTilt = getParamValue(state, params::sidechainTilt, 0.0) + characterDetectorTiltOffset(characterMode);
-    const int mslrMode = static_cast<int>(getParamValue(state, params::mslr, 0.0));
-    const bool msMode = (mslrMode == 1);
+    const double detectorFocus = getParamValue(state, params::sidechainFocus, 0.0);
+    const double kneeDb = getParamValue(state, params::knee, 6.0);
+    const double rangeDb = getParamValue(state, params::range, 36.0);
+    const double userDriveNorm = juce::jlimit(0.0, 1.0, getParamValue(state, params::drive, 20.0) / 100.0);
+    const double lookaheadMsVal = juce::jlimit(0.0, maxLookaheadMs, getParamValue(state, params::lookahead, 0.3));
+    const int requestedOsMode = juce::jlimit(0, 3, static_cast<int>(getParamValue(state, params::oversampling, 1.0)));
+
+    const bool msMode = static_cast<int>(getParamValue(state, params::mslr, 0.0)) == 1;
     const bool sideChainOn = static_cast<int>(getParamValue(state, params::sidechain, 0.0)) == 1;
     const bool sidechainListen = static_cast<int>(getParamValue(state, params::sidechainListen, 0.0)) == 1;
     const bool powerOn = static_cast<int>(getParamValue(state, params::power, 0.0)) == 0;
     const bool autoGainOn = static_cast<int>(getParamValue(state, params::autoGain, 0.0)) == 1;
+    const bool deltaOn = static_cast<int>(getParamValue(state, params::delta, 0.0)) == 1;
+    const bool softClipOn = static_cast<int>(getParamValue(state, params::softClip, 0.0)) == 1;
+    const int meterModeIdx = juce::jlimit(0, 2, static_cast<int>(getParamValue(state, params::meterMode, 0.0)));
+
+    // Update lookahead & oversampling dynamically (zero allocation on audio thread)
+    const int targetLookaheadSamples = static_cast<int>(std::lround(sampleRate * lookaheadMsVal * 0.001));
+    setActiveLookaheadSamples(targetLookaheadSamples);
+
+    if (requestedOsMode != activeOsMode)
+    {
+        activeOsMode = requestedOsMode;
+        overSampler1.reset();
+        overSampler2.reset();
+        setActiveParallelDelaySamples(overSampler1.getLatencySamples(activeOsMode));
+        analogStage.setSampleRate(sampleRate * static_cast<double>(overSampler1.getOversamplingFactor(activeOsMode)));
+        analogStage.reset();
+    }
 
     if (!modeStateInitialised)
     {
@@ -1174,8 +1648,10 @@ void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
     }
     else if (wasMsMode != msMode)
     {
-        reset();
-        resetParameterSmoothers();
+        // Click-free crossfade on L/R <-> M/S transition
+        comp1.initRuntime();
+        comp2.initRuntime();
+        msCrossfadeSamplesRemaining = msCrossfadeTotalSamples;
         wasMsMode = msMode;
     }
 
@@ -1190,6 +1666,9 @@ void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
         mixSmoothed.setCurrentAndTargetValue(mix);
         autoGainBlendSmoothed.setCurrentAndTargetValue(autoGainOn ? 1.0 : 0.0);
         linkAmountSmoothed.setCurrentAndTargetValue(linkAmount);
+        bypassBlendSmoothed.setCurrentAndTargetValue(powerOn ? 1.0 : 0.0);
+        deltaBlendSmoothed.setCurrentAndTargetValue(deltaOn ? 1.0 : 0.0);
+        driveSmoothed.setCurrentAndTargetValue(userDriveNorm);
         parameterSmoothersReady = true;
     }
 
@@ -1202,6 +1681,9 @@ void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
     mixSmoothed.setTargetValue(mix);
     autoGainBlendSmoothed.setTargetValue(autoGainOn ? 1.0 : 0.0);
     linkAmountSmoothed.setTargetValue(linkAmount);
+    bypassBlendSmoothed.setTargetValue(powerOn ? 1.0 : 0.0);
+    deltaBlendSmoothed.setTargetValue(deltaOn ? 1.0 : 0.0);
+    driveSmoothed.setTargetValue(userDriveNorm);
 
     const double effectiveAttackL = attackL * characterAttackMultiplier(characterMode);
     const double effectiveAttackR = attackR * characterAttackMultiplier(characterMode);
@@ -1212,116 +1694,81 @@ void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
     comp2.setCharacterMode(characterMode);
     comp1.setAttack(effectiveAttackL);
     comp1.setRelease(effectiveReleaseL);
-    comp1.setThresh(threshL);
     comp1.setRatio(ratioL);
+    comp1.setKnee(kneeDb);
+    comp1.setRange(rangeDb);
     comp1.setDetectorHighPass(detectorHpf);
     comp1.setDetectorTilt(detectorTilt);
+    comp1.setDetectorFocus(detectorFocus);
 
     comp2.setAttack(effectiveAttackR);
     comp2.setRelease(effectiveReleaseR);
-    comp2.setThresh(threshR);
     comp2.setRatio(ratioR);
+    comp2.setKnee(kneeDb);
+    comp2.setRange(rangeDb);
     comp2.setDetectorHighPass(detectorHpf);
     comp2.setDetectorTilt(detectorTilt);
-    updateAutoGainTiming(effectiveAttackL, effectiveAttackR, effectiveReleaseL, effectiveReleaseR, mix);
+    comp2.setDetectorFocus(detectorFocus);
+
+    updateAutoGainTiming(effectiveAttackL, effectiveAttackR, effectiveReleaseL, effectiveReleaseR, mix, characterMode == 6);
     detectorMonitorL.setHighPass(detectorHpf);
     detectorMonitorR.setHighPass(detectorHpf);
     detectorMonitorL.setTilt(detectorTilt);
     detectorMonitorR.setTilt(detectorTilt);
+    detectorMonitorL.setFocus(detectorFocus);
+    detectorMonitorR.setFocus(detectorFocus);
+
     const bool compActiveL = ratioL > 1.0001;
     const bool compActiveR = ratioR > 1.0001;
-
-   #if JUCE_MAC
-    constexpr double meterAttack = 0.05;
-    constexpr double meterDecay = 0.05;
-   #else
-    constexpr double meterAttack = 0.009;
-    constexpr double meterDecay = 0.009;
-   #endif
+    const bool isMono = (mainBuffer.getNumChannels() == 1);
 
     auto* outL = mainBuffer.getWritePointer(0);
-    auto* outR = mainBuffer.getNumChannels() > 1 ? mainBuffer.getWritePointer(1) : nullptr;
-
+    auto* outR = !isMono ? mainBuffer.getWritePointer(1) : nullptr;
     const auto* inLRead = mainBuffer.getReadPointer(0);
-    const auto* inRRead = mainBuffer.getNumChannels() > 1 ? mainBuffer.getReadPointer(1) : inLRead;
-
-    const int lookaheadSize = lookaheadSamples + 1;
+    const auto* inRRead = !isMono ? mainBuffer.getReadPointer(1) : inLRead;
 
     const auto* scL = (sideChainBuffer != nullptr && sideChainBuffer->getNumChannels() > 0) ? sideChainBuffer->getReadPointer(0) : nullptr;
     const auto* scR = (sideChainBuffer != nullptr && sideChainBuffer->getNumChannels() > 1) ? sideChainBuffer->getReadPointer(1) : scL;
 
-    if (!powerOn)
+    // 1. Run Lookahead ring buffer (always runs so bypass & SC Listen stay phase/latency-aligned!)
+    const int laBufSize = static_cast<int>(lookaheadL.size());
+    for (int i = 0; i < numSamples; ++i)
     {
-        if (wasPoweredOn)
-        {
-            comp1.initRuntime();
-            comp2.initRuntime();
-            tapeSaturator.reset();
-            overSampler1.reset();
-            overSampler2.reset();
-            detectorMonitorL.reset();
-            detectorMonitorR.reset();
-            resetSidechainListenMonitor();
-            resetAutoGainTracking();
-            prevMeterL = 0.0;
-            prevMeterR = 0.0;
-            wasPoweredOn = false;
-            wasSidechainListening = false;
-        }
+        const double curInL = static_cast<double>(inLRead[i]);
+        const double curInR = static_cast<double>(inRRead[i]);
 
-        for (int i = 0; i < numSamples; ++i)
+        if (currentLookaheadSamples > 0 && laBufSize > 1)
         {
-            const float curInL = inLRead[i];
-            const float curInR = inRRead[i];
-
             lookaheadL[static_cast<size_t>(lookaheadWritePos)] = curInL;
             lookaheadR[static_cast<size_t>(lookaheadWritePos)] = curInR;
 
-            const double delayedL = static_cast<double>(lookaheadL[static_cast<size_t>(lookaheadReadPos)]);
-            const double delayedR = static_cast<double>(lookaheadR[static_cast<size_t>(lookaheadReadPos)]);
+            int readPos = lookaheadWritePos - currentLookaheadSamples;
+            if (readPos < 0)
+                readPos += laBufSize;
 
-            double alignedL = 0.0;
-            double alignedR = 0.0;
-            processParallelDelaySample(delayedL, delayedR, alignedL, alignedR);
-
-            outL[i] = static_cast<float>(alignedL);
-            if (outR != nullptr)
-                outR[i] = static_cast<float>(alignedR);
-
-            ++lookaheadReadPos;
-            if (lookaheadReadPos >= lookaheadSize)
-                lookaheadReadPos = 0;
+            delayedBlockL[static_cast<size_t>(i)] = lookaheadL[static_cast<size_t>(readPos)];
+            delayedBlockR[static_cast<size_t>(i)] = lookaheadR[static_cast<size_t>(readPos)];
 
             ++lookaheadWritePos;
-            if (lookaheadWritePos >= lookaheadSize)
+            if (lookaheadWritePos >= laBufSize)
                 lookaheadWritePos = 0;
         }
-
-        meterL.store(0.0f);
-        meterR.store(0.0f);
-        transferInputDb.store(-60.0f);
-        transferOutputDb.store(-60.0f);
-        transferReductionDb.store(0.0f);
-        prevMeterL = 0.0;
-        prevMeterR = 0.0;
-        return;
+        else
+        {
+            delayedBlockL[static_cast<size_t>(i)] = curInL;
+            delayedBlockR[static_cast<size_t>(i)] = curInR;
+        }
     }
 
-    if (sidechainListen)
+    // 2. Sidechain Listen mode (latency-aligned with main processing path!)
+    if (sidechainListen && powerOn)
     {
         if (!wasSidechainListening)
         {
-            comp1.initRuntime();
-            comp2.initRuntime();
-            tapeSaturator.reset();
-            overSampler1.reset();
-            overSampler2.reset();
             detectorMonitorL.reset();
             detectorMonitorR.reset();
             resetSidechainListenMonitor();
-            resetAutoGainTracking();
-            prevMeterL = 0.0;
-            prevMeterR = 0.0;
+            wasSidechainListening = true;
         }
 
         double monitorPeakIn = 0.0;
@@ -1331,99 +1778,75 @@ void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
         {
             const double inputGainL = dbToLin(inputDbSmoothedL.getNextValue());
             const double inputGainR = dbToLin(inputDbSmoothedR.getNextValue());
+            // Keep other smoothers advancing
+            outputDbSmoothedL.getNextValue();
+            outputDbSmoothedR.getNextValue();
+            thresholdDbSmoothedL.getNextValue();
+            thresholdDbSmoothedR.getNextValue();
+            mixSmoothed.getNextValue();
+            autoGainBlendSmoothed.getNextValue();
+            linkAmountSmoothed.getNextValue();
+            bypassBlendSmoothed.getNextValue();
+            deltaBlendSmoothed.getNextValue();
+            driveSmoothed.getNextValue();
 
-            const double monitorInL = (sideChainOn && scL != nullptr) ? static_cast<double>(scL[i]) * inputGainL
-                                                                       : static_cast<double>(inLRead[i]) * inputGainL;
-            const double monitorInR = (sideChainOn && scR != nullptr) ? static_cast<double>(scR[i]) * inputGainR
-                                                                       : static_cast<double>(inRRead[i]) * inputGainR;
+            const double srcL = (sideChainOn && scL != nullptr) ? static_cast<double>(scL[i]) : delayedBlockL[static_cast<size_t>(i)];
+            const double srcR = (sideChainOn && scR != nullptr) ? static_cast<double>(scR[i]) : delayedBlockR[static_cast<size_t>(i)];
+            const double monitorInL = srcL * inputGainL;
+            const double monitorInR = srcR * inputGainR;
 
-            if (msMode)
+            double rawLeft = 0.0;
+            double rawRight = 0.0;
+
+            if (msMode && !isMono)
             {
                 const double monitorMid = detectorMonitorL.processSample(encodeMid(monitorInL, monitorInR));
                 const double monitorSide = detectorMonitorR.processSample(encodeSide(monitorInL, monitorInR));
-
-                const double rawLeft = decodeLeft(monitorMid, monitorSide);
-                const double rawRight = decodeRight(monitorMid, monitorSide);
-                const double listenGain = applySidechainListenSafetyGain(rawLeft, rawRight);
-                const double outLeft = rawLeft * listenGain;
-                const double outRight = rawRight * listenGain;
-
-                outL[i] = static_cast<float>(outLeft);
-                if (outR != nullptr)
-                    outR[i] = static_cast<float>(outRight);
-
-                monitorPeakOut = std::max(monitorPeakOut, std::max(std::fabs(outLeft), std::fabs(outRight)));
+                rawLeft = decodeLeft(monitorMid, monitorSide);
+                rawRight = decodeRight(monitorMid, monitorSide);
             }
             else
             {
-                const double rawLeft = detectorMonitorL.processSample(monitorInL);
-                const double rawRight = detectorMonitorR.processSample(monitorInR);
-                const double listenGain = applySidechainListenSafetyGain(rawLeft, rawRight);
-                const double listenL = rawLeft * listenGain;
-                const double listenR = rawRight * listenGain;
-
-                outL[i] = static_cast<float>(listenL);
-                if (outR != nullptr)
-                    outR[i] = static_cast<float>(listenR);
-
-                monitorPeakOut = std::max(monitorPeakOut, std::max(std::fabs(listenL), std::fabs(listenR)));
+                rawLeft = detectorMonitorL.processSample(monitorInL);
+                rawRight = isMono ? rawLeft : detectorMonitorR.processSample(monitorInR);
             }
 
+            // Align with oversampler latency so SC Listen never shifts timing in DAW
+            double alignedMonL = 0.0;
+            double alignedMonR = 0.0;
+            processParallelDelaySample(rawLeft, rawRight, alignedMonL, alignedMonR);
+
+            const double listenGain = applySidechainListenSafetyGain(alignedMonL, alignedMonR);
+            const double outLeft = alignedMonL * listenGain;
+            const double outRight = alignedMonR * listenGain;
+
+            outL[i] = static_cast<float>(outLeft);
+            if (outR != nullptr)
+                outR[i] = static_cast<float>(outRight);
+
             monitorPeakIn = std::max(monitorPeakIn, std::max(std::fabs(monitorInL), std::fabs(monitorInR)));
+            monitorPeakOut = std::max(monitorPeakOut, std::max(std::fabs(outLeft), std::fabs(outRight)));
         }
 
-        wasPoweredOn = true;
-        wasSidechainListening = true;
         meterL.store(0.0f);
         meterR.store(0.0f);
+        uiGrLevelL.store(0.0f, std::memory_order_relaxed);
+        uiGrLevelR.store(0.0f, std::memory_order_relaxed);
         transferInputDb.store(static_cast<float>(linToDb(std::max(monitorPeakIn, 1.0e-6))));
         transferOutputDb.store(static_cast<float>(linToDb(std::max(monitorPeakOut, 1.0e-6))));
         transferReductionDb.store(0.0f);
-        prevMeterL = 0.0;
-        prevMeterR = 0.0;
         return;
     }
 
     if (wasSidechainListening)
     {
-        comp1.initRuntime();
-        comp2.initRuntime();
-        tapeSaturator.reset();
-        overSampler1.reset();
-        overSampler2.reset();
         detectorMonitorL.reset();
         detectorMonitorR.reset();
         resetSidechainListenMonitor();
-        resetAutoGainTracking();
-        prevMeterL = 0.0;
-        prevMeterR = 0.0;
         wasSidechainListening = false;
     }
 
-    wasPoweredOn = true;
-
-    for (int i = 0; i < numSamples; ++i)
-    {
-        const float curInL = inLRead[i];
-        const float curInR = inRRead[i];
-
-        lookaheadL[static_cast<size_t>(lookaheadWritePos)] = curInL;
-        lookaheadR[static_cast<size_t>(lookaheadWritePos)] = curInR;
-
-        delayedBlockL[static_cast<size_t>(i)] = static_cast<double>(lookaheadL[static_cast<size_t>(lookaheadReadPos)]);
-        delayedBlockR[static_cast<size_t>(i)] = static_cast<double>(lookaheadR[static_cast<size_t>(lookaheadReadPos)]);
-
-        ++lookaheadReadPos;
-        if (lookaheadReadPos >= lookaheadSize)
-            lookaheadReadPos = 0;
-
-        ++lookaheadWritePos;
-        if (lookaheadWritePos >= lookaheadSize)
-            lookaheadWritePos = 0;
-    }
-
-    double peakL = 0.0;
-    double peakR = 0.0;
+    // 3. Detection & Gain Reduction Envelope Computation
     double transferPeakInput = 0.0;
     double transferPeakOutput = 0.0;
     double transferPeakReduction = 0.0;
@@ -1438,6 +1861,7 @@ void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
         const double thresholdNowR = thresholdDbSmoothedR.getNextValue();
         const double mixNow = mixSmoothed.getNextValue();
         const double linkAmountNow = linkAmountSmoothed.getNextValue();
+        const double driveNow = driveSmoothed.getNextValue();
 
         outputGainBlockL[static_cast<size_t>(i)] = outputGainL;
         outputGainBlockR[static_cast<size_t>(i)] = outputGainR;
@@ -1446,23 +1870,24 @@ void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
         comp1.setThresh(thresholdNowL);
         comp2.setThresh(thresholdNowR);
 
-    const double keyMainL = static_cast<double>(inLRead[i]) * inputGainL;
-    const double keyMainR = static_cast<double>(inRRead[i]) * inputGainR;
-    const double keyMainMid = encodeMid(static_cast<double>(inLRead[i]), static_cast<double>(inRRead[i])) * inputGainL;
-    const double keyMainSide = encodeSide(static_cast<double>(inLRead[i]), static_cast<double>(inRRead[i])) * inputGainR;
-
+        const double keyMainL = static_cast<double>(inLRead[i]) * inputGainL;
+        const double keyMainR = static_cast<double>(inRRead[i]) * inputGainR;
         const double inLOrigin = delayedBlockL[static_cast<size_t>(i)];
         const double inROrigin = delayedBlockR[static_cast<size_t>(i)];
 
         double grL = 0.0;
         double grR = 0.0;
+        double dummyL = 1.0;
+        double dummyR = 1.0;
 
-        if (msMode)
+        if (msMode && !isMono)
         {
-            double inMid = encodeMid(inLOrigin, inROrigin) * inputGainL;
-            double inSide = encodeSide(inLOrigin, inROrigin) * inputGainR;
+            const double inMid = encodeMid(inLOrigin, inROrigin) * inputGainL;
+            const double inSide = encodeSide(inLOrigin, inROrigin) * inputGainR;
             dryBlendBlockL[static_cast<size_t>(i)] = inMid;
             dryBlendBlockR[static_cast<size_t>(i)] = inSide;
+            wetInputBlockL[static_cast<size_t>(i)] = inMid;
+            wetInputBlockR[static_cast<size_t>(i)] = inSide;
 
             if (sideChainOn)
             {
@@ -1472,105 +1897,136 @@ void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
                 const double scSide = encodeSide(scInL, scInR) * inputGainR;
 
                 if (compActiveL)
-                    grL = comp1.sidechain(inMid, scMid);
+                    grL = comp1.sidechain(dummyL, scMid, false);
                 if (compActiveR)
-                    grR = comp2.sidechain(inSide, scSide);
+                    grR = comp2.sidechain(dummyR, scSide, false);
             }
             else
             {
-                if (compActiveL)
-                    grL = comp1.sidechain(inMid, keyMainMid);
-                if (compActiveR)
-                    grR = comp2.sidechain(inSide, keyMainSide);
-            }
+                const double keyMainMid = encodeMid(static_cast<double>(inLRead[i]), static_cast<double>(inRRead[i])) * inputGainL;
+                const double keyMainSide = encodeSide(static_cast<double>(inLRead[i]), static_cast<double>(inRRead[i])) * inputGainR;
 
-            wetBlockL[static_cast<size_t>(i)] = inMid;
-            wetBlockR[static_cast<size_t>(i)] = inSide;
+                if (compActiveL)
+                    grL = comp1.sidechain(dummyL, keyMainMid, true);
+                if (compActiveR)
+                    grR = comp2.sidechain(dummyR, keyMainSide, true);
+            }
         }
         else
         {
-            double inLFull = inLOrigin * inputGainL;
-            double inRFull = inROrigin * inputGainR;
+            const double inLFull = inLOrigin * inputGainL;
+            const double inRFull = inROrigin * inputGainR;
             dryBlendBlockL[static_cast<size_t>(i)] = inLFull;
             dryBlendBlockR[static_cast<size_t>(i)] = inRFull;
+            wetInputBlockL[static_cast<size_t>(i)] = inLFull;
+            wetInputBlockR[static_cast<size_t>(i)] = inRFull;
 
-            const auto applyLinkedKeys = [&](double independentKeyL, double independentKeyR)
+            if (isMono)
             {
-                const double dominantKey = std::max(independentKeyL, independentKeyR);
-                const double energyKey = std::sqrt(0.5 * (independentKeyL * independentKeyL + independentKeyR * independentKeyR));
-                const double linkedKey = stereoLinkPeakBlend * dominantKey + (1.0 - stereoLinkPeakBlend) * energyKey;
-                const double linkedKeyL = independentKeyL + linkAmountNow * (linkedKey - independentKeyL);
-                const double linkedKeyR = independentKeyR + linkAmountNow * (linkedKey - independentKeyR);
-
+                const double keySrc = sideChainOn ? ((scL != nullptr) ? static_cast<double>(scL[i]) * inputGainL : 0.0) : keyMainL;
                 if (compActiveL)
-                    grL = comp1.applyGainFromKeyLevel(inLFull, linkedKeyL);
-                if (compActiveR)
-                    grR = comp2.applyGainFromKeyLevel(inRFull, linkedKeyR);
-            };
-
-            if (sideChainOn)
-            {
-                const double scInL = (scL != nullptr) ? static_cast<double>(scL[i]) : 0.0;
-                const double scInR = (scR != nullptr) ? static_cast<double>(scR[i]) : 0.0;
-                const double scLFull = scInL * inputGainL;
-                const double scRFull = scInR * inputGainR;
-
-                if (linkOn && (compActiveL || compActiveR))
-                {
-                    const double independentKeyL = comp1.detectKeyLevel(scLFull);
-                    const double independentKeyR = comp2.detectKeyLevel(scRFull);
-                    applyLinkedKeys(independentKeyL, independentKeyR);
-                }
-                else
-                {
-                    if (compActiveL)
-                        grL = comp1.sidechain(inLFull, scLFull);
-                    if (compActiveR)
-                        grR = comp2.sidechain(inRFull, scRFull);
-                }
+                    grL = comp1.sidechain(dummyL, keySrc, !sideChainOn);
+                grR = grL;
+                dummyR = dummyL;
             }
             else
             {
-                if (linkOn && (compActiveL || compActiveR))
+                const auto applyLinkedKeys = [&](double independentKeyL, double independentKeyR)
                 {
-                    const double independentKeyL = comp1.detectKeyLevel(keyMainL);
-                    const double independentKeyR = comp2.detectKeyLevel(keyMainR);
-                    applyLinkedKeys(independentKeyL, independentKeyR);
+                    const double dominantKey = std::max(independentKeyL, independentKeyR);
+                    const double energyKey = std::sqrt(0.5 * (independentKeyL * independentKeyL + independentKeyR * independentKeyR));
+                    const double linkedKey = stereoLinkPeakBlend * dominantKey + (1.0 - stereoLinkPeakBlend) * energyKey;
+                    const double linkedKeyL = independentKeyL + linkAmountNow * (linkedKey - independentKeyL);
+                    const double linkedKeyR = independentKeyR + linkAmountNow * (linkedKey - independentKeyR);
+
+                    if (compActiveL)
+                        grL = comp1.applyGainFromKeyLevel(dummyL, linkedKeyL);
+                    if (compActiveR)
+                        grR = comp2.applyGainFromKeyLevel(dummyR, linkedKeyR);
+                };
+
+                if (sideChainOn)
+                {
+                    const double scInL = (scL != nullptr) ? static_cast<double>(scL[i]) : 0.0;
+                    const double scInR = (scR != nullptr) ? static_cast<double>(scR[i]) : 0.0;
+                    const double scLFull = scInL * inputGainL;
+                    const double scRFull = scInR * inputGainR;
+
+                    if (linkOn && (compActiveL || compActiveR))
+                    {
+                        const double independentKeyL = comp1.detectKeyLevel(scLFull, false);
+                        const double independentKeyR = comp2.detectKeyLevel(scRFull, false);
+                        applyLinkedKeys(independentKeyL, independentKeyR);
+                    }
+                    else
+                    {
+                        if (compActiveL)
+                            grL = comp1.sidechain(dummyL, scLFull, false);
+                        if (compActiveR)
+                            grR = comp2.sidechain(dummyR, scRFull, false);
+                    }
                 }
                 else
                 {
-                    if (compActiveL)
-                        grL = comp1.sidechain(inLFull, keyMainL);
-                    if (compActiveR)
-                        grR = comp2.sidechain(inRFull, keyMainR);
+                    if (linkOn && (compActiveL || compActiveR))
+                    {
+                        const double independentKeyL = comp1.detectKeyLevel(keyMainL, true);
+                        const double independentKeyR = comp2.detectKeyLevel(keyMainR, true);
+                        applyLinkedKeys(independentKeyL, independentKeyR);
+                    }
+                    else
+                    {
+                        if (compActiveL)
+                            grL = comp1.sidechain(dummyL, keyMainL, true);
+                        if (compActiveR)
+                            grR = comp2.sidechain(dummyR, keyMainR, true);
+                    }
                 }
             }
-
-            wetBlockL[static_cast<size_t>(i)] = inLFull;
-            wetBlockR[static_cast<size_t>(i)] = inRFull;
         }
 
-        const double colourReductionDb = std::max(-grL, -grR);
-        compGainBlockL[static_cast<size_t>(i)] = compActiveL ? dbToLin(grL) : 1.0;
-        compGainBlockR[static_cast<size_t>(i)] = compActiveR ? dbToLin(grR) : 1.0;
-        const double tapeAmount = tapeAmountFromReductionDb(colourReductionDb, characterMode);
-        tapeAmountBlock[static_cast<size_t>(i)] = tapeAmount;
-        transferPeakInput = std::max(transferPeakInput,
-                         std::max(std::fabs(dryBlendBlockL[static_cast<size_t>(i)]),
-                              std::fabs(dryBlendBlockR[static_cast<size_t>(i)])));
+        const double compGainL = compActiveL ? dummyL : 1.0;
+        const double compGainR = compActiveR ? dummyR : 1.0;
+        compGainBlockL[static_cast<size_t>(i)] = compGainL;
+        compGainBlockR[static_cast<size_t>(i)] = compGainR;
+
+        const double reductionDbL = std::max(0.0, -grL);
+        const double reductionDbR = std::max(0.0, -grR);
+        const double colourReductionDb = std::max(reductionDbL, reductionDbR);
+        driveAmountBlock[static_cast<size_t>(i)] = computeDriveAmount(colourReductionDb, driveNow, characterMode);
+
+        const double inAbsL = std::fabs(dryBlendBlockL[static_cast<size_t>(i)]);
+        const double inAbsR = std::fabs(dryBlendBlockR[static_cast<size_t>(i)]);
+        transferPeakInput = std::max(transferPeakInput, std::max(inAbsL, inAbsR));
         transferPeakReduction = std::max(transferPeakReduction, colourReductionDb);
 
-        peakL = std::max(peakL, std::fabs(grL / 24.0));
-        peakR = std::max(peakR, std::fabs(grR / 24.0));
+        // Sample-rate independent VU ballistics for GR and Input
+        const double grNormL = juce::jlimit(0.0, 1.0, reductionDbL / 24.0);
+        const double grNormR = juce::jlimit(0.0, 1.0, reductionDbR / 24.0);
+        vuGrStateL = grNormL + (grNormL > vuGrStateL ? vuAttackCoef : vuReleaseCoef) * (vuGrStateL - grNormL);
+        vuGrStateR = grNormR + (grNormR > vuGrStateR ? vuAttackCoef : vuReleaseCoef) * (vuGrStateR - grNormR);
 
-        const double xL = (peakL < prevMeterL ? meterDecay : meterAttack);
-        const double xR = (peakR < prevMeterR ? meterDecay : meterAttack);
-        peakL = peakL * xL + prevMeterL * (1.0 - xL);
-        peakR = peakR * xR + prevMeterR * (1.0 - xR);
-        prevMeterL = peakL;
-        prevMeterR = peakR;
+        const double inDbNormL = juce::jlimit(0.0, 1.0, (linToDb(std::max(inAbsL, 1.0e-6)) + 48.0) / 48.0);
+        const double inDbNormR = juce::jlimit(0.0, 1.0, (linToDb(std::max(inAbsR, 1.0e-6)) + 48.0) / 48.0);
+        vuInStateL = inDbNormL + (inDbNormL > vuInStateL ? vuAttackCoef : vuReleaseCoef) * (vuInStateL - inDbNormL);
+        vuInStateR = inDbNormR + (inDbNormR > vuInStateR ? vuAttackCoef : vuReleaseCoef) * (vuInStateR - inDbNormR);
+
+        // Accumulate OLED history ring buffer (~60 Hz)
+        historyAccumGrDb = std::max(historyAccumGrDb, colourReductionDb);
+        historyAccumInLin = std::max(historyAccumInLin, std::max(inAbsL, inAbsR));
+        if (++historySampleCounter >= historySamplesPerPoint)
+        {
+            const int wp = historyWriteIndex.load(std::memory_order_relaxed);
+            historyGrDb[static_cast<size_t>(wp)].store(static_cast<float>(historyAccumGrDb), std::memory_order_relaxed);
+            historyInDb[static_cast<size_t>(wp)].store(static_cast<float>(linToDb(std::max(historyAccumInLin, 1.0e-4))), std::memory_order_relaxed);
+            historyWriteIndex.store((wp + 1) % kHistorySize, std::memory_order_release);
+            historySampleCounter = 0;
+            historyAccumGrDb = 0.0;
+            historyAccumInLin = 0.0;
+        }
     }
 
+    // 4. Align dry path with active oversampler latency
     for (int i = 0; i < numSamples; ++i)
     {
         double alignedL = 0.0;
@@ -1583,14 +2039,50 @@ void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
         alignedDryBlockR[static_cast<size_t>(i)] = alignedR;
     }
 
-    overSampler1.processBlock(saturatedBlockL.data(), wetBlockL.data(), tapeAmountBlock.data(), numSamples, tapeSaturator, 0, characterMode);
-    overSampler2.processBlock(saturatedBlockR.data(), wetBlockR.data(), tapeAmountBlock.data(), numSamples, tapeSaturator, 1, characterMode);
+    // 5. Oversampled Gain Application + AnalogStage Saturation
+    overSampler1.processBlock(saturatedBlockL.data(),
+                              wetInputBlockL.data(),
+                              compGainBlockL.data(),
+                              driveAmountBlock.data(),
+                              numSamples,
+                              analogStage,
+                              0,
+                              characterMode,
+                              activeOsMode);
 
+    if (!isMono)
+    {
+        overSampler2.processBlock(saturatedBlockR.data(),
+                                  wetInputBlockR.data(),
+                                  compGainBlockR.data(),
+                                  driveAmountBlock.data(),
+                                  numSamples,
+                                  analogStage,
+                                  1,
+                                  characterMode,
+                                  activeOsMode);
+    }
+
+    // 6. Parallel Mix, Auto-Gain, Delta Audition, Output Trim, Soft Clip, Smooth Bypass
     for (int i = 0; i < numSamples; ++i)
     {
         const double autoGainBlend = autoGainBlendSmoothed.getNextValue();
+        const double bypassBlend = bypassBlendSmoothed.getNextValue();
+        const double deltaBlend = deltaBlendSmoothed.getNextValue();
 
-        if (msMode)
+        double msFade = 1.0;
+        if (msCrossfadeSamplesRemaining > 0)
+        {
+            msFade = 1.0 - (static_cast<double>(msCrossfadeSamplesRemaining) / static_cast<double>(msCrossfadeTotalSamples));
+            --msCrossfadeSamplesRemaining;
+        }
+
+        double rawBypassL = 0.0;
+        double rawBypassR = 0.0;
+        double processedOutL = 0.0;
+        double processedOutR = 0.0;
+
+        if (msMode && !isMono)
         {
             const double dryMid = alignedDryBlockL[static_cast<size_t>(i)];
             const double drySide = alignedDryBlockR[static_cast<size_t>(i)];
@@ -1598,10 +2090,15 @@ void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
             const double wetSide = saturatedBlockR[static_cast<size_t>(i)];
             const double mixedMid = dryMid + mixBlock[static_cast<size_t>(i)] * (wetMid - dryMid);
             const double mixedSide = drySide + mixBlock[static_cast<size_t>(i)] * (wetSide - drySide);
+
             const double referenceLeft = decodeLeft(dryMid, drySide);
             const double referenceRight = decodeRight(dryMid, drySide);
             const double processedLeft = decodeLeft(mixedMid, mixedSide);
             const double processedRight = decodeRight(mixedMid, mixedSide);
+
+            rawBypassL = referenceLeft / std::max(dbToLin(inputDbL), 1.0e-6);
+            rawBypassR = referenceRight / std::max(dbToLin(inputDbR), 1.0e-6);
+
             const double mixedGainMid = (1.0 - mixBlock[static_cast<size_t>(i)])
                                       + mixBlock[static_cast<size_t>(i)] * compGainBlockL[static_cast<size_t>(i)];
             const double mixedGainSide = (1.0 - mixBlock[static_cast<size_t>(i)])
@@ -1614,16 +2111,23 @@ void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
                                                                                 processedRight,
                                                                                 guideCompensation),
                                                      autoGainBlend);
+
             const double compensatedMid = mixedMid * autoGainCompensation * outputGainBlockL[static_cast<size_t>(i)];
             const double compensatedSide = mixedSide * autoGainCompensation * outputGainBlockR[static_cast<size_t>(i)];
-            const double outputLeft = decodeLeft(compensatedMid, compensatedSide);
-            const double outputRight = decodeRight(compensatedMid, compensatedSide);
+            const double normalOutL = decodeLeft(compensatedMid, compensatedSide);
+            const double normalOutR = decodeRight(compensatedMid, compensatedSide);
 
-            outL[i] = static_cast<float>(outputLeft);
-            if (outR != nullptr)
-                outR[i] = static_cast<float>(outputRight);
+            const double deltaOutL = referenceLeft - processedLeft;
+            const double deltaOutR = referenceRight - processedRight;
 
-            transferPeakOutput = std::max(transferPeakOutput, std::max(std::fabs(outputLeft), std::fabs(outputRight)));
+            processedOutL = lerp(normalOutL, deltaOutL, deltaBlend);
+            processedOutR = lerp(normalOutR, deltaOutR, deltaBlend);
+
+            if (msFade < 1.0)
+            {
+                processedOutL = lerp(referenceLeft, processedOutL, msFade);
+                processedOutR = lerp(referenceRight, processedOutR, msFade);
+            }
         }
         else
         {
@@ -1633,13 +2137,16 @@ void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
             double referenceRight = dryL;
             double mixedRight = mixedLeft;
 
-            if (outR != nullptr)
+            if (!isMono)
             {
                 const double dryR = alignedDryBlockR[static_cast<size_t>(i)];
                 const double wetProcessedR = saturatedBlockR[static_cast<size_t>(i)];
                 referenceRight = dryR;
                 mixedRight = dryR + mixBlock[static_cast<size_t>(i)] * (wetProcessedR - dryR);
             }
+
+            rawBypassL = dryL / std::max(dbToLin(inputDbL), 1.0e-6);
+            rawBypassR = referenceRight / std::max(dbToLin(inputDbR), 1.0e-6);
 
             const double mixedGainLeft = (1.0 - mixBlock[static_cast<size_t>(i)])
                                        + mixBlock[static_cast<size_t>(i)] * compGainBlockL[static_cast<size_t>(i)];
@@ -1653,26 +2160,79 @@ void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
                                                                                 mixedRight,
                                                                                 guideCompensation),
                                                      autoGainBlend);
-            const double outputLeft = mixedLeft * autoGainCompensation * outputGainBlockL[static_cast<size_t>(i)];
-            outL[i] = static_cast<float>(outputLeft);
 
-            if (outR != nullptr)
+            const double normalOutL = mixedLeft * autoGainCompensation * outputGainBlockL[static_cast<size_t>(i)];
+            const double normalOutR = mixedRight * autoGainCompensation * outputGainBlockR[static_cast<size_t>(i)];
+
+            const double deltaOutL = dryL - mixedLeft;
+            const double deltaOutR = referenceRight - mixedRight;
+
+            processedOutL = lerp(normalOutL, deltaOutL, deltaBlend);
+            processedOutR = lerp(normalOutR, deltaOutR, deltaBlend);
+
+            if (msFade < 1.0)
             {
-                const double outputRight = mixedRight * autoGainCompensation * outputGainBlockR[static_cast<size_t>(i)];
-                outR[i] = static_cast<float>(outputRight);
-                transferPeakOutput = std::max(transferPeakOutput, std::max(std::fabs(outputLeft), std::fabs(outputRight)));
-            }
-            else
-            {
-                transferPeakOutput = std::max(transferPeakOutput, std::fabs(outputLeft));
+                processedOutL = lerp(dryL, processedOutL, msFade);
+                processedOutR = lerp(referenceRight, processedOutR, msFade);
             }
         }
+
+        if (softClipOn)
+        {
+            processedOutL = softClipper.processSample(processedOutL, 0);
+            if (!isMono)
+                processedOutR = softClipper.processSample(processedOutR, 1);
+        }
+
+        const double finalL = lerp(rawBypassL, processedOutL, bypassBlend);
+        const double finalR = lerp(rawBypassR, processedOutR, bypassBlend);
+
+        outL[i] = static_cast<float>(finalL);
+        if (outR != nullptr)
+            outR[i] = static_cast<float>(finalR);
+
+        const double outAbsL = std::fabs(finalL);
+        const double outAbsR = !isMono ? std::fabs(finalR) : outAbsL;
+        transferPeakOutput = std::max(transferPeakOutput, std::max(outAbsL, outAbsR));
+
+        const double outDbNormL = juce::jlimit(0.0, 1.0, (linToDb(std::max(outAbsL, 1.0e-6)) + 48.0) / 48.0);
+        const double outDbNormR = juce::jlimit(0.0, 1.0, (linToDb(std::max(outAbsR, 1.0e-6)) + 48.0) / 48.0);
+        vuOutStateL = outDbNormL + (outDbNormL > vuOutStateL ? vuAttackCoef : vuReleaseCoef) * (vuOutStateL - outDbNormL);
+        vuOutStateR = outDbNormR + (outDbNormR > vuOutStateR ? vuAttackCoef : vuReleaseCoef) * (vuOutStateR - outDbNormR);
     }
 
-    meterL.store(static_cast<float>(peakL));
-    meterR.store(static_cast<float>(peakR));
+    const float grLOut = powerOn ? static_cast<float>(vuGrStateL) : 0.0f;
+    const float grROut = powerOn ? static_cast<float>(vuGrStateR) : 0.0f;
+    const float inLOut = static_cast<float>(vuInStateL);
+    const float inROut = static_cast<float>(vuInStateR);
+    const float outLOut = static_cast<float>(vuOutStateL);
+    const float outROut = static_cast<float>(vuOutStateR);
+
+    uiGrLevelL.store(grLOut, std::memory_order_relaxed);
+    uiGrLevelR.store(grROut, std::memory_order_relaxed);
+    uiInputLevelL.store(inLOut, std::memory_order_relaxed);
+    uiInputLevelR.store(inROut, std::memory_order_relaxed);
+    uiOutputLevelL.store(outLOut, std::memory_order_relaxed);
+    uiOutputLevelR.store(outROut, std::memory_order_relaxed);
+
+    if (meterModeIdx == 1)
+    {
+        meterL.store(inLOut);
+        meterR.store(inROut);
+    }
+    else if (meterModeIdx == 2)
+    {
+        meterL.store(outLOut);
+        meterR.store(outROut);
+    }
+    else
+    {
+        meterL.store(grLOut);
+        meterR.store(grROut);
+    }
+
     transferInputDb.store(static_cast<float>(linToDb(std::max(transferPeakInput, 1.0e-6))));
     transferOutputDb.store(static_cast<float>(linToDb(std::max(transferPeakOutput, 1.0e-6))));
-    transferReductionDb.store(static_cast<float>(transferPeakReduction));
+    transferReductionDb.store(powerOn ? static_cast<float>(transferPeakReduction) : 0.0f);
 }
 } // namespace NComp
