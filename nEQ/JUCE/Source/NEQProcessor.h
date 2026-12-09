@@ -1,136 +1,328 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
+#include <memory>
+#include <vector>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_dsp/juce_dsp.h>
-#include "Generated/NEQCoefficientLut.h"
 #include "Parameters.h"
 
 namespace NEQ
 {
-inline constexpr int kLinearPhaseKernelSize = 129;
-inline constexpr int kLinearPhaseLatencySamples = (kLinearPhaseKernelSize - 1) / 2;
+struct BiquadCoeffs
+{
+    double b0 { 1.0 };
+    double b1 { 0.0 };
+    double b2 { 0.0 };
+    double a1 { 0.0 };
+    double a2 { 0.0 };
+};
+
+struct BandSpec
+{
+    bool enabled { true };
+    bool bell { true };
+    float freqHz { 1000.0f };
+    float gainDb { 0.0f };
+    float q { 1.0f };
+    float dynThreshDb { -18.0f };
+    float dynRangeDb { 0.0f };
+};
+
+struct PathParams
+{
+    bool blackMode { false };
+    bool hpfEnable { false };
+    float hpfFreqHz { 25.0f };
+    int hpfSlope { 1 }; // 0=6, 1=12, 2=18, 3=24 dB/oct
+    bool lpfEnable { false };
+    float lpfFreqHz { 22000.0f };
+    int lpfSlope { 1 };
+    std::array<BandSpec, params::bandCount> bands; // 0:LF, 1:LMF, 2:HMF, 3:HF
+};
+
+struct GlobalParams
+{
+    bool enabled { true };
+    bool midSideMode { false };
+    bool linkChannels { true };
+    int eqModel { params::modelClean };
+    int phaseMode { params::phaseMinimum };
+    int oversamplingIndex { 1 }; // 0=1x, 1=2x, 2=4x, 3=8x
+    float drivePct { 0.0f };
+    float stereoWidthPct { 100.0f };
+    float inputGainDb { 0.0f };
+    float outputGainDb { 0.0f };
+    bool autoGain { false };
+    bool delta { false };
+    bool softClip { false };
+    int soloBand { 0 }; // 0=Off, 1=LF, 2=LMF, 3=HMF, 4=HF
+    std::array<PathParams, params::pathCount> path;
+};
+
+struct MeterSnapshot
+{
+    float inPeakL { 0.0f };
+    float inPeakR { 0.0f };
+    float outPeakL { 0.0f };
+    float outPeakR { 0.0f };
+    float autoGainDb { 0.0f };
+    std::array<std::array<float, params::bandCount>, params::pathCount> dynGainDb {};
+};
 
 class Processor
 {
 public:
+    static constexpr int kRtaFftOrder = 11; // 2048-point RTA
+    static constexpr int kRtaFftSize = 1 << kRtaFftOrder;
+
+    Processor();
+
     void prepare(const juce::dsp::ProcessSpec& spec);
     void reset() noexcept;
     void process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorValueTreeState& state) noexcept;
 
+    int getLatencySamples() const noexcept { return reportedLatencySamples.load(std::memory_order_relaxed); }
+
+    MeterSnapshot getMeterSnapshot() const noexcept;
+    void copyRtaBuffers(std::array<float, kRtaFftSize>& preOut, std::array<float, kRtaFftSize>& postOut) const noexcept;
+
+    // Analytical magnitude in dB for UI curve rendering & offline analysis
+    static double computePathMagnitudeDb(const PathParams& path,
+                                         int eqModel,
+                                         double frequencyHz,
+                                         double sampleRate,
+                                         const std::array<float, params::bandCount>* dynOffsetsDb = nullptr) noexcept;
+
+    static double computeBandMagnitudeDb(const BandSpec& band,
+                                         int bandIndex,
+                                         bool blackMode,
+                                         int eqModel,
+                                         double frequencyHz,
+                                         double sampleRate,
+                                         float dynOffsetDb = 0.0f) noexcept;
+
+    static GlobalParams readParameters(juce::AudioProcessorValueTreeState& state) noexcept;
+
 private:
-    struct AxisInterpolation
+    struct BiquadState
     {
-        int lowerIndex { 0 };
-        int upperIndex { 0 };
-        float amount { 0.0f };
+        double z1 { 0.0 };
+        double z2 { 0.0 };
+        BiquadCoeffs coeffs;
+
+        void reset() noexcept { z1 = 0.0; z2 = 0.0; }
+
+        inline double processSample(double x) noexcept
+        {
+            const double y = coeffs.b0 * x + z1;
+            z1 = coeffs.b1 * x - coeffs.a1 * y + z2;
+            z2 = coeffs.b2 * x - coeffs.a2 * y;
+            return y;
+        }
     };
 
-    struct LookupState
+    struct DcBlocker
     {
-        bool enabled { true };
-        bool hfEnabled { true };
-        bool hmfEnabled { true };
-        bool lmfEnabled { true };
-        bool lfEnabled { true };
-        int blackMode { 0 };
-        int hfBell { 0 };
-        int lfBell { 0 };
-        AxisInterpolation sampleRate;
-        AxisInterpolation hfGain;
-        AxisInterpolation hfFreq;
-        AxisInterpolation hmfGain;
-        AxisInterpolation hmfFreq;
-        AxisInterpolation hmfQ;
-        AxisInterpolation lmfGain;
-        AxisInterpolation lmfFreq;
-        AxisInterpolation lmfQ;
-        AxisInterpolation lfGain;
-        AxisInterpolation lfFreq;
+        double x1 { 0.0 };
+        double y1 { 0.0 };
+        double r { 0.9993 };
+
+        void prepare(double sampleRate) noexcept
+        {
+            r = std::exp(-2.0 * juce::MathConstants<double>::pi * 5.0 / juce::jmax(1000.0, sampleRate));
+        }
+
+        void reset() noexcept { x1 = 0.0; y1 = 0.0; }
+
+        inline double process(double x) noexcept
+        {
+            const double y = x - x1 + r * y1;
+            x1 = x;
+            y1 = y;
+            return y;
+        }
     };
 
-    struct Parameters
+    struct AdaaTanhState
     {
-        int modelIndex { NEQ::params::kEqModelDefault };
-        bool blackMode { false };
-        bool hfEnabled { true };
-        bool hmfEnabled { true };
-        bool lmfEnabled { true };
-        bool lfEnabled { true };
-        bool hfBell { false };
-        bool lfBell { false };
-        float hfGainDb { 0.0f };
-        float hfFreqHz { 5000.0f };
-        float hmfGainDb { 0.0f };
-        float hmfFreqHz { 1500.0f };
-        float hmfQ { 1.0f };
-        float lmfGainDb { 0.0f };
-        float lmfFreqHz { 700.0f };
-        float lmfQ { 1.0f };
-        float lfGainDb { 0.0f };
-        float lfFreqHz { 60.0f };
+        double x1 { 0.0 };
+        double f1Prev { 0.0 };
+        bool primed { false };
+
+        void reset() noexcept { x1 = 0.0; f1Prev = 0.0; primed = false; }
+
+        static inline double antiderivative(double x) noexcept
+        {
+            // ln(cosh(x)) = |x| + ln(1 + exp(-2|x|)) - ln(2)
+            const double ax = std::abs(x);
+            return ax + std::log1p(std::exp(-2.0 * ax)) - 0.6931471805599453;
+        }
+
+        inline double process(double x) noexcept
+        {
+            const double f1 = antiderivative(x);
+            if (!primed)
+            {
+                primed = true;
+                x1 = x;
+                f1Prev = f1;
+                return std::tanh(x);
+            }
+            const double diff = x - x1;
+            double y = 0.0;
+            if (std::abs(diff) < 1.0e-5)
+                y = std::tanh(0.5 * (x + x1));
+            else
+                y = (f1 - f1Prev) / diff;
+
+            x1 = x;
+            f1Prev = f1;
+            return y;
+        }
     };
 
-    struct ProcessParameters
+    struct KWeightFilter
     {
-        bool enabled { true };
-        bool midSideMode { false };
-        int modelIndex { NEQ::params::kEqModelDefault };
-        float stereoWidth { 1.0f };
-        float inputGainDb { 0.0f };
-        float outputGainDb { 0.0f };
-        std::array<Parameters, NEQ::params::pathCount> path;
+        BiquadState shelf;
+        BiquadState hpf;
+        void prepare(double sampleRate) noexcept;
+        void reset() noexcept { shelf.reset(); hpf.reset(); }
+        inline double process(double x) noexcept { return hpf.processSample(shelf.processSample(x)); }
+    };
+
+    struct DynamicBandState
+    {
+        BiquadState detectorFilter;
+        double envelope { 0.0 };
+        double smoothedDynGainDb { 0.0 };
+        double attackCoeff { 0.99 };
+        double releaseCoeff { 0.999 };
+        BiquadState dynamicDeltaFilter; // Used in LIN mode for zero-latency dynamic delta
+
+        void reset() noexcept
+        {
+            detectorFilter.reset();
+            envelope = 0.0;
+            smoothedDynGainDb = 0.0;
+            dynamicDeltaFilter.reset();
+        }
+    };
+
+    struct LinearPhaseEngine
+    {
+        int fftOrder { 11 };
+        int fftSize { 2048 };
+        int hopSize { 1024 };
+        int kernelSize { 1025 };
+        std::unique_ptr<juce::dsp::FFT> fft;
+
+        std::vector<float> kernelFreq;      // Active kernel spectrum (2 * fftSize for JUCE real-only FFT)
+        std::vector<float> prevKernelFreq;  // Previous kernel spectrum for click-free crossfade
+        std::vector<float> inputBuf;
+        std::vector<float> overlapBuf;
+        std::vector<float> outFifo;
+        std::vector<float> workBuf;
+        std::vector<float> workBufPrev;
+        std::vector<float> causalBuf;
+        std::vector<float> newTimeBuf;
+        int inputPos { 0 };
+        int outReadPos { 0 };
+        bool hasPrevKernel { false };
+        bool needsCrossfade { false };
+
+        void prepare(double sampleRate);
+        void reset() noexcept;
+        void updateKernel(const PathParams& path, int eqModel, double sampleRate) noexcept;
+        void processBlock(float* samples, int numSamples) noexcept;
+        int getLatency() const noexcept { return kernelSize / 2 + hopSize; }
     };
 
     struct PathState
     {
-        std::array<float, kLinearPhaseKernelSize> firKernel {};
-        std::array<float, kLinearPhaseKernelSize * 2> firDelayLine {};
-        size_t firWriteIndex { 0 };
-        juce::LinearSmoothedValue<float> outputGain;
-        double dryPowerAverage { 1.0 };
-        double wetPowerAverage { 1.0 };
-        float staticAutoGainDb { 0.0f };
-        float adaptiveAutoGainDb { 0.0f };
-        LookupState activeLookupState;
-        bool lookupStateValid { false };
+        std::array<BiquadState, 2> hpfStages; // Up to 24 dB/oct (2 biquads)
+        std::array<BiquadState, 2> lpfStages;
+        std::array<BiquadState, params::bandCount> bandFilters;
+        std::array<DynamicBandState, params::bandCount> dynBands;
+        BiquadState soloFilter;
+
+        AdaaTanhState preSat;
+        AdaaTanhState postSat;
+        AdaaTanhState clipSat;
+        DcBlocker dcBlocker;
+        double lfBloomState { 0.0 };
+
+        LinearPhaseEngine linPhase;
+        PathParams lastLinParams {};
+        int lastLinModel { -1 };
+        bool linKernelValid { false };
+
+        void reset() noexcept;
     };
 
-    static float getFloatParam(juce::AudioProcessorValueTreeState& state, const juce::String& id, float fallback) noexcept;
-    static bool getBoolParam(juce::AudioProcessorValueTreeState& state, const juce::String& id, bool fallback) noexcept;
-    static int getChoiceParam(juce::AudioProcessorValueTreeState& state, const juce::String& id, int fallback, int maxExclusive) noexcept;
-    template <size_t N>
-    static AxisInterpolation interpolationForValue(const std::array<float, N>& values, float target) noexcept;
-    static bool isSameLookupState(const LookupState& a, const LookupState& b) noexcept;
-    static bool isSameAxisInterpolation(const AxisInterpolation& a, const AxisInterpolation& b) noexcept;
-    static void initialiseLinearPhaseKernel(PathState& pathState) noexcept;
-    static Parameters applyModelVoicing(Parameters parameters) noexcept;
-    static float estimateAnalogueDrive(const Parameters& parameters) noexcept;
-    static float estimatePreStageAsymmetry(const Parameters& parameters) noexcept;
-    static float estimatePostStageAsymmetry(const Parameters& parameters) noexcept;
-    static float processAnalogueStageSample(float sample, float drive, float asymmetry, int modelIndex) noexcept;
-    static float processEqSample(PathState& pathState, float sample) noexcept;
-    static double magnitudeForBiquad(const coeff::Biquad& biquad, double frequency, double sampleRate) noexcept;
-    static coeff::Biquad interpolateBiquads(const coeff::Biquad& a, const coeff::Biquad& b, float amount) noexcept;
-    static float estimateAutoGainDb(const LookupState& state, double sampleRate) noexcept;
-    static const coeff::Biquad& lookupHfDiscrete(int sampleRateIndex, int blackMode, int hfBell, int gainIndex, int freqIndex) noexcept;
-    static const coeff::Biquad& lookupHmfDiscrete(int sampleRateIndex, int blackMode, int gainIndex, int freqIndex, int qIndex) noexcept;
-    static const coeff::Biquad& lookupLmfDiscrete(int sampleRateIndex, int blackMode, int gainIndex, int freqIndex, int qIndex) noexcept;
-    static const coeff::Biquad& lookupLfDiscrete(int sampleRateIndex, int blackMode, int lfBell, int gainIndex, int freqIndex) noexcept;
-    static coeff::Biquad lookupHf(const LookupState& state) noexcept;
-    static coeff::Biquad lookupHmf(const LookupState& state) noexcept;
-    static coeff::Biquad lookupLmf(const LookupState& state) noexcept;
-    static coeff::Biquad lookupLf(const LookupState& state) noexcept;
+    // Analytical filter design (Vicanek analog-matched, zero Nyquist cramping)
+    static BiquadCoeffs makeIdentity() noexcept { return { 1.0, 0.0, 0.0, 0.0, 0.0 }; }
+    static BiquadCoeffs makeMatchedPeak(double sampleRate, double freqHz, double q, double gainDb) noexcept;
+    static BiquadCoeffs makeMatchedLowShelf(double sampleRate, double freqHz, double q, double gainDb) noexcept;
+    static BiquadCoeffs makeMatchedHighShelf(double sampleRate, double freqHz, double q, double gainDb) noexcept;
+    static BiquadCoeffs makeFirstOrderHpf(double sampleRate, double freqHz) noexcept;
+    static BiquadCoeffs makeFirstOrderLpf(double sampleRate, double freqHz) noexcept;
+    static BiquadCoeffs makeSecondOrderHpf(double sampleRate, double freqHz, double q) noexcept;
+    static BiquadCoeffs makeSecondOrderLpf(double sampleRate, double freqHz, double q) noexcept;
+    static BiquadCoeffs makeDetectorBandpass(double sampleRate, double freqHz, double q) noexcept;
 
-    Parameters readPathParameters(juce::AudioProcessorValueTreeState& state, int pathIndex, int modelIndex) const noexcept;
-    ProcessParameters readParameters(juce::AudioProcessorValueTreeState& state) const noexcept;
-    LookupState makeLookupState(const Parameters& parameters) const noexcept;
-    void updateCoefficients(PathState& pathState, const LookupState& state) noexcept;
-    void updateAdaptiveAutoGain(PathState& pathState, double dryBlockPower, double wetBlockPower, int numSamples, bool enabled) noexcept;
-    void updateOutputGainTarget(PathState& pathState, bool enabled) noexcept;
+    static double effectiveBandQ(const BandSpec& band, int bandIndex, bool blackMode, int eqModel, double totalGainDb) noexcept;
+    static BiquadCoeffs computeBandCoeffs(const BandSpec& band, int bandIndex, bool blackMode, int eqModel, double sampleRate, double totalGainDb) noexcept;
+    static void computeSlopeFilters(bool isHpf, bool enabled, float freqHz, int slopeIndex, double sampleRate, std::array<BiquadCoeffs, 2>& out) noexcept;
+    static double biquadMagnitudeSquared(const BiquadCoeffs& c, double omega) noexcept;
+
+    void updateOversamplingAndLatency(const GlobalParams& p) noexcept;
+    double processAnalogueStage(PathState& st, double sample, double drive, int modelIndex, bool isPost, double sampleRate) noexcept;
+    double processSoftClip(PathState& st, double sample) noexcept;
+    void pushRtaSamples(float preMono, float postMono) noexcept;
 
     double currentSampleRate { 44100.0 };
-    std::array<PathState, NEQ::params::pathCount> pathStates;
+    int maxBlockSize { 512 };
+    int activeOsIndex { 0 }; // 0=1x, 1=2x, 2=4x, 3=8x
+    int activePhaseMode { params::phaseMinimum };
+    std::atomic<int> reportedLatencySamples { 0 };
+
+    std::array<std::unique_ptr<juce::dsp::Oversampling<float>>, 4> oversamplers;
+    std::array<PathState, params::pathCount> pathStates;
+
+    // Smoothed global controls
+    juce::LinearSmoothedValue<float> smoothInGain;
+    juce::LinearSmoothedValue<float> smoothOutGain;
+    juce::LinearSmoothedValue<float> smoothWidth;
+    juce::LinearSmoothedValue<float> smoothDrive;
+    juce::LinearSmoothedValue<float> smoothBypassMix;
+    juce::LinearSmoothedValue<float> smoothMsMix;
+    juce::LinearSmoothedValue<float> smoothAutoGain;
+
+    // K-weighted linked auto-gain
+    std::array<KWeightFilter, params::pathCount> kWeightDry;
+    std::array<KWeightFilter, params::pathCount> kWeightWet;
+    double dryKPowerAvg { 1.0e-6 };
+    double wetKPowerAvg { 1.0e-6 };
+
+    // Dry delay line for latency-aligned bypass & DELTA
+    static constexpr int kMaxDelaySamples = 16384;
+    std::array<std::vector<float>, params::pathCount> dryDelayBuf;
+    int dryDelayWritePos { 0 };
+    juce::AudioBuffer<float> dryAlignedBuf;
+
+    // Meters & RTA ring buffers
+    std::atomic<float> meterInL { 0.0f };
+    std::atomic<float> meterInR { 0.0f };
+    std::atomic<float> meterOutL { 0.0f };
+    std::atomic<float> meterOutR { 0.0f };
+    std::atomic<float> meterAutoGainDb { 0.0f };
+    std::array<std::array<std::atomic<float>, params::bandCount>, params::pathCount> meterDynGainDb {};
+
+    std::array<float, kRtaFftSize> rtaPreRing {};
+    std::array<float, kRtaFftSize> rtaPostRing {};
+    std::atomic<int> rtaWritePos { 0 };
 };
 } // namespace NEQ

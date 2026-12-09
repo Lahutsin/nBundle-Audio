@@ -9,6 +9,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 option(NCOMP_FETCH_JUCE "Fetch JUCE via FetchContent" ON)
 option(NCOMP_ENABLE_TESTS "Build nComp JUCE tests" OFF)
 option(NCOMP_BUILD_ANALYSIS "Build the nComp offline analysis harness" ON)
+option(NCOMP_COPY_PLUGIN_AFTER_BUILD "Copy built plug-ins to standard system folders" ON)
 
 include(FetchContent)
 
@@ -44,7 +45,7 @@ juce_add_plugin(nComp
   NEEDS_MIDI_OUTPUT FALSE
   IS_MIDI_EFFECT FALSE
   EDITOR_WANTS_KEYBOARD_FOCUS FALSE
-  COPY_PLUGIN_AFTER_BUILD TRUE
+  COPY_PLUGIN_AFTER_BUILD ${NCOMP_COPY_PLUGIN_AFTER_BUILD}
   PRODUCT_NAME "nComp"
   VST3_CATEGORIES "Fx" "Dynamics"
   AU_MAIN_TYPE kAudioUnitType_Effect

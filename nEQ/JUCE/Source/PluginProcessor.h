@@ -4,6 +4,7 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include "Parameters.h"
 #include "NEQProcessor.h"
+#include "PresetLibrary.h"
 
 class NEQAudioProcessor : public juce::AudioProcessor
 {
@@ -24,23 +25,45 @@ public:
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 0.0; }
+    double getTailLengthSeconds() const override { return 0.05; }
 
-    int getNumPrograms() override { return 1; }
-    int getCurrentProgram() override { return 0; }
-    void setCurrentProgram(int) override {}
-    const juce::String getProgramName(int) override { return {}; }
+    int getNumPrograms() override { return static_cast<int>(NEQ::presets::kFactoryPresets.size()); }
+    int getCurrentProgram() override { return currentPresetIndex; }
+    void setCurrentProgram(int index) override;
+    const juce::String getProgramName(int index) override;
     void changeProgramName(int, const juce::String&) override {}
 
     void getStateInformation(juce::MemoryBlock& destData) override;
     void setStateInformation(const void* data, int sizeInBytes) override;
 
     juce::AudioProcessorValueTreeState& getState() noexcept { return apvts; }
+    juce::UndoManager& getUndoManager() noexcept { return undoManager; }
+    const NEQ::Processor& getDsp() const noexcept { return dsp; }
+    double getActiveSampleRate() const noexcept { return activeSampleRate; }
+
+    // Presets
+    juce::String getCurrentPresetName() const;
+    bool savePresetToFile(const juce::File& file);
+    bool loadPresetFromFile(const juce::File& file);
+
+    // A/B Compare
+    void selectSlot(bool slotB);
+    void copyActiveToInactive();
+    bool isSlotBActive() const noexcept { return slotBActive; }
 
 private:
     juce::AudioProcessorValueTreeState apvts;
     juce::UndoManager undoManager;
     NEQ::Processor dsp;
+    double activeSampleRate { 44100.0 };
+    int lastReportedLatency { 0 };
+
+    int currentPresetIndex { 0 };
+    juce::String customPresetName;
+
+    bool slotBActive { false };
+    juce::ValueTree slotAState;
+    juce::ValueTree slotBState;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NEQAudioProcessor)
 };

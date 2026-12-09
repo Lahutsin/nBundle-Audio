@@ -1,69 +1,150 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <juce_audio_processors/juce_audio_processors.h>
 
 namespace NEQ::params
 {
+// Global parameters
 static constexpr auto eqIn = "eqIn";
 static constexpr auto msMode = "msMode";
 static constexpr auto linkChannels = "linkChannels";
 static constexpr auto eqModel = "eqModel";
+static constexpr auto phaseMode = "phaseMode";
+static constexpr auto oversampling = "oversampling";
+static constexpr auto drive = "drive";
 static constexpr auto stereoWidth = "stereoWidth";
 static constexpr auto inputGain = "inputGain";
 static constexpr auto outputGain = "outputGain";
+static constexpr auto autoGain = "autoGain";
+static constexpr auto delta = "delta";
+static constexpr auto softClip = "softClip";
+static constexpr auto soloBand = "soloBand";
+
+// Per-path parameter base IDs (Path 0 = base, Path 1 = base + "B")
 static constexpr auto blackModeBase = "blackMode";
+
+static constexpr auto hpfEnableBase = "hpfEnable";
+static constexpr auto hpfFreqBase = "hpfFreq";
+static constexpr auto hpfSlopeBase = "hpfSlope";
+
+static constexpr auto lpfEnableBase = "lpfEnable";
+static constexpr auto lpfFreqBase = "lpfFreq";
+static constexpr auto lpfSlopeBase = "lpfSlope";
+
 static constexpr auto hfGainBase = "hfGain";
 static constexpr auto hfFreqBase = "hfFreq";
 static constexpr auto hfBellBase = "hfBell";
 static constexpr auto hfEnableBase = "hfEnable";
+static constexpr auto hfDynThreshBase = "hfDynThresh";
+static constexpr auto hfDynRangeBase = "hfDynRange";
+
 static constexpr auto hmfGainBase = "hmfGain";
 static constexpr auto hmfFreqBase = "hmfFreq";
 static constexpr auto hmfQBase = "hmfQ";
 static constexpr auto hmfEnableBase = "hmfEnable";
+static constexpr auto hmfDynThreshBase = "hmfDynThresh";
+static constexpr auto hmfDynRangeBase = "hmfDynRange";
+
 static constexpr auto lmfGainBase = "lmfGain";
 static constexpr auto lmfFreqBase = "lmfFreq";
 static constexpr auto lmfQBase = "lmfQ";
 static constexpr auto lmfEnableBase = "lmfEnable";
+static constexpr auto lmfDynThreshBase = "lmfDynThresh";
+static constexpr auto lmfDynRangeBase = "lmfDynRange";
+
 static constexpr auto lfGainBase = "lfGain";
 static constexpr auto lfFreqBase = "lfFreq";
 static constexpr auto lfBellBase = "lfBell";
 static constexpr auto lfEnableBase = "lfEnable";
+static constexpr auto lfDynThreshBase = "lfDynThresh";
+static constexpr auto lfDynRangeBase = "lfDynRange";
 
 static constexpr int pathCount = 2;
-static constexpr int kEqModelCount = 5;
+static constexpr int bandCount = 4; // 0: LF, 1: LMF, 2: HMF, 3: HF
+static constexpr int kEqModelCount = 6;
 static constexpr int kEqModelDefault = 0;
 
 enum EqModel
 {
-    modelA = 0,
-    modelB,
-    modelC,
-    modelD,
-    modelF
+    modelClean = 0,
+    modelBriE,
+    modelBriG,
+    modelUsa,
+    modelClassA,
+    modelAir
 };
 
-inline constexpr std::array<const char*, kEqModelCount> kEqModelNames { "Mode A", "Mode B", "Mode C", "Mode D", "Mode F" };
+inline constexpr std::array<const char*, kEqModelCount> kEqModelNames {
+    "CLEAN", "BRI-E", "BRI-G", "USA", "CL-A", "AIR"
+};
+
+inline constexpr std::array<const char*, kEqModelCount> kEqModelDescriptions {
+    "MASTERING PRECISION EQ",
+    "BRITISH E-SERIES CONSOLE",
+    "BRITISH G-SERIES BLACK",
+    "AMERICAN PROPORTIONAL-Q",
+    "CLASS-A INDUCTOR WARMTH",
+    "PASSIVE TUBE AIR BAND"
+};
+
+enum PhaseMode
+{
+    phaseMinimum = 0,
+    phaseNatural,
+    phaseLinear
+};
+
+static constexpr int kPhaseModeCount = 3;
+inline constexpr std::array<const char*, kPhaseModeCount> kPhaseModeNames { "MIN", "NAT", "LIN" };
+
+static constexpr int kOversamplingCount = 4;
+inline constexpr std::array<const char*, kOversamplingCount> kOversamplingNames { "1x", "2x", "4x", "8x" };
+
+static constexpr int kSlopeCount = 4;
+inline constexpr std::array<const char*, kSlopeCount> kSlopeNames { "6 dB", "12 dB", "18 dB", "24 dB" };
+
+static constexpr int kSoloBandCount = 5;
+inline constexpr std::array<const char*, kSoloBandCount> kSoloBandNames { "OFF", "LF", "LMF", "HMF", "HF" };
 
 struct PathParameterIds
 {
     juce::String blackMode;
+    juce::String hpfEnable;
+    juce::String hpfFreq;
+    juce::String hpfSlope;
+    juce::String lpfEnable;
+    juce::String lpfFreq;
+    juce::String lpfSlope;
+
     juce::String hfGain;
     juce::String hfFreq;
     juce::String hfBell;
     juce::String hfEnable;
+    juce::String hfDynThresh;
+    juce::String hfDynRange;
+
     juce::String hmfGain;
     juce::String hmfFreq;
     juce::String hmfQ;
     juce::String hmfEnable;
+    juce::String hmfDynThresh;
+    juce::String hmfDynRange;
+
     juce::String lmfGain;
     juce::String lmfFreq;
     juce::String lmfQ;
     juce::String lmfEnable;
+    juce::String lmfDynThresh;
+    juce::String lmfDynRange;
+
     juce::String lfGain;
     juce::String lfFreq;
     juce::String lfBell;
     juce::String lfEnable;
+    juce::String lfDynThresh;
+    juce::String lfDynRange;
 };
 
 inline juce::String parameterIdForPath(int pathIndex, const char* baseId)
@@ -75,81 +156,59 @@ inline PathParameterIds idsForPath(int pathIndex)
 {
     return {
         parameterIdForPath(pathIndex, blackModeBase),
+        parameterIdForPath(pathIndex, hpfEnableBase),
+        parameterIdForPath(pathIndex, hpfFreqBase),
+        parameterIdForPath(pathIndex, hpfSlopeBase),
+        parameterIdForPath(pathIndex, lpfEnableBase),
+        parameterIdForPath(pathIndex, lpfFreqBase),
+        parameterIdForPath(pathIndex, lpfSlopeBase),
+
         parameterIdForPath(pathIndex, hfGainBase),
         parameterIdForPath(pathIndex, hfFreqBase),
         parameterIdForPath(pathIndex, hfBellBase),
         parameterIdForPath(pathIndex, hfEnableBase),
+        parameterIdForPath(pathIndex, hfDynThreshBase),
+        parameterIdForPath(pathIndex, hfDynRangeBase),
+
         parameterIdForPath(pathIndex, hmfGainBase),
         parameterIdForPath(pathIndex, hmfFreqBase),
         parameterIdForPath(pathIndex, hmfQBase),
         parameterIdForPath(pathIndex, hmfEnableBase),
+        parameterIdForPath(pathIndex, hmfDynThreshBase),
+        parameterIdForPath(pathIndex, hmfDynRangeBase),
+
         parameterIdForPath(pathIndex, lmfGainBase),
         parameterIdForPath(pathIndex, lmfFreqBase),
         parameterIdForPath(pathIndex, lmfQBase),
         parameterIdForPath(pathIndex, lmfEnableBase),
+        parameterIdForPath(pathIndex, lmfDynThreshBase),
+        parameterIdForPath(pathIndex, lmfDynRangeBase),
+
         parameterIdForPath(pathIndex, lfGainBase),
         parameterIdForPath(pathIndex, lfFreqBase),
         parameterIdForPath(pathIndex, lfBellBase),
-        parameterIdForPath(pathIndex, lfEnableBase)
+        parameterIdForPath(pathIndex, lfEnableBase),
+        parameterIdForPath(pathIndex, lfDynThreshBase),
+        parameterIdForPath(pathIndex, lfDynRangeBase)
     };
 }
 
-inline constexpr std::array<float, 8> kHfFrequencies { 1500.0f, 2000.0f, 3000.0f, 5000.0f, 8000.0f, 12000.0f, 16000.0f, 18000.0f };
-inline constexpr std::array<float, 9> kHmfFrequencies { 600.0f, 800.0f, 1000.0f, 1500.0f, 2000.0f, 3000.0f, 4500.0f, 6000.0f, 7000.0f };
-inline constexpr std::array<float, 9> kLmfFrequencies { 200.0f, 300.0f, 400.0f, 600.0f, 800.0f, 1000.0f, 1500.0f, 2000.0f, 2500.0f };
-inline constexpr std::array<float, 9> kLfFrequencies { 30.0f, 40.0f, 60.0f, 100.0f, 150.0f, 220.0f, 300.0f, 400.0f, 450.0f };
-inline constexpr std::array<float, 10> kQValues { 0.2f, 0.35f, 0.5f, 0.8f, 1.2f, 1.8f, 2.8f, 4.0f, 5.5f, 7.0f };
-
-template <size_t N>
-inline float piecewiseValueFromNormalised(const std::array<float, N>& anchors, float proportion)
+inline juce::NormalisableRange<float> makeLogRange(float minVal, float maxVal, float step = 0.0f)
 {
-    proportion = juce::jlimit(0.0f, 1.0f, proportion);
-
-    if (proportion <= 0.0f)
-        return anchors.front();
-
-    if (proportion >= 1.0f)
-        return anchors.back();
-
-    const auto scaled = proportion * static_cast<float>(N - 1);
-    const auto index = static_cast<size_t>(juce::jlimit(0, static_cast<int>(N) - 2, static_cast<int>(scaled)));
-    const auto segment = scaled - static_cast<float>(index);
-    return juce::jmap(segment, anchors[index], anchors[index + 1]);
-}
-
-template <size_t N>
-inline float piecewiseNormalisedFromValue(const std::array<float, N>& anchors, float value)
-{
-    value = juce::jlimit(anchors.front(), anchors.back(), value);
-
-    for (size_t index = 1; index < N; ++index)
-    {
-        if (value <= anchors[index])
-        {
-            const auto start = anchors[index - 1];
-            const auto end = anchors[index];
-            const auto span = end - start;
-            const auto segment = span > 0.0f ? (value - start) / span : 0.0f;
-            return (static_cast<float>(index - 1) + segment) / static_cast<float>(N - 1);
-        }
-    }
-
-    return 1.0f;
-}
-
-template <size_t N>
-inline juce::NormalisableRange<float> makeAnchoredRange(const std::array<float, N>& anchors)
-{
+    const float logMin = std::log(minVal);
+    const float logMax = std::log(maxVal);
     return {
-        anchors.front(),
-        anchors.back(),
-        [&anchors] (float, float, float proportion)
+        minVal,
+        maxVal,
+        [logMin, logMax, step](float, float, float proportion)
         {
-            return piecewiseValueFromNormalised(anchors, proportion);
+            const float v = std::exp(logMin + juce::jlimit(0.0f, 1.0f, proportion) * (logMax - logMin));
+            return step > 0.0f ? std::round(v / step) * step : v;
         },
-        [&anchors] (float, float, float value)
+        [logMin, logMax](float, float, float value)
         {
-            return piecewiseNormalisedFromValue(anchors, value);
+            const float clamped = juce::jlimit(std::exp(logMin), std::exp(logMax), value);
+            return juce::jlimit(0.0f, 1.0f, (std::log(clamped) - logMin) / (logMax - logMin));
         }
     };
 }
@@ -160,20 +219,51 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
 
     std::vector<std::unique_ptr<RangedAudioParameter>> parameters;
 
-    const auto gainRange = NormalisableRange<float>{ -15.0f, 15.0f, 0.1f };
-    const auto hmfFreqRange = makeAnchoredRange(kHmfFrequencies);
-    const auto lmfFreqRange = makeAnchoredRange(kLmfFrequencies);
-    const auto hfFreqRange = makeAnchoredRange(kHfFrequencies);
-    const auto lfFreqRange = makeAnchoredRange(kLfFrequencies);
-    const auto qRange = makeAnchoredRange(kQValues);
+    const auto gainRange = NormalisableRange<float>{ -15.0f, 15.0f, 0.05f };
+    const auto ioGainRange = NormalisableRange<float>{ -18.0f, 18.0f, 0.05f };
+    const auto dynThreshRange = NormalisableRange<float>{ -48.0f, 0.0f, 0.1f };
+    const auto dynRangeRange = NormalisableRange<float>{ -12.0f, 12.0f, 0.1f };
 
-    parameters.emplace_back(std::make_unique<AudioParameterBool>(ParameterID{ eqIn, 1 }, "IN", true));
-    parameters.emplace_back(std::make_unique<AudioParameterBool>(ParameterID{ msMode, 1 }, "M/S", false));
-    parameters.emplace_back(std::make_unique<AudioParameterBool>(ParameterID{ linkChannels, 1 }, "LINK", true));
-    parameters.emplace_back(std::make_unique<AudioParameterChoice>(ParameterID{ eqModel, 1 }, "EQ Model", StringArray{ "Mode A", "Mode B", "Mode C", "Mode D", "Mode F" }, kEqModelDefault));
-    parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ stereoWidth, 1 }, "Stereo Width", NormalisableRange<float>{ 0.0f, 2.0f, 0.01f }, 1.0f, AudioParameterFloatAttributes{}.withLabel("V")));
-    parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ inputGain, 1 }, "Input Gain", NormalisableRange<float>{ -12.0f, 12.0f, 0.01f }, 0.0f, AudioParameterFloatAttributes{}.withLabel("dB")));
-    parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ outputGain, 1 }, "Output Gain", NormalisableRange<float>{ -12.0f, 12.0f, 0.01f }, 0.0f, AudioParameterFloatAttributes{}.withLabel("dB")));
+    const auto hpfFreqRange = makeLogRange(10.0f, 350.0f);
+    const auto lpfFreqRange = makeLogRange(4000.0f, 30000.0f);
+    const auto lfFreqRange = makeLogRange(20.0f, 500.0f);
+    const auto lmfFreqRange = makeLogRange(150.0f, 2500.0f);
+    const auto hmfFreqRange = makeLogRange(500.0f, 8000.0f);
+    const auto hfFreqRange = makeLogRange(1500.0f, 22000.0f);
+    const auto qRange = makeLogRange(0.2f, 10.0f);
+
+    parameters.emplace_back(std::make_unique<AudioParameterBool>(ParameterID{ eqIn, 1 }, "Power", true));
+    parameters.emplace_back(std::make_unique<AudioParameterBool>(ParameterID{ msMode, 1 }, "M/S Mode", false));
+    parameters.emplace_back(std::make_unique<AudioParameterBool>(ParameterID{ linkChannels, 1 }, "Link Channels", true));
+    parameters.emplace_back(std::make_unique<AudioParameterChoice>(
+        ParameterID{ eqModel, 1 }, "EQ Topology",
+        StringArray{ "CLEAN", "BRI-E", "BRI-G", "USA", "CL-A", "AIR" }, kEqModelDefault));
+    parameters.emplace_back(std::make_unique<AudioParameterChoice>(
+        ParameterID{ phaseMode, 1 }, "Phase Mode",
+        StringArray{ "MIN", "NAT", "LIN" }, 0));
+    parameters.emplace_back(std::make_unique<AudioParameterChoice>(
+        ParameterID{ oversampling, 1 }, "Oversampling",
+        StringArray{ "1x", "2x", "4x", "8x" }, 1));
+    parameters.emplace_back(std::make_unique<AudioParameterFloat>(
+        ParameterID{ drive, 1 }, "Drive", NormalisableRange<float>{ 0.0f, 100.0f, 0.5f }, 0.0f,
+        AudioParameterFloatAttributes{}.withLabel("%")));
+    parameters.emplace_back(std::make_unique<AudioParameterFloat>(
+        ParameterID{ stereoWidth, 1 }, "Stereo Width", NormalisableRange<float>{ 0.0f, 200.0f, 0.5f }, 100.0f,
+        AudioParameterFloatAttributes{}.withLabel("%")));
+    parameters.emplace_back(std::make_unique<AudioParameterFloat>(
+        ParameterID{ inputGain, 1 }, "Input Gain", ioGainRange, 0.0f,
+        AudioParameterFloatAttributes{}.withLabel("dB")));
+    parameters.emplace_back(std::make_unique<AudioParameterFloat>(
+        ParameterID{ outputGain, 1 }, "Output Gain", ioGainRange, 0.0f,
+        AudioParameterFloatAttributes{}.withLabel("dB")));
+    parameters.emplace_back(std::make_unique<AudioParameterBool>(ParameterID{ autoGain, 1 }, "Auto Gain", false));
+    parameters.emplace_back(std::make_unique<AudioParameterBool>(ParameterID{ delta, 1 }, "Delta Listen", false));
+    parameters.emplace_back(std::make_unique<AudioParameterBool>(ParameterID{ softClip, 1 }, "Soft Clip", false));
+    parameters.emplace_back(std::make_unique<AudioParameterChoice>(
+        ParameterID{ soloBand, 1 }, "Solo Band",
+        StringArray{ "OFF", "LF", "LMF", "HMF", "HF" }, 0));
+
+    const StringArray slopeChoices{ "6 dB", "12 dB", "18 dB", "24 dB" };
 
     for (int pathIndex = 0; pathIndex < pathCount; ++pathIndex)
     {
@@ -182,25 +272,41 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
 
         parameters.emplace_back(std::make_unique<AudioParameterBool>(ParameterID{ ids.blackMode, 1 }, pathName + " BLK", false));
 
-        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.hfGain, 1 }, pathName + " HF Gain", gainRange, 0.0f, AudioParameterFloatAttributes{}.withLabel("dB")));
-        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.hfFreq, 1 }, pathName + " HF Frequency", hfFreqRange, 6500.0f, AudioParameterFloatAttributes{}.withLabel("Hz")));
-        parameters.emplace_back(std::make_unique<AudioParameterBool>(ParameterID{ ids.hfBell, 1 }, pathName + " HF Bell", false));
-        parameters.emplace_back(std::make_unique<AudioParameterBool>(ParameterID{ ids.hfEnable, 1 }, pathName + " HF Enable", true));
+        parameters.emplace_back(std::make_unique<AudioParameterBool>(ParameterID{ ids.hpfEnable, 1 }, pathName + " HPF Enable", false));
+        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.hpfFreq, 1 }, pathName + " HPF Frequency", hpfFreqRange, 25.0f, AudioParameterFloatAttributes{}.withLabel("Hz")));
+        parameters.emplace_back(std::make_unique<AudioParameterChoice>(ParameterID{ ids.hpfSlope, 1 }, pathName + " HPF Slope", slopeChoices, 1));
 
-        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.hmfGain, 1 }, pathName + " HMF Gain", gainRange, 0.0f, AudioParameterFloatAttributes{}.withLabel("dB")));
-        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.hmfFreq, 1 }, pathName + " HMF Frequency", hmfFreqRange, 2000.0f, AudioParameterFloatAttributes{}.withLabel("Hz")));
-        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.hmfQ, 1 }, pathName + " HMF Q", qRange, 1.5f));
-        parameters.emplace_back(std::make_unique<AudioParameterBool>(ParameterID{ ids.hmfEnable, 1 }, pathName + " HMF Enable", true));
-
-        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.lmfGain, 1 }, pathName + " LMF Gain", gainRange, 0.0f, AudioParameterFloatAttributes{}.withLabel("dB")));
-        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.lmfFreq, 1 }, pathName + " LMF Frequency", lmfFreqRange, 800.0f, AudioParameterFloatAttributes{}.withLabel("Hz")));
-        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.lmfQ, 1 }, pathName + " LMF Q", qRange, 1.5f));
-        parameters.emplace_back(std::make_unique<AudioParameterBool>(ParameterID{ ids.lmfEnable, 1 }, pathName + " LMF Enable", true));
+        parameters.emplace_back(std::make_unique<AudioParameterBool>(ParameterID{ ids.lpfEnable, 1 }, pathName + " LPF Enable", false));
+        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.lpfFreq, 1 }, pathName + " LPF Frequency", lpfFreqRange, 22000.0f, AudioParameterFloatAttributes{}.withLabel("Hz")));
+        parameters.emplace_back(std::make_unique<AudioParameterChoice>(ParameterID{ ids.lpfSlope, 1 }, pathName + " LPF Slope", slopeChoices, 1));
 
         parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.lfGain, 1 }, pathName + " LF Gain", gainRange, 0.0f, AudioParameterFloatAttributes{}.withLabel("dB")));
-        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.lfFreq, 1 }, pathName + " LF Frequency", lfFreqRange, 150.0f, AudioParameterFloatAttributes{}.withLabel("Hz")));
+        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.lfFreq, 1 }, pathName + " LF Frequency", lfFreqRange, 80.0f, AudioParameterFloatAttributes{}.withLabel("Hz")));
         parameters.emplace_back(std::make_unique<AudioParameterBool>(ParameterID{ ids.lfBell, 1 }, pathName + " LF Bell", false));
         parameters.emplace_back(std::make_unique<AudioParameterBool>(ParameterID{ ids.lfEnable, 1 }, pathName + " LF Enable", true));
+        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.lfDynThresh, 1 }, pathName + " LF Dyn Thresh", dynThreshRange, -18.0f, AudioParameterFloatAttributes{}.withLabel("dB")));
+        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.lfDynRange, 1 }, pathName + " LF Dyn Range", dynRangeRange, 0.0f, AudioParameterFloatAttributes{}.withLabel("dB")));
+
+        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.lmfGain, 1 }, pathName + " LMF Gain", gainRange, 0.0f, AudioParameterFloatAttributes{}.withLabel("dB")));
+        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.lmfFreq, 1 }, pathName + " LMF Frequency", lmfFreqRange, 450.0f, AudioParameterFloatAttributes{}.withLabel("Hz")));
+        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.lmfQ, 1 }, pathName + " LMF Q", qRange, 1.0f));
+        parameters.emplace_back(std::make_unique<AudioParameterBool>(ParameterID{ ids.lmfEnable, 1 }, pathName + " LMF Enable", true));
+        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.lmfDynThresh, 1 }, pathName + " LMF Dyn Thresh", dynThreshRange, -18.0f, AudioParameterFloatAttributes{}.withLabel("dB")));
+        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.lmfDynRange, 1 }, pathName + " LMF Dyn Range", dynRangeRange, 0.0f, AudioParameterFloatAttributes{}.withLabel("dB")));
+
+        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.hmfGain, 1 }, pathName + " HMF Gain", gainRange, 0.0f, AudioParameterFloatAttributes{}.withLabel("dB")));
+        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.hmfFreq, 1 }, pathName + " HMF Frequency", hmfFreqRange, 2400.0f, AudioParameterFloatAttributes{}.withLabel("Hz")));
+        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.hmfQ, 1 }, pathName + " HMF Q", qRange, 1.0f));
+        parameters.emplace_back(std::make_unique<AudioParameterBool>(ParameterID{ ids.hmfEnable, 1 }, pathName + " HMF Enable", true));
+        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.hmfDynThresh, 1 }, pathName + " HMF Dyn Thresh", dynThreshRange, -18.0f, AudioParameterFloatAttributes{}.withLabel("dB")));
+        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.hmfDynRange, 1 }, pathName + " HMF Dyn Range", dynRangeRange, 0.0f, AudioParameterFloatAttributes{}.withLabel("dB")));
+
+        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.hfGain, 1 }, pathName + " HF Gain", gainRange, 0.0f, AudioParameterFloatAttributes{}.withLabel("dB")));
+        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.hfFreq, 1 }, pathName + " HF Frequency", hfFreqRange, 8000.0f, AudioParameterFloatAttributes{}.withLabel("Hz")));
+        parameters.emplace_back(std::make_unique<AudioParameterBool>(ParameterID{ ids.hfBell, 1 }, pathName + " HF Bell", false));
+        parameters.emplace_back(std::make_unique<AudioParameterBool>(ParameterID{ ids.hfEnable, 1 }, pathName + " HF Enable", true));
+        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.hfDynThresh, 1 }, pathName + " HF Dyn Thresh", dynThreshRange, -18.0f, AudioParameterFloatAttributes{}.withLabel("dB")));
+        parameters.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ ids.hfDynRange, 1 }, pathName + " HF Dyn Range", dynRangeRange, 0.0f, AudioParameterFloatAttributes{}.withLabel("dB")));
     }
 
     return { parameters.begin(), parameters.end() };

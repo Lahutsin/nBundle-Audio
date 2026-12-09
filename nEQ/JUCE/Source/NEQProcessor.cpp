@@ -1,1005 +1,1380 @@
 #include "NEQProcessor.h"
 
-#include <complex>
+#include <algorithm>
 #include <cmath>
-#include "Parameters.h"
+#include <complex>
 
 namespace NEQ
 {
 namespace
 {
-constexpr int kAutoGainProbeCount = 513;
-constexpr double kAutoGainPowerFloor = 1.0e-9;
-constexpr double kAdaptiveAutoGainTimeSeconds = 0.35;
-constexpr float kAdaptiveAutoGainLimitDb = 6.0f;
-constexpr float kMidSideNormaliser = 0.70710678118f;
-constexpr int kLinearPhaseDesignFftSize = 1024;
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kTwoPi = 2.0 * kPi;
+constexpr float kMidSideNorm = 0.7071067811865475244f;
+constexpr int kDynControlInterval = 16;
 
-float modelEffectStrength(int modelIndex) noexcept
+float getFloatParam(juce::AudioProcessorValueTreeState& state, const juce::String& id, float fallback) noexcept
 {
-    switch (modelIndex)
-    {
-        case params::modelB:
-            return 0.80f;
-        case params::modelC:
-            return 0.95f;
-        case params::modelF:
-            return 0.70f;
-        default:
-            return 1.0f;
-    }
-}
-
-float scaleFromUnity(float value, float strength) noexcept
-{
-    return 1.0f + (value - 1.0f) * strength;
-}
-
-float scaleOffset(float value, float strength) noexcept
-{
-    return value * strength;
-}
-
-double aWeightingMagnitudeSquared(double frequency) noexcept
-{
-    const auto f2 = frequency * frequency;
-    const auto numerator = std::pow(12200.0, 2.0) * f2 * f2;
-    const auto denominator = (f2 + std::pow(20.6, 2.0))
-                           * std::sqrt((f2 + std::pow(107.7, 2.0)) * (f2 + std::pow(737.9, 2.0)))
-                           * (f2 + std::pow(12200.0, 2.0));
-
-    if (denominator <= 1.0e-18)
-        return 0.0;
-
-    constexpr double kAWeightingNormalisation = 1.2588966;
-    const auto magnitude = kAWeightingNormalisation * numerator / denominator;
-    return magnitude * magnitude;
-}
-
-float blackmanWindow(int index, int size) noexcept
-{
-    if (size <= 1)
-        return 1.0f;
-
-    const auto proportion = static_cast<double>(index) / static_cast<double>(size - 1);
-    const auto angle = 2.0 * juce::MathConstants<double>::pi * proportion;
-    return static_cast<float>(0.42 - 0.5 * std::cos(angle) + 0.08 * std::cos(2.0 * angle));
-}
-
-coeff::Biquad identityBiquad() noexcept
-{
-    return { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
-}
-}
-
-void Processor::prepare(const juce::dsp::ProcessSpec& spec)
-{
-    currentSampleRate = spec.sampleRate;
-
-    for (auto& pathState : pathStates)
-    {
-        pathState.outputGain.reset(spec.sampleRate, 0.05);
-        pathState.outputGain.setCurrentAndTargetValue(1.0f);
-        pathState.dryPowerAverage = 1.0;
-        pathState.wetPowerAverage = 1.0;
-        pathState.staticAutoGainDb = 0.0f;
-        pathState.adaptiveAutoGainDb = 0.0f;
-        initialiseLinearPhaseKernel(pathState);
-        pathState.lookupStateValid = false;
-    }
-}
-
-void Processor::reset() noexcept
-{
-    for (auto& pathState : pathStates)
-    {
-        pathState.firDelayLine.fill(0.0f);
-        pathState.firWriteIndex = 0;
-        pathState.outputGain.setCurrentAndTargetValue(pathState.outputGain.getTargetValue());
-        pathState.dryPowerAverage = 1.0;
-        pathState.wetPowerAverage = 1.0;
-        pathState.adaptiveAutoGainDb = 0.0f;
-    }
-}
-
-float Processor::getFloatParam(juce::AudioProcessorValueTreeState& state, const juce::String& id, float fallback) noexcept
-{
-    if (auto* value = state.getRawParameterValue(id))
-        return value->load();
-
+    if (auto* v = state.getRawParameterValue(id))
+        return v->load(std::memory_order_relaxed);
     return fallback;
 }
 
-bool Processor::getBoolParam(juce::AudioProcessorValueTreeState& state, const juce::String& id, bool fallback) noexcept
+bool getBoolParam(juce::AudioProcessorValueTreeState& state, const juce::String& id, bool fallback) noexcept
 {
     return getFloatParam(state, id, fallback ? 1.0f : 0.0f) >= 0.5f;
 }
 
-int Processor::getChoiceParam(juce::AudioProcessorValueTreeState& state, const juce::String& id, int fallback, int maxExclusive) noexcept
+int getChoiceParam(juce::AudioProcessorValueTreeState& state, const juce::String& id, int fallback, int maxExclusive) noexcept
 {
-    return juce::jlimit(0, juce::jmax(0, maxExclusive - 1), juce::roundToInt(getFloatParam(state, id, static_cast<float>(fallback))));
+    return juce::jlimit(0, juce::jmax(0, maxExclusive - 1),
+                        juce::roundToInt(getFloatParam(state, id, static_cast<float>(fallback))));
 }
 
-template <size_t N>
-Processor::AxisInterpolation Processor::interpolationForValue(const std::array<float, N>& values, float target) noexcept
+bool samePathParams(const PathParams& a, const PathParams& b) noexcept
 {
-    target = juce::jlimit(values.front(), values.back(), target);
+    if (a.blackMode != b.blackMode
+        || a.hpfEnable != b.hpfEnable || std::abs(a.hpfFreqHz - b.hpfFreqHz) > 1.0e-3f || a.hpfSlope != b.hpfSlope
+        || a.lpfEnable != b.lpfEnable || std::abs(a.lpfFreqHz - b.lpfFreqHz) > 1.0e-2f || a.lpfSlope != b.lpfSlope)
+        return false;
 
-    if (target <= values.front())
-        return { 0, 0, 0.0f };
-
-    if (target >= values.back())
-        return { static_cast<int>(N) - 1, static_cast<int>(N) - 1, 0.0f };
-
-    for (size_t index = 1; index < N; ++index)
+    for (size_t i = 0; i < params::bandCount; ++i)
     {
-        if (target <= values[index])
-        {
-            const auto lower = static_cast<int>(index - 1);
-            const auto upper = static_cast<int>(index);
-            const auto span = values[index] - values[index - 1];
-            const auto amount = span > 0.0f ? (target - values[index - 1]) / span : 0.0f;
-            return { lower, upper, juce::jlimit(0.0f, 1.0f, amount) };
-        }
+        const auto& ba = a.bands[i];
+        const auto& bb = b.bands[i];
+        if (ba.enabled != bb.enabled || ba.bell != bb.bell
+            || std::abs(ba.freqHz - bb.freqHz) > 1.0e-3f
+            || std::abs(ba.gainDb - bb.gainDb) > 1.0e-3f
+            || std::abs(ba.q - bb.q) > 1.0e-3f)
+            return false;
     }
-
-    return { static_cast<int>(N) - 1, static_cast<int>(N) - 1, 0.0f };
+    return true;
 }
 
-bool Processor::isSameLookupState(const LookupState& a, const LookupState& b) noexcept
+inline double dbToGain(double db) noexcept
 {
-    return a.enabled == b.enabled
-        && a.hfEnabled == b.hfEnabled
-        && a.hmfEnabled == b.hmfEnabled
-        && a.lmfEnabled == b.lmfEnabled
-        && a.lfEnabled == b.lfEnabled
-        && a.blackMode == b.blackMode
-        && a.hfBell == b.hfBell
-        && a.lfBell == b.lfBell
-        && isSameAxisInterpolation(a.sampleRate, b.sampleRate)
-        && isSameAxisInterpolation(a.hfGain, b.hfGain)
-        && isSameAxisInterpolation(a.hfFreq, b.hfFreq)
-        && isSameAxisInterpolation(a.hmfGain, b.hmfGain)
-        && isSameAxisInterpolation(a.hmfFreq, b.hmfFreq)
-        && isSameAxisInterpolation(a.hmfQ, b.hmfQ)
-        && isSameAxisInterpolation(a.lmfGain, b.lmfGain)
-        && isSameAxisInterpolation(a.lmfFreq, b.lmfFreq)
-        && isSameAxisInterpolation(a.lmfQ, b.lmfQ)
-        && isSameAxisInterpolation(a.lfGain, b.lfGain)
-        && isSameAxisInterpolation(a.lfFreq, b.lfFreq);
+    return std::pow(10.0, db * 0.05);
 }
 
-bool Processor::isSameAxisInterpolation(const AxisInterpolation& a, const AxisInterpolation& b) noexcept
+inline double gainToDb(double g) noexcept
 {
-    return a.lowerIndex == b.lowerIndex
-        && a.upperIndex == b.upperIndex
-        && std::abs(a.amount - b.amount) < 1.0e-6f;
+    return 20.0 * std::log10(juce::jmax(1.0e-12, g));
 }
 
-void Processor::initialiseLinearPhaseKernel(PathState& pathState) noexcept
+// Reconstruct minimum-phase numerator (b0, b1, b2) from Vicanek's (B0, B1, B2) basis
+inline void reconstructNumerator(double B0, double B1, double B2, double& b0, double& b1, double& b2) noexcept
 {
-    pathState.firKernel.fill(0.0f);
-    pathState.firDelayLine.fill(0.0f);
-    pathState.firKernel[static_cast<size_t>(kLinearPhaseLatencySamples)] = 1.0f;
-    pathState.firWriteIndex = 0;
+    const double sB0 = std::sqrt(juce::jmax(0.0, B0));
+    const double sB1 = std::sqrt(juce::jmax(0.0, B1));
+    const double W = 0.5 * (sB0 + sB1);
+    const double disc = juce::jmax(0.0, W * W + B2);
+    b0 = 0.5 * (W + std::sqrt(disc));
+    b1 = 0.5 * (sB0 - sB1);
+    b2 = W - b0;
 }
 
-Processor::Parameters Processor::applyModelVoicing(Parameters parameters) noexcept
+// Invert a normalized biquad (b0, b1, b2) / (1, a1, a2) -> (1/b0, a1/b0, a2/b0) / (1, b1/b0, b2/b0)
+inline BiquadCoeffs invertBiquad(const BiquadCoeffs& c) noexcept
 {
-    const auto strength = modelEffectStrength(parameters.modelIndex);
-
-    switch (parameters.modelIndex)
-    {
-        case params::modelB:
-            parameters.hfGainDb *= scaleFromUnity(1.18f, strength);
-            parameters.hmfGainDb *= scaleFromUnity(1.34f, strength);
-            parameters.lmfGainDb *= scaleFromUnity(1.32f, strength);
-            parameters.lfGainDb *= scaleFromUnity(1.14f, strength);
-            parameters.hfFreqHz *= scaleFromUnity(1.10f, strength);
-            parameters.hmfFreqHz *= scaleFromUnity(1.14f, strength);
-            parameters.lmfFreqHz *= scaleFromUnity(1.10f, strength);
-            parameters.hmfQ *= scaleFromUnity(1.18f + std::abs(parameters.hmfGainDb) * 0.055f, strength);
-            parameters.lmfQ *= scaleFromUnity(1.15f + std::abs(parameters.lmfGainDb) * 0.05f, strength);
-            break;
-
-        case params::modelC:
-            parameters.hfFreqHz *= scaleFromUnity(0.82f, strength);
-            parameters.hmfFreqHz *= scaleFromUnity(0.86f, strength);
-            parameters.lmfFreqHz *= scaleFromUnity(0.84f, strength);
-            parameters.lfFreqHz *= scaleFromUnity(0.78f, strength);
-            parameters.hmfQ *= scaleFromUnity(0.66f, strength);
-            parameters.lmfQ *= scaleFromUnity(0.62f, strength);
-            parameters.hfGainDb *= scaleFromUnity(0.92f, strength);
-            parameters.hmfGainDb *= scaleFromUnity(1.08f, strength);
-            parameters.lmfGainDb *= scaleFromUnity(1.10f, strength);
-            parameters.lfGainDb *= scaleFromUnity(1.18f, strength);
-            break;
-
-        case params::modelD:
-            parameters.hfBell = false;
-            parameters.hfFreqHz *= 1.80f;
-            parameters.hfGainDb *= 1.30f;
-            parameters.hmfGainDb *= 0.78f;
-            parameters.lmfGainDb *= 0.76f;
-            parameters.hmfQ *= 0.58f;
-            parameters.lmfQ *= 0.55f;
-            parameters.lfGainDb *= 0.84f;
-            parameters.lfFreqHz *= 1.16f;
-            break;
-
-        case params::modelF:
-            parameters.hfFreqHz *= scaleFromUnity(0.96f, strength);
-            parameters.hmfFreqHz *= scaleFromUnity(0.93f, strength);
-            parameters.lmfFreqHz *= scaleFromUnity(0.92f, strength);
-            parameters.lfFreqHz *= scaleFromUnity(0.88f, strength);
-            parameters.hfGainDb *= scaleFromUnity(1.06f, strength);
-            parameters.hmfGainDb *= scaleFromUnity(1.16f, strength);
-            parameters.lmfGainDb *= scaleFromUnity(1.20f, strength);
-            parameters.lfGainDb *= scaleFromUnity(1.10f, strength);
-            parameters.hmfQ *= scaleFromUnity(0.88f, strength);
-            parameters.lmfQ *= scaleFromUnity(0.84f, strength);
-            parameters.hfBell = true;
-            parameters.lfBell = true;
-            break;
-
-        case params::modelA:
-        default:
-            parameters.hfGainDb *= 1.02f;
-            parameters.hmfGainDb *= 1.04f;
-            parameters.lmfGainDb *= 1.04f;
-            parameters.lfGainDb *= 1.02f;
-            break;
-    }
-
-    parameters.hfFreqHz = juce::jlimit(coeff::hfFrequencies.front(), coeff::hfFrequencies.back(), parameters.hfFreqHz);
-    parameters.hmfFreqHz = juce::jlimit(coeff::hmfFrequencies.front(), coeff::hmfFrequencies.back(), parameters.hmfFreqHz);
-    parameters.lmfFreqHz = juce::jlimit(coeff::lmfFrequencies.front(), coeff::lmfFrequencies.back(), parameters.lmfFreqHz);
-    parameters.lfFreqHz = juce::jlimit(coeff::lfFrequencies.front(), coeff::lfFrequencies.back(), parameters.lfFreqHz);
-    parameters.hmfQ = juce::jlimit(coeff::qValues.front(), coeff::qValues.back(), parameters.hmfQ);
-    parameters.lmfQ = juce::jlimit(coeff::qValues.front(), coeff::qValues.back(), parameters.lmfQ);
-    return parameters;
+    const double inv = (std::abs(c.b0) > 1.0e-12) ? (1.0 / c.b0) : 1.0;
+    return { inv, c.a1 * inv, c.a2 * inv, c.b1 * inv, c.b2 * inv };
 }
 
-float Processor::estimateAnalogueDrive(const Parameters& parameters) noexcept
+// Compute digital denominator (1, a1, a2) from analog pole frequency w0 and damping zeta = 1 / (2*Q)
+inline void matchedDenominator(double w0, double zeta, double& a1, double& a2) noexcept
 {
-    const auto weightedGainActivity = (parameters.hfEnabled ? std::abs(parameters.hfGainDb) * 0.55f : 0.0f)
-                                    + (parameters.hmfEnabled ? std::abs(parameters.hmfGainDb) * 0.85f : 0.0f)
-                                    + (parameters.lmfEnabled ? std::abs(parameters.lmfGainDb) * 0.85f : 0.0f)
-                                    + (parameters.lfEnabled ? std::abs(parameters.lfGainDb) * 0.55f : 0.0f);
-
-    const auto normalised = weightedGainActivity / (parameters.blackMode ? 20.0f : 26.0f);
-    const auto baseDrive = juce::jlimit(0.0f, 1.0f, normalised);
-    auto drive = baseDrive * (parameters.blackMode ? 1.18f : 0.96f);
-    const auto strength = modelEffectStrength(parameters.modelIndex);
-
-    switch (parameters.modelIndex)
-    {
-        case params::modelB:
-            drive *= scaleFromUnity(1.26f, strength);
-            break;
-        case params::modelC:
-            drive *= scaleFromUnity(1.52f, strength);
-            break;
-        case params::modelD:
-            drive *= 0.68f;
-            break;
-        case params::modelF:
-            drive *= scaleFromUnity(1.12f, strength);
-            break;
-        case params::modelA:
-        default:
-            drive *= 0.98f;
-            break;
-    }
-
-    return juce::jlimit(0.0f, 1.2f, drive);
-}
-
-float Processor::estimatePreStageAsymmetry(const Parameters& parameters) noexcept
-{
-    auto asymmetry = parameters.blackMode ? 0.75f : 0.45f;
-    const auto strength = modelEffectStrength(parameters.modelIndex);
-
-    switch (parameters.modelIndex)
-    {
-        case params::modelB:
-            asymmetry *= scaleFromUnity(1.18f, strength);
-            break;
-        case params::modelC:
-            asymmetry *= scaleFromUnity(1.42f, strength);
-            break;
-        case params::modelD:
-            asymmetry *= 0.62f;
-            break;
-        case params::modelF:
-            asymmetry *= scaleFromUnity(0.92f, strength);
-            break;
-        case params::modelA:
-        default:
-            asymmetry *= 0.96f;
-            break;
-    }
-
-    return asymmetry;
-}
-
-float Processor::estimatePostStageAsymmetry(const Parameters& parameters) noexcept
-{
-    auto asymmetry = parameters.blackMode ? 1.0f : 0.7f;
-    const auto strength = modelEffectStrength(parameters.modelIndex);
-
-    switch (parameters.modelIndex)
-    {
-        case params::modelB:
-            asymmetry *= scaleFromUnity(1.24f, strength);
-            break;
-        case params::modelC:
-            asymmetry *= scaleFromUnity(1.60f, strength);
-            break;
-        case params::modelD:
-            asymmetry *= 0.66f;
-            break;
-        case params::modelF:
-            asymmetry *= scaleFromUnity(0.96f, strength);
-            break;
-        case params::modelA:
-        default:
-            asymmetry *= 0.98f;
-            break;
-    }
-
-    return asymmetry;
-}
-
-float Processor::processAnalogueStageSample(float sample, float drive, float asymmetry, int modelIndex) noexcept
-{
-    if (drive <= 1.0e-4f)
-        return sample;
-
-    const auto inputTrim = 1.0f + drive * 1.45f;
-    // Smooth sign-aware bias avoids DC at silence and reduces low-level ripple artifacts.
-    const auto bias = asymmetry * drive * 0.06f * std::tanh(sample * 5.0f);
-    const auto driven = (sample + bias) * inputTrim;
-    const auto strength = modelEffectStrength(modelIndex);
-    float shaped = driven;
-
-    switch (modelIndex)
-    {
-        case params::modelB:
-        {
-            const auto apiOdd = std::tanh(driven * (1.10f + drive * 0.35f));
-            const auto apiEdge = std::atan(driven * (1.35f + drive * 0.45f)) * 0.78f;
-            shaped = juce::jmap(0.58f, apiOdd, apiEdge);
-            break;
-        }
-
-        case params::modelC:
-        {
-            const auto neveCore = std::tanh(driven * (0.92f + drive * 0.28f));
-            const auto evenBloom = std::tanh((driven + 0.16f * drive) * (0.76f + drive * 0.18f));
-            shaped = juce::jmap(0.34f, neveCore, evenBloom) + scaleOffset(0.018f, strength) * drive;
-            break;
-        }
-
-        case params::modelD:
-        {
-            const auto airySmooth = std::tanh(driven * (0.72f + drive * 0.16f));
-            const auto softShelf = driven / (1.0f + std::abs(driven) * (0.52f + drive * 0.24f));
-            shaped = juce::jmap(0.30f, airySmooth, softShelf);
-            break;
-        }
-
-        case params::modelF:
-        {
-            const auto harrisonPunch = std::atan(driven * (1.18f + drive * 0.32f)) * 0.86f;
-            const auto harrisonBite = std::tanh((driven - 0.07f * drive) * (1.02f + drive * 0.26f));
-            shaped = juce::jmap(0.48f, harrisonPunch, harrisonBite);
-            break;
-        }
-
-        case params::modelA:
-        default:
-        {
-            shaped = std::tanh(driven);
-            break;
-        }
-    }
-
-    const auto compensated = shaped / (1.0f + drive * 0.42f);
-    auto blend = 0.09f + drive * 0.19f;
-
-    switch (modelIndex)
-    {
-        case params::modelB:
-            blend += scaleOffset(0.025f, strength);
-            break;
-        case params::modelC:
-            blend += scaleOffset(0.04f, strength);
-            break;
-        case params::modelD:
-            blend -= 0.02f;
-            break;
-        case params::modelF:
-            blend += scaleOffset(0.015f, strength);
-            break;
-        case params::modelA:
-        default:
-            break;
-    }
-
-    blend = juce::jlimit(0.05f, 0.42f, blend);
-    return juce::jmap(blend, sample, compensated);
-}
-
-float Processor::processEqSample(PathState& pathState, float sample) noexcept
-{
-    if (pathState.firWriteIndex == 0)
-        pathState.firWriteIndex = static_cast<size_t>(kLinearPhaseKernelSize - 1);
+    const double decay = std::exp(-zeta * w0);
+    if (zeta <= 1.0)
+        a1 = -2.0 * decay * std::cos(w0 * std::sqrt(juce::jmax(0.0, 1.0 - zeta * zeta)));
     else
-        --pathState.firWriteIndex;
+        a1 = -2.0 * decay * std::cosh(w0 * std::sqrt(juce::jmax(0.0, zeta * zeta - 1.0)));
+    a2 = decay * decay;
+}
+} // namespace
 
-    const auto writeIndex = pathState.firWriteIndex;
-    pathState.firDelayLine[writeIndex] = sample;
-    pathState.firDelayLine[writeIndex + static_cast<size_t>(kLinearPhaseKernelSize)] = sample;
-
-    const auto* history = pathState.firDelayLine.data() + writeIndex;
-    constexpr size_t halfKernelSize = static_cast<size_t>(kLinearPhaseKernelSize / 2);
-    auto output = pathState.firKernel[halfKernelSize] * history[halfKernelSize];
-
-    for (size_t tapIndex = 0; tapIndex < halfKernelSize; ++tapIndex)
-        output += pathState.firKernel[tapIndex] * (history[tapIndex] + history[static_cast<size_t>(kLinearPhaseKernelSize - 1) - tapIndex]);
-
-    return output;
+// ============================================================================
+// K-Weighting Filter (ITU-R BS.1770)
+// ============================================================================
+void Processor::KWeightFilter::prepare(double sampleRate) noexcept
+{
+    const double fs = juce::jmax(8000.0, sampleRate);
+    // Stage 1: +4 dB high-shelf at ~1681.97 Hz
+    shelf.coeffs = makeMatchedHighShelf(fs, 1681.974, 0.70710678, 4.0);
+    // Stage 2: 2nd-order HPF at ~38.135 Hz
+    hpf.coeffs = makeSecondOrderHpf(fs, 38.135, 0.500327);
+    reset();
 }
 
-double Processor::magnitudeForBiquad(const coeff::Biquad& biquad, double frequency, double sampleRate) noexcept
+// ============================================================================
+// Linear Phase FFT Overlap-Add Engine
+// ============================================================================
+void Processor::LinearPhaseEngine::prepare(double sampleRate)
 {
-    const auto omega = 2.0 * juce::MathConstants<double>::pi * frequency / sampleRate;
-    const std::complex<double> z1(std::cos(omega), -std::sin(omega));
-    const auto z2 = z1 * z1;
+    if (sampleRate > 120000.0)
+        fftOrder = 13; // 8192 FFT, 4096 hop, 4097 kernel
+    else if (sampleRate > 64000.0)
+        fftOrder = 12; // 4096 FFT, 2048 hop, 2049 kernel
+    else
+        fftOrder = 11; // 2048 FFT, 1024 hop, 1025 kernel (~43 Hz/bin, accurate to 20 Hz)
 
-    const auto numerator = static_cast<double>(biquad.b0) + static_cast<double>(biquad.b1) * z1 + static_cast<double>(biquad.b2) * z2;
-    const auto denominator = static_cast<double>(biquad.a0) + static_cast<double>(biquad.a1) * z1 + static_cast<double>(biquad.a2) * z2;
+    fftSize = 1 << fftOrder;
+    hopSize = fftSize / 2;
+    kernelSize = hopSize + 1;
 
-    if (std::abs(denominator) <= 1.0e-12)
-        return 1.0;
-
-    return std::abs(numerator / denominator);
+    fft = std::make_unique<juce::dsp::FFT>(fftOrder);
+    kernelFreq.assign(static_cast<size_t>(fftSize * 2), 0.0f);
+    prevKernelFreq.assign(static_cast<size_t>(fftSize * 2), 0.0f);
+    inputBuf.assign(static_cast<size_t>(hopSize), 0.0f);
+    overlapBuf.assign(static_cast<size_t>(fftSize), 0.0f);
+    outFifo.assign(static_cast<size_t>(hopSize), 0.0f);
+    workBuf.assign(static_cast<size_t>(fftSize * 2), 0.0f);
+    workBufPrev.assign(static_cast<size_t>(fftSize * 2), 0.0f);
+    causalBuf.assign(static_cast<size_t>(fftSize * 2), 0.0f);
+    newTimeBuf.assign(static_cast<size_t>(fftSize * 2), 0.0f);
+    reset();
 }
 
-coeff::Biquad Processor::interpolateBiquads(const coeff::Biquad& a, const coeff::Biquad& b, float amount) noexcept
+void Processor::LinearPhaseEngine::reset() noexcept
 {
-    if (amount <= 0.0f)
-        return a;
+    std::fill(inputBuf.begin(), inputBuf.end(), 0.0f);
+    std::fill(overlapBuf.begin(), overlapBuf.end(), 0.0f);
+    std::fill(outFifo.begin(), outFifo.end(), 0.0f);
+    inputPos = 0;
+    outReadPos = 0;
+    hasPrevKernel = false;
+    needsCrossfade = false;
 
-    if (amount >= 1.0f)
-        return b;
-
-    return {
-        juce::jmap(amount, a.b0, b.b0),
-        juce::jmap(amount, a.b1, b.b1),
-        juce::jmap(amount, a.b2, b.b2),
-        juce::jmap(amount, a.a0, b.a0),
-        juce::jmap(amount, a.a1, b.a1),
-        juce::jmap(amount, a.a2, b.a2)
-    };
-}
-
-const coeff::Biquad& Processor::lookupHfDiscrete(int sampleRateIndex, int blackMode, int hfBell, int gainIndex, int freqIndex) noexcept
-{
-    const auto index = ((((static_cast<size_t>(sampleRateIndex) * 2u) + static_cast<size_t>(blackMode)) * 2u + static_cast<size_t>(hfBell))
-                      * coeff::kGainCount + static_cast<size_t>(gainIndex)) * coeff::kHfFreqCount
-                      + static_cast<size_t>(freqIndex);
-    return coeff::hfTable[index];
-}
-
-const coeff::Biquad& Processor::lookupHmfDiscrete(int sampleRateIndex, int blackMode, int gainIndex, int freqIndex, int qIndex) noexcept
-{
-    const auto index = ((((static_cast<size_t>(sampleRateIndex) * 2u) + static_cast<size_t>(blackMode))
-                      * coeff::kGainCount + static_cast<size_t>(gainIndex)) * coeff::kMidFreqCount
-                      + static_cast<size_t>(freqIndex)) * coeff::kQCount
-                      + static_cast<size_t>(qIndex);
-    return coeff::hmfTable[index];
-}
-
-const coeff::Biquad& Processor::lookupLmfDiscrete(int sampleRateIndex, int blackMode, int gainIndex, int freqIndex, int qIndex) noexcept
-{
-    const auto index = ((((static_cast<size_t>(sampleRateIndex) * 2u) + static_cast<size_t>(blackMode))
-                      * coeff::kGainCount + static_cast<size_t>(gainIndex)) * coeff::kMidFreqCount
-                      + static_cast<size_t>(freqIndex)) * coeff::kQCount
-                      + static_cast<size_t>(qIndex);
-    return coeff::lmfTable[index];
-}
-
-const coeff::Biquad& Processor::lookupLfDiscrete(int sampleRateIndex, int blackMode, int lfBell, int gainIndex, int freqIndex) noexcept
-{
-    const auto index = ((((static_cast<size_t>(sampleRateIndex) * 2u) + static_cast<size_t>(blackMode)) * 2u + static_cast<size_t>(lfBell))
-                      * coeff::kGainCount + static_cast<size_t>(gainIndex)) * coeff::kLfFreqCount
-                      + static_cast<size_t>(freqIndex);
-    return coeff::lfTable[index];
-}
-
-coeff::Biquad Processor::lookupHf(const LookupState& state) noexcept
-{
-    if (!state.hfEnabled)
-        return identityBiquad();
-
-    const auto sampleLower = state.sampleRate.lowerIndex;
-    const auto sampleUpper = state.sampleRate.upperIndex;
-
-    const auto blendFrequency = [&] (int sampleRateIndex, int gainIndex)
+    // Initialize kernel to unity impulse at centre
+    std::fill(workBuf.begin(), workBuf.end(), 0.0f);
+    workBuf[static_cast<size_t>(kernelSize / 2)] = 1.0f;
+    if (fft != nullptr)
     {
-        return interpolateBiquads(lookupHfDiscrete(sampleRateIndex, state.blackMode, state.hfBell, gainIndex, state.hfFreq.lowerIndex),
-                                  lookupHfDiscrete(sampleRateIndex, state.blackMode, state.hfBell, gainIndex, state.hfFreq.upperIndex),
-                                  state.hfFreq.amount);
-    };
-
-    const auto blendGain = [&] (int sampleRateIndex)
-    {
-        return interpolateBiquads(blendFrequency(sampleRateIndex, state.hfGain.lowerIndex),
-                                  blendFrequency(sampleRateIndex, state.hfGain.upperIndex),
-                                  state.hfGain.amount);
-    };
-
-    return interpolateBiquads(blendGain(sampleLower), blendGain(sampleUpper), state.sampleRate.amount);
-}
-
-coeff::Biquad Processor::lookupHmf(const LookupState& state) noexcept
-{
-    if (!state.hmfEnabled)
-        return identityBiquad();
-
-    const auto sampleLower = state.sampleRate.lowerIndex;
-    const auto sampleUpper = state.sampleRate.upperIndex;
-
-    const auto blendQ = [&] (int sampleRateIndex, int gainIndex, int freqIndex)
-    {
-        return interpolateBiquads(lookupHmfDiscrete(sampleRateIndex, state.blackMode, gainIndex, freqIndex, state.hmfQ.lowerIndex),
-                                  lookupHmfDiscrete(sampleRateIndex, state.blackMode, gainIndex, freqIndex, state.hmfQ.upperIndex),
-                                  state.hmfQ.amount);
-    };
-
-    const auto blendFrequency = [&] (int sampleRateIndex, int gainIndex)
-    {
-        return interpolateBiquads(blendQ(sampleRateIndex, gainIndex, state.hmfFreq.lowerIndex),
-                                  blendQ(sampleRateIndex, gainIndex, state.hmfFreq.upperIndex),
-                                  state.hmfFreq.amount);
-    };
-
-    const auto blendGain = [&] (int sampleRateIndex)
-    {
-        return interpolateBiquads(blendFrequency(sampleRateIndex, state.hmfGain.lowerIndex),
-                                  blendFrequency(sampleRateIndex, state.hmfGain.upperIndex),
-                                  state.hmfGain.amount);
-    };
-
-    return interpolateBiquads(blendGain(sampleLower), blendGain(sampleUpper), state.sampleRate.amount);
-}
-
-coeff::Biquad Processor::lookupLmf(const LookupState& state) noexcept
-{
-    if (!state.lmfEnabled)
-        return identityBiquad();
-
-    const auto sampleLower = state.sampleRate.lowerIndex;
-    const auto sampleUpper = state.sampleRate.upperIndex;
-
-    const auto blendQ = [&] (int sampleRateIndex, int gainIndex, int freqIndex)
-    {
-        return interpolateBiquads(lookupLmfDiscrete(sampleRateIndex, state.blackMode, gainIndex, freqIndex, state.lmfQ.lowerIndex),
-                                  lookupLmfDiscrete(sampleRateIndex, state.blackMode, gainIndex, freqIndex, state.lmfQ.upperIndex),
-                                  state.lmfQ.amount);
-    };
-
-    const auto blendFrequency = [&] (int sampleRateIndex, int gainIndex)
-    {
-        return interpolateBiquads(blendQ(sampleRateIndex, gainIndex, state.lmfFreq.lowerIndex),
-                                  blendQ(sampleRateIndex, gainIndex, state.lmfFreq.upperIndex),
-                                  state.lmfFreq.amount);
-    };
-
-    const auto blendGain = [&] (int sampleRateIndex)
-    {
-        return interpolateBiquads(blendFrequency(sampleRateIndex, state.lmfGain.lowerIndex),
-                                  blendFrequency(sampleRateIndex, state.lmfGain.upperIndex),
-                                  state.lmfGain.amount);
-    };
-
-    return interpolateBiquads(blendGain(sampleLower), blendGain(sampleUpper), state.sampleRate.amount);
-}
-
-coeff::Biquad Processor::lookupLf(const LookupState& state) noexcept
-{
-    if (!state.lfEnabled)
-        return identityBiquad();
-
-    const auto sampleLower = state.sampleRate.lowerIndex;
-    const auto sampleUpper = state.sampleRate.upperIndex;
-
-    const auto blendFrequency = [&] (int sampleRateIndex, int gainIndex)
-    {
-        return interpolateBiquads(lookupLfDiscrete(sampleRateIndex, state.blackMode, state.lfBell, gainIndex, state.lfFreq.lowerIndex),
-                                  lookupLfDiscrete(sampleRateIndex, state.blackMode, state.lfBell, gainIndex, state.lfFreq.upperIndex),
-                                  state.lfFreq.amount);
-    };
-
-    const auto blendGain = [&] (int sampleRateIndex)
-    {
-        return interpolateBiquads(blendFrequency(sampleRateIndex, state.lfGain.lowerIndex),
-                                  blendFrequency(sampleRateIndex, state.lfGain.upperIndex),
-                                  state.lfGain.amount);
-    };
-
-    return interpolateBiquads(blendGain(sampleLower), blendGain(sampleUpper), state.sampleRate.amount);
-}
-
-float Processor::estimateAutoGainDb(const LookupState& state, double sampleRate) noexcept
-{
-    const auto& hfCoefficients = lookupHf(state);
-    const auto& hmfCoefficients = lookupHmf(state);
-    const auto& lmfCoefficients = lookupLmf(state);
-    const auto& lfCoefficients = lookupLf(state);
-
-    double weightedPowerSum = 0.0;
-    double weightSum = 0.0;
-    constexpr double startFrequency = 20.0;
-    constexpr double endFrequency = 20000.0;
-    const auto logStart = std::log(startFrequency);
-    const auto logEnd = std::log(endFrequency);
-
-    for (int probeIndex = 0; probeIndex < kAutoGainProbeCount; ++probeIndex)
-    {
-        const auto proportion = static_cast<double>(probeIndex) / static_cast<double>(kAutoGainProbeCount - 1);
-        const auto frequency = std::exp(logStart + (logEnd - logStart) * proportion);
-        const auto magnitude = magnitudeForBiquad(hfCoefficients, frequency, sampleRate)
-                             * magnitudeForBiquad(hmfCoefficients, frequency, sampleRate)
-                             * magnitudeForBiquad(lmfCoefficients, frequency, sampleRate)
-                             * magnitudeForBiquad(lfCoefficients, frequency, sampleRate);
-        const auto integrationWeight = (probeIndex == 0 || probeIndex == kAutoGainProbeCount - 1) ? 0.5 : 1.0;
-        const auto perceptualWeight = 0.7 + 0.3 * aWeightingMagnitudeSquared(frequency);
-        const auto totalWeight = integrationWeight * perceptualWeight;
-        weightedPowerSum += totalWeight * magnitude * magnitude;
-        weightSum += totalWeight;
+        fft->performRealOnlyForwardTransform(workBuf.data(), true);
+        std::copy(workBuf.begin(), workBuf.end(), kernelFreq.begin());
+        std::copy(workBuf.begin(), workBuf.end(), prevKernelFreq.begin());
     }
-
-    const auto averagePower = weightSum > 0.0 ? weightedPowerSum / weightSum : 1.0;
-    const auto compensationDb = averagePower > 0.0
-        ? static_cast<float>(-10.0 * std::log10(averagePower))
-        : 0.0f;
-
-    return juce::jlimit(-12.0f, 12.0f, compensationDb);
 }
 
-Processor::Parameters Processor::readPathParameters(juce::AudioProcessorValueTreeState& state, int pathIndex, int modelIndex) const noexcept
+void Processor::LinearPhaseEngine::updateKernel(const PathParams& path, int eqModel, double sampleRate) noexcept
 {
-    const auto ids = params::idsForPath(pathIndex);
-    Parameters parameters;
-    parameters.modelIndex = modelIndex;
-    parameters.blackMode = getBoolParam(state, ids.blackMode, false);
-    parameters.hfEnabled = getBoolParam(state, ids.hfEnable, true);
-    parameters.hmfEnabled = getBoolParam(state, ids.hmfEnable, true);
-    parameters.lmfEnabled = getBoolParam(state, ids.lmfEnable, true);
-    parameters.lfEnabled = getBoolParam(state, ids.lfEnable, true);
-    parameters.hfBell = getBoolParam(state, ids.hfBell, false);
-    parameters.lfBell = getBoolParam(state, ids.lfBell, false);
-    parameters.hfGainDb = getFloatParam(state, ids.hfGain, 0.0f);
-    parameters.hfFreqHz = getFloatParam(state, ids.hfFreq, 5000.0f);
-    parameters.hmfGainDb = getFloatParam(state, ids.hmfGain, 0.0f);
-    parameters.hmfFreqHz = getFloatParam(state, ids.hmfFreq, 1500.0f);
-    parameters.hmfQ = getFloatParam(state, ids.hmfQ, 1.0f);
-    parameters.lmfGainDb = getFloatParam(state, ids.lmfGain, 0.0f);
-    parameters.lmfFreqHz = getFloatParam(state, ids.lmfFreq, 700.0f);
-    parameters.lmfQ = getFloatParam(state, ids.lmfQ, 1.0f);
-    parameters.lfGainDb = getFloatParam(state, ids.lfGain, 0.0f);
-    parameters.lfFreqHz = getFloatParam(state, ids.lfFreq, 60.0f);
-    return applyModelVoicing(parameters);
-}
-
-Processor::ProcessParameters Processor::readParameters(juce::AudioProcessorValueTreeState& state) const noexcept
-{
-    ProcessParameters parameters;
-    parameters.enabled = getBoolParam(state, params::eqIn, true);
-    parameters.midSideMode = getBoolParam(state, params::msMode, false);
-    parameters.modelIndex = getChoiceParam(state, params::eqModel, params::kEqModelDefault, params::kEqModelCount);
-    parameters.stereoWidth = juce::jlimit(0.0f, 2.0f, getFloatParam(state, params::stereoWidth, 1.0f));
-    parameters.inputGainDb = juce::jlimit(-12.0f, 12.0f, getFloatParam(state, params::inputGain, 0.0f));
-    parameters.outputGainDb = juce::jlimit(-12.0f, 12.0f, getFloatParam(state, params::outputGain, 0.0f));
-
-    for (int pathIndex = 0; pathIndex < params::pathCount; ++pathIndex)
-        parameters.path[static_cast<size_t>(pathIndex)] = readPathParameters(state, pathIndex, parameters.modelIndex);
-
-    return parameters;
-}
-
-Processor::LookupState Processor::makeLookupState(const Parameters& parameters) const noexcept
-{
-    LookupState state;
-    state.enabled = true;
-    state.hfEnabled = parameters.hfEnabled;
-    state.hmfEnabled = parameters.hmfEnabled;
-    state.lmfEnabled = parameters.lmfEnabled;
-    state.lfEnabled = parameters.lfEnabled;
-    state.sampleRate = interpolationForValue(coeff::sampleRates, static_cast<float>(currentSampleRate));
-    state.blackMode = parameters.blackMode ? 1 : 0;
-    state.hfBell = parameters.hfBell ? 1 : 0;
-    state.lfBell = parameters.lfBell ? 1 : 0;
-    state.hfGain = interpolationForValue(coeff::gainValues, juce::jlimit(coeff::gainValues.front(), coeff::gainValues.back(), parameters.hfGainDb));
-    state.hfFreq = interpolationForValue(coeff::hfFrequencies, parameters.hfFreqHz);
-    state.hmfGain = interpolationForValue(coeff::gainValues, juce::jlimit(coeff::gainValues.front(), coeff::gainValues.back(), parameters.hmfGainDb));
-    state.hmfFreq = interpolationForValue(coeff::hmfFrequencies, parameters.hmfFreqHz);
-    state.hmfQ = interpolationForValue(coeff::qValues, parameters.hmfQ);
-    state.lmfGain = interpolationForValue(coeff::gainValues, juce::jlimit(coeff::gainValues.front(), coeff::gainValues.back(), parameters.lmfGainDb));
-    state.lmfFreq = interpolationForValue(coeff::lmfFrequencies, parameters.lmfFreqHz);
-    state.lmfQ = interpolationForValue(coeff::qValues, parameters.lmfQ);
-    state.lfGain = interpolationForValue(coeff::gainValues, juce::jlimit(coeff::gainValues.front(), coeff::gainValues.back(), parameters.lfGainDb));
-    state.lfFreq = interpolationForValue(coeff::lfFrequencies, parameters.lfFreqHz);
-    return state;
-}
-
-void Processor::updateCoefficients(PathState& pathState, const LookupState& state) noexcept
-{
-    if (!state.enabled)
-    {
-        initialiseLinearPhaseKernel(pathState);
-        pathState.staticAutoGainDb = 0.0f;
-        updateOutputGainTarget(pathState, false);
+    if (fft == nullptr || fftSize <= 0)
         return;
+
+    if (hasPrevKernel)
+    {
+        std::copy(kernelFreq.begin(), kernelFreq.end(), prevKernelFreq.begin());
+        needsCrossfade = true;
     }
 
-    const auto& hf = lookupHf(state);
-    const auto& hmf = lookupHmf(state);
-    const auto& lmf = lookupLmf(state);
-    const auto& lf = lookupLf(state);
-
-    constexpr int positiveBinCount = kLinearPhaseDesignFftSize / 2 + 1;
-    std::array<double, positiveBinCount> magnitudes {};
-
-    for (int binIndex = 0; binIndex < positiveBinCount; ++binIndex)
+    // Build zero-phase real frequency response in JUCE real-only FFT format:
+    // bins 0..fftSize/2 have real = magnitude, imag = 0
+    std::fill(workBuf.begin(), workBuf.end(), 0.0f);
+    const int numBins = fftSize / 2 + 1;
+    for (int bin = 0; bin < numBins; ++bin)
     {
-        const auto proportion = static_cast<double>(binIndex) / static_cast<double>(positiveBinCount - 1);
-        const auto frequency = juce::jmax(1.0, proportion * currentSampleRate * 0.5);
-        magnitudes[static_cast<size_t>(binIndex)] = magnitudeForBiquad(hf, frequency, currentSampleRate)
-                                                  * magnitudeForBiquad(hmf, frequency, currentSampleRate)
-                                                  * magnitudeForBiquad(lmf, frequency, currentSampleRate)
-                                                  * magnitudeForBiquad(lf, frequency, currentSampleRate);
+        const double freq = (static_cast<double>(bin) * sampleRate) / static_cast<double>(fftSize);
+        const double magDb = Processor::computePathMagnitudeDb(path, eqModel, juce::jmax(1.0, freq), sampleRate, nullptr);
+        const double mag = dbToGain(magDb);
+        workBuf[static_cast<size_t>(bin * 2)] = static_cast<float>(mag);
+        workBuf[static_cast<size_t>(bin * 2 + 1)] = 0.0f;
     }
 
-    for (int tapIndex = 0; tapIndex < kLinearPhaseKernelSize; ++tapIndex)
-    {
-        const auto shiftedIndex = tapIndex - kLinearPhaseLatencySamples;
-        double value = magnitudes.front();
+    // Inverse real FFT -> circularly shifted zero-phase impulse response
+    fft->performRealOnlyInverseTransform(workBuf.data());
 
-        for (int binIndex = 1; binIndex < positiveBinCount - 1; ++binIndex)
+    // Shift to causal linear-phase kernel of length kernelSize centered at halfK, apply Blackman-Harris window
+    const int halfK = kernelSize / 2;
+    std::fill(causalBuf.begin(), causalBuf.end(), 0.0f);
+    for (int n = 0; n < kernelSize; ++n)
+    {
+        const int srcIdx = (n - halfK + fftSize) & (fftSize - 1);
+        const double p = static_cast<double>(n) / static_cast<double>(kernelSize - 1);
+        const double w = 0.35875
+                       - 0.48829 * std::cos(kTwoPi * p)
+                       + 0.14128 * std::cos(2.0 * kTwoPi * p)
+                       - 0.01168 * std::cos(3.0 * kTwoPi * p);
+        causalBuf[static_cast<size_t>(n)] = static_cast<float>(workBuf[static_cast<size_t>(srcIdx)] * w);
+    }
+
+    fft->performRealOnlyForwardTransform(causalBuf.data(), true);
+    std::copy(causalBuf.begin(), causalBuf.end(), kernelFreq.begin());
+
+    if (!hasPrevKernel)
+    {
+        std::copy(kernelFreq.begin(), kernelFreq.end(), prevKernelFreq.begin());
+        hasPrevKernel = true;
+    }
+}
+
+void Processor::LinearPhaseEngine::processBlock(float* samples, int numSamples) noexcept
+{
+    if (fft == nullptr || hopSize <= 0)
+        return;
+
+    for (int i = 0; i < numSamples; ++i)
+    {
+        inputBuf[static_cast<size_t>(inputPos)] = samples[i];
+        samples[i] = outFifo[static_cast<size_t>(outReadPos)];
+        ++inputPos;
+        ++outReadPos;
+
+        if (inputPos >= hopSize)
         {
-            const auto angle = 2.0 * juce::MathConstants<double>::pi * static_cast<double>(binIndex * shiftedIndex)
-                             / static_cast<double>(kLinearPhaseDesignFftSize);
-            value += 2.0 * magnitudes[static_cast<size_t>(binIndex)] * std::cos(angle);
-        }
+            inputPos = 0;
+            outReadPos = 0;
 
-        value += magnitudes.back() * std::cos(juce::MathConstants<double>::pi * static_cast<double>(shiftedIndex));
-        pathState.firKernel[static_cast<size_t>(tapIndex)] = static_cast<float>((value / static_cast<double>(kLinearPhaseDesignFftSize))
-                                                     * static_cast<double>(blackmanWindow(tapIndex, kLinearPhaseKernelSize)));
-    }
+            // Prepare zero-padded input block
+            std::fill(workBuf.begin(), workBuf.end(), 0.0f);
+            std::copy(inputBuf.begin(), inputBuf.end(), workBuf.begin());
+            fft->performRealOnlyForwardTransform(workBuf.data(), true);
 
-    pathState.staticAutoGainDb = state.enabled ? estimateAutoGainDb(state, currentSampleRate) : 0.0f;
-    updateOutputGainTarget(pathState, state.enabled);
-}
-
-void Processor::updateAdaptiveAutoGain(PathState& pathState, double dryBlockPower, double wetBlockPower, int numSamples, bool enabled) noexcept
-{
-    if (!enabled)
-    {
-        pathState.adaptiveAutoGainDb = 0.0f;
-        updateOutputGainTarget(pathState, false);
-        return;
-    }
-
-    if (dryBlockPower <= kAutoGainPowerFloor || wetBlockPower <= kAutoGainPowerFloor || currentSampleRate <= 0.0)
-        return;
-
-    const auto blockSeconds = static_cast<double>(numSamples) / currentSampleRate;
-    const auto smoothing = std::exp(-blockSeconds / kAdaptiveAutoGainTimeSeconds);
-    pathState.dryPowerAverage = pathState.dryPowerAverage * smoothing + dryBlockPower * (1.0 - smoothing);
-    pathState.wetPowerAverage = pathState.wetPowerAverage * smoothing + wetBlockPower * (1.0 - smoothing);
-
-    const auto correctionDb = static_cast<float>(10.0 * std::log10((pathState.dryPowerAverage + kAutoGainPowerFloor)
-                                                                   / (pathState.wetPowerAverage + kAutoGainPowerFloor)));
-    pathState.adaptiveAutoGainDb = juce::jlimit(-kAdaptiveAutoGainLimitDb, kAdaptiveAutoGainLimitDb, correctionDb);
-    updateOutputGainTarget(pathState, true);
-}
-
-void Processor::updateOutputGainTarget(PathState& pathState, bool enabled) noexcept
-{
-    const auto totalGainDb = enabled ? juce::jlimit(-18.0f, 18.0f, pathState.staticAutoGainDb + pathState.adaptiveAutoGainDb) : 0.0f;
-    pathState.outputGain.setTargetValue(juce::Decibels::decibelsToGain(totalGainDb));
-}
-
-void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorValueTreeState& state) noexcept
-{
-    const auto parameters = readParameters(state);
-    const auto inputGainLinear = juce::Decibels::decibelsToGain(parameters.inputGainDb);
-    const auto outputGainLinear = juce::Decibels::decibelsToGain(parameters.outputGainDb);
-    std::array<LookupState, params::pathCount> lookupStates;
-    std::array<float, params::pathCount> analogueDrives;
-
-    for (int pathIndex = 0; pathIndex < params::pathCount; ++pathIndex)
-    {
-        const auto index = static_cast<size_t>(pathIndex);
-        lookupStates[index] = makeLookupState(parameters.path[index]);
-        lookupStates[index].enabled = parameters.enabled;
-        analogueDrives[index] = estimateAnalogueDrive(parameters.path[index]);
-
-        if (!pathStates[index].lookupStateValid || !isSameLookupState(pathStates[index].activeLookupState, lookupStates[index]))
-        {
-            updateCoefficients(pathStates[index], lookupStates[index]);
-            pathStates[index].activeLookupState = lookupStates[index];
-            pathStates[index].lookupStateValid = true;
-        }
-    }
-
-    const auto numChannels = juce::jmin(buffer.getNumChannels(), params::pathCount);
-    const auto numSamples = buffer.getNumSamples();
-    std::array<double, params::pathCount> dryPowerSum {};
-    std::array<double, params::pathCount> wetPowerSum {};
-    std::array<int, params::pathCount> processedSamples {};
-
-    if (numChannels <= 0)
-        return;
-
-    if (numChannels == 1)
-    {
-        auto* monoSamples = buffer.getWritePointer(0);
-
-        for (int sampleIndex = 0; sampleIndex < numSamples; ++sampleIndex)
-        {
-            const auto drySample = monoSamples[sampleIndex] * inputGainLinear;
-            auto sample = drySample;
-
-            if (parameters.enabled)
+            auto convolveInFreq = [&](const std::vector<float>& spec, std::vector<float>& outTime)
             {
-                sample = processAnalogueStageSample(sample,
-                                                    analogueDrives[0] * 0.55f,
-                                                    estimatePreStageAsymmetry(parameters.path[0]),
-                                                    parameters.path[0].modelIndex);
-                sample = processEqSample(pathStates[0], sample);
-                sample = processAnalogueStageSample(sample,
-                                                    analogueDrives[0],
-                                                    estimatePostStageAsymmetry(parameters.path[0]),
-                                                    parameters.path[0].modelIndex);
+                const int numBins = fftSize / 2 + 1;
+                for (int bin = 0; bin < numBins; ++bin)
+                {
+                    const size_t re = static_cast<size_t>(bin * 2);
+                    const size_t im = re + 1;
+                    const float ar = workBuf[re];
+                    const float ai = workBuf[im];
+                    const float br = spec[re];
+                    const float bi = spec[im];
+                    outTime[re] = ar * br - ai * bi;
+                    outTime[im] = ar * bi + ai * br;
+                }
+                fft->performRealOnlyInverseTransform(outTime.data());
+            };
+
+            if (needsCrossfade)
+            {
+                std::fill(newTimeBuf.begin(), newTimeBuf.end(), 0.0f);
+                convolveInFreq(kernelFreq, newTimeBuf);
+                convolveInFreq(prevKernelFreq, workBufPrev);
+
+                for (int n = 0; n < hopSize; ++n)
+                {
+                    const float alpha = static_cast<float>(n) / static_cast<float>(hopSize);
+                    const float blended = workBufPrev[static_cast<size_t>(n)] * (1.0f - alpha)
+                                        + newTimeBuf[static_cast<size_t>(n)] * alpha;
+                    outFifo[static_cast<size_t>(n)] = overlapBuf[static_cast<size_t>(n)] + blended;
+                }
+                for (int n = 0; n < hopSize; ++n)
+                    overlapBuf[static_cast<size_t>(n)] = newTimeBuf[static_cast<size_t>(n + hopSize)];
+
+                needsCrossfade = false;
             }
             else
             {
-                sample = processEqSample(pathStates[0], sample);
+                convolveInFreq(kernelFreq, workBufPrev);
+                for (int n = 0; n < hopSize; ++n)
+                    outFifo[static_cast<size_t>(n)] = overlapBuf[static_cast<size_t>(n)] + workBufPrev[static_cast<size_t>(n)];
+                for (int n = 0; n < hopSize; ++n)
+                    overlapBuf[static_cast<size_t>(n)] = workBufPrev[static_cast<size_t>(n + hopSize)];
             }
-
-            dryPowerSum[0] += static_cast<double>(drySample) * static_cast<double>(drySample);
-            wetPowerSum[0] += static_cast<double>(sample) * static_cast<double>(sample);
-            ++processedSamples[0];
-            monoSamples[sampleIndex] = sample * pathStates[0].outputGain.getNextValue() * outputGainLinear;
         }
     }
-    else if (!parameters.midSideMode)
+}
+
+void Processor::PathState::reset() noexcept
+{
+    for (auto& s : hpfStages) s.reset();
+    for (auto& s : lpfStages) s.reset();
+    for (auto& b : bandFilters) b.reset();
+    for (auto& d : dynBands) d.reset();
+    soloFilter.reset();
+    preSat.reset();
+    postSat.reset();
+    clipSat.reset();
+    dcBlocker.reset();
+    lfBloomState = 0.0;
+    linPhase.reset();
+    linKernelValid = false;
+}
+
+// ============================================================================
+// Analog-Matched (Vicanek) Filter Design — Zero Nyquist Cramping
+// ============================================================================
+BiquadCoeffs Processor::makeMatchedPeak(double sampleRate, double freqHz, double q, double gainDb) noexcept
+{
+    if (std::abs(gainDb) < 1.0e-4)
+        return makeIdentity();
+
+    const bool isCut = gainDb < 0.0;
+    const double absGainDb = std::abs(gainDb);
+    const double G = dbToGain(absGainDb); // > 1.0
+    const double fs = juce::jmax(8000.0, sampleRate);
+    const double fc = juce::jlimit(10.0, fs * 0.495, freqHz);
+    const double w0 = kTwoPi * fc / fs;
+    const double qSafe = juce::jlimit(0.15, 16.0, q);
+
+    // Denominator matches analog prototype poles: zeta_den = 1 / (2 * Q * sqrt(G))
+    const double zetaDen = 1.0 / (2.0 * qSafe * std::sqrt(G));
+    double a1 = 0.0, a2 = 0.0;
+    matchedDenominator(w0, zetaDen, a1, a2);
+
+    const double A0 = (1.0 + a1 + a2) * (1.0 + a1 + a2);
+    const double A1 = (1.0 - a1 + a2) * (1.0 - a1 + a2);
+    const double A2 = -4.0 * a2;
+
+    const double sHalf = std::sin(0.5 * w0);
+    const double phi1 = sHalf * sHalf;
+    const double phi0 = 1.0 - phi1;
+    const double phi2 = 4.0 * phi0 * phi1;
+
+    // Exact analog prototype squared magnitude at Nyquist (w = pi)
+    const double r = w0 / kPi;
+    const double u2 = (1.0 - r * r) * (1.0 - r * r);
+    const double bw2 = (r / qSafe) * (r / qSafe);
+    const double nyqMagSq = (u2 + bw2 * G) / juce::jmax(1.0e-12, u2 + bw2 / G);
+
+    const double B0 = A0; // DC gain = 1
+    const double B1 = A1 * nyqMagSq;
+    const double denAtW0 = A0 * phi0 + A1 * phi1 + A2 * phi2;
+    const double targetAtW0 = G * G * denAtW0;
+    const double B2 = (phi2 > 1.0e-12) ? ((targetAtW0 - B0 * phi0 - B1 * phi1) / phi2) : A2;
+
+    double b0 = 1.0, b1 = 0.0, b2 = 0.0;
+    reconstructNumerator(B0, B1, B2, b0, b1, b2);
+
+    BiquadCoeffs boost { b0, b1, b2, a1, a2 };
+    return isCut ? invertBiquad(boost) : boost;
+}
+
+BiquadCoeffs Processor::makeMatchedLowShelf(double sampleRate, double freqHz, double q, double gainDb) noexcept
+{
+    if (std::abs(gainDb) < 1.0e-4)
+        return makeIdentity();
+
+    const bool isCut = gainDb < 0.0;
+    const double G = dbToGain(std::abs(gainDb)); // > 1.0
+    const double A = std::sqrt(G);
+    const double fs = juce::jmax(8000.0, sampleRate);
+    const double fc = juce::jlimit(10.0, fs * 0.48, freqHz);
+    const double w0 = kTwoPi * fc / fs;
+    const double qSafe = juce::jlimit(0.3, 4.0, q);
+
+    // Analog Low-Shelf pole at w_p = w0 / sqrt(A), damping = 1 / (2 * Q)
+    const double wp = juce::jlimit(1.0e-5, kPi * 0.99, w0 / std::sqrt(A));
+    double a1 = 0.0, a2 = 0.0;
+    matchedDenominator(wp, 1.0 / (2.0 * qSafe), a1, a2);
+
+    const double A0 = (1.0 + a1 + a2) * (1.0 + a1 + a2);
+    const double A1 = (1.0 - a1 + a2) * (1.0 - a1 + a2);
+    const double A2 = -4.0 * a2;
+
+    const double sHalf = std::sin(0.5 * w0);
+    const double phi1 = sHalf * sHalf;
+    const double phi0 = 1.0 - phi1;
+    const double phi2 = 4.0 * phi0 * phi1;
+
+    // Exact analog low-shelf magnitude squared at Nyquist (u = pi / w0)
+    const double u = kPi / w0;
+    const double u2 = u * u;
+    const double qTerm = (A / (qSafe * qSafe)) * u2;
+    const double nyqMagSq = G * ((A - u2) * (A - u2) + qTerm) / juce::jmax(1.0e-12, (1.0 - A * u2) * (1.0 - A * u2) + qTerm);
+
+    const double B0 = A0 * G * G; // DC gain = G
+    const double B1 = A1 * nyqMagSq;
+    const double denAtW0 = A0 * phi0 + A1 * phi1 + A2 * phi2;
+    const double targetAtW0 = G * denAtW0; // At corner w0, |H| = sqrt(G) -> |H|^2 = G
+    const double B2 = (phi2 > 1.0e-12) ? ((targetAtW0 - B0 * phi0 - B1 * phi1) / phi2) : A2;
+
+    double b0 = 1.0, b1 = 0.0, b2 = 0.0;
+    reconstructNumerator(B0, B1, B2, b0, b1, b2);
+
+    BiquadCoeffs boost { b0, b1, b2, a1, a2 };
+    return isCut ? invertBiquad(boost) : boost;
+}
+
+BiquadCoeffs Processor::makeMatchedHighShelf(double sampleRate, double freqHz, double q, double gainDb) noexcept
+{
+    if (std::abs(gainDb) < 1.0e-4)
+        return makeIdentity();
+
+    const bool isCut = gainDb < 0.0;
+    const double G = dbToGain(std::abs(gainDb)); // > 1.0
+    const double A = std::sqrt(G);
+    const double fs = juce::jmax(8000.0, sampleRate);
+    const double fc = juce::jlimit(20.0, fs * 0.49, freqHz);
+    const double w0 = kTwoPi * fc / fs;
+    const double qSafe = juce::jlimit(0.3, 4.0, q);
+
+    // Analog High-Shelf pole at w_p = w0 * sqrt(A), damping = 1 / (2 * Q)
+    const double wp = juce::jlimit(1.0e-5, kPi * 0.99, w0 * std::sqrt(A));
+    double a1 = 0.0, a2 = 0.0;
+    matchedDenominator(wp, 1.0 / (2.0 * qSafe), a1, a2);
+
+    const double A0 = (1.0 + a1 + a2) * (1.0 + a1 + a2);
+    const double A1 = (1.0 - a1 + a2) * (1.0 - a1 + a2);
+    const double A2 = -4.0 * a2;
+
+    const double sHalf = std::sin(0.5 * w0);
+    const double phi1 = sHalf * sHalf;
+    const double phi0 = 1.0 - phi1;
+    const double phi2 = 4.0 * phi0 * phi1;
+
+    // Exact analog high-shelf magnitude squared at Nyquist (u = pi / w0)
+    const double u = kPi / w0;
+    const double u2 = u * u;
+    const double qTerm = (A / (qSafe * qSafe)) * u2;
+    const double nyqMagSq = G * ((1.0 - A * u2) * (1.0 - A * u2) + qTerm) / juce::jmax(1.0e-12, (A - u2) * (A - u2) + qTerm);
+
+    const double B0 = A0; // DC gain = 1
+    const double B1 = A1 * nyqMagSq;
+    const double denAtW0 = A0 * phi0 + A1 * phi1 + A2 * phi2;
+    const double targetAtW0 = G * denAtW0; // At corner w0, |H| = sqrt(G) -> |H|^2 = G
+    const double B2 = (phi2 > 1.0e-12) ? ((targetAtW0 - B0 * phi0 - B1 * phi1) / phi2) : A2;
+
+    double b0 = 1.0, b1 = 0.0, b2 = 0.0;
+    reconstructNumerator(B0, B1, B2, b0, b1, b2);
+
+    BiquadCoeffs boost { b0, b1, b2, a1, a2 };
+    return isCut ? invertBiquad(boost) : boost;
+}
+
+BiquadCoeffs Processor::makeFirstOrderHpf(double sampleRate, double freqHz) noexcept
+{
+    const double fs = juce::jmax(8000.0, sampleRate);
+    const double fc = juce::jlimit(5.0, fs * 0.45, freqHz);
+    const double K = std::tan(kPi * fc / fs);
+    const double norm = 1.0 / (1.0 + K);
+    return { norm, -norm, 0.0, (K - 1.0) * norm, 0.0 };
+}
+
+BiquadCoeffs Processor::makeFirstOrderLpf(double sampleRate, double freqHz) noexcept
+{
+    const double fs = juce::jmax(8000.0, sampleRate);
+    const double fc = juce::jlimit(20.0, fs * 0.48, freqHz);
+    const double K = std::tan(kPi * fc / fs);
+    const double norm = 1.0 / (1.0 + K);
+    return { K * norm, K * norm, 0.0, (K - 1.0) * norm, 0.0 };
+}
+
+BiquadCoeffs Processor::makeSecondOrderHpf(double sampleRate, double freqHz, double q) noexcept
+{
+    const double fs = juce::jmax(8000.0, sampleRate);
+    const double fc = juce::jlimit(5.0, fs * 0.45, freqHz);
+    const double w0 = kTwoPi * fc / fs;
+    const double cosw = std::cos(w0);
+    const double alpha = std::sin(w0) / (2.0 * juce::jmax(0.2, q));
+    const double invA0 = 1.0 / (1.0 + alpha);
+    return {
+        0.5 * (1.0 + cosw) * invA0,
+        -(1.0 + cosw) * invA0,
+        0.5 * (1.0 + cosw) * invA0,
+        -2.0 * cosw * invA0,
+        (1.0 - alpha) * invA0
+    };
+}
+
+BiquadCoeffs Processor::makeSecondOrderLpf(double sampleRate, double freqHz, double q) noexcept
+{
+    const double fs = juce::jmax(8000.0, sampleRate);
+    const double fc = juce::jlimit(20.0, fs * 0.48, freqHz);
+    const double w0 = kTwoPi * fc / fs;
+    const double cosw = std::cos(w0);
+    const double alpha = std::sin(w0) / (2.0 * juce::jmax(0.2, q));
+    const double invA0 = 1.0 / (1.0 + alpha);
+    return {
+        0.5 * (1.0 - cosw) * invA0,
+        (1.0 - cosw) * invA0,
+        0.5 * (1.0 - cosw) * invA0,
+        -2.0 * cosw * invA0,
+        (1.0 - alpha) * invA0
+    };
+}
+
+BiquadCoeffs Processor::makeDetectorBandpass(double sampleRate, double freqHz, double q) noexcept
+{
+    const double fs = juce::jmax(8000.0, sampleRate);
+    const double fc = juce::jlimit(20.0, fs * 0.45, freqHz);
+    const double w0 = kTwoPi * fc / fs;
+    const double cosw = std::cos(w0);
+    const double alpha = std::sin(w0) / (2.0 * juce::jlimit(0.4, 8.0, q));
+    const double invA0 = 1.0 / (1.0 + alpha);
+    // Constant 0 dB peak gain bandpass
+    return {
+        alpha * invA0,
+        0.0,
+        -alpha * invA0,
+        -2.0 * cosw * invA0,
+        (1.0 - alpha) * invA0
+    };
+}
+
+double Processor::effectiveBandQ(const BandSpec& band, int bandIndex, bool blackMode, int eqModel, double totalGainDb) noexcept
+{
+    const bool isShelfBand = (bandIndex == 0 || bandIndex == 3) && !band.bell;
+    const double absGain = std::abs(totalGainDb);
+    const double gainNorm = juce::jlimit(0.0, 1.0, absGain / 15.0);
+
+    if (isShelfBand)
     {
-        auto* leftSamples = buffer.getWritePointer(0);
-        auto* rightSamples = buffer.getWritePointer(1);
-
-        for (int sampleIndex = 0; sampleIndex < numSamples; ++sampleIndex)
+        double q = 0.7071;
+        switch (eqModel)
         {
-            float* channelSamples[2] { leftSamples, rightSamples };
+            case params::modelBriE:
+                q = blackMode ? (0.78 + 0.16 * gainNorm) : (0.68 + 0.10 * gainNorm);
+                break;
+            case params::modelBriG:
+                q = blackMode ? (0.86 + 0.22 * gainNorm) : (0.76 + 0.14 * gainNorm);
+                break;
+            case params::modelUsa:
+                q = 0.72 + 0.18 * gainNorm;
+                break;
+            case params::modelClassA:
+                q = (bandIndex == 0) ? (0.76 + 0.12 * gainNorm) : (0.62 + 0.08 * gainNorm);
+                break;
+            case params::modelAir:
+                q = (bandIndex == 3) ? 0.48 : 0.65;
+                break;
+            case params::modelClean:
+            default:
+                q = blackMode ? 0.80 : 0.7071;
+                break;
+        }
+        return juce::jlimit(0.35, 2.0, q);
+    }
 
-            for (int channel = 0; channel < 2; ++channel)
+    // Bell band (mid bands or LF/HF in Bell mode)
+    double baseQ = (bandIndex == 0 || bandIndex == 3) ? 0.9 : static_cast<double>(band.q);
+    switch (eqModel)
+    {
+        case params::modelBriE:
+            baseQ *= blackMode ? (0.95 + 0.45 * gainNorm) : (0.92 + 0.20 * gainNorm);
+            break;
+        case params::modelBriG:
+            baseQ *= blackMode ? (1.05 + 0.65 * gainNorm) : (0.98 + 0.35 * gainNorm);
+            break;
+        case params::modelUsa:
+            // Classic proportional-Q: wide at small boosts, tight at large boosts
+            baseQ *= (0.65 + 1.25 * gainNorm);
+            break;
+        case params::modelClassA:
+            baseQ *= 0.85;
+            break;
+        case params::modelAir:
+            baseQ *= 0.78;
+            break;
+        case params::modelClean:
+        default:
+            if (blackMode)
+                baseQ *= (1.0 + 0.30 * gainNorm);
+            break;
+    }
+    return juce::jlimit(0.2, 12.0, baseQ);
+}
+
+BiquadCoeffs Processor::computeBandCoeffs(const BandSpec& band, int bandIndex, bool blackMode, int eqModel, double sampleRate, double totalGainDb) noexcept
+{
+    if (!band.enabled || std::abs(totalGainDb) < 1.0e-4)
+        return makeIdentity();
+
+    const double q = effectiveBandQ(band, bandIndex, blackMode, eqModel, totalGainDb);
+    const double freq = static_cast<double>(band.freqHz);
+
+    if (bandIndex == 0 && !band.bell)
+        return makeMatchedLowShelf(sampleRate, freq, q, totalGainDb);
+    if (bandIndex == 3 && !band.bell)
+        return makeMatchedHighShelf(sampleRate, freq, q, totalGainDb);
+
+    return makeMatchedPeak(sampleRate, freq, q, totalGainDb);
+}
+
+void Processor::computeSlopeFilters(bool isHpf, bool enabled, float freqHz, int slopeIndex, double sampleRate, std::array<BiquadCoeffs, 2>& out) noexcept
+{
+    out[0] = makeIdentity();
+    out[1] = makeIdentity();
+    if (!enabled)
+        return;
+
+    const double fc = static_cast<double>(freqHz);
+    switch (slopeIndex)
+    {
+        case 0: // 6 dB/oct
+            out[0] = isHpf ? makeFirstOrderHpf(sampleRate, fc) : makeFirstOrderLpf(sampleRate, fc);
+            break;
+        case 1: // 12 dB/oct Butterworth
+            out[0] = isHpf ? makeSecondOrderHpf(sampleRate, fc, 0.70710678) : makeSecondOrderLpf(sampleRate, fc, 0.70710678);
+            break;
+        case 2: // 18 dB/oct Butterworth (1st + 2nd Q=1.0)
+            out[0] = isHpf ? makeFirstOrderHpf(sampleRate, fc) : makeFirstOrderLpf(sampleRate, fc);
+            out[1] = isHpf ? makeSecondOrderHpf(sampleRate, fc, 1.0) : makeSecondOrderLpf(sampleRate, fc, 1.0);
+            break;
+        case 3: // 24 dB/oct Butterworth (Q=0.5412, Q=1.3066)
+        default:
+            out[0] = isHpf ? makeSecondOrderHpf(sampleRate, fc, 0.54119610) : makeSecondOrderLpf(sampleRate, fc, 0.54119610);
+            out[1] = isHpf ? makeSecondOrderHpf(sampleRate, fc, 1.30656296) : makeSecondOrderLpf(sampleRate, fc, 1.30656296);
+            break;
+    }
+}
+
+double Processor::biquadMagnitudeSquared(const BiquadCoeffs& c, double omega) noexcept
+{
+    const double cos1 = std::cos(omega);
+    const double sin1 = std::sin(omega);
+    const double cos2 = cos1 * cos1 - sin1 * sin1;
+    const double sin2 = 2.0 * sin1 * cos1;
+
+    const double numRe = c.b0 + c.b1 * cos1 + c.b2 * cos2;
+    const double numIm = -(c.b1 * sin1 + c.b2 * sin2);
+    const double denRe = 1.0 + c.a1 * cos1 + c.a2 * cos2;
+    const double denIm = -(c.a1 * sin1 + c.a2 * sin2);
+
+    const double denSq = denRe * denRe + denIm * denIm;
+    if (denSq <= 1.0e-18)
+        return 1.0;
+
+    return (numRe * numRe + numIm * numIm) / denSq;
+}
+
+double Processor::computeBandMagnitudeDb(const BandSpec& band, int bandIndex, bool blackMode, int eqModel,
+                                         double frequencyHz, double sampleRate, float dynOffsetDb) noexcept
+{
+    const double fs = juce::jmax(8000.0, sampleRate);
+    const double totalGain = static_cast<double>(band.gainDb + dynOffsetDb);
+    const auto coeffs = computeBandCoeffs(band, bandIndex, blackMode, eqModel, fs, totalGain);
+    const double omega = kTwoPi * juce::jlimit(1.0, fs * 0.499, frequencyHz) / fs;
+    const double magSq = biquadMagnitudeSquared(coeffs, omega);
+    return 10.0 * std::log10(juce::jmax(1.0e-12, magSq));
+}
+
+double Processor::computePathMagnitudeDb(const PathParams& path, int eqModel, double frequencyHz, double sampleRate,
+                                         const std::array<float, params::bandCount>* dynOffsetsDb) noexcept
+{
+    const double fs = juce::jmax(8000.0, sampleRate);
+    const double omega = kTwoPi * juce::jlimit(1.0, fs * 0.499, frequencyHz) / fs;
+    double totalMagSq = 1.0;
+
+    std::array<BiquadCoeffs, 2> hpfC, lpfC;
+    computeSlopeFilters(true, path.hpfEnable, path.hpfFreqHz, path.hpfSlope, fs, hpfC);
+    computeSlopeFilters(false, path.lpfEnable, path.lpfFreqHz, path.lpfSlope, fs, lpfC);
+
+    totalMagSq *= biquadMagnitudeSquared(hpfC[0], omega);
+    totalMagSq *= biquadMagnitudeSquared(hpfC[1], omega);
+    totalMagSq *= biquadMagnitudeSquared(lpfC[0], omega);
+    totalMagSq *= biquadMagnitudeSquared(lpfC[1], omega);
+
+    for (int b = 0; b < params::bandCount; ++b)
+    {
+        const double dynOff = dynOffsetsDb != nullptr ? static_cast<double>((*dynOffsetsDb)[static_cast<size_t>(b)]) : 0.0;
+        const auto c = computeBandCoeffs(path.bands[static_cast<size_t>(b)], b, path.blackMode, eqModel, fs,
+                                         static_cast<double>(path.bands[static_cast<size_t>(b)].gainDb) + dynOff);
+        totalMagSq *= biquadMagnitudeSquared(c, omega);
+    }
+
+    return 10.0 * std::log10(juce::jmax(1.0e-12, totalMagSq));
+}
+
+// ============================================================================
+// Processor Lifecycle
+// ============================================================================
+Processor::Processor()
+{
+    for (int stage = 0; stage < 4; ++stage)
+    {
+        if (stage > 0)
+        {
+            oversamplers[static_cast<size_t>(stage)] = std::make_unique<juce::dsp::Oversampling<float>>(
+                2, stage, juce::dsp::Oversampling<float>::filterHalfBandPolyphaseIIR, true, false);
+        }
+    }
+    for (auto& buf : dryDelayBuf)
+        buf.assign(kMaxDelaySamples, 0.0f);
+}
+
+void Processor::prepare(const juce::dsp::ProcessSpec& spec)
+{
+    currentSampleRate = juce::jmax(8000.0, spec.sampleRate);
+    maxBlockSize = static_cast<int>(juce::jmax<juce::uint32>(64, spec.maximumBlockSize));
+
+    for (int stage = 1; stage < 4; ++stage)
+    {
+        if (oversamplers[static_cast<size_t>(stage)] != nullptr)
+            oversamplers[static_cast<size_t>(stage)]->initProcessing(static_cast<size_t>(maxBlockSize));
+    }
+
+    for (auto& ps : pathStates)
+    {
+        ps.dcBlocker.prepare(currentSampleRate);
+        ps.linPhase.prepare(currentSampleRate);
+        ps.reset();
+    }
+
+    for (int ch = 0; ch < params::pathCount; ++ch)
+    {
+        kWeightDry[static_cast<size_t>(ch)].prepare(currentSampleRate);
+        kWeightWet[static_cast<size_t>(ch)].prepare(currentSampleRate);
+        std::fill(dryDelayBuf[static_cast<size_t>(ch)].begin(), dryDelayBuf[static_cast<size_t>(ch)].end(), 0.0f);
+    }
+    dryDelayWritePos = 0;
+    dryAlignedBuf.setSize(2, maxBlockSize, false, true, true);
+
+    smoothInGain.reset(currentSampleRate, 0.02);
+    smoothOutGain.reset(currentSampleRate, 0.02);
+    smoothWidth.reset(currentSampleRate, 0.02);
+    smoothDrive.reset(currentSampleRate, 0.02);
+    smoothBypassMix.reset(currentSampleRate, 0.015);
+    smoothMsMix.reset(currentSampleRate, 0.02);
+    smoothAutoGain.reset(currentSampleRate, 0.15);
+
+    smoothInGain.setCurrentAndTargetValue(1.0f);
+    smoothOutGain.setCurrentAndTargetValue(1.0f);
+    smoothWidth.setCurrentAndTargetValue(1.0f);
+    smoothDrive.setCurrentAndTargetValue(0.0f);
+    smoothBypassMix.setCurrentAndTargetValue(1.0f);
+    smoothMsMix.setCurrentAndTargetValue(0.0f);
+    smoothAutoGain.setCurrentAndTargetValue(1.0f);
+
+    dryKPowerAvg = 1.0e-6;
+    wetKPowerAvg = 1.0e-6;
+    rtaPreRing.fill(0.0f);
+    rtaPostRing.fill(0.0f);
+    rtaWritePos.store(0, std::memory_order_relaxed);
+    reportedLatencySamples.store(0, std::memory_order_relaxed);
+}
+
+void Processor::reset() noexcept
+{
+    for (int stage = 1; stage < 4; ++stage)
+        if (oversamplers[static_cast<size_t>(stage)] != nullptr)
+            oversamplers[static_cast<size_t>(stage)]->reset();
+
+    for (auto& ps : pathStates)
+        ps.reset();
+
+    for (int ch = 0; ch < params::pathCount; ++ch)
+    {
+        kWeightDry[static_cast<size_t>(ch)].reset();
+        kWeightWet[static_cast<size_t>(ch)].reset();
+        std::fill(dryDelayBuf[static_cast<size_t>(ch)].begin(), dryDelayBuf[static_cast<size_t>(ch)].end(), 0.0f);
+    }
+    dryDelayWritePos = 0;
+    dryKPowerAvg = 1.0e-6;
+    wetKPowerAvg = 1.0e-6;
+}
+
+GlobalParams Processor::readParameters(juce::AudioProcessorValueTreeState& state) noexcept
+{
+    GlobalParams g;
+    g.enabled = getBoolParam(state, params::eqIn, true);
+    g.midSideMode = getBoolParam(state, params::msMode, false);
+    g.linkChannels = getBoolParam(state, params::linkChannels, true);
+    g.eqModel = getChoiceParam(state, params::eqModel, params::kEqModelDefault, params::kEqModelCount);
+    g.phaseMode = getChoiceParam(state, params::phaseMode, 0, params::kPhaseModeCount);
+    g.oversamplingIndex = getChoiceParam(state, params::oversampling, 1, params::kOversamplingCount);
+    g.drivePct = juce::jlimit(0.0f, 100.0f, getFloatParam(state, params::drive, 0.0f));
+    g.stereoWidthPct = juce::jlimit(0.0f, 200.0f, getFloatParam(state, params::stereoWidth, 100.0f));
+    g.inputGainDb = juce::jlimit(-18.0f, 18.0f, getFloatParam(state, params::inputGain, 0.0f));
+    g.outputGainDb = juce::jlimit(-18.0f, 18.0f, getFloatParam(state, params::outputGain, 0.0f));
+    g.autoGain = getBoolParam(state, params::autoGain, false);
+    g.delta = getBoolParam(state, params::delta, false);
+    g.softClip = getBoolParam(state, params::softClip, false);
+    g.soloBand = getChoiceParam(state, params::soloBand, 0, params::kSoloBandCount);
+
+    for (int pathIdx = 0; pathIdx < params::pathCount; ++pathIdx)
+    {
+        const int srcIdx = (g.linkChannels && !g.midSideMode) ? 0 : pathIdx;
+        const auto ids = params::idsForPath(srcIdx);
+        auto& p = g.path[static_cast<size_t>(pathIdx)];
+
+        p.blackMode = getBoolParam(state, ids.blackMode, false);
+        p.hpfEnable = getBoolParam(state, ids.hpfEnable, false);
+        p.hpfFreqHz = getFloatParam(state, ids.hpfFreq, 25.0f);
+        p.hpfSlope = getChoiceParam(state, ids.hpfSlope, 1, params::kSlopeCount);
+        p.lpfEnable = getBoolParam(state, ids.lpfEnable, false);
+        p.lpfFreqHz = getFloatParam(state, ids.lpfFreq, 22000.0f);
+        p.lpfSlope = getChoiceParam(state, ids.lpfSlope, 1, params::kSlopeCount);
+
+        // Band 0: LF
+        p.bands[0] = {
+            getBoolParam(state, ids.lfEnable, true),
+            getBoolParam(state, ids.lfBell, false),
+            getFloatParam(state, ids.lfFreq, 80.0f),
+            getFloatParam(state, ids.lfGain, 0.0f),
+            0.85f,
+            getFloatParam(state, ids.lfDynThresh, -18.0f),
+            getFloatParam(state, ids.lfDynRange, 0.0f)
+        };
+        // Band 1: LMF
+        p.bands[1] = {
+            getBoolParam(state, ids.lmfEnable, true),
+            true,
+            getFloatParam(state, ids.lmfFreq, 450.0f),
+            getFloatParam(state, ids.lmfGain, 0.0f),
+            getFloatParam(state, ids.lmfQ, 1.0f),
+            getFloatParam(state, ids.lmfDynThresh, -18.0f),
+            getFloatParam(state, ids.lmfDynRange, 0.0f)
+        };
+        // Band 2: HMF
+        p.bands[2] = {
+            getBoolParam(state, ids.hmfEnable, true),
+            true,
+            getFloatParam(state, ids.hmfFreq, 2400.0f),
+            getFloatParam(state, ids.hmfGain, 0.0f),
+            getFloatParam(state, ids.hmfQ, 1.0f),
+            getFloatParam(state, ids.hmfDynThresh, -18.0f),
+            getFloatParam(state, ids.hmfDynRange, 0.0f)
+        };
+        // Band 3: HF
+        p.bands[3] = {
+            getBoolParam(state, ids.hfEnable, true),
+            getBoolParam(state, ids.hfBell, false),
+            getFloatParam(state, ids.hfFreq, 8000.0f),
+            getFloatParam(state, ids.hfGain, 0.0f),
+            0.85f,
+            getFloatParam(state, ids.hfDynThresh, -18.0f),
+            getFloatParam(state, ids.hfDynRange, 0.0f)
+        };
+    }
+
+    return g;
+}
+
+void Processor::updateOversamplingAndLatency(const GlobalParams& p) noexcept
+{
+    int desiredOs = p.oversamplingIndex;
+    if (p.phaseMode == params::phaseNatural && desiredOs < 1)
+        desiredOs = 1; // NAT phase guarantees >= 2x oversampling
+    if (p.phaseMode == params::phaseLinear)
+        desiredOs = 0; // Linear phase runs at base rate; nonlinearities use ADAA
+
+    if (desiredOs != activeOsIndex)
+    {
+        activeOsIndex = desiredOs;
+        if (activeOsIndex > 0 && oversamplers[static_cast<size_t>(activeOsIndex)] != nullptr)
+            oversamplers[static_cast<size_t>(activeOsIndex)]->reset();
+    }
+
+    activePhaseMode = p.phaseMode;
+
+    int latency = 0;
+    if (activeOsIndex > 0 && oversamplers[static_cast<size_t>(activeOsIndex)] != nullptr)
+        latency += juce::roundToInt(oversamplers[static_cast<size_t>(activeOsIndex)]->getLatencyInSamples());
+    if (activePhaseMode == params::phaseLinear)
+        latency += pathStates[0].linPhase.getLatency();
+
+    reportedLatencySamples.store(latency, std::memory_order_relaxed);
+}
+
+double Processor::processAnalogueStage(PathState& st, double sample, double drive, int modelIndex, bool isPost, double sampleRate) noexcept
+{
+    if (modelIndex == params::modelClean || drive <= 1.0e-4)
+        return sample;
+
+    auto& adaa = isPost ? st.postSat : st.preSat;
+    const double stageScale = isPost ? 1.0 : 0.45;
+    const double d = drive * stageScale;
+
+    double out = sample;
+    switch (modelIndex)
+    {
+        case params::modelBriE:
+        {
+            // Subtle British console VCA/IC sheen (balanced 2nd + 3rd)
+            const double g = 1.0 + d * 1.4;
+            const double sym = adaa.process(sample * g) / g;
+            const double asym = sample + 0.04 * d * (sample * sample - 0.5 * sample * sample * sample);
+            out = 0.75 * sym + 0.25 * asym;
+            break;
+        }
+        case params::modelBriG:
+        {
+            // Tighter console transformer punch
+            const double g = 1.0 + d * 1.85;
+            const double sat = adaa.process(sample * g) / g;
+            out = juce::jmap(0.70 * d, sample, sat);
+            break;
+        }
+        case params::modelUsa:
+        {
+            // American 2520 op-amp + output transformer (assertive 3rd/5th harmonics)
+            const double g = 1.0 + d * 2.2;
+            const double sat = adaa.process(sample * g) / g;
+            out = juce::jmap(0.65 * d, sample, sat);
+            break;
+        }
+        case params::modelClassA:
+        {
+            // Class-A inductor/transformer warmth: LF-weighted hysteresis + smooth even harmonics
+            const double lpAlpha = 1.0 - std::exp(-kTwoPi * 160.0 / juce::jmax(8000.0, sampleRate));
+            st.lfBloomState += lpAlpha * (sample - st.lfBloomState);
+            const double coreDrive = 1.0 + d * 1.9;
+            const double biased = sample * coreDrive + 0.14 * d * st.lfBloomState * std::abs(st.lfBloomState);
+            const double shaped = adaa.process(biased) / coreDrive;
+            out = juce::jmap(0.75 * d, sample, shaped);
+            break;
+        }
+        case params::modelAir:
+        {
+            // Warm triode tube polish (soft even-order warmth, open top end)
+            const double g = 1.0 + d * 1.35;
+            const double soft = adaa.process(sample * g) / g;
+            const double triode = soft + 0.055 * d * (soft * soft);
+            out = juce::jmap(0.60 * d, sample, triode);
+            break;
+        }
+        default:
+            return sample;
+    }
+
+    return st.dcBlocker.process(out);
+}
+
+double Processor::processSoftClip(PathState& st, double sample) noexcept
+{
+    constexpr double ceiling = 0.9660508789898134; // -0.3 dBFS
+    const double scaled = sample / ceiling;
+    return ceiling * st.clipSat.process(scaled);
+}
+
+void Processor::pushRtaSamples(float preMono, float postMono) noexcept
+{
+    const int pos = rtaWritePos.load(std::memory_order_relaxed);
+    rtaPreRing[static_cast<size_t>(pos)] = preMono;
+    rtaPostRing[static_cast<size_t>(pos)] = postMono;
+    rtaWritePos.store((pos + 1) & (kRtaFftSize - 1), std::memory_order_relaxed);
+}
+
+MeterSnapshot Processor::getMeterSnapshot() const noexcept
+{
+    MeterSnapshot m;
+    m.inPeakL = meterInL.load(std::memory_order_relaxed);
+    m.inPeakR = meterInR.load(std::memory_order_relaxed);
+    m.outPeakL = meterOutL.load(std::memory_order_relaxed);
+    m.outPeakR = meterOutR.load(std::memory_order_relaxed);
+    m.autoGainDb = meterAutoGainDb.load(std::memory_order_relaxed);
+    for (int p = 0; p < params::pathCount; ++p)
+        for (int b = 0; b < params::bandCount; ++b)
+            m.dynGainDb[static_cast<size_t>(p)][static_cast<size_t>(b)] =
+                meterDynGainDb[static_cast<size_t>(p)][static_cast<size_t>(b)].load(std::memory_order_relaxed);
+    return m;
+}
+
+void Processor::copyRtaBuffers(std::array<float, kRtaFftSize>& preOut, std::array<float, kRtaFftSize>& postOut) const noexcept
+{
+    const int pos = rtaWritePos.load(std::memory_order_relaxed);
+    for (int i = 0; i < kRtaFftSize; ++i)
+    {
+        const int idx = (pos + i) & (kRtaFftSize - 1);
+        preOut[static_cast<size_t>(i)] = rtaPreRing[static_cast<size_t>(idx)];
+        postOut[static_cast<size_t>(i)] = rtaPostRing[static_cast<size_t>(idx)];
+    }
+}
+
+// ============================================================================
+// Main Real-Time Audio Process Block
+// ============================================================================
+void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorValueTreeState& state) noexcept
+{
+    const int numChannels = buffer.getNumChannels();
+    const int numSamples = buffer.getNumSamples();
+    if (numChannels <= 0 || numSamples <= 0)
+        return;
+
+    const auto p = readParameters(state);
+    updateOversamplingAndLatency(p);
+
+    smoothInGain.setTargetValue(juce::Decibels::decibelsToGain(p.inputGainDb));
+    smoothOutGain.setTargetValue(juce::Decibels::decibelsToGain(p.outputGainDb));
+    smoothWidth.setTargetValue(p.stereoWidthPct * 0.01f);
+    smoothDrive.setTargetValue(p.drivePct * 0.01f);
+    smoothBypassMix.setTargetValue(p.enabled ? 1.0f : 0.0f);
+    smoothMsMix.setTargetValue(p.midSideMode ? 1.0f : 0.0f);
+
+    if (dryAlignedBuf.getNumSamples() < numSamples)
+        dryAlignedBuf.setSize(2, numSamples, false, false, true);
+
+    const bool isStereo = numChannels >= 2;
+    auto* ch0 = buffer.getWritePointer(0);
+    auto* ch1 = isStereo ? buffer.getWritePointer(1) : nullptr;
+
+    // 1. Apply input gain, measure input peaks & K-weighted dry power, push dry delay & pre-RTA
+    float peakInL = 0.0f;
+    float peakInR = 0.0f;
+    double dryKBlockPower = 0.0;
+    const int latency = reportedLatencySamples.load(std::memory_order_relaxed);
+
+    for (int i = 0; i < numSamples; ++i)
+    {
+        const float inG = smoothInGain.getNextValue();
+        const float sL = ch0[i] * inG;
+        const float sR = isStereo ? (ch1[i] * inG) : sL;
+
+        ch0[i] = sL;
+        if (isStereo)
+            ch1[i] = sR;
+
+        peakInL = juce::jmax(peakInL, std::abs(sL));
+        peakInR = juce::jmax(peakInR, std::abs(sR));
+
+        const double kL = kWeightDry[0].process(static_cast<double>(sL));
+        const double kR = kWeightDry[1].process(static_cast<double>(sR));
+        dryKBlockPower += 0.5 * (kL * kL + kR * kR);
+
+        // Latency-aligned dry reference buffer
+        dryDelayBuf[0][static_cast<size_t>(dryDelayWritePos)] = sL;
+        dryDelayBuf[1][static_cast<size_t>(dryDelayWritePos)] = sR;
+        const int readPos = (dryDelayWritePos - juce::jlimit(0, kMaxDelaySamples - 1, latency) + kMaxDelaySamples) % kMaxDelaySamples;
+        dryAlignedBuf.setSample(0, i, dryDelayBuf[0][static_cast<size_t>(readPos)]);
+        dryAlignedBuf.setSample(1, i, dryDelayBuf[1][static_cast<size_t>(readPos)]);
+        dryDelayWritePos = (dryDelayWritePos + 1) % kMaxDelaySamples;
+    }
+
+    // 2. Encode M/S if active (smoothly blended)
+    if (isStereo && p.midSideMode)
+    {
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const float l = ch0[i];
+            const float r = ch1[i];
+            ch0[i] = (l + r) * kMidSideNorm;
+            ch1[i] = (l - r) * kMidSideNorm;
+        }
+    }
+
+    // 3. Process EQ + Dynamic EQ + Analog Stage (either Linear Phase or Minimum/Natural Phase with Oversampling)
+    const double osFactor = static_cast<double>(1 << activeOsIndex);
+    const double procSampleRate = currentSampleRate * osFactor;
+
+    // Update DC blockers & detector filters for current processing rate
+    constexpr std::array<double, 4> kBandAttackMs  { 18.0, 10.0, 5.0, 2.5 };
+    constexpr std::array<double, 4> kBandReleaseMs { 180.0, 120.0, 85.0, 60.0 };
+
+    for (int pathIdx = 0; pathIdx < params::pathCount; ++pathIdx)
+    {
+        auto& ps = pathStates[static_cast<size_t>(pathIdx)];
+        const auto& pp = p.path[static_cast<size_t>(pathIdx)];
+        ps.dcBlocker.prepare(procSampleRate);
+
+        // Slope filters
+        std::array<BiquadCoeffs, 2> hpfC, lpfC;
+        computeSlopeFilters(true, pp.hpfEnable, pp.hpfFreqHz, pp.hpfSlope, procSampleRate, hpfC);
+        computeSlopeFilters(false, pp.lpfEnable, pp.lpfFreqHz, pp.lpfSlope, procSampleRate, lpfC);
+        ps.hpfStages[0].coeffs = hpfC[0];
+        ps.hpfStages[1].coeffs = hpfC[1];
+        ps.lpfStages[0].coeffs = lpfC[0];
+        ps.lpfStages[1].coeffs = lpfC[1];
+
+        for (int b = 0; b < params::bandCount; ++b)
+        {
+            auto& db = ps.dynBands[static_cast<size_t>(b)];
+            const auto& bs = pp.bands[static_cast<size_t>(b)];
+            db.attackCoeff = std::exp(-1.0 / (kBandAttackMs[static_cast<size_t>(b)] * 0.001 * procSampleRate));
+            db.releaseCoeff = std::exp(-1.0 / (kBandReleaseMs[static_cast<size_t>(b)] * 0.001 * procSampleRate));
+
+            if (b == 0 && !bs.bell)
+                db.detectorFilter.coeffs = makeSecondOrderLpf(procSampleRate, bs.freqHz, 0.7071);
+            else if (b == 3 && !bs.bell)
+                db.detectorFilter.coeffs = makeSecondOrderHpf(procSampleRate, bs.freqHz, 0.7071);
+            else
+                db.detectorFilter.coeffs = makeDetectorBandpass(procSampleRate, bs.freqHz, juce::jlimit(0.6f, 4.0f, bs.q));
+        }
+
+        // Solo filter if active
+        if (p.soloBand >= 1 && p.soloBand <= params::bandCount)
+        {
+            const int sb = p.soloBand - 1;
+            const auto& bs = pp.bands[static_cast<size_t>(sb)];
+            if (sb == 0 && !bs.bell)
+                ps.soloFilter.coeffs = makeSecondOrderLpf(procSampleRate, bs.freqHz, 0.7071);
+            else if (sb == 3 && !bs.bell)
+                ps.soloFilter.coeffs = makeSecondOrderHpf(procSampleRate, bs.freqHz, 0.7071);
+            else
+                ps.soloFilter.coeffs = makeDetectorBandpass(procSampleRate, bs.freqHz, juce::jlimit(0.6f, 4.0f, bs.q));
+        }
+    }
+
+    auto processDynamicEqAndFilters = [&](float* const* channels, int numCh, int numProcSamples, double fs, bool linearPhaseStatic) noexcept
+    {
+        const bool stereoLinkDyn = (numCh >= 2) && p.linkChannels && !p.midSideMode;
+        const float driveVal = smoothDrive.getCurrentValue();
+
+        // Update static biquads initially
+        for (int c = 0; c < numCh; ++c)
+        {
+            auto& ps = pathStates[static_cast<size_t>(c)];
+            const auto& pp = p.path[static_cast<size_t>(c)];
+            for (int b = 0; b < params::bandCount; ++b)
             {
-                const auto index = static_cast<size_t>(channel);
-                const auto drySample = channelSamples[channel][sampleIndex] * inputGainLinear;
-                auto sample = drySample;
+                const auto& bs = pp.bands[static_cast<size_t>(b)];
+                const double dynDb = ps.dynBands[static_cast<size_t>(b)].smoothedDynGainDb;
+                if (linearPhaseStatic)
+                    ps.dynBands[static_cast<size_t>(b)].dynamicDeltaFilter.coeffs =
+                        computeBandCoeffs(bs, b, pp.blackMode, p.eqModel, fs, dynDb);
+                else
+                    ps.bandFilters[static_cast<size_t>(b)].coeffs =
+                        computeBandCoeffs(bs, b, pp.blackMode, p.eqModel, fs, static_cast<double>(bs.gainDb) + dynDb);
+            }
+        }
 
-                if (parameters.enabled)
+        for (int i = 0; i < numProcSamples; ++i)
+        {
+            const float curDrive = (activeOsIndex == 0) ? smoothDrive.getNextValue() : driveVal;
+
+            // Step A: Update per-band dynamic detectors on pre-EQ input
+            double detLevel[2][params::bandCount] {};
+            for (int c = 0; c < numCh; ++c)
+            {
+                const double x = static_cast<double>(channels[c][i]);
+                auto& ps = pathStates[static_cast<size_t>(c)];
+                const auto& pp = p.path[static_cast<size_t>(c)];
+
+                for (int b = 0; b < params::bandCount; ++b)
                 {
-                    sample = processAnalogueStageSample(sample,
-                                                        analogueDrives[index] * 0.55f,
-                                                        estimatePreStageAsymmetry(parameters.path[index]),
-                                                        parameters.path[index].modelIndex);
-                    sample = processEqSample(pathStates[index], sample);
-                    sample = processAnalogueStageSample(sample,
-                                                        analogueDrives[index],
-                                                        estimatePostStageAsymmetry(parameters.path[index]),
-                                                        parameters.path[index].modelIndex);
+                    const auto& bs = pp.bands[static_cast<size_t>(b)];
+                    if (!bs.enabled || std::abs(bs.dynRangeDb) < 0.05f)
+                    {
+                        ps.dynBands[static_cast<size_t>(b)].envelope *= 0.995;
+                        detLevel[c][b] = 0.0;
+                        continue;
+                    }
+                    const double filtered = ps.dynBands[static_cast<size_t>(b)].detectorFilter.processSample(x);
+                    detLevel[c][b] = std::abs(filtered);
+                }
+            }
+
+            // Compute linked or dual-mono dynamic envelopes & target dynamic gain
+            const bool updateCoeffsNow = ((i & (kDynControlInterval - 1)) == 0);
+            for (int c = 0; c < numCh; ++c)
+            {
+                auto& ps = pathStates[static_cast<size_t>(c)];
+                const auto& pp = p.path[static_cast<size_t>(c)];
+
+                for (int b = 0; b < params::bandCount; ++b)
+                {
+                    const auto& bs = pp.bands[static_cast<size_t>(b)];
+                    auto& db = ps.dynBands[static_cast<size_t>(b)];
+
+                    double targetDynDb = 0.0;
+                    if (bs.enabled && std::abs(bs.dynRangeDb) >= 0.05f)
+                    {
+                        const double det = stereoLinkDyn
+                            ? std::max(detLevel[0][b], detLevel[1][b])
+                            : detLevel[c][b];
+
+                        const double coeff = (det > db.envelope) ? db.attackCoeff : db.releaseCoeff;
+                        db.envelope = coeff * db.envelope + (1.0 - coeff) * det;
+
+                        const double envDb = gainToDb(db.envelope + 1.0e-9);
+                        constexpr double kneeDb = 6.0;
+                        const double thr = static_cast<double>(bs.dynThreshDb);
+                        const double diff = envDb - thr;
+
+                        double overshoot = 0.0;
+                        if (diff <= -kneeDb * 0.5)
+                            overshoot = 0.0;
+                        else if (diff >= kneeDb * 0.5)
+                            overshoot = diff;
+                        else
+                        {
+                            const double t = diff + kneeDb * 0.5;
+                            overshoot = (t * t) / (2.0 * kneeDb);
+                        }
+
+                        // Map overshoot smoothly over a 12 dB musical dynamic window to [0, 1]
+                        const double amount = 1.0 - std::exp(-overshoot / 10.0);
+                        targetDynDb = amount * static_cast<double>(bs.dynRangeDb);
+                    }
+
+                    // Smooth dynamic gain to eliminate zipper noise
+                    db.smoothedDynGainDb += 0.015 * (targetDynDb - db.smoothedDynGainDb);
+
+                    if (updateCoeffsNow)
+                    {
+                        if (linearPhaseStatic)
+                            db.dynamicDeltaFilter.coeffs = computeBandCoeffs(bs, b, pp.blackMode, p.eqModel, fs, db.smoothedDynGainDb);
+                        else
+                            ps.bandFilters[static_cast<size_t>(b)].coeffs =
+                                computeBandCoeffs(bs, b, pp.blackMode, p.eqModel, fs, static_cast<double>(bs.gainDb) + db.smoothedDynGainDb);
+                    }
+                }
+            }
+
+            // Step B: Process audio sample through pre-stage -> filters -> post-stage
+            for (int c = 0; c < numCh; ++c)
+            {
+                auto& ps = pathStates[static_cast<size_t>(c)];
+                double x = static_cast<double>(channels[c][i]);
+
+                if (p.soloBand >= 1 && p.soloBand <= params::bandCount)
+                {
+                    x = ps.soloFilter.processSample(x);
                 }
                 else
                 {
-                    sample = processEqSample(pathStates[index], sample);
+                    x = processAnalogueStage(ps, x, static_cast<double>(curDrive), p.eqModel, false, fs);
+
+                    if (linearPhaseStatic)
+                    {
+                        for (int b = 0; b < params::bandCount; ++b)
+                        {
+                            if (std::abs(ps.dynBands[static_cast<size_t>(b)].smoothedDynGainDb) > 1.0e-3)
+                                x = ps.dynBands[static_cast<size_t>(b)].dynamicDeltaFilter.processSample(x);
+                        }
+                    }
+                    else
+                    {
+                        x = ps.hpfStages[0].processSample(x);
+                        x = ps.hpfStages[1].processSample(x);
+                        x = ps.lpfStages[0].processSample(x);
+                        x = ps.lpfStages[1].processSample(x);
+
+                        for (int b = 0; b < params::bandCount; ++b)
+                            x = ps.bandFilters[static_cast<size_t>(b)].processSample(x);
+                    }
+
+                    x = processAnalogueStage(ps, x, static_cast<double>(curDrive), p.eqModel, true, fs);
                 }
 
-                dryPowerSum[index] += static_cast<double>(drySample) * static_cast<double>(drySample);
-                wetPowerSum[index] += static_cast<double>(sample) * static_cast<double>(sample);
-                ++processedSamples[index];
-                channelSamples[channel][sampleIndex] = sample * pathStates[index].outputGain.getNextValue();
-            }
+                if (p.softClip)
+                    x = processSoftClip(ps, x);
 
-            auto left = leftSamples[sampleIndex];
-            auto right = rightSamples[sampleIndex];
-            const auto mid = (left + right) * kMidSideNormaliser;
-            const auto side = (left - right) * kMidSideNormaliser * parameters.stereoWidth;
-            left = (mid + side) * kMidSideNormaliser;
-            right = (mid - side) * kMidSideNormaliser;
-            leftSamples[sampleIndex] = left * outputGainLinear;
-            rightSamples[sampleIndex] = right * outputGainLinear;
+                channels[c][i] = static_cast<float>(x);
+            }
+        }
+    };
+
+    if (activePhaseMode == params::phaseLinear)
+    {
+        // Linear Phase: FFT overlap-add for static EQ + HPF/LPF, followed by zero-latency Dynamic EQ delta & ADAA stage
+        for (int c = 0; c < (isStereo ? 2 : 1); ++c)
+        {
+            auto& ps = pathStates[static_cast<size_t>(c)];
+            const auto& pp = p.path[static_cast<size_t>(c)];
+            if (!ps.linKernelValid || ps.lastLinModel != p.eqModel || !samePathParams(ps.lastLinParams, pp))
+            {
+                ps.linPhase.updateKernel(pp, p.eqModel, currentSampleRate);
+                ps.lastLinParams = pp;
+                ps.lastLinModel = p.eqModel;
+                ps.linKernelValid = true;
+            }
+            if (p.soloBand == 0)
+                ps.linPhase.processBlock(buffer.getWritePointer(c), numSamples);
+        }
+
+        float* chPtrs[2] { ch0, isStereo ? ch1 : ch0 };
+        processDynamicEqAndFilters(chPtrs, isStereo ? 2 : 1, numSamples, currentSampleRate, true);
+    }
+    else if (activeOsIndex > 0 && oversamplers[static_cast<size_t>(activeOsIndex)] != nullptr)
+    {
+        smoothDrive.skip(numSamples);
+        auto& os = *oversamplers[static_cast<size_t>(activeOsIndex)];
+        juce::dsp::AudioBlock<float> baseBlock(buffer);
+        auto upBlock = os.processSamplesUp(baseBlock);
+        const int upSamples = static_cast<int>(upBlock.getNumSamples());
+        const int upCh = juce::jmin(2, static_cast<int>(upBlock.getNumChannels()));
+        float* chPtrs[2] { upBlock.getChannelPointer(0), upCh >= 2 ? upBlock.getChannelPointer(1) : upBlock.getChannelPointer(0) };
+        processDynamicEqAndFilters(chPtrs, upCh, upSamples, procSampleRate, false);
+        os.processSamplesDown(baseBlock);
+    }
+    else
+    {
+        float* chPtrs[2] { ch0, isStereo ? ch1 : ch0 };
+        processDynamicEqAndFilters(chPtrs, isStereo ? 2 : 1, numSamples, currentSampleRate, false);
+    }
+
+    // 4. Decode M/S & apply Stereo Width, K-weighted Auto-Gain, Bypass/Delta, Output Gain, Meters & RTA
+    float peakOutL = 0.0f;
+    float peakOutR = 0.0f;
+    double wetKBlockPower = 0.0;
+
+    for (int i = 0; i < numSamples; ++i)
+    {
+        const float width = smoothWidth.getNextValue();
+        const float outG = smoothOutGain.getNextValue();
+        const float bypassMix = smoothBypassMix.getNextValue();
+        const float autoG = smoothAutoGain.getNextValue();
+
+        float wL = ch0[i];
+        float wR = isStereo ? ch1[i] : wL;
+
+        if (isStereo)
+        {
+            if (p.midSideMode)
+            {
+                const float mid = wL;
+                const float side = wR * width;
+                wL = (mid + side) * kMidSideNorm;
+                wR = (mid - side) * kMidSideNorm;
+            }
+            else if (std::abs(width - 1.0f) > 1.0e-4f)
+            {
+                const float mid = (wL + wR) * kMidSideNorm;
+                const float side = (wL - wR) * kMidSideNorm * width;
+                wL = (mid + side) * kMidSideNorm;
+                wR = (mid - side) * kMidSideNorm;
+            }
+        }
+
+        const double kWL = kWeightWet[0].process(static_cast<double>(wL));
+        const double kWR = kWeightWet[1].process(static_cast<double>(wR));
+        wetKBlockPower += 0.5 * (kWL * kWL + kWR * kWR);
+
+        wL *= autoG;
+        wR *= autoG;
+
+        const float dL = dryAlignedBuf.getSample(0, i);
+        const float dR = dryAlignedBuf.getSample(1, i);
+
+        float finalL = 0.0f;
+        float finalR = 0.0f;
+        if (p.delta && p.enabled)
+        {
+            finalL = (wL - dL) * outG;
+            finalR = (wR - dR) * outG;
+        }
+        else
+        {
+            finalL = (dL + bypassMix * (wL - dL)) * outG;
+            finalR = (dR + bypassMix * (wR - dR)) * outG;
+        }
+
+        ch0[i] = finalL;
+        if (isStereo)
+            ch1[i] = finalR;
+
+        peakOutL = juce::jmax(peakOutL, std::abs(finalL));
+        peakOutR = juce::jmax(peakOutR, std::abs(finalR));
+
+        pushRtaSamples(0.5f * (dL + dR), 0.5f * (finalL + finalR));
+    }
+
+    // 5. Update Linked K-Weighted Auto-Gain
+    if (p.autoGain && p.enabled && p.soloBand == 0)
+    {
+        const double avgDry = dryKBlockPower / static_cast<double>(numSamples);
+        const double avgWet = wetKBlockPower / static_cast<double>(numSamples);
+        if (avgDry > 1.0e-7 && avgWet > 1.0e-7)
+        {
+            const double blockSec = static_cast<double>(numSamples) / currentSampleRate;
+            const double alpha = std::exp(-blockSec / 0.35);
+            dryKPowerAvg = alpha * dryKPowerAvg + (1.0 - alpha) * avgDry;
+            wetKPowerAvg = alpha * wetKPowerAvg + (1.0 - alpha) * avgWet;
+            const float compDb = juce::jlimit(-12.0f, 12.0f,
+                static_cast<float>(10.0 * std::log10((dryKPowerAvg + 1.0e-9) / (wetKPowerAvg + 1.0e-9))));
+            smoothAutoGain.setTargetValue(juce::Decibels::decibelsToGain(compDb));
+            meterAutoGainDb.store(compDb, std::memory_order_relaxed);
         }
     }
     else
     {
-        auto* leftSamples = buffer.getWritePointer(0);
-        auto* rightSamples = buffer.getWritePointer(1);
-
-        for (int sampleIndex = 0; sampleIndex < numSamples; ++sampleIndex)
-        {
-            const auto dryLeft = leftSamples[sampleIndex] * inputGainLinear;
-            const auto dryRight = rightSamples[sampleIndex] * inputGainLinear;
-            const auto dryMid = (dryLeft + dryRight) * kMidSideNormaliser;
-            const auto drySide = (dryLeft - dryRight) * kMidSideNormaliser;
-
-            auto wetMid = dryMid;
-            auto wetSide = drySide;
-
-            if (parameters.enabled)
-            {
-                wetMid = processAnalogueStageSample(wetMid,
-                                                    analogueDrives[0] * 0.55f,
-                                                    estimatePreStageAsymmetry(parameters.path[0]),
-                                                    parameters.path[0].modelIndex);
-                wetMid = processEqSample(pathStates[0], wetMid);
-                wetMid = processAnalogueStageSample(wetMid,
-                                                    analogueDrives[0],
-                                                    estimatePostStageAsymmetry(parameters.path[0]),
-                                                    parameters.path[0].modelIndex);
-
-                wetSide = processAnalogueStageSample(wetSide,
-                                                     analogueDrives[1] * 0.55f,
-                                                     estimatePreStageAsymmetry(parameters.path[1]),
-                                                     parameters.path[1].modelIndex);
-                wetSide = processEqSample(pathStates[1], wetSide);
-                wetSide = processAnalogueStageSample(wetSide,
-                                                     analogueDrives[1],
-                                                     estimatePostStageAsymmetry(parameters.path[1]),
-                                                     parameters.path[1].modelIndex);
-            }
-            else
-            {
-                wetMid = processEqSample(pathStates[0], wetMid);
-                wetSide = processEqSample(pathStates[1], wetSide);
-            }
-
-            dryPowerSum[0] += static_cast<double>(dryMid) * static_cast<double>(dryMid);
-            wetPowerSum[0] += static_cast<double>(wetMid) * static_cast<double>(wetMid);
-            ++processedSamples[0];
-
-            dryPowerSum[1] += static_cast<double>(drySide) * static_cast<double>(drySide);
-            wetPowerSum[1] += static_cast<double>(wetSide) * static_cast<double>(wetSide);
-            ++processedSamples[1];
-
-            wetMid *= pathStates[0].outputGain.getNextValue();
-            wetSide *= pathStates[1].outputGain.getNextValue();
-            wetSide *= parameters.stereoWidth;
-
-            leftSamples[sampleIndex] = (wetMid + wetSide) * kMidSideNormaliser * outputGainLinear;
-            rightSamples[sampleIndex] = (wetMid - wetSide) * kMidSideNormaliser * outputGainLinear;
-        }
+        smoothAutoGain.setTargetValue(1.0f);
+        meterAutoGainDb.store(0.0f, std::memory_order_relaxed);
     }
 
-    for (int pathIndex = 0; pathIndex < params::pathCount; ++pathIndex)
+    // 6. Publish atomic meters & per-band dynamic gain modulation
+    meterInL.store(peakInL, std::memory_order_relaxed);
+    meterInR.store(peakInR, std::memory_order_relaxed);
+    meterOutL.store(peakOutL, std::memory_order_relaxed);
+    meterOutR.store(peakOutR, std::memory_order_relaxed);
+
+    for (int pathIdx = 0; pathIdx < params::pathCount; ++pathIdx)
     {
-        if (parameters.enabled && processedSamples[static_cast<size_t>(pathIndex)] > 0)
+        for (int b = 0; b < params::bandCount; ++b)
         {
-            const auto index = static_cast<size_t>(pathIndex);
-            updateAdaptiveAutoGain(pathStates[index],
-                                   dryPowerSum[index] / static_cast<double>(processedSamples[index]),
-                                   wetPowerSum[index] / static_cast<double>(processedSamples[index]),
-                                   numSamples,
-                                   true);
-        }
-        else
-        {
-            updateAdaptiveAutoGain(pathStates[static_cast<size_t>(pathIndex)], 0.0, 0.0, numSamples, false);
+            const float dg = static_cast<float>(pathStates[static_cast<size_t>(pathIdx)].dynBands[static_cast<size_t>(b)].smoothedDynGainDb);
+            meterDynGainDb[static_cast<size_t>(pathIdx)][static_cast<size_t>(b)].store(dg, std::memory_order_relaxed);
         }
     }
 }

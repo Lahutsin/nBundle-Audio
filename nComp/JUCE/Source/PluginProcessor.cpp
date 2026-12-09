@@ -8,7 +8,7 @@
 
 namespace
 {
-static constexpr std::array<const char*, 23> kObservedParamIds = {
+static constexpr std::array<const char*, 32> kObservedParamIds = {
     NComp::params::link,
     NComp::params::input1,
     NComp::params::input2,
@@ -32,6 +32,15 @@ static constexpr std::array<const char*, 23> kObservedParamIds = {
     NComp::params::linkAmount,
     NComp::params::sidechainHpf,
     NComp::params::sidechainTilt,
+    NComp::params::sidechainFocus,
+    NComp::params::knee,
+    NComp::params::range,
+    NComp::params::drive,
+    NComp::params::lookahead,
+    NComp::params::oversampling,
+    NComp::params::delta,
+    NComp::params::softClip,
+    NComp::params::meterMode,
 };
 
 static constexpr std::array<std::pair<const char*, const char*>, 6> kLinkedPairs = {
@@ -51,12 +60,11 @@ static constexpr const char* kStatePresetKindProperty = "__NComp_presetKind";
 static constexpr const char* kStatePresetPathProperty = "__NComp_presetPath";
 static constexpr const char* kStatePresetDirtyProperty = "__NComp_presetDirty";
 static constexpr const char* kPresetFileExtension = ".ncompreset";
-static constexpr int kNumFactoryPresets = 5;
 static constexpr const char* kApvtsValueNodeType = "PARAM";
 static constexpr const char* kApvtsValueProperty = "value";
 static constexpr const char* kApvtsIdProperty = "id";
 
-static constexpr std::array<const char*, 26> kPresetParamIds = {
+static constexpr std::array<const char*, 35> kPresetParamIds = {
     NComp::params::input1,
     NComp::params::input2,
     NComp::params::output1,
@@ -74,6 +82,11 @@ static constexpr std::array<const char*, 26> kPresetParamIds = {
     NComp::params::linkAmount,
     NComp::params::sidechainHpf,
     NComp::params::sidechainTilt,
+    NComp::params::sidechainFocus,
+    NComp::params::knee,
+    NComp::params::range,
+    NComp::params::drive,
+    NComp::params::lookahead,
     NComp::params::link,
     NComp::params::mslr,
     NComp::params::power,
@@ -81,9 +94,103 @@ static constexpr std::array<const char*, 26> kPresetParamIds = {
     NComp::params::ab,
     NComp::params::sidechain,
     NComp::params::sidechainListen,
+    NComp::params::oversampling,
+    NComp::params::delta,
+    NComp::params::softClip,
+    NComp::params::meterMode,
     NComp::params::meterL,
     NComp::params::meterR,
 };
+
+struct FactoryPresetSpec
+{
+    const char* category;
+    const char* name;
+    int character;      // 0=STD, 1=VCA, 2=FET, 3=OPTO, 4=MU, 5=TUBE
+    int link;           // 0=On, 1=Off
+    int mslr;           // 0=L/R, 1=M/S
+    int sidechain;      // 0=Int, 1=Ext
+    int autoGain;       // 0=Off, 1=On
+    int softClip;       // 0=Off, 1=On
+    int oversampling;   // 0=1x, 1=2x, 2=4x, 3=8x
+    float in1, in2;
+    float out1, out2;
+    float thr1, thr2;
+    float rat1, rat2;
+    float att1, att2;
+    float rel1, rel2;
+    float mix;
+    float linkAmount;
+    float scHpf;
+    float scTilt;
+    float scFocus;
+    float knee;
+    float range;
+    float drive;
+    float lookahead;
+};
+
+// 43 Hand-Crafted Curated Studio Factory Presets (including true M/S & 20dB Transparent Leveler)
+static constexpr std::array<FactoryPresetSpec, 43> kFactoryPresets = {{
+    // 01 MASTERING (7)
+    { "01 Mastering", "Invisible 20dB Leveler",6, 0, 0, 0, 1, 0, 2,  0.0f, 0.0f,  0.0f, 0.0f, -34.0f, -34.0f,  6.0f,  6.0f, 45.0f, 45.0f, 750.0f, 750.0f, 100.0f, 100.0f, 100.0f,  0.0f,  0.0f, 22.0f, 36.0f,  0.0f, 2.5f },
+    { "01 Mastering", "Transparent Glue",      0, 0, 0, 0, 0, 0, 2,  0.0f, 0.0f,  0.5f, 0.5f, -15.0f, -15.0f,  1.4f,  1.4f, 30.0f, 30.0f, 250.0f, 250.0f, 100.0f, 100.0f,  85.0f,  0.0f,  0.0f, 10.0f,  4.0f,  5.0f, 0.5f },
+    { "01 Mastering", "Vari-Mu Silk",          4, 0, 0, 0, 0, 0, 2,  0.3f, 0.3f,  0.7f, 0.7f, -16.0f, -16.0f,  1.8f,  1.8f, 40.0f, 40.0f, 450.0f, 450.0f, 100.0f, 100.0f,  90.0f, -0.8f,  0.0f, 14.0f,  5.0f, 22.0f, 0.3f },
+    { "01 Mastering", "M/S Focus & Width",     1, 1, 1, 0, 0, 0, 2,  0.0f, 0.0f,  0.4f, 1.2f, -14.0f, -18.0f,  1.8f,  1.4f, 25.0f, 45.0f, 180.0f, 320.0f, 100.0f, 100.0f, 100.0f, -0.3f,  0.0f,  8.0f,  6.0f, 15.0f, 0.3f },
+    { "01 Mastering", "Analog Finish",         5, 0, 0, 0, 0, 1, 2,  0.6f, 0.6f,  0.4f, 0.4f, -15.5f, -15.5f,  1.6f,  1.6f, 35.0f, 35.0f, 350.0f, 350.0f, 100.0f, 100.0f,  80.0f, -0.4f,  0.0f, 12.0f,  6.0f, 32.0f, 0.3f },
+    { "01 Mastering", "Transparent Peak Catch",0, 0, 0, 0, 0, 1, 2,  0.0f, 0.0f,  0.8f, 0.8f,  -8.0f,  -8.0f,  6.0f,  6.0f,  0.2f,  0.2f,  60.0f,  60.0f, 100.0f, 100.0f,  30.0f,  0.0f,  0.0f,  3.0f,  4.0f,  0.0f, 2.0f },
+    { "01 Mastering", "Loudness Polish",       1, 0, 0, 0, 1, 1, 2,  1.0f, 1.0f,  0.0f, 0.0f, -14.0f, -14.0f,  2.0f,  2.0f, 20.0f, 20.0f, 160.0f, 160.0f, 100.0f, 100.0f,  95.0f,  0.2f,  0.0f,  8.0f,  6.0f, 18.0f, 0.5f },
+
+    // 02 MIX BUS (6)
+    { "02 Mix Bus",   "Classic VCA Glue",      1, 0, 0, 0, 0, 0, 1,  0.5f, 0.5f,  0.8f, 0.8f, -14.0f, -14.0f,  2.0f,  2.0f, 30.0f, 30.0f, 120.0f, 120.0f, 100.0f, 100.0f, 110.0f,  0.3f,  0.0f,  6.0f, 36.0f, 18.0f, 0.3f },
+    { "02 Mix Bus",   "Open & Punchy",         1, 0, 0, 0, 0, 0, 1,  1.0f, 1.0f,  0.9f, 0.9f, -16.0f, -16.0f,  4.0f,  4.0f, 30.0f, 30.0f, 100.0f, 100.0f,  80.0f,  92.0f, 125.0f,  0.4f,  0.0f,  5.0f, 36.0f, 22.0f, 0.2f },
+    { "02 Mix Bus",   "Warm Vari-Mu Console",  4, 0, 0, 0, 0, 0, 1,  0.8f, 0.8f,  0.9f, 0.9f, -15.0f, -15.0f,  2.5f,  2.5f, 35.0f, 35.0f, 380.0f, 380.0f, 100.0f, 100.0f,  90.0f, -0.7f,  0.0f, 12.0f, 36.0f, 30.0f, 0.3f },
+    { "02 Mix Bus",   "Parallel Tube Lift",    5, 0, 0, 0, 0, 0, 1,  3.5f, 3.5f, -0.5f,-0.5f, -24.0f, -24.0f,  5.0f,  5.0f, 10.0f, 10.0f, 140.0f, 140.0f,  35.0f,  88.0f,  95.0f,  0.4f,  0.0f,  8.0f, 36.0f, 55.0f, 0.3f },
+    { "02 Mix Bus",   "Modern Pop Density",    1, 0, 0, 0, 0, 1, 1,  1.2f, 1.2f,  1.1f, 1.1f, -18.0f, -18.0f,  3.0f,  3.0f, 10.0f, 10.0f,  90.0f,  90.0f, 100.0f,  95.0f, 115.0f,  0.5f,  0.5f,  5.0f,  6.0f, 22.0f, 0.3f },
+    { "02 Mix Bus",   "Wide M/S Bus Glue",     4, 1, 1, 0, 0, 0, 1,  0.4f, 0.4f,  0.5f, 1.1f, -15.0f, -19.0f,  2.2f,  1.6f, 30.0f, 50.0f, 280.0f, 400.0f, 100.0f, 100.0f,  95.0f, -0.5f,  0.0f, 12.0f, 36.0f, 26.0f, 0.3f },
+
+    // 03 DRUMS & PERCUSSION (7)
+    { "03 Drums",     "Drum Bus Punch",        1, 0, 0, 0, 0, 0, 1,  1.5f, 1.5f,  1.2f, 1.2f, -17.0f, -17.0f,  4.0f,  4.0f, 15.0f, 15.0f,  80.0f,  80.0f,  90.0f,  88.0f, 130.0f,  0.8f,  0.0f,  4.0f, 36.0f, 25.0f, 0.0f },
+    { "03 Drums",     "Parallel FET Smash",    2, 0, 0, 0, 0, 0, 2,  4.0f, 4.0f,  0.0f, 0.0f, -28.0f, -28.0f, 12.0f, 12.0f,  0.3f,  0.3f,  50.0f,  50.0f,  40.0f,  70.0f, 140.0f,  1.5f,  1.5f,  2.0f, 36.0f, 65.0f, 0.0f },
+    { "03 Drums",     "Snare Crack",           2, 0, 0, 0, 0, 0, 1,  1.5f, 1.5f,  1.4f, 1.4f, -18.0f, -18.0f,  6.0f,  6.0f,  6.0f,  6.0f,  60.0f,  60.0f, 100.0f, 100.0f, 110.0f,  1.0f,  3.0f,  2.0f, 36.0f, 45.0f, 0.0f },
+    { "03 Drums",     "Room Explode",          2, 0, 0, 0, 0, 1, 2,  4.5f, 4.5f,  0.5f, 0.5f, -30.0f, -30.0f, 20.0f, 20.0f,  0.2f,  0.2f,  90.0f,  90.0f,  75.0f,  60.0f,  80.0f,  1.2f,  0.0f,  1.0f, 36.0f, 75.0f, 0.0f },
+    { "03 Drums",     "Kick Tightener",        1, 0, 0, 0, 0, 0, 1,  1.0f, 1.0f,  1.0f, 1.0f, -16.0f, -16.0f,  4.0f,  4.0f, 12.0f, 12.0f,  70.0f,  70.0f, 100.0f, 100.0f,  40.0f, -1.2f,  0.0f,  3.0f, 36.0f, 20.0f, 0.0f },
+    { "03 Drums",     "Overhead Smooth",       3, 0, 0, 0, 0, 0, 1,  0.0f, 0.0f,  1.1f, 1.1f, -18.0f, -18.0f,  3.0f,  3.0f, 20.0f, 20.0f, 280.0f, 280.0f, 100.0f,  85.0f, 180.0f,  1.0f,  0.0f, 10.0f, 36.0f, 20.0f, 0.3f },
+    { "03 Drums",     "M/S Punch & Air",       1, 1, 1, 0, 0, 0, 1,  1.0f, 1.0f,  1.2f, 1.5f, -16.0f, -22.0f,  4.0f,  2.5f, 12.0f, 25.0f,  80.0f, 180.0f,  90.0f, 100.0f, 115.0f,  0.6f,  0.0f,  5.0f, 36.0f, 28.0f, 0.2f },
+
+    // 04 VOCALS (6)
+    { "04 Vocals",    "Silky Opto Leveller",   3, 0, 0, 0, 0, 0, 1,  0.0f, 0.0f,  2.0f, 2.0f, -20.0f, -20.0f,  3.0f,  3.0f, 25.0f, 25.0f, 350.0f, 350.0f, 100.0f, 100.0f,  90.0f,  0.2f,  0.0f, 12.0f, 36.0f, 22.0f, 0.3f },
+    { "04 Vocals",    "Upfront Pop FET",       2, 0, 0, 0, 0, 0, 1,  1.2f, 1.2f,  1.8f, 1.8f, -19.0f, -19.0f,  4.0f,  4.0f,  1.5f,  1.5f,  70.0f,  70.0f, 100.0f, 100.0f, 110.0f,  1.0f,  2.0f,  3.0f, 36.0f, 35.0f, 0.2f },
+    { "04 Vocals",    "Warm Tube Lead",        5, 0, 0, 0, 0, 0, 1,  1.0f, 1.0f,  1.6f, 1.6f, -19.0f, -19.0f,  3.5f,  3.5f, 12.0f, 12.0f, 200.0f, 200.0f, 100.0f, 100.0f,  85.0f, -0.2f,  0.5f,  9.0f, 36.0f, 42.0f, 0.3f },
+    { "04 Vocals",    "De-Harsh Air",          3, 0, 0, 0, 0, 0, 1,  0.0f, 0.0f,  1.2f, 1.2f, -18.0f, -18.0f,  3.5f,  3.5f,  8.0f,  8.0f, 180.0f, 180.0f, 100.0f, 100.0f, 120.0f,  2.8f,  3.5f,  8.0f, 10.0f, 18.0f, 0.4f },
+    { "04 Vocals",    "Aggressive Rap Bite",   2, 0, 0, 0, 0, 1, 2,  2.0f, 2.0f,  2.2f, 2.2f, -22.0f, -22.0f,  8.0f,  8.0f,  0.5f,  0.5f,  55.0f,  55.0f,  90.0f, 100.0f, 115.0f,  1.4f,  2.5f,  2.0f, 36.0f, 55.0f, 0.0f },
+    { "04 Vocals",    "Gentle Intimate",       4, 0, 0, 0, 0, 0, 1,  0.2f, 0.2f,  1.4f, 1.4f, -21.0f, -21.0f,  2.2f,  2.2f, 20.0f, 20.0f, 320.0f, 320.0f, 100.0f, 100.0f,  80.0f, -0.4f,  0.0f, 14.0f, 36.0f, 18.0f, 0.3f },
+
+    // 05 BASS & LOW END (5)
+    { "05 Bass",      "DI Bass Lock",          2, 0, 0, 0, 0, 0, 1,  1.5f, 1.5f,  1.5f, 1.5f, -20.0f, -20.0f,  6.0f,  6.0f,  4.0f,  4.0f,  75.0f,  75.0f, 100.0f, 100.0f,  35.0f, -0.5f,  0.0f,  4.0f, 36.0f, 40.0f, 0.0f },
+    { "05 Bass",      "Sub-Safe Bus Glue",     1, 0, 0, 0, 0, 0, 1,  0.8f, 0.8f,  1.0f, 1.0f, -17.0f, -17.0f,  3.5f,  3.5f, 18.0f, 18.0f, 110.0f, 110.0f, 100.0f, 100.0f,  95.0f, -1.0f,  0.0f,  6.0f, 36.0f, 20.0f, 0.2f },
+    { "05 Bass",      "Thick Tube Weight",     5, 0, 0, 0, 0, 0, 1,  1.8f, 1.8f,  1.2f, 1.2f, -18.0f, -18.0f,  3.0f,  3.0f, 15.0f, 15.0f, 220.0f, 220.0f, 100.0f, 100.0f,  40.0f, -1.5f,  0.0f, 10.0f, 36.0f, 55.0f, 0.3f },
+    { "05 Bass",      "Clean Synth Control",   0, 0, 0, 0, 0, 0, 1,  0.0f, 0.0f,  1.2f, 1.2f, -16.0f, -16.0f,  4.0f,  4.0f,  3.0f,  3.0f,  90.0f,  90.0f, 100.0f, 100.0f,  30.0f,  0.0f,  0.0f,  4.0f, 36.0f,  0.0f, 0.8f },
+    { "05 Bass",      "Vari-Mu Roundness",     4, 0, 0, 0, 0, 0, 1,  0.6f, 0.6f,  1.0f, 1.0f, -18.0f, -18.0f,  2.8f,  2.8f, 22.0f, 22.0f, 280.0f, 280.0f, 100.0f, 100.0f,  50.0f, -0.8f,  0.0f, 12.0f, 36.0f, 35.0f, 0.3f },
+
+    // 06 INSTRUMENTS (7)
+    { "06 Instruments","Acoustic Guitar Tame", 3, 0, 0, 0, 0, 0, 1,  0.0f, 0.0f,  1.2f, 1.2f, -19.0f, -19.0f,  3.0f,  3.0f, 18.0f, 18.0f, 260.0f, 260.0f, 100.0f, 100.0f, 110.0f,  0.6f,  0.5f, 10.0f, 36.0f, 20.0f, 0.3f },
+    { "06 Instruments","Electric Crunch Glue", 1, 0, 0, 0, 0, 0, 1,  0.8f, 0.8f,  1.0f, 1.0f, -17.0f, -17.0f,  3.5f,  3.5f, 12.0f, 12.0f, 100.0f, 100.0f, 100.0f,  90.0f, 100.0f,  0.4f,  1.5f,  5.0f, 36.0f, 28.0f, 0.2f },
+    { "06 Instruments","Dual-Mono Wide Guitars",5,1, 0, 0, 0, 0, 1,  1.0f, 1.0f,  1.0f, 1.0f, -18.0f, -18.0f,  3.0f,  3.0f, 14.0f, 14.0f, 180.0f, 180.0f, 100.0f,   0.0f,  95.0f,  0.0f,  0.0f,  8.0f, 36.0f, 38.0f, 0.2f },
+    { "06 Instruments","Piano Body & Sustain", 4, 0, 0, 0, 0, 0, 1,  0.2f, 0.2f,  1.0f, 1.0f, -19.0f, -19.0f,  2.5f,  2.5f, 25.0f, 25.0f, 380.0f, 380.0f, 100.0f, 100.0f,  65.0f, -0.4f,  0.0f, 13.0f, 36.0f, 24.0f, 0.3f },
+    { "06 Instruments","Keys M/S Velvet",      3, 1, 1, 0, 0, 0, 1,  0.0f, 0.0f,  0.4f, 1.4f, -17.0f, -21.0f,  2.8f,  2.0f, 25.0f, 40.0f, 300.0f, 420.0f, 100.0f, 100.0f,  80.0f, -0.2f,  0.0f, 11.0f, 36.0f, 22.0f, 0.3f },
+    { "06 Instruments","Strings & Pads Silk",  4, 0, 0, 0, 1, 0, 1,  0.0f, 0.0f,  0.0f, 0.0f, -20.0f, -20.0f,  2.0f,  2.0f, 45.0f, 45.0f, 600.0f, 600.0f, 100.0f, 100.0f,  90.0f, -0.6f,  0.0f, 16.0f, 36.0f, 20.0f, 0.4f },
+    { "06 Instruments","Funk Guitar Snap",     2, 0, 0, 0, 0, 0, 1,  1.0f, 1.0f,  1.4f, 1.4f, -18.0f, -18.0f,  5.0f,  5.0f,  8.0f,  8.0f,  50.0f,  50.0f, 100.0f, 100.0f, 120.0f,  1.0f,  2.0f,  3.0f, 36.0f, 32.0f, 0.0f },
+
+    // 07 SIDECHAIN & CREATIVE (5)
+    { "07 Sidechain", "Clean Kick Duck",       0, 0, 0, 1, 0, 0, 1,  0.0f, 0.0f,  0.0f, 0.0f, -24.0f, -24.0f,  6.0f,  6.0f,  0.5f,  0.5f,  95.0f,  95.0f, 100.0f, 100.0f, 120.0f,  0.0f,  0.0f,  3.0f, 36.0f,  0.0f, 0.5f },
+    { "07 Sidechain", "Pumping House Groove",  1, 0, 0, 1, 0, 0, 1,  0.0f, 0.0f,  0.0f, 0.0f, -28.0f, -28.0f,  8.0f,  8.0f,  1.0f,  1.0f, 140.0f, 140.0f, 100.0f, 100.0f, 100.0f,  0.4f,  0.0f,  4.0f, 36.0f, 15.0f, 0.3f },
+    { "07 Sidechain", "Vocal-Keyed Bed Duck",  3, 0, 0, 1, 0, 0, 1,  0.0f, 0.0f,  0.0f, 0.0f, -26.0f, -26.0f,  3.5f,  3.5f, 15.0f, 15.0f, 280.0f, 280.0f, 100.0f, 100.0f, 140.0f,  0.5f,  1.0f, 10.0f,  6.0f, 10.0f, 0.3f },
+    { "07 Creative",  "Heavy Transformer Color",5,0, 0, 0, 0, 1, 2,  2.5f, 2.5f, -1.5f,-1.5f,  -6.0f,  -6.0f,  1.2f,  1.2f, 40.0f, 40.0f, 300.0f, 300.0f,  85.0f, 100.0f,  60.0f, -0.5f,  0.0f, 12.0f, 36.0f, 90.0f, 0.0f },
+    { "07 Creative",  "Parallel Energy Boost", 2, 0, 0, 0, 0, 0, 2,  3.5f, 3.5f,  0.2f, 0.2f, -26.0f, -26.0f, 10.0f, 10.0f,  2.0f,  2.0f,  75.0f,  75.0f,  30.0f,  80.0f, 110.0f,  1.0f,  1.0f,  3.0f, 36.0f, 60.0f, 0.0f },
+}};
+
+static constexpr int kNumFactoryPresets = static_cast<int>(kFactoryPresets.size());
 
 juce::File normalisePresetFile(const juce::File& file)
 {
@@ -117,146 +224,60 @@ juce::String presetDisplayName(const juce::File& presetFile)
 
 juce::String getPresetNameForIndex(int index)
 {
-    switch (index)
+    if (index <= 0)
+        return "Manual";
+
+    const int presetIdx = index - 1;
+    if (presetIdx >= 0 && presetIdx < kNumFactoryPresets)
     {
-        case 0: return "Manual";
-        case 1: return "Mix Glue";
-        case 2: return "Drum Bus";
-        case 3: return "Vocal Lift";
-        case 4: return "Parallel Punch";
-        case 5: return "Rhythm Duck";
-        default: return {};
+        const auto& p = kFactoryPresets[static_cast<size_t>(presetIdx)];
+        return juce::String(p.category).fromFirstOccurrenceOf(" ", false, false) + " / " + p.name;
     }
+
+    return "Manual";
 }
 
 template <typename SetFloatFn, typename SetChoiceFn>
 void applyPresetValues(int index, SetFloatFn&& setFloat, SetChoiceFn&& setChoice)
 {
+    const int presetIdx = index - 1;
+    if (presetIdx < 0 || presetIdx >= kNumFactoryPresets)
+        return;
+
+    const auto& p = kFactoryPresets[static_cast<size_t>(presetIdx)];
+
     setChoice(NComp::params::power, 0);
     setChoice(NComp::params::sidechainListen, 0);
-    setChoice(NComp::params::autoGain, 0);
-    setFloat(NComp::params::character, 0.0f);
+    setChoice(NComp::params::delta, 0);
+    setChoice(NComp::params::link, p.link);
+    setChoice(NComp::params::mslr, p.mslr);
+    setChoice(NComp::params::sidechain, p.sidechain);
+    setChoice(NComp::params::autoGain, p.autoGain);
+    setChoice(NComp::params::softClip, p.softClip);
+    setChoice(NComp::params::oversampling, p.oversampling);
 
-    switch (index)
-    {
-        case 1:
-            setChoice(NComp::params::link, 0);
-            setChoice(NComp::params::mslr, 0);
-            setChoice(NComp::params::sidechain, 0);
-            setFloat(NComp::params::input1, 0.3f);
-            setFloat(NComp::params::input2, 0.3f);
-            setFloat(NComp::params::output1, 0.6f);
-            setFloat(NComp::params::output2, 0.6f);
-            setFloat(NComp::params::threshold1, -16.4f);
-            setFloat(NComp::params::threshold2, -16.4f);
-            setFloat(NComp::params::ratio1, 2.0f);
-            setFloat(NComp::params::ratio2, 2.0f);
-            setFloat(NComp::params::attack1, 42.0f);
-            setFloat(NComp::params::attack2, 42.0f);
-            setFloat(NComp::params::release1, 440.0f);
-            setFloat(NComp::params::release2, 440.0f);
-            setFloat(NComp::params::mix, 100.0f);
-            setFloat(NComp::params::character, 4.0f);
-            setFloat(NComp::params::linkAmount, 100.0f);
-            setFloat(NComp::params::sidechainHpf, 92.0f);
-            setFloat(NComp::params::sidechainTilt, -0.9f);
-            break;
-
-        case 2:
-            setChoice(NComp::params::link, 0);
-            setChoice(NComp::params::mslr, 0);
-            setChoice(NComp::params::sidechain, 0);
-            setFloat(NComp::params::input1, 3.9f);
-            setFloat(NComp::params::input2, 3.9f);
-            setFloat(NComp::params::output1, -0.4f);
-            setFloat(NComp::params::output2, -0.4f);
-            setFloat(NComp::params::threshold1, -20.0f);
-            setFloat(NComp::params::threshold2, -20.0f);
-            setFloat(NComp::params::ratio1, 7.5f);
-            setFloat(NComp::params::ratio2, 7.5f);
-            setFloat(NComp::params::attack1, 1.0f);
-            setFloat(NComp::params::attack2, 1.0f);
-            setFloat(NComp::params::release1, 5.0f);
-            setFloat(NComp::params::release2, 5.0f);
-            setFloat(NComp::params::mix, 70.0f);
-            setFloat(NComp::params::character, 2.0f);
-            setFloat(NComp::params::linkAmount, 72.0f);
-            setFloat(NComp::params::sidechainHpf, 160.0f);
-            setFloat(NComp::params::sidechainTilt, 2.5f);
-            break;
-
-        case 3:
-            setChoice(NComp::params::link, 1);
-            setChoice(NComp::params::mslr, 0);
-            setChoice(NComp::params::sidechain, 0);
-            setFloat(NComp::params::input1, 0.0f);
-            setFloat(NComp::params::input2, 0.0f);
-            setFloat(NComp::params::output1, 2.2f);
-            setFloat(NComp::params::output2, 2.2f);
-            setFloat(NComp::params::threshold1, -21.5f);
-            setFloat(NComp::params::threshold2, -21.5f);
-            setFloat(NComp::params::ratio1, 2.5f);
-            setFloat(NComp::params::ratio2, 2.5f);
-            setFloat(NComp::params::attack1, 53.0f);
-            setFloat(NComp::params::attack2, 53.0f);
-            setFloat(NComp::params::release1, 460.0f);
-            setFloat(NComp::params::release2, 460.0f);
-            setFloat(NComp::params::mix, 100.0f);
-            setFloat(NComp::params::character, 3.0f);
-            setFloat(NComp::params::linkAmount, 100.0f);
-            setFloat(NComp::params::sidechainHpf, 68.0f);
-            setFloat(NComp::params::sidechainTilt, 0.2f);
-            break;
-
-        case 4:
-            setChoice(NComp::params::link, 0);
-            setChoice(NComp::params::mslr, 0);
-            setChoice(NComp::params::sidechain, 0);
-            setFloat(NComp::params::input1, 4.2f);
-            setFloat(NComp::params::input2, 4.2f);
-            setFloat(NComp::params::output1, 0.2f);
-            setFloat(NComp::params::output2, 0.2f);
-            setFloat(NComp::params::threshold1, -22.8f);
-            setFloat(NComp::params::threshold2, -22.8f);
-            setFloat(NComp::params::ratio1, 5.3f);
-            setFloat(NComp::params::ratio2, 5.3f);
-            setFloat(NComp::params::attack1, 6.0f);
-            setFloat(NComp::params::attack2, 6.0f);
-            setFloat(NComp::params::release1, 110.0f);
-            setFloat(NComp::params::release2, 110.0f);
-            setFloat(NComp::params::mix, 48.0f);
-            setFloat(NComp::params::character, 5.0f);
-            setFloat(NComp::params::linkAmount, 86.0f);
-            setFloat(NComp::params::sidechainHpf, 72.0f);
-            setFloat(NComp::params::sidechainTilt, 0.65f);
-            break;
-
-        case 5:
-            setChoice(NComp::params::link, 0);
-            setChoice(NComp::params::mslr, 0);
-            setChoice(NComp::params::sidechain, 1);
-            setFloat(NComp::params::input1, 0.0f);
-            setFloat(NComp::params::input2, 0.0f);
-            setFloat(NComp::params::output1, 0.0f);
-            setFloat(NComp::params::output2, 0.0f);
-            setFloat(NComp::params::threshold1, -20.0f);
-            setFloat(NComp::params::threshold2, -20.0f);
-            setFloat(NComp::params::ratio1, 4.6f);
-            setFloat(NComp::params::ratio2, 4.6f);
-            setFloat(NComp::params::attack1, 2.0f);
-            setFloat(NComp::params::attack2, 2.0f);
-            setFloat(NComp::params::release1, 80.0f);
-            setFloat(NComp::params::release2, 80.0f);
-            setFloat(NComp::params::mix, 100.0f);
-            setFloat(NComp::params::character, 1.0f);
-            setFloat(NComp::params::linkAmount, 100.0f);
-            setFloat(NComp::params::sidechainHpf, 150.0f);
-            setFloat(NComp::params::sidechainTilt, 1.5f);
-            break;
-
-        default:
-            break;
-    }
+    setFloat(NComp::params::character, static_cast<float>(p.character));
+    setFloat(NComp::params::input1, p.in1);
+    setFloat(NComp::params::input2, p.in2);
+    setFloat(NComp::params::output1, p.out1);
+    setFloat(NComp::params::output2, p.out2);
+    setFloat(NComp::params::threshold1, p.thr1);
+    setFloat(NComp::params::threshold2, p.thr2);
+    setFloat(NComp::params::ratio1, p.rat1);
+    setFloat(NComp::params::ratio2, p.rat2);
+    setFloat(NComp::params::attack1, p.att1);
+    setFloat(NComp::params::attack2, p.att2);
+    setFloat(NComp::params::release1, p.rel1);
+    setFloat(NComp::params::release2, p.rel2);
+    setFloat(NComp::params::mix, p.mix);
+    setFloat(NComp::params::linkAmount, p.linkAmount);
+    setFloat(NComp::params::sidechainHpf, p.scHpf);
+    setFloat(NComp::params::sidechainTilt, p.scTilt);
+    setFloat(NComp::params::sidechainFocus, p.scFocus);
+    setFloat(NComp::params::knee, p.knee);
+    setFloat(NComp::params::range, p.range);
+    setFloat(NComp::params::drive, p.drive);
+    setFloat(NComp::params::lookahead, p.lookahead);
 }
 
 bool isFlatPresetState(const juce::ValueTree& tree)
@@ -303,7 +324,7 @@ juce::ValueTree convertFlatPresetState(const juce::ValueTree& flatState)
     return converted;
 }
 
-}
+} // namespace
 
 NCompAudioProcessor::NCompAudioProcessor()
     : juce::AudioProcessor(BusesProperties()
@@ -338,7 +359,10 @@ void NCompAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     transferInputDb.store(-60.0f);
     transferOutputDb.store(-60.0f);
     transferReductionDb.store(0.0f);
-    setLatencySamples(dsp.getLatencySamples());
+
+    const int lat = dsp.getLatencySamples();
+    lastReportedLatency.store(lat);
+    setLatencySamples(lat);
 }
 
 void NCompAudioProcessor::releaseResources()
@@ -389,6 +413,17 @@ void NCompAudioProcessor::setCurrentProgram(int index)
 const juce::String NCompAudioProcessor::getProgramName(int index)
 {
     return getPresetNameForIndex(juce::jlimit(0, getNumPrograms() - 1, index));
+}
+
+NCompAudioProcessor::FactoryPresetMeta NCompAudioProcessor::getFactoryPresetMeta(int programIndex) const noexcept
+{
+    const int idx = programIndex - 1;
+    if (idx >= 0 && idx < kNumFactoryPresets)
+    {
+        const auto& p = kFactoryPresets[static_cast<size_t>(idx)];
+        return { p.category, p.name };
+    }
+    return { "", "Manual" };
 }
 
 NCompAudioProcessor::PresetKind NCompAudioProcessor::getCurrentPresetKind() const noexcept
@@ -564,16 +599,16 @@ bool NCompAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) con
     const auto mainOut = layouts.getMainOutputChannelSet();
     const auto mainIn = layouts.getMainInputChannelSet();
 
-    if (mainOut != juce::AudioChannelSet::stereo() || mainIn != juce::AudioChannelSet::stereo())
-        return false;
-
-    if (mainIn != mainOut)
+    const bool validMain = (mainOut == juce::AudioChannelSet::stereo() || mainOut == juce::AudioChannelSet::mono());
+    if (!validMain || mainIn != mainOut)
         return false;
 
     if (layouts.inputBuses.size() > 1)
     {
         const auto side = layouts.inputBuses[1];
-        if (!side.isDisabled() && side != juce::AudioChannelSet::stereo())
+        if (!side.isDisabled()
+            && side != juce::AudioChannelSet::stereo()
+            && side != juce::AudioChannelSet::mono())
             return false;
     }
 
@@ -611,6 +646,13 @@ void NCompAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     }
 
     dsp.process(mainOutput, scBuffer, apvts, meterL, meterR, transferInputDb, transferOutputDb, transferReductionDb);
+
+    const int currentLat = dsp.getLatencySamples();
+    if (currentLat != lastReportedLatency.load(std::memory_order_relaxed))
+    {
+        lastReportedLatency.store(currentLat, std::memory_order_relaxed);
+        setLatencySamples(currentLat);
+    }
 }
 
 void NCompAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
@@ -676,7 +718,7 @@ void NCompAudioProcessor::parameterChanged(const juce::String& parameterID, floa
     if (suppressCallbacks.load())
         return;
 
-    const auto markPresetDirty = [this, &parameterID]()
+    const auto markPresetDirty = [this]()
     {
         if (!applyingFactoryPreset.load())
             currentPresetDirty.store(true);
