@@ -1,0 +1,5 @@
+# Hashes of file build rules.
+0c678e3c2c852744b2e3d339fa571540 CMakeFiles/nStrip_vst3_helper
+248560adea93feb1544ff87b8951ac4a nStrip_artefacts/JuceLibraryCode/JuceHeader.h
+3ed3903e42984a6125fe305b71c4b21f nStrip_artefacts/JuceLibraryCode/nStrip_AU/PkgInfo
+5d13fd2ac36b39917e49fbd1d0866a5d nStrip_artefacts/JuceLibraryCode/nStrip_VST3/PkgInfo

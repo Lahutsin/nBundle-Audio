@@ -1,0 +1,7 @@
+{
+	"InstallScripts" : 
+	[
+		"/Volumes/DATA/Coding/nBundle-Audio/nStrip/JUCE/build/vst3_helpers/nStrip/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

@@ -1,0 +1,11 @@
+{
+	"InstallScripts" : 
+	[
+		"/Volumes/DATA/Coding/nBundle-Audio/nStrip/JUCE/build/cmake_install.cmake",
+		"/Volumes/DATA/Coding/nBundle-Audio/nStrip/JUCE/build/_deps/juce-build/cmake_install.cmake",
+		"/Volumes/DATA/Coding/nBundle-Audio/nStrip/JUCE/build/_deps/juce-build/modules/cmake_install.cmake",
+		"/Volumes/DATA/Coding/nBundle-Audio/nStrip/JUCE/build/_deps/juce-build/extras/Build/cmake_install.cmake",
+		"/Volumes/DATA/Coding/nBundle-Audio/nStrip/JUCE/build/_deps/juce-build/extras/Build/juceaide/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

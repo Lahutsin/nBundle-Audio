@@ -1,0 +1,3 @@
+/Volumes/DATA/Coding/nBundle-Audio/nStrip/JUCE/build/vst3_helpers/nStrip/CMakeFiles/vst3_helper.dir
+/Volumes/DATA/Coding/nBundle-Audio/nStrip/JUCE/build/vst3_helpers/nStrip/CMakeFiles/edit_cache.dir
+/Volumes/DATA/Coding/nBundle-Audio/nStrip/JUCE/build/vst3_helpers/nStrip/CMakeFiles/rebuild_cache.dir

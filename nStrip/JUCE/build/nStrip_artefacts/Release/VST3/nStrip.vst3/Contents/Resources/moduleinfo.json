@@ -1,0 +1,50 @@
+{
+  "Name": "nStrip",
+  "Version": "1.0.0",
+  "Factory Info": {
+    "Vendor": "nBundle Audio",
+    "URL": "",
+    "E-Mail": "",
+    "Flags": {
+      "Unicode": true,
+      "Classes Discardable": false,
+      "Component Non Discardable": false,
+    },
+  },
+  "Classes": [
+    {
+      "CID": "ABCDEF019182FAEB4E5354526E537431",
+      "Category": "Audio Module Class",
+      "Name": "nStrip",
+      "Vendor": "nBundle Audio",
+      "Version": "1.0.0",
+      "SDKVersion": "VST 3.8.0",
+      "Sub Categories": [
+        "Fx",
+        "Dynamics",
+        "EQ",
+      ],
+      "Class Flags": 0,
+      "Cardinality": 2147483647,
+      "Snapshots": [
+      ],
+    },
+    {
+      "CID": "ABCDEF011234ABCD4E5354526E537431",
+      "Category": "Component Controller Class",
+      "Name": "nStrip",
+      "Vendor": "nBundle Audio",
+      "Version": "1.0.0",
+      "SDKVersion": "VST 3.8.0",
+      "Sub Categories": [
+        "Fx",
+        "Dynamics",
+        "EQ",
+      ],
+      "Class Flags": 0,
+      "Cardinality": 2147483647,
+      "Snapshots": [
+      ],
+    },
+  ],
+}
