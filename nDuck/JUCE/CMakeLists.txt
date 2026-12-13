@@ -30,6 +30,8 @@ else()
   find_package(juce 7 CONFIG REQUIRED)
 endif()
 
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions" "${CMAKE_CURRENT_BINARY_DIR}/clap-juce-extensions" EXCLUDE_FROM_ALL)
+
 juce_add_plugin(nDuck
   VERSION ${PROJECT_VERSION}
   COMPANY_NAME "nBundle Audio"
@@ -43,7 +45,7 @@ juce_add_plugin(nDuck
   NEEDS_MIDI_OUTPUT FALSE
   IS_MIDI_EFFECT FALSE
   EDITOR_WANTS_KEYBOARD_FOCUS TRUE
-  COPY_PLUGIN_AFTER_BUILD TRUE
+  COPY_PLUGIN_AFTER_BUILD FALSE
   PRODUCT_NAME "nDuck"
   VST3_CATEGORIES "Fx" "Dynamics"
   # A plain audio effect (aufx), like nComp: Logic lists it under Audio FX.
@@ -68,7 +70,7 @@ if(APPLE)
     NEEDS_MIDI_OUTPUT FALSE
     IS_MIDI_EFFECT FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS TRUE
-    COPY_PLUGIN_AFTER_BUILD TRUE
+    COPY_PLUGIN_AFTER_BUILD FALSE
     PRODUCT_NAME "nDuck MIDI"
     AU_MAIN_TYPE kAudioUnitType_MusicEffect
   )
@@ -134,6 +136,17 @@ foreach(plugin_target IN LISTS NDUCK_PLUGIN_TARGETS)
       juce::juce_recommended_lto_flags
   )
 endforeach()
+
+clap_juce_extensions_plugin(TARGET nDuck
+  CLAP_ID "com.opensource.nduck"
+  CLAP_FEATURES audio-effect dynamics ducking
+)
+if(TARGET nDuckMIDI)
+  clap_juce_extensions_plugin(TARGET nDuckMIDI
+    CLAP_ID "com.opensource.nduck.midi"
+    CLAP_FEATURES audio-effect dynamics ducking
+  )
+endif()
 
 
 if(NDUCK_BUILD_TESTS)

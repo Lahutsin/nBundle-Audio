@@ -1,0 +1,960 @@
+#include "NVerDelProcessor.h"
+#include <algorithm>
+#include <cmath>
+
+namespace NVerDel
+{
+namespace
+{
+constexpr double kInvSqrt8 = 0.3535533905932737622;
+
+inline double sanitize(double x) noexcept
+{
+    if (!std::isfinite(x))
+        return 0.0;
+    if (std::abs(x) < 1.0e-24)
+        return 0.0;
+    return std::clamp(x, -16.0, 16.0);
+}
+
+// Fast 8-point orthonormal Walsh-Hadamard transform (energy-preserving)
+inline void hadamard8(std::array<double, 8>& v) noexcept
+{
+    for (int i = 0; i < 8; i += 2)
+    {
+        const double a = v[static_cast<size_t>(i)];
+        const double b = v[static_cast<size_t>(i + 1)];
+        v[static_cast<size_t>(i)]     = a + b;
+        v[static_cast<size_t>(i + 1)] = a - b;
+    }
+    for (int i = 0; i < 8; i += 4)
+    {
+        for (int j = 0; j < 2; ++j)
+        {
+            const double a = v[static_cast<size_t>(i + j)];
+            const double b = v[static_cast<size_t>(i + j + 2)];
+            v[static_cast<size_t>(i + j)]     = a + b;
+            v[static_cast<size_t>(i + j + 2)] = a - b;
+        }
+    }
+    for (int j = 0; j < 4; ++j)
+    {
+        const double a = v[static_cast<size_t>(j)];
+        const double b = v[static_cast<size_t>(j + 4)];
+        v[static_cast<size_t>(j)]     = (a + b) * kInvSqrt8;
+        v[static_cast<size_t>(j + 4)] = (a - b) * kInvSqrt8;
+    }
+}
+
+// 4-point orthonormal Hadamard transform
+inline void hadamard4(std::array<double, 4>& v) noexcept
+{
+    const double a0 = v[0] + v[1];
+    const double a1 = v[0] - v[1];
+    const double a2 = v[2] + v[3];
+    const double a3 = v[2] - v[3];
+    v[0] = 0.5 * (a0 + a2);
+    v[1] = 0.5 * (a1 + a3);
+    v[2] = 0.5 * (a0 - a2);
+    v[3] = 0.5 * (a1 - a3);
+}
+
+// Prime-ratio base delay lengths in ms for 8-ch FDN
+constexpr std::array<double, 8> kFdnBaseMs {
+    29.7, 37.1, 41.3, 47.9, 53.7, 61.1, 67.3, 73.9
+};
+
+constexpr std::array<double, 4> kApBaseMs {
+    4.7, 7.3, 11.1, 16.7
+};
+
+constexpr std::array<double, 6> kErTapMsL {
+    5.3, 11.7, 19.1, 27.4, 38.2, 51.6
+};
+constexpr std::array<double, 6> kErTapMsR {
+    6.9, 13.4, 21.8, 31.1, 42.9, 56.3
+};
+} // namespace
+
+double Processor::hannWindow(double p) noexcept
+{
+    const double x = p - std::floor(p);
+    return 0.5 * (1.0 - std::cos(nbundle::dsp::kTwoPi * x));
+}
+
+void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
+{
+    sr = std::max(8000.0, sampleRate);
+
+    const int preMax = static_cast<int>(sr * 0.35) + 32;
+    preDelayL.allocate(preMax);
+    preDelayR.allocate(preMax);
+
+    const int erMax = static_cast<int>(sr * 0.16) + 32;
+    erLineL.allocate(erMax);
+    erLineR.allocate(erMax);
+
+    const int pitchMax = static_cast<int>(sr * 0.25) + 64;
+    revPitchBufL.allocate(pitchMax);
+    revPitchBufR.allocate(pitchMax);
+
+    const int apMax = static_cast<int>(sr * 0.06) + 32;
+    for (int i = 0; i < kAllpassStages; ++i)
+    {
+        apL[static_cast<size_t>(i)].dl.allocate(apMax);
+        apR[static_cast<size_t>(i)].dl.allocate(apMax);
+        apL[static_cast<size_t>(i)].length = std::max(8, static_cast<int>(kApBaseMs[static_cast<size_t>(i)] * 0.001 * sr));
+        apR[static_cast<size_t>(i)].length = std::max(8, static_cast<int>((kApBaseMs[static_cast<size_t>(i)] + 1.1) * 0.001 * sr));
+        apL[static_cast<size_t>(i)].gain = 0.58;
+        apR[static_cast<size_t>(i)].gain = 0.58;
+    }
+
+    const int fdnMax = static_cast<int>(sr * 0.45) + 64;
+    for (int i = 0; i < kFdnChannels; ++i)
+        fdnLines[static_cast<size_t>(i)].allocate(fdnMax);
+
+    const int echoMax = static_cast<int>(sr * 2.5) + 128;
+    for (int i = 0; i < kEchoVoices; ++i)
+        echoLines[static_cast<size_t>(i)].allocate(echoMax);
+
+    constexpr std::array<double, 4> kSpreadApMs { 13.7, 19.3, 27.1, 35.9 };
+    for (int i = 0; i < 4; ++i)
+    {
+        echoSpreadAp[static_cast<size_t>(i)].dl.allocate(static_cast<int>(sr * 0.08) + 32);
+        echoSpreadAp[static_cast<size_t>(i)].length = std::max(12, static_cast<int>(kSpreadApMs[static_cast<size_t>(i)] * 0.001 * sr));
+        echoSpreadAp[static_cast<size_t>(i)].gain = 0.54;
+    }
+
+    revDcL.prepare(sr, 5.0);
+    revDcR.prepare(sr, 5.0);
+    echoDcL.prepare(sr, 5.0);
+    echoDcR.prepare(sr, 5.0);
+
+    lastRevColor = -1;
+    lastRevHpf = -1.0;
+    lastRevLpf = -1.0;
+    lastEchoColor = -1;
+
+    reset();
+}
+
+void Processor::reset() noexcept
+{
+    preDelayL.clear();
+    preDelayR.clear();
+    erLineL.clear();
+    erLineR.clear();
+    revPitchBufL.clear();
+    revPitchBufR.clear();
+    revPitchL.reset();
+    revPitchR.reset();
+    for (int i = 0; i < kAllpassStages; ++i)
+    {
+        apL[static_cast<size_t>(i)].dl.clear();
+        apR[static_cast<size_t>(i)].dl.clear();
+    }
+    for (int i = 0; i < kFdnChannels; ++i)
+    {
+        fdnLines[static_cast<size_t>(i)].clear();
+        fdnLpState[static_cast<size_t>(i)] = 0.0;
+        fdnHpState[static_cast<size_t>(i)] = 0.0;
+        fdnLfoPhase[static_cast<size_t>(i)] = static_cast<double>(i) / static_cast<double>(kFdnChannels);
+    }
+    nonlinEnv = 0.0;
+    nonlinPeak = 0.0;
+    nonlinHold = 0.0;
+
+    revHpfL.reset(); revHpfR.reset();
+    revLpfL.reset(); revLpfR.reset();
+    revColorLowL.reset(); revColorLowR.reset();
+    revColorHighL.reset(); revColorHighR.reset();
+    revDcL.reset(); revDcR.reset();
+
+    for (int i = 0; i < kEchoVoices; ++i)
+    {
+        echoLines[static_cast<size_t>(i)].clear();
+        echoFeedbackState[static_cast<size_t>(i)] = 0.0;
+        echoLfoPhase[static_cast<size_t>(i)] = static_cast<double>(i) * 0.25;
+        echoSpreadAp[static_cast<size_t>(i)].dl.clear();
+    }
+    tapeSat[0].reset(); tapeSat[1].reset();
+    echoToneLp[0].reset(); echoToneLp[1].reset();
+    echoToneHp[0].reset(); echoToneHp[1].reset();
+    echoColorLow[0].reset(); echoColorLow[1].reset();
+    echoColorHigh[0].reset(); echoColorHigh[1].reset();
+    echoDcL.reset(); echoDcR.reset();
+
+    pitchL.reset();
+    pitchR.reset();
+    revHeadPhaseA = 0.0;
+    revHeadPhaseB = 0.5;
+    lofiHoldL = 0.0;
+    lofiHoldR = 0.0;
+    lofiCounter = 0.0;
+    duckEnv = 0.0;
+
+    {
+        const juce::SpinLock::ScopedLockType lock(historyLock);
+        revHistory.fill(0.0f);
+        echoHistory.fill(0.0f);
+        historyWriteIdx = 0;
+    }
+}
+
+void Processor::updateReverbFilters(int colorMode, double hpfHz, double lpfHz) noexcept
+{
+    if (colorMode == lastRevColor && std::abs(hpfHz - lastRevHpf) < 0.5 && std::abs(lpfHz - lastRevLpf) < 1.0)
+        return;
+
+    lastRevColor = colorMode;
+    lastRevHpf = hpfHz;
+    lastRevLpf = lpfHz;
+
+    revHpfL.setHighpass(sr, hpfHz, 0.7071);
+    revHpfR.setHighpass(sr, hpfHz, 0.7071);
+    revLpfL.setLowpass(sr, lpfHz, 0.7071);
+    revLpfR.setLowpass(sr, lpfHz, 0.7071);
+
+    // Color shaping: 0=BRIGHT, 1=NEUTRAL, 2=DARK, 3=STUDIO
+    switch (colorMode)
+    {
+        case 0: // BRIGHT
+            revColorLowL.setShelf(sr, 150.0, 0.7, -1.5, false);
+            revColorLowR.setShelf(sr, 150.0, 0.7, -1.5, false);
+            revColorHighL.setShelf(sr, 6500.0, 0.7, 2.5, true);
+            revColorHighR.setShelf(sr, 6500.0, 0.7, 2.5, true);
+            break;
+        case 2: // DARK
+            revColorLowL.setShelf(sr, 220.0, 0.7, 1.5, false);
+            revColorLowR.setShelf(sr, 220.0, 0.7, 1.5, false);
+            revColorHighL.setShelf(sr, 3200.0, 0.7, -3.5, true);
+            revColorHighR.setShelf(sr, 3200.0, 0.7, -3.5, true);
+            break;
+        case 3: // STUDIO
+            revColorLowL.setPeak(sr, 280.0, 0.9, -1.8);
+            revColorLowR.setPeak(sr, 280.0, 0.9, -1.8);
+            revColorHighL.setShelf(sr, 8000.0, 0.7, 1.6, true);
+            revColorHighR.setShelf(sr, 8000.0, 0.7, 1.6, true);
+            break;
+        case 1: // NEUTRAL
+        default:
+            revColorLowL.setUnity(); revColorLowR.setUnity();
+            revColorHighL.setUnity(); revColorHighR.setUnity();
+            break;
+    }
+}
+
+void Processor::updateEchoFilters(int colorMode) noexcept
+{
+    if (colorMode == lastEchoColor)
+        return;
+    lastEchoColor = colorMode;
+
+    switch (colorMode)
+    {
+        case 0: // BRIGHT
+            echoColorLow[0].setShelf(sr, 140.0, 0.7, -1.5, false);
+            echoColorLow[1].setShelf(sr, 140.0, 0.7, -1.5, false);
+            echoColorHigh[0].setShelf(sr, 6000.0, 0.7, 2.2, true);
+            echoColorHigh[1].setShelf(sr, 6000.0, 0.7, 2.2, true);
+            break;
+        case 2: // DARK
+            echoColorLow[0].setShelf(sr, 210.0, 0.7, 1.4, false);
+            echoColorLow[1].setShelf(sr, 210.0, 0.7, 1.4, false);
+            echoColorHigh[0].setShelf(sr, 3000.0, 0.7, -3.5, true);
+            echoColorHigh[1].setShelf(sr, 3000.0, 0.7, -3.5, true);
+            break;
+        case 3: // STUDIO
+            echoColorLow[0].setPeak(sr, 280.0, 0.9, -1.6);
+            echoColorLow[1].setPeak(sr, 280.0, 0.9, -1.6);
+            echoColorHigh[0].setShelf(sr, 7500.0, 0.7, 1.5, true);
+            echoColorHigh[1].setShelf(sr, 7500.0, 0.7, 1.5, true);
+            break;
+        case 1: // NEUTRAL
+        default:
+            echoColorLow[0].setUnity(); echoColorLow[1].setUnity();
+            echoColorHigh[0].setUnity(); echoColorHigh[1].setUnity();
+            break;
+    }
+}
+
+double Processor::getColorEqMagnitude(double freqHz, int colorMode, double hpfHz, double lpfHz) const noexcept
+{
+    nbundle::dsp::Biquad64 hpf, lpf, cLow, cHigh;
+    hpf.setHighpass(sr, hpfHz, 0.7071);
+    lpf.setLowpass(sr, lpfHz, 0.7071);
+
+    switch (colorMode)
+    {
+        case 0:
+            cLow.setShelf(sr, 150.0, 0.7, -1.5, false);
+            cHigh.setShelf(sr, 6500.0, 0.7, 2.5, true);
+            break;
+        case 2:
+            cLow.setShelf(sr, 220.0, 0.7, 1.5, false);
+            cHigh.setShelf(sr, 3200.0, 0.7, -3.5, true);
+            break;
+        case 3:
+            cLow.setPeak(sr, 280.0, 0.9, -1.8);
+            cHigh.setShelf(sr, 8000.0, 0.7, 1.6, true);
+            break;
+        default:
+            cLow.setUnity();
+            cHigh.setUnity();
+            break;
+    }
+    return hpf.magnitudeAt(freqHz, sr)
+         * lpf.magnitudeAt(freqHz, sr)
+         * cLow.magnitudeAt(freqHz, sr)
+         * cHigh.magnitudeAt(freqHz, sr);
+}
+
+void Processor::processReverbSample(double inL, double inR,
+                                    int revMode, int colorMode,
+                                    double decaySec, double preDelayMs, double sizePct,
+                                    double modRateHz, double modDepthPct,
+                                    bool freezeOn, double diffusion01,
+                                    double shimmer01, int shimmerPitchIdx,
+                                    double& outL, double& outR) noexcept
+{
+    // Mode scaling: 0=ROOM, 1=CHAMBER, 2=PLATE, 3=HALL, 4=CATHEDRAL, 5=SPACE, 6=FROZEN, 7=NONLIN
+    double modeSizeScale = 1.0;
+    double modeDiffGain = 0.58;
+    double modeDampFreq = 8500.0;
+    double modeErMix = 0.25;
+    bool isFrozenMode = (revMode == 6) || freezeOn;
+    bool isNonlinMode = (revMode == 7);
+
+    switch (revMode)
+    {
+        case 0: modeSizeScale = 0.52; modeDiffGain = 0.48; modeDampFreq = 7800.0;  modeErMix = 0.45; break; // ROOM
+        case 1: modeSizeScale = 0.72; modeDiffGain = 0.55; modeDampFreq = 6800.0;  modeErMix = 0.35; break; // CHAMBER
+        case 2: modeSizeScale = 0.85; modeDiffGain = 0.68; modeDampFreq = 11500.0; modeErMix = 0.15; break; // PLATE
+        case 3: modeSizeScale = 1.00; modeDiffGain = 0.58; modeDampFreq = 8200.0;  modeErMix = 0.25; break; // HALL
+        case 4: modeSizeScale = 1.32; modeDiffGain = 0.62; modeDampFreq = 6200.0;  modeErMix = 0.22; break; // CATHEDRAL
+        case 5: modeSizeScale = 1.55; modeDiffGain = 0.66; modeDampFreq = 9500.0;  modeErMix = 0.12; break; // SPACE
+        case 6: modeSizeScale = 1.38; modeDiffGain = 0.66; modeDampFreq = 14000.0; modeErMix = 0.10; break; // FROZEN
+        case 7: modeSizeScale = 0.82; modeDiffGain = 0.52; modeDampFreq = 9000.0;  modeErMix = 0.55; break; // NONLIN
+        default: break;
+    }
+
+    if (colorMode == 0) modeDampFreq *= 1.35;      // BRIGHT
+    else if (colorMode == 2) modeDampFreq *= 0.55; // DARK
+    else if (colorMode == 3) modeDampFreq *= 1.15; // STUDIO
+    modeDampFreq = std::clamp(modeDampFreq, 1200.0, sr * 0.44);
+
+    // Pre-delay
+    preDelayL.write(inL);
+    preDelayR.write(inR);
+    const double preSamples = std::max(1.0, preDelayMs * 0.001 * sr);
+    double pL = preDelayL.readLinear(preSamples);
+    double pR = preDelayR.readLinear(preSamples);
+
+    // When FREEZE toggle is engaged, mute new input into the FDN so the captured tail sustains cleanly
+    if (freezeOn)
+    {
+        pL = 0.0;
+        pR = 0.0;
+    }
+
+    const double sizeScale = std::clamp(sizePct * 0.01, 0.2, 1.5) * modeSizeScale;
+
+    // Early reflections
+    erLineL.write(pL);
+    erLineR.write(pR);
+    double erL = 0.0, erR = 0.0;
+    for (int t = 0; t < kErTaps; ++t)
+    {
+        const double tapGain = isNonlinMode
+            ? (0.14 + 0.05 * static_cast<double>(t)) // reverse-like crescendo ERs for NONLIN
+            : (0.28 / (1.0 + 0.35 * static_cast<double>(t)));
+        const double dL = std::max(2.0, kErTapMsL[static_cast<size_t>(t)] * sizeScale * 0.001 * sr);
+        const double dR = std::max(2.0, kErTapMsR[static_cast<size_t>(t)] * sizeScale * 0.001 * sr);
+        erL += tapGain * erLineL.readLinear(dL);
+        erR += tapGain * erLineR.readLinear(dR);
+    }
+
+    // 4-stage stereo allpass input diffusers
+    const double diffGain = std::clamp(modeDiffGain * (diffusion01 / 0.75), 0.0, 0.72);
+    double diffL = pL;
+    double diffR = pR;
+    for (int s = 0; s < kAllpassStages; ++s)
+    {
+        apL[static_cast<size_t>(s)].gain = diffGain;
+        apR[static_cast<size_t>(s)].gain = diffGain;
+        diffL = apL[static_cast<size_t>(s)].process(diffL);
+        diffR = apR[static_cast<size_t>(s)].process(diffR);
+    }
+
+    // 8-channel Hadamard FDN
+    std::array<double, kFdnChannels> fdnOut {};
+    const double lfoInc = modRateHz / sr;
+    const double modSamplesMax = (modDepthPct * 0.01) * 0.0028 * sr; // up to ~2.8 ms peak-to-peak
+    const double lpCoeff = std::exp(-nbundle::dsp::kTwoPi * modeDampFreq / sr);
+    const double hpCoeff = std::exp(-nbundle::dsp::kTwoPi * 35.0 / sr);
+    const double effectiveDecay = isNonlinMode ? std::min(decaySec, 1.4) : decaySec;
+
+    for (int ch = 0; ch < kFdnChannels; ++ch)
+    {
+        fdnLfoPhase[static_cast<size_t>(ch)] += lfoInc;
+        if (fdnLfoPhase[static_cast<size_t>(ch)] >= 1.0)
+            fdnLfoPhase[static_cast<size_t>(ch)] -= 1.0;
+
+        const double lfo = std::sin(nbundle::dsp::kTwoPi * fdnLfoPhase[static_cast<size_t>(ch)]);
+        const double baseDelaySamples = kFdnBaseMs[static_cast<size_t>(ch)] * sizeScale * 0.001 * sr;
+        const double delaySamples = std::max(8.0, baseDelaySamples + lfo * modSamplesMax);
+
+        double tap = fdnLines[static_cast<size_t>(ch)].readCubic(delaySamples);
+
+        if (!freezeOn)
+        {
+            // RT60 gain per channel
+            const double loopSec = delaySamples / sr;
+            double g = (revMode == 6) ? 0.9994 : std::pow(10.0, -3.0 * loopSec / std::max(0.08, effectiveDecay));
+            g = std::clamp(g, 0.0, 0.9996);
+
+            // 1-pole HF damping + gentle DC/sub control
+            fdnLpState[static_cast<size_t>(ch)] = (1.0 - lpCoeff) * tap + lpCoeff * fdnLpState[static_cast<size_t>(ch)];
+            const double damped = (revMode == 6) ? tap : fdnLpState[static_cast<size_t>(ch)];
+            fdnHpState[static_cast<size_t>(ch)] = (1.0 - hpCoeff) * damped + hpCoeff * fdnHpState[static_cast<size_t>(ch)];
+            tap = (damped - fdnHpState[static_cast<size_t>(ch)]) * g;
+        }
+
+        fdnOut[static_cast<size_t>(ch)] = sanitize(tap);
+    }
+
+    auto mixed = fdnOut;
+    hadamard8(mixed);
+
+    // Granular pitch-shifter inside the FDN feedback loop (Shimmer)
+    double shimmerL = 0.0;
+    double shimmerR = 0.0;
+    const double fdnLoopL = 0.25 * (fdnOut[0] + fdnOut[2] + fdnOut[4] + fdnOut[6]);
+    const double fdnLoopR = 0.25 * (fdnOut[1] + fdnOut[3] + fdnOut[5] + fdnOut[7]);
+    revPitchBufL.write(sanitize(fdnLoopL));
+    revPitchBufR.write(sanitize(fdnLoopR));
+
+    if (shimmer01 > 0.001 && !freezeOn)
+    {
+        constexpr std::array<double, 5> kPitchRatios {
+            0.5, 0.667419927, 1.334839854, 1.498307077, 2.0
+        };
+        const double ratio = kPitchRatios[static_cast<size_t>(std::clamp(shimmerPitchIdx, 0, 4))];
+        const double grainLen = std::clamp(0.065 * sr, 256.0, sr * 0.12);
+        const double phaseSlope = (1.0 - ratio) / grainLen;
+
+        auto stepPitch = [&](PitchGrainHead& head, const DelayLine& buf) noexcept -> double
+        {
+            head.phaseA += phaseSlope;
+            head.phaseB += phaseSlope;
+            head.phaseA -= std::floor(head.phaseA);
+            head.phaseB -= std::floor(head.phaseB);
+            const double dA = 8.0 + head.phaseA * grainLen;
+            const double dB = 8.0 + head.phaseB * grainLen;
+            return hannWindow(head.phaseA) * buf.readCubic(dA)
+                 + hannWindow(head.phaseB) * buf.readCubic(dB);
+        };
+
+        shimmerL = stepPitch(revPitchL, revPitchBufL) * shimmer01 * 0.55;
+        shimmerR = stepPitch(revPitchR, revPitchBufR) * shimmer01 * 0.55;
+    }
+
+    // Inject stereo diffused input + shimmer feedback into FDN channels
+    const double inGain = freezeOn ? 0.0 : 0.35;
+    for (int ch = 0; ch < kFdnChannels; ++ch)
+    {
+        const double inject = (ch & 1) == 0 ? diffL : diffR;
+        const double shim = (ch & 1) == 0 ? shimmerL : shimmerR;
+        fdnLines[static_cast<size_t>(ch)].write(sanitize(mixed[static_cast<size_t>(ch)] + inject * inGain + shim));
+    }
+
+    // Sum stereo output from alternating FDN channels + ERs
+    double wetL = 0.25 * (fdnOut[0] + fdnOut[2] + fdnOut[4] + fdnOut[6]);
+    double wetR = 0.25 * (fdnOut[1] + fdnOut[3] + fdnOut[5] + fdnOut[7]);
+
+    wetL = wetL * (1.0 - modeErMix * 0.45) + erL * modeErMix;
+    wetR = wetR * (1.0 - modeErMix * 0.45) + erR * modeErMix;
+
+    // NONLIN gated envelope shaping
+    if (isNonlinMode && !isFrozenMode)
+    {
+        const double inEnergy = std::max(std::abs(pL), std::abs(pR));
+        if (inEnergy > nonlinPeak)
+        {
+            nonlinPeak = inEnergy;
+            nonlinHold = sr * std::clamp(decaySec * 0.14, 0.05, 0.45);
+        }
+        else
+        {
+            nonlinPeak *= 0.9992;
+        }
+
+        double targetGate = 0.0;
+        if (nonlinHold > 0.0)
+        {
+            nonlinHold -= 1.0;
+            targetGate = 1.0;
+        }
+        const double envCoeff = targetGate > nonlinEnv ? 0.015 : 0.0018;
+        nonlinEnv += envCoeff * (targetGate - nonlinEnv);
+        const double gateGain = std::clamp(0.12 + 1.15 * nonlinEnv, 0.0, 1.25);
+        wetL *= gateGain;
+        wetR *= gateGain;
+    }
+
+    // Tail EQ + Color EQ + DC block
+    wetL = revLpfL.process(revHpfL.process(wetL));
+    wetR = revLpfR.process(revHpfR.process(wetR));
+    wetL = revColorHighL.process(revColorLowL.process(wetL));
+    wetR = revColorHighR.process(revColorLowR.process(wetR));
+
+    outL = sanitize(revDcL.process(wetL));
+    outR = sanitize(revDcR.process(wetR));
+}
+
+void Processor::processEchoSample(double inL, double inR,
+                                  int echoMode, int colorMode,
+                                  double delayMs, double delayMsR, double feedback01,
+                                  double spread01, double driveDetune01,
+                                  bool pingPong, bool echoFreeze,
+                                  double& outL, double& outR) noexcept
+{
+    smoothDelayMs += 0.0025 * (delayMs - smoothDelayMs);
+    smoothDelayMsR += 0.0025 * (delayMsR - smoothDelayMsR);
+    const double baseDelaySamples = std::clamp(smoothDelayMs * 0.001 * sr, 8.0, sr * 2.2);
+    const double baseDelaySamplesR = std::clamp(smoothDelayMsR * 0.001 * sr, 8.0, sr * 2.2);
+    const double rOffsetScale = baseDelaySamplesR / std::max(1.0, baseDelaySamples);
+    const double fb = echoFreeze ? 1.0 : std::clamp(feedback01, 0.0, 0.96);
+
+    const double effInL = echoFreeze ? 0.0 : (pingPong ? 0.5 * (inL + inR) : inL);
+    const double effInR = echoFreeze ? 0.0 : (pingPong ? 0.0 : inR);
+
+    // Write stereo input + feedback into voices 0..3
+    // Voices 0,2 = Left-leaning; Voices 1,3 = Right-leaning
+    std::array<double, kEchoVoices> voiceIn {
+        effInL + (pingPong ? echoFeedbackState[1] : echoFeedbackState[0]) * fb,
+        effInR + (pingPong ? echoFeedbackState[0] : echoFeedbackState[1]) * fb,
+        effInL + (pingPong ? echoFeedbackState[3] : echoFeedbackState[2]) * fb,
+        effInR + (pingPong ? echoFeedbackState[2] : echoFeedbackState[3]) * fb
+    };
+
+    for (int v = 0; v < kEchoVoices; ++v)
+        echoLines[static_cast<size_t>(v)].write(sanitize(voiceIn[static_cast<size_t>(v)]));
+
+    std::array<double, kEchoVoices> tap {};
+
+    // Mode-specific tap reading
+    if (echoMode >= 6 && echoMode <= 9)
+    {
+        // Windowed Reverse modes: 6=REVERSE, 7=REV OCT UP, 8=REV OCT DN, 9=REV UP/DN
+        const double winLen = std::max(64.0, baseDelaySamples);
+        const double winLenR = std::max(64.0, baseDelaySamplesR);
+        const double rateBase = 1.0 / winLen;
+
+        double ratioL = 2.0; // backward 1x relative to write head (1 + 1 = 2)
+        double ratioR = 2.0;
+        if (echoMode == 7) { ratioL = 3.0; ratioR = 3.0; }       // +12 st reverse (write +1, read -2 => 3.0)
+        else if (echoMode == 8) { ratioL = 1.5; ratioR = 1.5; }  // -12 st reverse (write +1, read -0.5 => 1.5)
+        else if (echoMode == 9) { ratioL = 3.0; ratioR = 1.5; }  // alternating +12/-12 st reverse
+
+        revHeadPhaseA += rateBase;
+        revHeadPhaseB += rateBase;
+        if (revHeadPhaseA >= 1.0) revHeadPhaseA -= 1.0;
+        if (revHeadPhaseB >= 1.0) revHeadPhaseB -= 1.0;
+
+        const double wA = hannWindow(revHeadPhaseA);
+        const double wB = hannWindow(revHeadPhaseB);
+
+        const double dLA = std::clamp(4.0 + std::fmod(revHeadPhaseA * ratioL, 1.0) * winLen, 4.0, winLen + 8.0);
+        const double dLB = std::clamp(4.0 + std::fmod(revHeadPhaseB * ratioL, 1.0) * winLen, 4.0, winLen + 8.0);
+        const double dRA = std::clamp(4.0 + std::fmod(revHeadPhaseA * ratioR, 1.0) * winLenR, 4.0, winLenR + 8.0);
+        const double dRB = std::clamp(4.0 + std::fmod(revHeadPhaseB * ratioR, 1.0) * winLenR, 4.0, winLenR + 8.0);
+
+        tap[0] = wA * echoLines[0].readCubic(dLA) + wB * echoLines[0].readCubic(dLB);
+        tap[1] = wA * echoLines[1].readCubic(dRA) + wB * echoLines[1].readCubic(dRB);
+        tap[2] = wA * echoLines[2].readCubic(dLA * 1.015) + wB * echoLines[2].readCubic(dLB * 1.015);
+        tap[3] = wA * echoLines[3].readCubic(dRA * 0.985) + wB * echoLines[3].readCubic(dRB * 0.985);
+    }
+    else if (echoMode == 10)
+    {
+        // SPARKLE: +12 st shimmer pitch-shifted echoes using dual Hann-windowed grains
+        const double grainLen = std::clamp(0.065 * sr, 256.0, baseDelaySamples * 0.85);
+        const double speed = 1.0 / grainLen;
+        pitchL.phaseA += speed; pitchL.phaseB += speed;
+        if (pitchL.phaseA >= 1.0) pitchL.phaseA -= 1.0;
+        if (pitchL.phaseB >= 1.0) pitchL.phaseB -= 1.0;
+
+        const double detuneOffset = driveDetune01 * 0.008;
+        const double dA = std::max(4.0, baseDelaySamples - pitchL.phaseA * grainLen);
+        const double dB = std::max(4.0, baseDelaySamples - pitchL.phaseB * grainLen);
+        const double wA = hannWindow(pitchL.phaseA);
+        const double wB = hannWindow(pitchL.phaseB);
+
+        tap[0] = wA * echoLines[0].readCubic(dA) + wB * echoLines[0].readCubic(dB);
+        tap[1] = wA * echoLines[1].readCubic(dA * rOffsetScale * (1.0 + detuneOffset)) + wB * echoLines[1].readCubic(dB * rOffsetScale * (1.0 + detuneOffset));
+        tap[2] = echoLines[2].readCubic(baseDelaySamples * 0.997);
+        tap[3] = echoLines[3].readCubic(baseDelaySamplesR * 1.003);
+        tap[0] = 0.72 * tap[0] + 0.28 * tap[2];
+        tap[1] = 0.72 * tap[1] + 0.28 * tap[3];
+    }
+    else if (echoMode == 11)
+    {
+        // SWARM: dense multi-tap swarming delay network
+        constexpr std::array<double, 4> kSwarmRatios { 0.37, 0.61, 0.83, 1.0 };
+        for (int v = 0; v < kEchoVoices; ++v)
+        {
+            echoLfoPhase[static_cast<size_t>(v)] += (0.35 + 0.17 * v) / sr;
+            if (echoLfoPhase[static_cast<size_t>(v)] >= 1.0) echoLfoPhase[static_cast<size_t>(v)] -= 1.0;
+            const double mod = std::sin(nbundle::dsp::kTwoPi * echoLfoPhase[static_cast<size_t>(v)]) * (0.0025 * sr);
+            const double vBase = ((v & 1) != 0) ? baseDelaySamplesR : baseDelaySamples;
+            const double d = std::max(8.0, vBase * kSwarmRatios[static_cast<size_t>(v)] + mod);
+            tap[static_cast<size_t>(v)] = echoLines[static_cast<size_t>(v)].readCubic(d);
+        }
+    }
+    else
+    {
+        // MODERN (0), TAPE (1), DIGITAL (2), ANALOG (3), LOFI (4), DETUNE (5)
+        double modRate = 0.45;
+        double modDepthSamples = 0.0008 * sr;
+        if (echoMode == 1) // TAPE wow & flutter
+        {
+            modRate = 0.42 + driveDetune01 * 0.6;
+            modDepthSamples = (0.0005 + driveDetune01 * 0.0025) * sr;
+        }
+        else if (echoMode == 5) // DETUNE
+        {
+            modRate = 0.85 + driveDetune01 * 1.4;
+            modDepthSamples = (0.001 + driveDetune01 * 0.0045) * sr;
+        }
+
+        constexpr std::array<double, 4> kVoiceScale { 1.0, 1.0, 0.75, 0.5 };
+        for (int v = 0; v < kEchoVoices; ++v)
+        {
+            echoLfoPhase[static_cast<size_t>(v)] += modRate / sr;
+            if (echoLfoPhase[static_cast<size_t>(v)] >= 1.0) echoLfoPhase[static_cast<size_t>(v)] -= 1.0;
+            double mod = std::sin(nbundle::dsp::kTwoPi * echoLfoPhase[static_cast<size_t>(v)]) * modDepthSamples;
+            if (echoMode == 1) // add tape flutter
+                mod += std::sin(nbundle::dsp::kTwoPi * 5.8 * echoLfoPhase[static_cast<size_t>(v)]) * (0.0003 * sr * driveDetune01);
+
+            const double vBase = ((v & 1) != 0) ? baseDelaySamplesR : baseDelaySamples;
+            const double d = std::max(6.0, vBase * kVoiceScale[static_cast<size_t>(v)] + mod);
+            tap[static_cast<size_t>(v)] = echoLines[static_cast<size_t>(v)].readCubic(d);
+        }
+    }
+
+    // Mode-specific character processing on stereo pair (tap[0], tap[1]) and voices
+    if (echoMode == 1) // TAPE: ADAA1 saturation + NAB HF rolloff
+    {
+        const double drive = 1.0 + driveDetune01 * 3.2;
+        for (int v = 0; v < kEchoVoices; ++v)
+            tap[static_cast<size_t>(v)] = tapeSat[static_cast<size_t>(v & 1)].process(tap[static_cast<size_t>(v)] * drive) / std::sqrt(drive);
+        echoToneLp[0].setLowpass(sr, 5200.0 - driveDetune01 * 1800.0, 0.707);
+        echoToneLp[1].setLowpass(sr, 5200.0 - driveDetune01 * 1800.0, 0.707);
+        tap[0] = echoToneLp[0].process(tap[0]);
+        tap[1] = echoToneLp[1].process(tap[1]);
+    }
+    else if (echoMode == 2) // DIGITAL: 12-bit/8-bit companded crunch + steep LPF
+    {
+        const double bits = 12.0 - driveDetune01 * 5.0; // 12-bit down to 7-bit
+        const double levels = std::pow(2.0, bits);
+        for (int v = 0; v < kEchoVoices; ++v)
+            tap[static_cast<size_t>(v)] = std::round(tap[static_cast<size_t>(v)] * levels) / levels;
+        echoToneLp[0].setLowpass(sr, 8200.0, 1.1);
+        echoToneLp[1].setLowpass(sr, 8200.0, 1.1);
+        tap[0] = echoToneLp[0].process(tap[0]);
+        tap[1] = echoToneLp[1].process(tap[1]);
+    }
+    else if (echoMode == 3) // ANALOG: warm BBD dark repeats
+    {
+        const double drive = 1.0 + driveDetune01 * 1.8;
+        tap[0] = std::tanh(tap[0] * drive) / drive;
+        tap[1] = std::tanh(tap[1] * drive) / drive;
+        echoToneLp[0].setLowpass(sr, 3100.0 - driveDetune01 * 900.0, 0.75);
+        echoToneLp[1].setLowpass(sr, 3100.0 - driveDetune01 * 900.0, 0.75);
+        tap[0] = echoToneLp[0].process(tap[0]);
+        tap[1] = echoToneLp[1].process(tap[1]);
+    }
+    else if (echoMode == 4) // LOFI: sample-rate decimation + bit reduction + mid focus
+    {
+        const double holdInterval = 1.0 + driveDetune01 * 10.0;
+        lofiCounter += 1.0;
+        if (lofiCounter >= holdInterval)
+        {
+            lofiCounter -= holdInterval;
+            const double levels = std::pow(2.0, 10.0 - driveDetune01 * 4.5);
+            lofiHoldL = std::round(tap[0] * levels) / levels;
+            lofiHoldR = std::round(tap[1] * levels) / levels;
+        }
+        echoToneHp[0].setHighpass(sr, 260.0, 0.707);
+        echoToneHp[1].setHighpass(sr, 260.0, 0.707);
+        echoToneLp[0].setLowpass(sr, 3400.0, 0.707);
+        echoToneLp[1].setLowpass(sr, 3400.0, 0.707);
+        tap[0] = echoToneLp[0].process(echoToneHp[0].process(lofiHoldL));
+        tap[1] = echoToneLp[1].process(echoToneHp[1].process(lofiHoldR));
+    }
+
+    // SPREAD (0..100%): morphs stereo delay into 4-voice Hadamard + allpass diffused feedback network
+    auto diffused = tap;
+    if (spread01 > 0.001)
+    {
+        for (int v = 0; v < kEchoVoices; ++v)
+            diffused[static_cast<size_t>(v)] = echoSpreadAp[static_cast<size_t>(v)].process(tap[static_cast<size_t>(v)]);
+        hadamard4(diffused);
+    }
+
+    for (int v = 0; v < kEchoVoices; ++v)
+    {
+        const double blended = tap[static_cast<size_t>(v)] * (1.0 - spread01)
+                             + diffused[static_cast<size_t>(v)] * spread01;
+        echoFeedbackState[static_cast<size_t>(v)] = sanitize(blended);
+    }
+
+    double eL = echoFeedbackState[0] * (1.0 - 0.35 * spread01) + echoFeedbackState[2] * (0.35 * spread01);
+    double eR = echoFeedbackState[1] * (1.0 - 0.35 * spread01) + echoFeedbackState[3] * (0.35 * spread01);
+
+    // Color EQ + DC block
+    updateEchoFilters(colorMode);
+    eL = echoColorHigh[0].process(echoColorLow[0].process(eL));
+    eR = echoColorHigh[1].process(echoColorLow[1].process(eR));
+
+    outL = sanitize(echoDcL.process(eL));
+    outR = sanitize(echoDcR.process(eR));
+}
+
+void Processor::process(juce::AudioBuffer<float>& buffer,
+                        juce::AudioProcessorValueTreeState& apvts,
+                        double hostBpm,
+                        const juce::AudioBuffer<float>* sidechainBuffer) noexcept
+{
+    const int numCh = buffer.getNumChannels();
+    const int numSamples = buffer.getNumSamples();
+    if (numCh <= 0 || numSamples <= 0)
+        return;
+
+    if (clearRequested.exchange(false, std::memory_order_acq_rel))
+        reset();
+
+    const bool powerOn = nbundle::dsp::loadBool(apvts, params::kPower, true);
+    const int routing = nbundle::dsp::loadInt(apvts, params::kRouting, 0);
+    const int colorMode = nbundle::dsp::loadInt(apvts, params::kColorMode, 1);
+
+    // Reverb params
+    const int revMode = nbundle::dsp::loadInt(apvts, params::kRevMode, 3);
+    const double revDecay = nbundle::dsp::loadFloat(apvts, params::kRevDecay, 2.8f);
+    const bool revPreSync = nbundle::dsp::loadBool(apvts, params::kRevPreSync, false);
+    const int revPreSyncDiv = nbundle::dsp::loadInt(apvts, params::kRevPreSyncDiv, 4);
+    const double rawRevPreDelay = nbundle::dsp::loadFloat(apvts, params::kRevPreDelay, 18.0f);
+    const double revPreDelay = revPreSync
+        ? std::clamp(nbundle::dsp::syncDivisionToMs(revPreSyncDiv, hostBpm), 0.0, 250.0)
+        : rawRevPreDelay;
+    const double revSize = nbundle::dsp::loadFloat(apvts, params::kRevSize, 100.0f);
+    const double revModRate = nbundle::dsp::loadFloat(apvts, params::kRevModRate, 0.45f);
+    const double revModDepth = nbundle::dsp::loadFloat(apvts, params::kRevModDepth, 28.0f);
+    const double revDiffusion = nbundle::dsp::loadFloat(apvts, params::kRevDiffusion, 75.0f) * 0.01;
+    const double revHpf = nbundle::dsp::loadFloat(apvts, params::kRevHpf, 80.0f);
+    const double revLpf = nbundle::dsp::loadFloat(apvts, params::kRevLpf, 12000.0f);
+    const double revShimmer = nbundle::dsp::loadFloat(apvts, params::kRevShimmer, 0.0f) * 0.01;
+    const int revShimmerPitch = nbundle::dsp::loadInt(apvts, params::kRevShimmerPitch, 4);
+    const double revLevelTarget = nbundle::dsp::loadFloat(apvts, params::kRevLevel, 75.0f) * 0.01;
+    const bool freezeOn = nbundle::dsp::loadBool(apvts, params::kFreeze, false);
+
+    // Echo params
+    const int echoMode = nbundle::dsp::loadInt(apvts, params::kEchoMode, 0);
+    const bool echoSync = nbundle::dsp::loadBool(apvts, params::kEchoSync, false);
+    const int echoSyncDiv = nbundle::dsp::loadInt(apvts, params::kEchoSyncDiv, 8);
+    const int echoSyncDivR = nbundle::dsp::loadInt(apvts, params::kEchoSyncDivR, 0);
+    const double rawDelayMs = nbundle::dsp::loadFloat(apvts, params::kEchoDelay, 375.0f);
+    const double delayMs = echoSync
+        ? std::clamp(nbundle::dsp::syncDivisionToMs(echoSyncDiv, hostBpm), 1.0, 2000.0)
+        : rawDelayMs;
+    const double echoFeedback = nbundle::dsp::loadFloat(apvts, params::kEchoFeedback, 38.0f) * 0.01;
+    const double echoSpread = nbundle::dsp::loadFloat(apvts, params::kEchoSpread, 30.0f) * 0.01;
+    const double echoDriveDetune = nbundle::dsp::loadFloat(apvts, params::kEchoDriveDetune, 20.0f) * 0.01;
+    const double echoOffset = nbundle::dsp::loadFloat(apvts, params::kEchoOffset, 0.0f);
+    const double baseDelayMsR = (echoSync && echoSyncDivR > 0)
+        ? std::clamp(nbundle::dsp::syncDivisionToMs(echoSyncDivR - 1, hostBpm), 1.0, 2000.0)
+        : delayMs;
+    const double delayMsR = std::clamp(baseDelayMsR * (1.0 + echoOffset * 0.01), 1.0, 2000.0);
+    const bool echoPingPong = nbundle::dsp::loadBool(apvts, params::kEchoPingPong, false);
+    const bool echoFreeze = nbundle::dsp::loadBool(apvts, params::kEchoFreeze, false);
+    const double echoLevelTarget = nbundle::dsp::loadFloat(apvts, params::kEchoLevel, 65.0f) * 0.01;
+
+    // Master params
+    const double mixTarget = nbundle::dsp::loadFloat(apvts, params::kMix, 42.0f) * 0.01;
+    const double widthTarget = nbundle::dsp::loadFloat(apvts, params::kWidth, 100.0f) * 0.01;
+    const double duckAmount = nbundle::dsp::loadFloat(apvts, params::kDuck, 15.0f) * 0.01;
+    const double outGainTarget = nbundle::dsp::dbToLin(nbundle::dsp::loadFloat(apvts, params::kOutput, 0.0f));
+    const bool killDry = nbundle::dsp::loadBool(apvts, params::kKillDry, false);
+    const bool extSc = nbundle::dsp::loadBool(apvts, params::kExtSc, false);
+    const bool hasSc = extSc && sidechainBuffer != nullptr && sidechainBuffer->getNumChannels() > 0 && sidechainBuffer->getNumSamples() >= numSamples;
+    const float* scL = hasSc ? sidechainBuffer->getReadPointer(0) : nullptr;
+    const float* scR = (hasSc && sidechainBuffer->getNumChannels() > 1) ? sidechainBuffer->getReadPointer(1) : scL;
+
+    updateReverbFilters(colorMode, revHpf, revLpf);
+
+    const double duckAtkCoeff = 1.0 - std::exp(-1.0 / (sr * 0.004));
+    const double duckRelCoeff = 1.0 - std::exp(-1.0 / (sr * 0.140));
+
+    float peakInL = 0.0f, peakInR = 0.0f;
+    float peakOutL = 0.0f, peakOutR = 0.0f;
+    float maxDuckGrDb = 0.0f;
+    float blockRevEnv = 0.0f;
+    float blockEchoEnv = 0.0f;
+
+    auto* chL = buffer.getWritePointer(0);
+    auto* chR = (numCh > 1) ? buffer.getWritePointer(1) : chL;
+
+    for (int i = 0; i < numSamples; ++i)
+    {
+        const double dryL = static_cast<double>(chL[i]);
+        const double dryR = (numCh > 1) ? static_cast<double>(chR[i]) : dryL;
+
+        peakInL = std::max(peakInL, static_cast<float>(std::abs(dryL)));
+        peakInR = std::max(peakInR, static_cast<float>(std::abs(dryR)));
+
+        if (!powerOn)
+        {
+            peakOutL = std::max(peakOutL, static_cast<float>(std::abs(dryL)));
+            peakOutR = std::max(peakOutR, static_cast<float>(std::abs(dryR)));
+            continue;
+        }
+
+        smoothMix += 0.002 * (mixTarget - smoothMix);
+        smoothWidth += 0.002 * (widthTarget - smoothWidth);
+        smoothOutGain += 0.002 * (outGainTarget - smoothOutGain);
+        smoothRevLvl += 0.002 * (revLevelTarget - smoothRevLvl);
+        smoothEchoLvl += 0.002 * (echoLevelTarget - smoothEchoLvl);
+
+        double echoOutL = 0.0, echoOutR = 0.0;
+        double revOutL = 0.0, revOutR = 0.0;
+
+        if (routing == 0)
+        {
+            // ECHO > REV
+            processEchoSample(dryL, dryR, echoMode, colorMode, delayMs, delayMsR,
+                              echoFeedback, echoSpread, echoDriveDetune,
+                              echoPingPong, echoFreeze,
+                              echoOutL, echoOutR);
+            const double revInL = dryL + echoOutL * smoothEchoLvl;
+            const double revInR = dryR + echoOutR * smoothEchoLvl;
+            processReverbSample(revInL, revInR, revMode, colorMode,
+                                revDecay, revPreDelay, revSize, revModRate, revModDepth,
+                                freezeOn, revDiffusion, revShimmer, revShimmerPitch, revOutL, revOutR);
+        }
+        else if (routing == 1)
+        {
+            // REV > ECHO
+            processReverbSample(dryL, dryR, revMode, colorMode,
+                                revDecay, revPreDelay, revSize, revModRate, revModDepth,
+                                freezeOn, revDiffusion, revShimmer, revShimmerPitch, revOutL, revOutR);
+            const double echoInL = dryL + revOutL * smoothRevLvl;
+            const double echoInR = dryR + revOutR * smoothRevLvl;
+            processEchoSample(echoInL, echoInR, echoMode, colorMode, delayMs, delayMsR,
+                              echoFeedback, echoSpread, echoDriveDetune,
+                              echoPingPong, echoFreeze,
+                              echoOutL, echoOutR);
+        }
+        else
+        {
+            // PARALLEL
+            processEchoSample(dryL, dryR, echoMode, colorMode, delayMs, delayMsR,
+                              echoFeedback, echoSpread, echoDriveDetune,
+                              echoPingPong, echoFreeze,
+                              echoOutL, echoOutR);
+            processReverbSample(dryL, dryR, revMode, colorMode,
+                                revDecay, revPreDelay, revSize, revModRate, revModDepth,
+                                freezeOn, revDiffusion, revShimmer, revShimmerPitch, revOutL, revOutR);
+        }
+
+        blockRevEnv = std::max(blockRevEnv, static_cast<float>(std::max(std::abs(revOutL), std::abs(revOutR))));
+        blockEchoEnv = std::max(blockEchoEnv, static_cast<float>(std::max(std::abs(echoOutL), std::abs(echoOutR))));
+
+        double wetL = echoOutL * smoothEchoLvl + revOutL * smoothRevLvl;
+        double wetR = echoOutR * smoothEchoLvl + revOutR * smoothRevLvl;
+
+        // Stereo Width (-100%..+200%)
+        const double mid = 0.5 * (wetL + wetR);
+        const double side = 0.5 * (wetL - wetR) * smoothWidth;
+        wetL = mid + side;
+        wetR = mid - side;
+
+        // Self-Ducking (or External Sidechain)
+        const double det = hasSc
+            ? std::max(std::abs(static_cast<double>(scL[i])), std::abs(static_cast<double>(scR[i])))
+            : std::max(std::abs(dryL), std::abs(dryR));
+        const double coeff = (det > duckEnv) ? duckAtkCoeff : duckRelCoeff;
+        duckEnv += coeff * (det - duckEnv);
+        const double duckDb = std::clamp(duckEnv * 4.5 * duckAmount * 18.0, 0.0, 24.0);
+        const double duckGain = nbundle::dsp::dbToLin(-duckDb);
+        maxDuckGrDb = std::max(maxDuckGrDb, static_cast<float>(duckDb));
+
+        wetL *= duckGain;
+        wetR *= duckGain;
+
+        const double dryMix = killDry ? 0.0 : (1.0 - smoothMix);
+        const double wetMix = killDry ? 1.0 : smoothMix;
+        const double outL = (dryL * dryMix + wetL * wetMix) * smoothOutGain;
+        const double outR = (dryR * dryMix + wetR * wetMix) * smoothOutGain;
+
+        chL[i] = static_cast<float>(outL);
+        if (numCh > 1)
+            chR[i] = static_cast<float>(outR);
+
+        peakOutL = std::max(peakOutL, static_cast<float>(std::abs(outL)));
+        peakOutR = std::max(peakOutR, static_cast<float>(std::abs(outR)));
+    }
+
+    meterInL.store(static_cast<float>(nbundle::dsp::linToDb(peakInL)), std::memory_order_relaxed);
+    meterInR.store(static_cast<float>(nbundle::dsp::linToDb(peakInR)), std::memory_order_relaxed);
+    meterOutL.store(static_cast<float>(nbundle::dsp::linToDb(peakOutL)), std::memory_order_relaxed);
+    meterOutR.store(static_cast<float>(nbundle::dsp::linToDb(peakOutR)), std::memory_order_relaxed);
+    meterDuckGr.store(maxDuckGrDb, std::memory_order_relaxed);
+    meterRevEnv.store(blockRevEnv, std::memory_order_relaxed);
+    meterEchoEnv.store(blockEchoEnv, std::memory_order_relaxed);
+    meterActiveDelayMs.store(static_cast<float>(delayMs), std::memory_order_relaxed);
+    meterFrozen.store(freezeOn || (revMode == 6), std::memory_order_relaxed);
+
+    {
+        const juce::SpinLock::ScopedTryLockType lock(historyLock);
+        if (lock.isLocked())
+        {
+            revHistory[static_cast<size_t>(historyWriteIdx)] = blockRevEnv;
+            echoHistory[static_cast<size_t>(historyWriteIdx)] = blockEchoEnv;
+            historyWriteIdx = (historyWriteIdx + 1) % kHistorySize;
+        }
+    }
+}
+
+MeterSnapshot Processor::getMeterSnapshot() const noexcept
+{
+    MeterSnapshot s;
+    s.inLDb = meterInL.load(std::memory_order_relaxed);
+    s.inRDb = meterInR.load(std::memory_order_relaxed);
+    s.outLDb = meterOutL.load(std::memory_order_relaxed);
+    s.outRDb = meterOutR.load(std::memory_order_relaxed);
+    s.duckGrDb = meterDuckGr.load(std::memory_order_relaxed);
+    s.revTailEnv = meterRevEnv.load(std::memory_order_relaxed);
+    s.echoEnv = meterEchoEnv.load(std::memory_order_relaxed);
+    s.activeDelayMs = meterActiveDelayMs.load(std::memory_order_relaxed);
+    s.frozen = meterFrozen.load(std::memory_order_relaxed);
+    return s;
+}
+
+std::array<float, Processor::kHistorySize> Processor::getRevHistory() const noexcept
+{
+    std::array<float, kHistorySize> out {};
+    const juce::SpinLock::ScopedLockType lock(historyLock);
+    for (int i = 0; i < kHistorySize; ++i)
+        out[static_cast<size_t>(i)] = revHistory[static_cast<size_t>((historyWriteIdx + i) % kHistorySize)];
+    return out;
+}
+
+std::array<float, Processor::kHistorySize> Processor::getEchoHistory() const noexcept
+{
+    std::array<float, kHistorySize> out {};
+    const juce::SpinLock::ScopedLockType lock(historyLock);
+    for (int i = 0; i < kHistorySize; ++i)
+        out[static_cast<size_t>(i)] = echoHistory[static_cast<size_t>((historyWriteIdx + i) % kHistorySize)];
+    return out;
+}
+} // namespace NVerDel

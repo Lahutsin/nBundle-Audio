@@ -31,6 +31,8 @@ else()
   find_package(juce 7 CONFIG REQUIRED)
 endif()
 
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions" "${CMAKE_CURRENT_BINARY_DIR}/clap-juce-extensions" EXCLUDE_FROM_ALL)
+
 juce_add_plugin(nTraShaper
   VERSION ${PROJECT_VERSION}
   COMPANY_NAME "nBundle Audio"
@@ -79,6 +81,11 @@ target_link_libraries(nTraShaper
   PRIVATE
     juce::juce_audio_utils
     juce::juce_dsp
+)
+
+clap_juce_extensions_plugin(TARGET nTraShaper
+  CLAP_ID "com.nbundleaudio.ntrashaper"
+  CLAP_FEATURES audio-effect transient-shaper dynamics
 )
 
 if(NTRASHAPER_BUILD_ANALYSIS)

@@ -29,6 +29,8 @@ else()
   find_package(juce 9 CONFIG REQUIRED)
 endif()
 
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions" "${CMAKE_CURRENT_BINARY_DIR}/clap-juce-extensions" EXCLUDE_FROM_ALL)
+
 # DSP/engine sources shared by the plug-in and the test runner. JUCE modules are
 # interface libraries, so the core is compiled into each target instead of being
 # a separate static library (which would duplicate JUCE symbols).
@@ -104,7 +106,7 @@ juce_add_plugin(nSynth
   NEEDS_MIDI_OUTPUT FALSE
   IS_MIDI_EFFECT FALSE
   EDITOR_WANTS_KEYBOARD_FOCUS FALSE
-  COPY_PLUGIN_AFTER_BUILD TRUE
+  COPY_PLUGIN_AFTER_BUILD FALSE
   PRODUCT_NAME "nSynth"
   VST3_CATEGORIES "Instrument" "Synth"
   AU_MAIN_TYPE kAudioUnitType_MusicDevice
@@ -146,6 +148,11 @@ target_link_libraries(nSynth
   PUBLIC
     juce::juce_recommended_config_flags
     juce::juce_recommended_warning_flags
+)
+
+clap_juce_extensions_plugin(TARGET nSynth
+  CLAP_ID "com.nbundleaudio.nsynth"
+  CLAP_FEATURES instrument synthesizer polyphonic
 )
 
 function(nsynth_add_engine_tool target source_file)

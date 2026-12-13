@@ -1,0 +1,121 @@
+#pragma once
+
+#include <array>
+#include <memory>
+#include <juce_gui_extra/juce_gui_extra.h>
+#include "PluginProcessor.h"
+#include "NBundleTheme.h"
+#include "NBundleLookAndFeel.h"
+#include "NBundlePresetDisplay.h"
+#include "NBundlePresetBrowser.h"
+
+class GateOledDisplay : public juce::Component
+{
+public:
+    explicit GateOledDisplay(NGateAudioProcessor& proc);
+
+    void updateData(const NGate::MeterSnapshot& meters);
+    void paint(juce::Graphics& g) override;
+    void mouseMove(const juce::MouseEvent& e) override;
+    void mouseDown(const juce::MouseEvent& e) override;
+    void mouseDrag(const juce::MouseEvent& e) override;
+    void mouseUp(const juce::MouseEvent& e) override;
+    void mouseExit(const juce::MouseEvent& e) override;
+
+private:
+    enum class DragTarget { None, Threshold, Hysteresis };
+
+    juce::Rectangle<float> getPlotArea() const noexcept;
+    float dbToY(float db, juce::Rectangle<float> plot) const noexcept;
+    float yToDb(float y, juce::Rectangle<float> plot) const noexcept;
+    DragTarget hitTestTarget(const juce::MouseEvent& e) const noexcept;
+
+    NGateAudioProcessor& processor;
+    NGate::MeterSnapshot latestMeters {};
+    std::array<NGate::HistoryPoint, NGate::Processor::kHistorySize> history {};
+    DragTarget dragTarget { DragTarget::None };
+    DragTarget hoverTarget { DragTarget::None };
+    float dragStartY { 0.0f };
+    float dragStartHystDb { 0.0f };
+};
+
+class NGateAudioProcessorEditor : public juce::AudioProcessorEditor,
+                                    private juce::Timer
+{
+public:
+    explicit NGateAudioProcessorEditor(NGateAudioProcessor&);
+    ~NGateAudioProcessorEditor() override;
+
+    void paint(juce::Graphics&) override;
+    void resized() override;
+    void refreshVisualsNow() { timerCallback(); }
+
+private:
+    using SliderAttachment = juce::AudioProcessorValueTreeState::SliderAttachment;
+    using ButtonAttachment = juce::AudioProcessorValueTreeState::ButtonAttachment;
+
+    void timerCallback() override;
+    void applyUiScale(int newScaleIndex);
+    void savePresetDialog();
+    void updatePresetDisplay();
+    void refreshControlStates();
+    static juce::File getUserPresetDir();
+
+    NGateAudioProcessor& processor;
+    nbundle::LookAndFeel lookAndFeel;
+    int scaleIndex { 1 }; // 0=75%, 1=100%, 2=125%, 3=150%
+    NGate::MeterSnapshot currentMeters {};
+    std::unique_ptr<juce::FileChooser> fileChooser;
+
+    // Header Bar
+    juce::ToggleButton powerBtn;
+    juce::TextButton prevPresetBtn { "<" };
+    nbundle::PresetDisplay presetDisplay;
+    juce::TextButton nextPresetBtn { ">" };
+    juce::TextButton savePresetBtn { "SAVE" };
+    std::unique_ptr<nbundle::PresetBrowser> presetBrowser;
+    juce::String currentUserPresetPath;
+
+    juce::TextButton slotABtn { "A" };
+    juce::TextButton copyABBtn { ">" };
+    juce::TextButton slotBBtn { "B" };
+    juce::TextButton undoBtn { "UNDO" };
+    juce::TextButton redoBtn { "REDO" };
+    juce::ToggleButton scListenBtn { "SC LISTEN" };
+    juce::ToggleButton extScBtn { "EXT SC" };
+    juce::ToggleButton deltaBtn { "DELTA" };
+    juce::TextButton scaleBtn { "100%" };
+
+    // Upper Deck
+    std::unique_ptr<GateOledDisplay> oledDisplay;
+    nbundle::MeterBridge meterBridge;
+
+    // Card 1: Gate Engine
+    std::array<juce::TextButton, NGate::params::kModeCount> modeBtns;
+    juce::Slider thresholdSlider;
+    juce::Slider hysteresisSlider;
+    juce::Slider rangeSlider;
+    juce::Slider lookaheadSlider;
+
+    // Card 2: Envelope & Sidechain
+    juce::Slider attackSlider;
+    juce::Slider holdSlider;
+    juce::Slider releaseSlider;
+    juce::Slider mixSlider;
+    juce::Slider scHpfSlider;
+    juce::Slider scLpfSlider;
+    juce::Slider dynCloseSlider;
+    juce::Slider outputSlider;
+
+    // Attachments
+    std::unique_ptr<ButtonAttachment> powerAtt;
+    std::unique_ptr<ButtonAttachment> scListenAtt;
+    std::unique_ptr<ButtonAttachment> extScAtt;
+    std::unique_ptr<ButtonAttachment> deltaAtt;
+
+    std::unique_ptr<SliderAttachment> thresholdAtt, hysteresisAtt, rangeAtt, lookaheadAtt;
+    std::unique_ptr<SliderAttachment> attackAtt, holdAtt, releaseAtt, mixAtt;
+    std::unique_ptr<SliderAttachment> scHpfAtt, scLpfAtt, dynCloseAtt, outputAtt;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NGateAudioProcessorEditor)
+};

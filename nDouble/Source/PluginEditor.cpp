@@ -1,0 +1,739 @@
+#include "PluginEditor.h"
+#include <cmath>
+
+namespace
+{
+constexpr int kBaseW = 1000;
+constexpr int kBaseH = 560;
+constexpr std::array<float, 4> kScales { 0.75f, 1.0f, 1.25f, 1.5f };
+constexpr std::array<const char*, 4> kScaleLabels { "75%", "100%", "125%", "150%" };
+} // namespace
+
+//==============================================================================
+// DoubleOledDisplay
+//==============================================================================
+DoubleOledDisplay::DoubleOledDisplay(NDoubleAudioProcessor& proc)
+    : processor(proc)
+{
+    for (int i = 0; i < NDouble::params::kVoiceModeCount; ++i)
+    {
+        auto& btn = voiceModeBtns[static_cast<size_t>(i)];
+        btn.setButtonText(NDouble::params::kVoiceModeNames[static_cast<size_t>(i)]);
+        btn.setClickingTogglesState(false);
+        btn.getProperties().set("accent", "eab354");
+        btn.onClick = [this, i]
+        {
+            if (onVoiceModeClicked)
+                onVoiceModeClicked(i);
+        };
+        addAndMakeVisible(btn);
+    }
+}
+
+void DoubleOledDisplay::updateData(const NDouble::MeterSnapshot& meters)
+{
+    latestMeters = meters;
+    scopeHistory = processor.getDsp().getScopeHistory();
+
+    const int voiceMode = nbundle::dsp::loadInt(processor.getState(), NDouble::params::kVoices, 1);
+    for (int i = 0; i < NDouble::params::kVoiceModeCount; ++i)
+        voiceModeBtns[static_cast<size_t>(i)].setToggleState(i == voiceMode, juce::dontSendNotification);
+
+    repaint();
+}
+
+void DoubleOledDisplay::resized()
+{
+    voiceModeBtns[0].setBounds(12, 8, 82, 22);
+    voiceModeBtns[1].setBounds(98, 8, 82, 22);
+}
+
+void DoubleOledDisplay::paint(juce::Graphics& g)
+{
+    using namespace nbundle::theme;
+    const auto b = getLocalBounds().toFloat();
+
+    // Recessed OLED well
+    g.setColour(kSurfaceWell);
+    g.fillRoundedRectangle(b, 8.0f);
+    g.setColour(kCardBorder);
+    g.drawRoundedRectangle(b.reduced(0.5f), 8.0f, 1.0f);
+
+    auto& apvts = processor.getState();
+    const bool powerOn = nbundle::dsp::loadBool(apvts, NDouble::params::kPower, true);
+    const float detune = nbundle::dsp::loadFloat(apvts, NDouble::params::kDetune, 14.0f);
+    const float spread = nbundle::dsp::loadFloat(apvts, NDouble::params::kDelaySpread, 16.0f);
+    const float formant = nbundle::dsp::loadFloat(apvts, NDouble::params::kFormantSpread, 25.0f);
+    const float hpfHz = nbundle::dsp::loadFloat(apvts, NDouble::params::kHpf, 120.0f);
+    const float lpfHz = nbundle::dsp::loadFloat(apvts, NDouble::params::kLpf, 14000.0f);
+    const float widthPct = nbundle::dsp::loadFloat(apvts, NDouble::params::kWidth, 120.0f);
+
+    // Top summary bar inside OLED
+    {
+        g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
+        g.setColour(kTextMuted);
+        const juce::String summary = "DETUNE: " + juce::String(detune, 1) + " ct   |   SPREAD: "
+                                   + juce::String(spread, 1) + " ms   |   FORMANT: "
+                                   + (formant > 0.5f ? "+" : "") + juce::String(static_cast<int>(std::round(formant))) + "%";
+        g.drawText(summary, 194, 8, 430, 22, juce::Justification::centredLeft);
+
+        const float corr = latestMeters.correlation;
+        const juce::Colour corrCol = (corr < 0.0f) ? kCoral : (corr < 0.35f ? kGold : kEmerald);
+        g.setColour(corrCol);
+        g.drawText("STEREO CORR: " + juce::String(corr >= 0.0f ? "+" : "") + juce::String(corr, 2)
+                       + "   |   WIDTH: " + juce::String(static_cast<int>(std::round(widthPct))) + "%",
+                   624, 8, 254, 22, juce::Justification::centredRight);
+    }
+
+    // Left Zone: Stereo Doubler Cloud Visualizer
+    const juce::Rectangle<float> cloudZone(12.0f, 38.0f, 604.0f, b.getHeight() - 48.0f);
+    g.setColour(juce::Colour(0xff0e1118));
+    g.fillRoundedRectangle(cloudZone, 6.0f);
+    g.setColour(kCardBorder.withAlpha(0.75f));
+    g.drawRoundedRectangle(cloudZone, 6.0f, 1.0f);
+
+    const float cx = cloudZone.getCentreX();
+    const float cy = cloudZone.getCentreY();
+
+    // Grid lines
+    g.setColour(kCardBorder.withAlpha(0.45f));
+    g.drawHorizontalLine(static_cast<int>(cy), cloudZone.getX() + 10.0f, cloudZone.getRight() - 10.0f);
+    g.drawVerticalLine(static_cast<int>(cx), cloudZone.getY() + 10.0f, cloudZone.getBottom() - 10.0f);
+    g.drawHorizontalLine(static_cast<int>(cy - cloudZone.getHeight() * 0.25f), cloudZone.getX() + 16.0f, cloudZone.getRight() - 16.0f);
+    g.drawHorizontalLine(static_cast<int>(cy + cloudZone.getHeight() * 0.25f), cloudZone.getX() + 16.0f, cloudZone.getRight() - 16.0f);
+
+    // Axis labels
+    g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
+    g.setColour(kTextDim);
+    g.drawText("L", static_cast<int>(cloudZone.getX()) + 8, static_cast<int>(cy) - 14, 16, 12, juce::Justification::left);
+    g.drawText("R", static_cast<int>(cloudZone.getRight()) - 24, static_cast<int>(cy) - 14, 16, 12, juce::Justification::right);
+    g.drawText("+50 ct", static_cast<int>(cx) + 6, static_cast<int>(cloudZone.getY()) + 4, 48, 12, juce::Justification::left);
+    g.drawText("-50 ct", static_cast<int>(cx) + 6, static_cast<int>(cloudZone.getBottom()) - 16, 48, 12, juce::Justification::left);
+    g.drawText("PAN / PITCH / DELAY CLOUD", static_cast<int>(cloudZone.getX()) + 10, static_cast<int>(cloudZone.getY()) + 4, 180, 12, juce::Justification::left);
+
+    // Dry Center Reference
+    g.setColour(kGold.withAlpha(powerOn ? 0.85f : 0.35f));
+    g.fillEllipse(cx - 5.0f, cy - 5.0f, 10.0f, 10.0f);
+    g.setColour(kGold.withAlpha(0.25f));
+    g.drawEllipse(cx - 10.0f, cy - 10.0f, 20.0f, 20.0f, 1.0f);
+    g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
+    g.setColour(kGold);
+    g.drawText("DRY", static_cast<int>(cx) - 16, static_cast<int>(cy) + 11, 32, 11, juce::Justification::centred);
+
+    // Voice Nodes
+    constexpr std::array<const char*, 4> kVoiceNames { "L1", "R1", "L2", "R2" };
+    const std::array<juce::Colour, 4> kVoiceColors { kSky, kGold, kModAccent, kCoral };
+
+    const float halfW = cloudZone.getWidth() * 0.42f;
+    const float halfH = cloudZone.getHeight() * 0.39f;
+
+    for (int v = 0; v < NDouble::Processor::kNumVoices; ++v)
+    {
+        const auto& vt = latestMeters.voices[static_cast<size_t>(v)];
+        if (!vt.active)
+            continue;
+
+        const float vx = cx + std::clamp(vt.pan, -1.15f, 1.15f) * halfW * 0.85f;
+        const float vy = cy - std::clamp(vt.cents / 50.0f, -1.0f, 1.0f) * halfH;
+        const juce::Colour col = kVoiceColors[static_cast<size_t>(v)].withAlpha(powerOn ? 1.0f : 0.35f);
+
+        // Vector from DRY to voice
+        juce::Path link;
+        link.startNewSubPath(cx, cy);
+        link.quadraticTo((cx + vx) * 0.5f, cy, vx, vy);
+        g.setColour(col.withAlpha(0.28f));
+        g.strokePath(link, juce::PathStrokeType(1.4f));
+
+        // Delay halo proportional to delayMs & live envelope
+        const float haloR = 11.0f + (vt.delayMs / 40.0f) * 16.0f + vt.level * 5.0f;
+        g.setColour(col.withAlpha(0.14f + vt.level * 0.14f));
+        g.fillEllipse(vx - haloR, vy - haloR, haloR * 2.0f, haloR * 2.0f);
+        g.setColour(col.withAlpha(0.45f));
+        g.drawEllipse(vx - haloR, vy - haloR, haloR * 2.0f, haloR * 2.0f, 1.0f);
+
+        // Core node
+        g.setColour(col);
+        g.fillEllipse(vx - 7.5f, vy - 7.5f, 15.0f, 15.0f);
+        g.setColour(kBgObsidian);
+        g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
+        g.drawText(kVoiceNames[static_cast<size_t>(v)],
+                   static_cast<int>(vx) - 10, static_cast<int>(vy) - 6, 20, 12, juce::Justification::centred);
+
+        // Telemetry label next to node
+        const juce::String pitchTag = (std::abs(vt.cents) >= 100.0f)
+            ? ((vt.cents >= 0.0f ? "+" : "") + juce::String(vt.cents / 100.0f, 1) + "st")
+            : ((vt.cents >= 0.0f ? "+" : "") + juce::String(vt.cents, 1) + "c");
+        const juce::String tag = pitchTag + "  " + juce::String(vt.delayMs, 1) + "ms";
+        g.setFont(juce::Font(juce::FontOptions(8.5f)));
+        g.setColour(kTextMain.withAlpha(0.85f));
+        g.drawText(tag, static_cast<int>(vx) - 42, static_cast<int>(vy) + 10, 84, 11, juce::Justification::centred);
+    }
+
+    // Right Zone Top: Live Goniometer / Stereo Field
+    const juce::Rectangle<float> scopeZone(626.0f, 38.0f, 252.0f, 112.0f);
+    g.setColour(juce::Colour(0xff0e1118));
+    g.fillRoundedRectangle(scopeZone, 6.0f);
+    g.setColour(kCardBorder.withAlpha(0.75f));
+    g.drawRoundedRectangle(scopeZone, 6.0f, 1.0f);
+
+    const float scx = scopeZone.getCentreX();
+    const float scy = scopeZone.getCentreY();
+    const float sr = 42.0f;
+
+    g.setColour(kCardBorder.withAlpha(0.55f));
+    g.drawEllipse(scx - sr, scy - sr, sr * 2.0f, sr * 2.0f, 1.0f);
+    g.drawLine(scx - sr, scy, scx + sr, scy, 1.0f);
+    g.drawLine(scx, scy - sr, scx, scy + sr, 1.0f);
+
+    g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
+    g.setColour(kTextDim);
+    g.drawText("STEREO FIELD", static_cast<int>(scopeZone.getX()) + 8, static_cast<int>(scopeZone.getY()) + 4, 86, 12, juce::Justification::left);
+    g.drawText("M", static_cast<int>(scx) - 8, static_cast<int>(scy - sr) - 11, 16, 10, juce::Justification::centred);
+    g.drawText("L", static_cast<int>(scx - sr) - 13, static_cast<int>(scy) - 6, 12, 12, juce::Justification::centred);
+    g.drawText("R", static_cast<int>(scx + sr) + 1, static_cast<int>(scy) - 6, 12, 12, juce::Justification::centred);
+
+    for (size_t i = 0; i < scopeHistory.size(); ++i)
+    {
+        const float l = scopeHistory[i].first;
+        const float r = scopeHistory[i].second;
+        const float mid = (l + r) * 0.7071f;
+        const float side = (l - r) * 0.7071f;
+        const float px = scx - std::clamp(side, -1.0f, 1.0f) * sr * 0.92f;
+        const float py = scy - std::clamp(mid, -1.0f, 1.0f) * sr * 0.92f;
+        const float age = static_cast<float>(i + 1) / static_cast<float>(scopeHistory.size());
+        g.setColour(kEmerald.withAlpha(0.15f + 0.75f * age));
+        g.fillEllipse(px - 1.5f, py - 1.5f, 3.0f, 3.0f);
+    }
+
+    // Right Zone Bottom: Wet Tone Filter Mini-Plot (HPF..LPF)
+    const juce::Rectangle<float> eqZone(626.0f, 156.0f, 252.0f, b.getBottom() - 166.0f);
+    g.setColour(juce::Colour(0xff0e1118));
+    g.fillRoundedRectangle(eqZone, 6.0f);
+    g.setColour(kCardBorder.withAlpha(0.75f));
+    g.drawRoundedRectangle(eqZone, 6.0f, 1.0f);
+
+    g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
+    g.setColour(kCyan);
+    g.drawText("WET TONE: " + nbundle::fmtFreq(hpfHz) + " - " + nbundle::fmtFreq(lpfHz),
+               static_cast<int>(eqZone.getX()) + 8, static_cast<int>(eqZone.getY()) + 4, 236, 12, juce::Justification::left);
+
+    const auto plot = eqZone.reduced(10.0f, 6.0f).withTrimmedTop(12.0f);
+    juce::Path respPath;
+    constexpr int numPts = 48;
+    for (int i = 0; i < numPts; ++i)
+    {
+        const float norm = static_cast<float>(i) / static_cast<float>(numPts - 1);
+        const float f = 20.0f * std::pow(1000.0f, norm);
+        const float hpRatio = hpfHz / std::max(1.0f, f);
+        const float lpRatio = f / std::max(1.0f, lpfHz);
+        const float hpMag = 1.0f / std::sqrt(1.0f + std::pow(hpRatio, 4.0f));
+        const float lpMag = 1.0f / std::sqrt(1.0f + std::pow(lpRatio, 4.0f));
+        const float mag = hpMag * lpMag;
+        const float px = plot.getX() + norm * plot.getWidth();
+        const float py = plot.getBottom() - mag * plot.getHeight() * 0.85f;
+        if (i == 0)
+            respPath.startNewSubPath(px, py);
+        else
+            respPath.lineTo(px, py);
+    }
+    g.setColour(kCyan);
+    g.strokePath(respPath, juce::PathStrokeType(1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+}
+
+//==============================================================================
+// NDoubleAudioProcessorEditor
+//==============================================================================
+NDoubleAudioProcessorEditor::NDoubleAudioProcessorEditor(NDoubleAudioProcessor& p)
+    : AudioProcessorEditor(&p), processor(p)
+{
+    setLookAndFeel(&lookAndFeel);
+
+    // Header Controls
+    powerBtn.getProperties().set("powerIcon", true);
+    powerBtn.getProperties().set("accent", "42c288");
+    addAndMakeVisible(powerBtn);
+    powerAtt = std::make_unique<ButtonAttachment>(processor.getState(), NDouble::params::kPower, powerBtn);
+
+    prevPresetBtn.onClick = [this]
+    {
+        const int n = processor.getNumPrograms();
+        const int idx = (processor.getCurrentProgram() - 1 + n) % n;
+        processor.setCurrentProgram(idx);
+        currentUserPresetPath.clear();
+        updatePresetDisplay();
+        refreshControlStates();
+    };
+    addAndMakeVisible(prevPresetBtn);
+
+    presetDisplay.onClick = [this]
+    {
+        if (presetBrowser)
+            presetBrowser->open();
+    };
+    addAndMakeVisible(presetDisplay);
+
+    nextPresetBtn.onClick = [this]
+    {
+        const int n = processor.getNumPrograms();
+        const int idx = (processor.getCurrentProgram() + 1) % n;
+        processor.setCurrentProgram(idx);
+        currentUserPresetPath.clear();
+        updatePresetDisplay();
+        refreshControlStates();
+    };
+    addAndMakeVisible(nextPresetBtn);
+
+    savePresetBtn.onClick = [this] { savePresetDialog(); };
+    addAndMakeVisible(savePresetBtn);
+
+    slotABtn.getProperties().set("accent", "eab354");
+    slotABtn.onClick = [this]
+    {
+        processor.selectSlot(false);
+        refreshControlStates();
+    };
+    addAndMakeVisible(slotABtn);
+
+    copyABBtn.setTooltip("Copy active slot to other slot");
+    copyABBtn.onClick = [this] { processor.copyActiveToInactive(); };
+    addAndMakeVisible(copyABBtn);
+
+    slotBBtn.getProperties().set("accent", "4ea8e8");
+    slotBBtn.onClick = [this]
+    {
+        processor.selectSlot(true);
+        refreshControlStates();
+    };
+    addAndMakeVisible(slotBBtn);
+
+    undoBtn.onClick = [this] { processor.getUndoManager().undo(); refreshControlStates(); };
+    redoBtn.onClick = [this] { processor.getUndoManager().redo(); refreshControlStates(); };
+    addAndMakeVisible(undoBtn);
+    addAndMakeVisible(redoBtn);
+
+    killDryBtn.getProperties().set("accent", "e87b4a");
+    addAndMakeVisible(killDryBtn);
+    killDryAtt = std::make_unique<ButtonAttachment>(processor.getState(), NDouble::params::kKillDry, killDryBtn);
+
+    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4); };
+    addAndMakeVisible(scaleBtn);
+
+    // Upper Deck
+    oledDisplay = std::make_unique<DoubleOledDisplay>(processor);
+    oledDisplay->onVoiceModeClicked = [this](int idx)
+    {
+        nbundle::dsp::setParamPlain(processor.getState(), NDouble::params::kVoices, static_cast<float>(idx));
+        refreshControlStates();
+    };
+    addAndMakeVisible(*oledDisplay);
+    addAndMakeVisible(meterBridge);
+
+    // Card 1: Voice Engine
+    for (int i = 0; i < NDouble::params::kHarmonyModeCount; ++i)
+        harmonyBox.addItem(NDouble::params::kHarmonyModeNames[static_cast<size_t>(i)], i + 1);
+    harmonyBox.setJustificationType(juce::Justification::centred);
+    addAndMakeVisible(harmonyBox);
+    harmonyAtt = std::make_unique<ComboBoxAttachment>(processor.getState(), NDouble::params::kHarmonyMode, harmonyBox);
+
+    for (int i = 0; i < NDouble::params::kVoiceModeCount; ++i)
+    {
+        auto& btn = voiceModeBtns[static_cast<size_t>(i)];
+        btn.setButtonText(NDouble::params::kVoiceModeNames[static_cast<size_t>(i)]);
+        btn.getProperties().set("accent", "eab354");
+        btn.onClick = [this, i]
+        {
+            nbundle::dsp::setParamPlain(processor.getState(), NDouble::params::kVoices, static_cast<float>(i));
+            refreshControlStates();
+        };
+        addAndMakeVisible(btn);
+    }
+
+    nbundle::configureRotary(detuneSlider, "eab354", false, 14.0);
+    nbundle::configureRotary(delaySpreadSlider, "4ea8e8", false, 16.0);
+    nbundle::configureRotary(preDelaySlider, "4ea8e8", false, 0.0);
+    nbundle::configureRotary(modulationSlider, "c78cff", false, 28.0);
+    nbundle::configureRotary(formantSpreadSlider, "e87b4a", true, 25.0);
+
+    addAndMakeVisible(detuneSlider);
+    addAndMakeVisible(delaySpreadSlider);
+    addAndMakeVisible(preDelaySlider);
+    addAndMakeVisible(modulationSlider);
+    addAndMakeVisible(formantSpreadSlider);
+
+    preSyncBtn.getProperties().set("accent", "4ea8e8");
+    addAndMakeVisible(preSyncBtn);
+    preSyncAtt = std::make_unique<ButtonAttachment>(processor.getState(), NDouble::params::kPreSync, preSyncBtn);
+
+    for (int i = 0; i < NDouble::params::kPreSyncDivCount; ++i)
+        preSyncDivBox.addItem(NDouble::params::kPreSyncDivNames[static_cast<size_t>(i)], i + 1);
+    preSyncDivBox.setJustificationType(juce::Justification::centred);
+    addAndMakeVisible(preSyncDivBox);
+    preSyncDivAtt = std::make_unique<ComboBoxAttachment>(processor.getState(), NDouble::params::kPreSyncDiv, preSyncDivBox);
+
+    detuneAtt        = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kDetune, detuneSlider);
+    delaySpreadAtt   = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kDelaySpread, delaySpreadSlider);
+    preDelayAtt      = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kPreDelay, preDelaySlider);
+    modulationAtt    = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kModulation, modulationSlider);
+    formantSpreadAtt = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kFormantSpread, formantSpreadSlider);
+
+    // Card 2: Tone & Master
+    nbundle::configureRotary(hpfSlider, "42b8d4", false, 120.0);
+    nbundle::configureRotary(lpfSlider, "42b8d4", false, 14000.0);
+    nbundle::configureRotary(widthSlider, "42c288", false, 120.0);
+    nbundle::configureRotary(duckSlider, "e87b4a", false, 0.0);
+    nbundle::configureRotary(mixSlider, "eab354", false, 42.0);
+    nbundle::configureRotary(outputSlider, "eab354", true, 0.0);
+
+    addAndMakeVisible(hpfSlider);
+    addAndMakeVisible(lpfSlider);
+    addAndMakeVisible(widthSlider);
+    addAndMakeVisible(duckSlider);
+    addAndMakeVisible(mixSlider);
+    addAndMakeVisible(outputSlider);
+
+    hpfAtt    = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kHpf, hpfSlider);
+    lpfAtt    = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kLpf, lpfSlider);
+    widthAtt  = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kWidth, widthSlider);
+    duckAtt   = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kDuck, duckSlider);
+    mixAtt    = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kMix, mixSlider);
+    outputAtt = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kOutput, outputSlider);
+
+    // Preset Browser Overlay
+    nbundle::PresetBrowser::Adapter adapter;
+    adapter.pluginName = "nDouble";
+    adapter.listPresets = []()
+    {
+        std::vector<nbundle::PresetEntry> entries;
+        for (int i = 0; i < static_cast<int>(NDouble::presets::kFactoryPresets.size()); ++i)
+        {
+            const auto& p = NDouble::presets::kFactoryPresets[static_cast<size_t>(i)];
+            nbundle::PresetEntry e;
+            e.key = "factory:" + juce::String(i);
+            e.name = p.name;
+            e.category = p.category;
+            e.factoryIndex = i;
+            e.isUser = false;
+            entries.push_back(std::move(e));
+        }
+
+        const auto userDir = getUserPresetDir();
+        if (userDir.isDirectory())
+        {
+            for (const auto& f : userDir.findChildFiles(juce::File::findFiles, false, "*.xml"))
+            {
+                nbundle::PresetEntry e;
+                e.key = "user:" + f.getFullPathName();
+                e.name = f.getFileNameWithoutExtension();
+                e.category = nbundle::PresetBrowser::kUserCategory;
+                e.isUser = true;
+                e.file = f;
+                entries.push_back(std::move(e));
+            }
+        }
+        return entries;
+    };
+    adapter.getCurrentKey = [this]() -> juce::String
+    {
+        if (currentUserPresetPath.isNotEmpty())
+            return "user:" + currentUserPresetPath;
+        return "factory:" + juce::String(processor.getCurrentProgram());
+    };
+    adapter.loadPreset = [this](const nbundle::PresetEntry& e, juce::String& statusOut) -> bool
+    {
+        if (!e.isUser && e.factoryIndex >= 0)
+        {
+            processor.setCurrentProgram(e.factoryIndex);
+            currentUserPresetPath.clear();
+            statusOut = "Loaded " + e.name;
+            return true;
+        }
+        if (e.isUser && e.file.existsAsFile() && processor.loadPresetFromFile(e.file))
+        {
+            currentUserPresetPath = e.file.getFullPathName();
+            statusOut = "Loaded " + e.name;
+            return true;
+        }
+        statusOut = "Failed to load preset";
+        return false;
+    };
+    adapter.onSaveAs = [this] { savePresetDialog(); };
+    adapter.onInit = [this]
+    {
+        processor.initPreset();
+        currentUserPresetPath.clear();
+        updatePresetDisplay();
+        if (presetBrowser) presetBrowser->refresh();
+    };
+    adapter.getUserDirectory = [] { return getUserPresetDir(); };
+    adapter.onPresetChanged = [this]
+    {
+        updatePresetDisplay();
+        refreshControlStates();
+    };
+
+    presetBrowser = std::make_unique<nbundle::PresetBrowser>(std::move(adapter));
+    addChildComponent(*presetBrowser);
+
+    setSize(kBaseW, kBaseH);
+    updatePresetDisplay();
+    refreshControlStates();
+    startTimerHz(30);
+}
+
+NDoubleAudioProcessorEditor::~NDoubleAudioProcessorEditor()
+{
+    stopTimer();
+    setLookAndFeel(nullptr);
+}
+
+juce::File NDoubleAudioProcessorEditor::getUserPresetDir()
+{
+    auto dir = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
+                   .getChildFile("nBundle Audio")
+                   .getChildFile("nDouble")
+                   .getChildFile("Presets");
+    dir.createDirectory();
+    return dir;
+}
+
+juce::String NDoubleAudioProcessorEditor::fmtCents(double cents, bool showPlus)
+{
+    if (std::abs(cents) >= 100.0)
+    {
+        const juce::String prefix = (showPlus && cents > 0.05) ? "+" : "";
+        return prefix + juce::String(cents / 100.0, 1) + " st";
+    }
+    const juce::String prefix = (showPlus && cents > 0.05) ? "+" : "";
+    return prefix + juce::String(cents, 1) + " ct";
+}
+
+void NDoubleAudioProcessorEditor::applyUiScale(int newScaleIndex)
+{
+    scaleIndex = std::clamp(newScaleIndex, 0, 3);
+    scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
+    const float s = kScales[static_cast<size_t>(scaleIndex)];
+    setTransform(juce::AffineTransform::scale(s));
+    setSize(juce::roundToInt(kBaseW * s), juce::roundToInt(kBaseH * s));
+}
+
+void NDoubleAudioProcessorEditor::savePresetDialog()
+{
+    fileChooser = std::make_unique<juce::FileChooser>(
+        "Save nDouble Preset", getUserPresetDir(), "*.xml");
+    fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
+        [this](const juce::FileChooser& fc)
+        {
+            auto file = fc.getResult();
+            if (file != juce::File())
+            {
+                if (!file.hasFileExtension(".xml"))
+                    file = file.withFileExtension(".xml");
+                if (processor.savePresetToFile(file))
+                {
+                    currentUserPresetPath = file.getFullPathName();
+                    updatePresetDisplay();
+                    if (presetBrowser) presetBrowser->refresh();
+                }
+            }
+        });
+}
+
+void NDoubleAudioProcessorEditor::updatePresetDisplay()
+{
+    const bool isUser = currentUserPresetPath.isNotEmpty();
+    presetDisplay.setContent(isUser ? "USER" : "FACTORY",
+                             processor.getCurrentPresetName(),
+                             processor.getCurrentPresetCategory(),
+                             isUser ? nbundle::theme::kSky : nbundle::theme::kGold);
+}
+
+void NDoubleAudioProcessorEditor::refreshControlStates()
+{
+    auto& apvts = processor.getState();
+    const int voiceMode = nbundle::dsp::loadInt(apvts, NDouble::params::kVoices, 1);
+    const bool killDryOn = nbundle::dsp::loadBool(apvts, NDouble::params::kKillDry, false);
+    const bool preSyncOn = nbundle::dsp::loadBool(apvts, NDouble::params::kPreSync, false);
+
+    for (int i = 0; i < NDouble::params::kVoiceModeCount; ++i)
+        voiceModeBtns[static_cast<size_t>(i)].setToggleState(i == voiceMode, juce::dontSendNotification);
+
+    preDelaySlider.setEnabled(!preSyncOn);
+    preSyncDivBox.setEnabled(preSyncOn);
+    mixSlider.setEnabled(!killDryOn);
+
+    slotABtn.setToggleState(!processor.isSlotBActive(), juce::dontSendNotification);
+    slotBBtn.setToggleState(processor.isSlotBActive(), juce::dontSendNotification);
+    undoBtn.setEnabled(processor.getUndoManager().canUndo());
+    redoBtn.setEnabled(processor.getUndoManager().canRedo());
+}
+
+void NDoubleAudioProcessorEditor::timerCallback()
+{
+    currentMeters = processor.getDsp().getMeterSnapshot();
+    if (oledDisplay)
+        oledDisplay->updateData(currentMeters);
+    meterBridge.setLevels(currentMeters.inLDb, currentMeters.inRDb,
+                          currentMeters.outLDb, currentMeters.outRDb,
+                          currentMeters.duckGrDb, true);
+    refreshControlStates();
+    repaint();
+}
+
+void NDoubleAudioProcessorEditor::resized()
+{
+    // Header Bar (y=0..48)
+    powerBtn.setBounds(138, 11, 28, 26);
+    prevPresetBtn.setBounds(176, 11, 26, 26);
+    presetDisplay.setBounds(204, 10, 260, 28);
+    nextPresetBtn.setBounds(466, 11, 26, 26);
+    savePresetBtn.setBounds(498, 11, 48, 26);
+
+    slotABtn.setBounds(560, 11, 26, 26);
+    copyABBtn.setBounds(588, 11, 22, 26);
+    slotBBtn.setBounds(612, 11, 26, 26);
+    undoBtn.setBounds(650, 11, 46, 26);
+    redoBtn.setBounds(698, 11, 46, 26);
+
+    killDryBtn.setBounds(838, 11, 76, 26);
+    scaleBtn.setBounds(932, 11, 56, 26);
+
+    // Upper Deck (y=56..276)
+    if (oledDisplay)
+        oledDisplay->setBounds(12, 56, 890, 220);
+    meterBridge.setBounds(910, 56, 78, 220);
+
+    auto placeKnob = [](juce::Slider& s, int cx, int y, int size)
+    {
+        s.setBounds(cx - size / 2, y, size, size);
+    };
+
+    // Card 1: Voice Engine (x=12..502, y=286..548)
+    harmonyBox.setBounds(192, 294, 114, 22);
+    voiceModeBtns[0].setBounds(322, 294, 80, 22);
+    voiceModeBtns[1].setBounds(406, 294, 80, 22);
+
+    const int voiceCx[5] = { 66, 160, 254, 348, 442 };
+    placeKnob(detuneSlider,        voiceCx[0], 352, 54);
+    placeKnob(delaySpreadSlider,   voiceCx[1], 352, 54);
+    placeKnob(preDelaySlider,      voiceCx[2], 352, 54);
+    placeKnob(modulationSlider,    voiceCx[3], 352, 54);
+    placeKnob(formantSpreadSlider, voiceCx[4], 352, 54);
+
+    preSyncBtn.setBounds(198, 428, 42, 20);
+    preSyncDivBox.setBounds(244, 428, 70, 20);
+
+    // Card 2: Tone & Master (x=512..988, y=286..548)
+    const int toneCx[6] = { 556, 633, 710, 787, 864, 941 };
+    placeKnob(hpfSlider,    toneCx[0], 356, 50);
+    placeKnob(lpfSlider,    toneCx[1], 356, 50);
+    placeKnob(widthSlider,  toneCx[2], 356, 50);
+    placeKnob(duckSlider,   toneCx[3], 356, 50);
+    placeKnob(mixSlider,    toneCx[4], 356, 50);
+    placeKnob(outputSlider, toneCx[5], 356, 50);
+
+    if (presetBrowser)
+        presetBrowser->setBounds(0, 0, kBaseW, kBaseH);
+}
+
+void NDoubleAudioProcessorEditor::paint(juce::Graphics& g)
+{
+    using namespace nbundle::theme;
+    g.fillAll(kBgObsidian);
+
+    // Header background
+    g.setColour(kBgHeader);
+    g.fillRect(0, 0, kBaseW, 48);
+    g.setColour(kCardBorder);
+    g.drawHorizontalLine(47, 0.0f, static_cast<float>(kBaseW));
+
+    drawBrandBadge(g, { 12, 4, 118, 40 }, "nDouble", "VOCAL DOUBLER");
+
+    // Cards
+    nbundle::drawCard(g, { 12,  286, 490, 262 }, "VOICE ENGINE",  kGold);
+    nbundle::drawCard(g, { 512, 286, 476, 262 }, "TONE & MASTER", kEmerald);
+
+    g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
+    g.setColour(kTextMuted);
+    g.drawText("HARMONY", 128, 294, 60, 22, juce::Justification::centredRight);
+
+    // Card 1 Knob Readouts
+    nbundle::drawKnobReadout(g, detuneSlider,        "DETUNE",     fmtCents(detuneSlider.getValue()));
+    nbundle::drawKnobReadout(g, delaySpreadSlider,   "SPREAD",     nbundle::fmtMs(delaySpreadSlider.getValue()));
+    const double preDelayVal = preSyncBtn.getToggleState()
+        ? static_cast<double>(currentMeters.preDelayMs)
+        : preDelaySlider.getValue();
+    nbundle::drawKnobReadout(g, preDelaySlider,      "PRE-DELAY",  nbundle::fmtMs(preDelayVal));
+    nbundle::drawKnobReadout(g, modulationSlider,    "MODULATION", nbundle::fmtPct(modulationSlider.getValue()));
+    const double formVal = formantSpreadSlider.getValue();
+    const juce::String formStr = (formVal > 0.5 ? "+" : "") + juce::String(static_cast<int>(std::round(formVal))) + "%";
+    nbundle::drawKnobReadout(g, formantSpreadSlider, "FORMANT",    formStr);
+
+    // Card 2 Knob Readouts
+    nbundle::drawKnobReadout(g, hpfSlider,    "HPF",    nbundle::fmtFreq(hpfSlider.getValue()));
+    nbundle::drawKnobReadout(g, lpfSlider,    "LPF",    nbundle::fmtFreq(lpfSlider.getValue()));
+    nbundle::drawKnobReadout(g, widthSlider,  "WIDTH",  nbundle::fmtPct(widthSlider.getValue()));
+    nbundle::drawKnobReadout(g, duckSlider,   "DUCK",   nbundle::fmtPct(duckSlider.getValue()));
+    nbundle::drawKnobReadout(g, mixSlider,    "MIX",    nbundle::fmtPct(mixSlider.getValue()));
+    nbundle::drawKnobReadout(g, outputSlider, "OUTPUT", nbundle::fmtDb(outputSlider.getValue()));
+
+    // Card 1 Lower Info Well: Per-Voice Telemetry
+    {
+        const juce::Rectangle<int> well(24, 462, 466, 72);
+        g.setColour(kSurfaceWell);
+        g.fillRoundedRectangle(well.toFloat(), 5.0f);
+        g.setColour(kCardBorder);
+        g.drawRoundedRectangle(well.toFloat().reduced(0.5f), 5.0f, 1.0f);
+
+        constexpr std::array<const char*, 4> kNames { "L1", "R1", "L2", "R2" };
+        const std::array<juce::Colour, 4> kCols { kSky, kGold, kModAccent, kCoral };
+        const int colW = well.getWidth() / 4;
+
+        for (int v = 0; v < 4; ++v)
+        {
+            const auto& vt = currentMeters.voices[static_cast<size_t>(v)];
+            const juce::Rectangle<int> cell(well.getX() + v * colW + 6, well.getY() + 8, colW - 12, well.getHeight() - 16);
+            const float alpha = vt.active ? 1.0f : 0.30f;
+
+            g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
+            g.setColour(kCols[static_cast<size_t>(v)].withAlpha(alpha));
+            g.drawText(kNames[static_cast<size_t>(v)], cell.getX(), cell.getY(), cell.getWidth(), 14, juce::Justification::centred);
+
+            g.setFont(juce::Font(juce::FontOptions(9.5f)));
+            g.setColour(kTextMain.withAlpha(alpha));
+            const juce::String line1 = vt.active ? fmtCents(vt.cents, true) : "MUTED";
+            const juce::String line2 = vt.active ? (juce::String(vt.delayMs, 1) + " ms") : "--";
+            g.drawText(line1, cell.getX(), cell.getY() + 18, cell.getWidth(), 14, juce::Justification::centred);
+            g.setColour(kTextMuted.withAlpha(alpha));
+            g.drawText(line2, cell.getX(), cell.getY() + 34, cell.getWidth(), 14, juce::Justification::centred);
+        }
+    }
+
+    // Card 2 Lower Info Well: Tone & Master Summary
+    {
+        const juce::Rectangle<int> well(524, 462, 452, 72);
+        g.setColour(kSurfaceWell);
+        g.fillRoundedRectangle(well.toFloat(), 5.0f);
+        g.setColour(kCardBorder);
+        g.drawRoundedRectangle(well.toFloat().reduced(0.5f), 5.0f, 1.0f);
+
+        const bool killDryOn = killDryBtn.getToggleState();
+        const bool powerOn = powerBtn.getToggleState();
+
+        g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
+        g.setColour(kCyan);
+        g.drawText("WET BAND: " + nbundle::fmtFreq(hpfSlider.getValue()) + " - " + nbundle::fmtFreq(lpfSlider.getValue())
+                       + "   |   DUCK GR: " + juce::String(currentMeters.duckGrDb, 1) + " dB",
+                   well.getX() + 14, well.getY() + 12, well.getWidth() - 28, 16, juce::Justification::centredLeft);
+
+        g.setColour(killDryOn ? kCoral : kTextMain);
+        g.drawText(killDryOn ? "ROUTING: 100% WET (KILL DRY ACTIVE)"
+                             : ("ROUTING: DRY + " + nbundle::fmtPct(mixSlider.getValue()) + " DOUBLED WET"),
+                   well.getX() + 14, well.getY() + 30, well.getWidth() - 28, 16, juce::Justification::centredLeft);
+
+        g.setFont(juce::Font(juce::FontOptions(9.5f)));
+        g.setColour(powerOn ? kEmerald : kRedAlert);
+        g.drawText(powerOn ? ("ENGINE: ACTIVE  |  HARMONY: " + harmonyBox.getText() + "  |  MONO-SAFE")
+                           : "ENGINE: BYPASSED",
+                   well.getX() + 14, well.getY() + 48, well.getWidth() - 28, 14, juce::Justification::centredLeft);
+    }
+}

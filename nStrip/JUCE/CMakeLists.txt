@@ -32,6 +32,8 @@ else()
   find_package(juce 7 CONFIG REQUIRED)
 endif()
 
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions" "${CMAKE_CURRENT_BINARY_DIR}/clap-juce-extensions" EXCLUDE_FROM_ALL)
+
 juce_add_plugin(nStrip
   VERSION ${PROJECT_VERSION}
   COMPANY_NAME "nBundle Audio"
@@ -84,6 +86,11 @@ target_include_directories(nStrip
 target_link_libraries(nStrip
   PRIVATE
     ${NSTRIP_PRIVATE_LIBS}
+)
+
+clap_juce_extensions_plugin(TARGET nStrip
+  CLAP_ID "com.opensource.nstrip"
+  CLAP_FEATURES audio-effect equalizer compressor dynamics
 )
 
 if(NSTRIP_BUILD_ANALYSIS)
