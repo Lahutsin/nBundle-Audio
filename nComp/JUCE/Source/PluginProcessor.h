@@ -5,6 +5,7 @@
 #include <array>
 #include "Parameters.h"
 #include "NCompProcessor.h"
+#include "NBundleDsp.h"
 
 class NCompAudioProcessor : public juce::AudioProcessor,
                              private juce::AudioProcessorValueTreeState::Listener,
@@ -118,6 +119,7 @@ private:
     std::atomic<bool> applyingFactoryPreset { false };
     std::atomic<bool> pendingLinkSyncAll { false };
     std::atomic<int> pendingMirrorPairIndex { -1 };
+    nbundle::dsp::OutputSafetyGuard safetyGuard;
     std::atomic<int> pendingMirrorDirection { 0 };
     juce::CriticalSection stateLock;
 

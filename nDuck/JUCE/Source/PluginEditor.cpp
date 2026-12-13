@@ -59,35 +59,27 @@ NDuckAudioProcessorEditor::NDuckAudioProcessorEditor(NDuckAudioProcessor& p)
     powerButton.setTooltip("Power (bypass)");
     powerAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(state, P::power, powerButton);
 
-    for (auto* b : { &presetPrevButton, &presetNextButton, &loadButton, &saveButton, &abCopyButton })
+    for (auto* b : { &presetPrevButton, &presetNextButton, &saveButton, &abCopyButton, &scaleButton })
         addButton(*b);
     for (auto* b : { &abAButton, &abBButton })
         addButton(*b, true);
+    addAndMakeVisible(presetDisplay);
 
-    presetPrevButton.onClick = [this] { stepPreset(-1); };
-    presetNextButton.onClick = [this] { stepPreset(1); };
-    loadButton.onClick = [this] { openPreset(); };
+    presetPrevButton.onClick = [this] { if (presetBrowser) presetBrowser->step(-1); };
+    presetNextButton.onClick = [this] { if (presetBrowser) presetBrowser->step(1); };
+    presetDisplay.onClick = [this]
+    {
+        if (!presetBrowser) return;
+        if (presetBrowser->isOpen()) presetBrowser->close();
+        else presetBrowser->open();
+    };
     saveButton.onClick = [this] { savePreset(); };
     abAButton.onClick = [this] { duckProcessor.selectABSlot(0); };
     abBButton.onClick = [this] { duckProcessor.selectABSlot(1); };
     abCopyButton.onClick = [this] { duckProcessor.copyActiveABSlotToInactive(); };
     abCopyButton.setTooltip("Copy the active slot to the other one");
-
-    addAndMakeVisible(presetBox);
-    presetBox.onChange = [this]
-    {
-        if (syncingPresetBox)
-            return;
-
-        const int id = presetBox.getSelectedId();
-        if (id >= 1 && id <= static_cast<int>(NDuck::kFactoryPresets.size()))
-            duckProcessor.setCurrentProgram(id - 1);
-        else if (id >= kUserPresetIdBase && id - kUserPresetIdBase < static_cast<int>(userPresetFiles.size()))
-            duckProcessor.loadPresetFromFile(userPresetFiles[static_cast<size_t>(id - kUserPresetIdBase)]);
-
-        refreshPresetDisplay();
-    };
-    rebuildPresetMenu();
+    scaleButton.setTooltip("Cycle UI scale (75% / 100% / 125% / 150%)");
+    scaleButton.onClick = [this] { applyUiScale((scaleIndex + 1) % 4); };
 
     // Left column --------------------------------------------------------------------
     gainKnob.setBipolar(true);
@@ -186,6 +178,88 @@ NDuckAudioProcessorEditor::NDuckAudioProcessorEditor(NDuckAudioProcessor& p)
 
     addAndMakeVisible(phasePanel);
 
+    // Unified Overlay Preset Browser (added last so it renders on top)
+    {
+        nbundle::PresetBrowser::Adapter adapter;
+        adapter.pluginName = "nDuck";
+        adapter.filePatterns = "*.nduckpreset;*.xml";
+        adapter.getUserDirectory = [this] { return duckProcessor.getUserPresetDirectory(); };
+        adapter.listPresets = [this]
+        {
+            std::vector<nbundle::PresetEntry> entries;
+            for (int i = 0; i < static_cast<int>(NDuck::kFactoryPresets.size()); ++i)
+            {
+                nbundle::PresetEntry e;
+                e.key = "factory:" + juce::String(i);
+                e.name = NDuck::kFactoryPresets[static_cast<size_t>(i)].name;
+                e.category = "Sidechain";
+                e.isUser = false;
+                e.factoryIndex = i;
+                entries.push_back(std::move(e));
+            }
+            userPresetFiles = duckProcessor.getUserPresetFiles();
+            for (const auto& f : userPresetFiles)
+            {
+                nbundle::PresetEntry e;
+                e.key = "user:" + f.getFullPathName();
+                e.name = f.getFileNameWithoutExtension();
+                e.category = "User";
+                e.isUser = true;
+                e.file = f;
+                entries.push_back(std::move(e));
+            }
+            return entries;
+        };
+        adapter.getCurrentKey = [this]() -> juce::String
+        {
+            if (duckProcessor.isCurrentPresetFactory())
+                return "factory:" + juce::String(duckProcessor.getCurrentProgram());
+            const auto f = duckProcessor.getCurrentUserPresetFile();
+            if (f != juce::File())
+                return "user:" + f.getFullPathName();
+            return {};
+        };
+        adapter.loadPreset = [this](const nbundle::PresetEntry& entry, juce::String& statusOut) -> bool
+        {
+            if (entry.isUser)
+            {
+                juce::String err;
+                if (duckProcessor.loadPresetFromFile(entry.file, &err))
+                {
+                    statusOut = "Loaded user preset: " + entry.name;
+                    return true;
+                }
+                statusOut = err.isNotEmpty() ? err : "Failed to load preset.";
+                return false;
+            }
+            duckProcessor.setCurrentProgram(entry.factoryIndex);
+            statusOut = "Loaded: " + entry.name + " (" + entry.category + ")";
+            return true;
+        };
+        adapter.onSaveAs = [this] { savePreset(); };
+        adapter.onInit = [this] { duckProcessor.setCurrentProgram(0); };
+        adapter.importPreset = [this](const juce::File& src, juce::String& statusOut) -> bool
+        {
+            auto dir = duckProcessor.getUserPresetDirectory();
+            dir.createDirectory();
+            auto dest = dir.getChildFile(src.getFileName());
+            if (src != dest)
+                src.copyFileTo(dest);
+            juce::String err;
+            if (duckProcessor.loadPresetFromFile(dest, &err))
+            {
+                statusOut = "Imported: " + dest.getFileNameWithoutExtension();
+                return true;
+            }
+            statusOut = err.isNotEmpty() ? err : "Invalid nDuck preset file.";
+            return false;
+        };
+        adapter.onPresetChanged = [this] { refreshPresetDisplay(); };
+
+        presetBrowser = std::make_unique<nbundle::PresetBrowser>(std::move(adapter));
+        addChildComponent(*presetBrowser);
+    }
+
     duckProcessor.addChangeListener(this);
 
     setSize(Layout::width, Layout::height);
@@ -240,7 +314,9 @@ void NDuckAudioProcessorEditor::paint(juce::Graphics& g)
     g.setColour(body);
     g.fillRect(getLocalBounds().withTrimmedTop(54));
 
-    drawPanel(g, Layout::toolbar.toFloat(), toolbar, 4.0f);
+    drawPanel(g, Layout::toolbar.toFloat(), toolbar, 5.0f);
+    nbundle::theme::drawBrandBadge(g, { Layout::toolbar.getX() + 12, Layout::toolbar.getY() + 2, 86, Layout::toolbar.getHeight() - 4 },
+                                   "nDuck", "SIDECHAIN");
     for (const auto& panel : { Layout::leftPanel, Layout::centerPanel, Layout::bottomPanel })
         drawPanel(g, panel.toFloat(), section);
 
@@ -306,26 +382,29 @@ void NDuckAudioProcessorEditor::resized()
     // Toolbar
     constexpr int buttonH = 26;
     const int ty = Layout::toolbar.getY() + (Layout::toolbar.getHeight() - buttonH) / 2;
-    int x = Layout::toolbar.getX() + 10;
-    powerButton.setBounds(x, ty, 32, buttonH);
-    x += 44;
-    presetPrevButton.setBounds(x, ty, 32, buttonH);
-    x += 38;
+    int x = Layout::toolbar.getX() + 104;
+    powerButton.setBounds(x, ty, 30, buttonH);
+    x += 40;
+    presetPrevButton.setBounds(x, ty, 28, buttonH);
+    x += 34;
 
     int right = Layout::toolbar.getRight() - 10;
+    scaleButton.setBounds(right - 52, ty, 52, buttonH);
+    right -= 62;
     for (auto* b : { &abBButton, &abCopyButton, &abAButton })
     {
-        b->setBounds(right - 32, ty, 32, buttonH);
-        right -= 38;
+        const int bw = (b == &abCopyButton) ? 24 : 28;
+        b->setBounds(right - bw, ty, bw, buttonH);
+        right -= bw + 4;
     }
-    right -= 6;
-    saveButton.setBounds(right - 56, ty, 56, buttonH);
-    right -= 62;
-    loadButton.setBounds(right - 56, ty, 56, buttonH);
-    right -= 68;
-    presetNextButton.setBounds(right - 32, ty, 32, buttonH);
-    right -= 38;
-    presetBox.setBounds(x, ty, right - x, buttonH);
+    right -= 10;
+    saveButton.setBounds(right - 52, ty, 52, buttonH);
+    right -= 58;
+    presetNextButton.setBounds(right - 28, ty, 28, buttonH);
+    right -= 34;
+    presetDisplay.setBounds(x, ty, right - x, buttonH);
+    if (presetBrowser)
+        presetBrowser->setBounds(0, 0, Layout::width, Layout::height);
 
     // Left column
     // Two columns: Depth | Smooth, Fade | Mix, Track Gain centred.
@@ -456,87 +535,33 @@ void NDuckAudioProcessorEditor::changeListenerCallback(juce::ChangeBroadcaster*)
     refreshPresetDisplay();
 }
 
-//==============================================================================
-void NDuckAudioProcessorEditor::rebuildPresetMenu()
+void NDuckAudioProcessorEditor::applyUiScale(int newScaleIndex)
 {
-    const juce::ScopedValueSetter<bool> guard(syncingPresetBox, true);
-    presetBox.clear(juce::dontSendNotification);
-
-    presetBox.addSectionHeading("Factory");
-    for (int i = 0; i < static_cast<int>(NDuck::kFactoryPresets.size()); ++i)
-        presetBox.addItem(NDuck::kFactoryPresets[static_cast<size_t>(i)].name, i + 1);
-
-    userPresetFiles = duckProcessor.getUserPresetFiles();
-    if (!userPresetFiles.empty())
-    {
-        presetBox.addSeparator();
-        presetBox.addSectionHeading("User");
-        for (int i = 0; i < static_cast<int>(userPresetFiles.size()); ++i)
-            presetBox.addItem(userPresetFiles[static_cast<size_t>(i)].getFileNameWithoutExtension(), kUserPresetIdBase + i);
-    }
+    static constexpr std::array<float, 4> kScales { 0.75f, 1.0f, 1.25f, 1.5f };
+    static constexpr std::array<const char*, 4> kLabels { "75%", "100%", "125%", "150%" };
+    scaleIndex = juce::jlimit(0, 3, newScaleIndex);
+    scaleButton.setButtonText(kLabels[static_cast<size_t>(scaleIndex)]);
+    setScaleFactor(kScales[static_cast<size_t>(scaleIndex)]);
 }
 
+//==============================================================================
 void NDuckAudioProcessorEditor::refreshPresetDisplay()
 {
     auto name = duckProcessor.getCurrentPresetName();
     if (duckProcessor.isCurrentPresetDirty())
         name << " *";
 
-    if (presetBox.getText() != name)
-    {
-        const juce::ScopedValueSetter<bool> guard(syncingPresetBox, true);
-        presetBox.setText(name, juce::dontSendNotification);
-    }
+    const bool isFactory = duckProcessor.isCurrentPresetFactory();
+    const bool hasUserFile = (duckProcessor.getCurrentUserPresetFile() != juce::File());
+    const juce::String tag = isFactory ? "FACTORY" : (hasUserFile ? "USER" : "CUSTOM");
+    const juce::String detail = isFactory ? "Sidechain" : (hasUserFile ? "User" : "");
+
+    presetDisplay.setContent(tag, name, detail, accent);
 
     const int slot = duckProcessor.getCurrentABSlot();
     abAButton.setToggleState(slot == 0, juce::dontSendNotification);
     abBButton.setToggleState(slot == 1, juce::dontSendNotification);
     abCopyButton.setButtonText(slot == 0 ? ">" : "<");
-}
-
-void NDuckAudioProcessorEditor::stepPreset(int direction)
-{
-    rebuildPresetMenu();
-
-    std::vector<int> ids;
-    for (int i = 0; i < presetBox.getNumItems(); ++i)
-        ids.push_back(presetBox.getItemId(i));
-
-    if (ids.empty())
-        return;
-
-    int currentId = -1;
-    if (duckProcessor.isCurrentPresetFactory())
-        currentId = duckProcessor.getCurrentProgram() + 1;
-    else
-        for (size_t i = 0; i < userPresetFiles.size(); ++i)
-            if (userPresetFiles[i] == duckProcessor.getCurrentUserPresetFile())
-                currentId = kUserPresetIdBase + static_cast<int>(i);
-
-    const auto it = std::find(ids.begin(), ids.end(), currentId);
-    int position = it == ids.end() ? (direction > 0 ? -1 : 0) : static_cast<int>(std::distance(ids.begin(), it));
-    position = (position + direction + static_cast<int>(ids.size())) % static_cast<int>(ids.size());
-
-    presetBox.setSelectedId(ids[static_cast<size_t>(position)], juce::sendNotificationSync);
-}
-
-void NDuckAudioProcessorEditor::openPreset()
-{
-    fileChooser = std::make_unique<juce::FileChooser>("Load nDuck preset", duckProcessor.getUserPresetDirectory(), "*.nduckpreset");
-    fileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                             [this] (const juce::FileChooser& chooser)
-    {
-        const auto file = chooser.getResult();
-        if (file == juce::File())
-            return;
-
-        juce::String error;
-        if (!duckProcessor.loadPresetFromFile(file, &error))
-            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "nDuck", error);
-
-        rebuildPresetMenu();
-        refreshPresetDisplay();
-    });
 }
 
 void NDuckAudioProcessorEditor::savePreset()
@@ -558,7 +583,8 @@ void NDuckAudioProcessorEditor::savePreset()
         if (!duckProcessor.savePresetToFile(file, &error))
             juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "nDuck", error);
 
-        rebuildPresetMenu();
+        if (presetBrowser)
+            presetBrowser->refresh();
         refreshPresetDisplay();
     });
 }

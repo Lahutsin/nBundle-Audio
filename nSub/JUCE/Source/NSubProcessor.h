@@ -1,0 +1,116 @@
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_dsp/juce_dsp.h>
+#include "NBundleDsp.h"
+#include "Parameters.h"
+
+namespace NSub
+{
+struct MeterSnapshot
+{
+    float inDbL { -60.0f };
+    float inDbR { -60.0f };
+    float outDbL { -60.0f };
+    float outDbR { -60.0f };
+    float subActivity { 0.0f };  // 0..1 normalized sub generator energy
+    float harmActivity { 0.0f }; // 0..1 normalized psychoacoustic harmonics energy
+    float subDb { -60.0f };
+    float harmDb { -60.0f };
+    float autoGainDb { 0.0f };
+};
+
+class Processor
+{
+public:
+    static constexpr int kFftOrder = 13; // 8192-point FFT (~5.86 Hz bin spacing at 48 kHz)
+    static constexpr int kFftSize  = 1 << kFftOrder;
+
+    void prepare(const juce::dsp::ProcessSpec& spec);
+    void reset();
+    void process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorValueTreeState& state);
+
+    MeterSnapshot getMeterSnapshot() const noexcept;
+    void copySpectrumBuffers(std::array<float, kFftSize>& preOut,
+                             std::array<float, kFftSize>& postOut) const noexcept;
+    int getLatencySamples() const noexcept { return 0; }
+
+private:
+    void updateFilters(double xoverHz, double subLpHz, double harmCutHz, double hpfHz);
+
+    double sampleRate { 48000.0 };
+
+    // Cached filter frequencies to avoid unnecessary trig recomputation
+    double lastXoverHz { -1.0 };
+    double lastSubLpHz { -1.0 };
+    double lastHarmCutHz { -1.0 };
+    double lastHpfHz { -1.0 };
+
+    // LR4 2-band phase-coherent crossover (2 channels)
+    std::array<nbundle::dsp::Biquad64, 2> xoverLp1, xoverLp2;
+    std::array<nbundle::dsp::Biquad64, 2> xoverHp1, xoverHp2;
+
+    // Sub-octave generator path (mono)
+    nbundle::dsp::Biquad64 subDetHp;
+    nbundle::dsp::Biquad64 subDetLp;
+    nbundle::dsp::Biquad64 subSmoothLp1;
+    nbundle::dsp::Biquad64 subSmoothLp2;
+    nbundle::dsp::DcBlocker subDc;
+    nbundle::dsp::AdaaTanh subLimiter;
+    double subFlipState { 1.0 };
+    bool subAbovePos { false };
+    double subEnv { 0.0 };
+    double subAllpassZ1 { 0.0 };
+    double lastCachedPhaseDeg { -1.0 };
+    double cachedPhaseA { 1.0 };
+    double cachedPhasePol { 1.0 };
+
+    // Psychoacoustic upper harmonics path (mono)
+    nbundle::dsp::DcBlocker harmEvenDc;
+    nbundle::dsp::DcBlocker harmOddDc;
+    nbundle::dsp::Biquad64 harmHp1, harmHp2;
+    nbundle::dsp::Biquad64 harmLp1, harmLp2;
+    nbundle::dsp::AdaaTanh harmLimiter;
+    double harmRmsEnv { 0.05 };
+
+    // Low-end punch / transient shaper envelopes
+    double fastLowEnv { 0.0 };
+    double slowLowEnv { 0.0 };
+
+    // 24 dB/oct Butterworth Sub-Sonic HPF (2 channels)
+    std::array<nbundle::dsp::Biquad64, 2> subSonicHp1, subSonicHp2;
+
+    // K-weighted 1:1 Auto-Gain
+    std::array<nbundle::dsp::KWeightFilter, 2> kwDry, kwWet;
+    double kwDryPower { 1.0e-5 };
+    double kwWetPower { 1.0e-5 };
+    double smoothAutoGain { 1.0 };
+
+    // Smoothed controls
+    double smSubLevel { 0.4 };
+    double smSubPhaseDeg { 0.0 };
+    double smHarmonics { 0.45 };
+    double smOddEven { -0.2 };
+    double smPunch { 0.3 };
+    double smMix { 1.0 };
+    double smOutGain { 1.0 };
+
+    // Lock-free circular spectrum buffers
+    std::array<float, kFftSize> preRing {};
+    std::array<float, kFftSize> postRing {};
+    std::atomic<uint32_t> ringWriteIdx { 0 };
+
+    // Atomic meters
+    std::atomic<float> mInDbL { -60.0f };
+    std::atomic<float> mInDbR { -60.0f };
+    std::atomic<float> mOutDbL { -60.0f };
+    std::atomic<float> mOutDbR { -60.0f };
+    std::atomic<float> mSubAct { 0.0f };
+    std::atomic<float> mHarmAct { 0.0f };
+    std::atomic<float> mSubDb { -60.0f };
+    std::atomic<float> mHarmDb { -60.0f };
+    std::atomic<float> mAutoGainDb { 0.0f };
+};
+} // namespace NSub

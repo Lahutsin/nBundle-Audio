@@ -1,6 +1,7 @@
 #pragma once
 
 #include <juce_audio_processors/juce_audio_processors.h>
+#include "NBundleDsp.h"
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <mutex>
 #include "Core/Params/ParamRegistry.h"
@@ -155,6 +156,7 @@ private:
     std::atomic<float> editorScale { 1.0f };
     std::atomic<int> currentProgram { 0 }, pendingProgram { -1 };
     std::array<std::atomic<int>, 2> activeVoices {};
+    nbundle::dsp::OutputSafetyGuard safetyGuard, safetyGuardUpper, safetyGuardLower;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (NSynthAudioProcessor)
 };

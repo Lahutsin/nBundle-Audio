@@ -24,6 +24,7 @@ struct MeterSnapshot
     float autoGainDb { 0.0f };
     float compInDb { -60.0f };
     float compOutDb { -60.0f };
+    std::array<float, 4> eqDynGainDb { 0.0f, 0.0f, 0.0f, 0.0f };
 };
 
 class Processor
@@ -49,10 +50,11 @@ public:
     void copyDynamicsHistory(std::array<float, kHistorySize>& compGrOut,
                              std::array<float, kHistorySize>& gateGrOut) const noexcept;
 
-    // Static curve evaluation for the OLED EQ & Filter display (dB at freqHz)
+    // Static or live-dynamic curve evaluation for the OLED EQ & Filter display (dB at freqHz)
     double evaluateEqAndFilterMagnitudeDb(double freqHz,
                                           juce::AudioProcessorValueTreeState& state,
-                                          double sampleRate) const noexcept;
+                                          double sampleRate,
+                                          const std::array<float, 4>* dynOffsetsDb = nullptr) const noexcept;
 
     // Static preamp transfer curve evaluation for the OLED Preamp Transfer view
     static double evaluatePreampTransfer(double inputSample,
@@ -192,6 +194,7 @@ private:
         std::array<Biquad64, 2> hpfStages; // up to 24 dB/oct
         std::array<Biquad64, 2> lpfStages;
         std::array<Biquad64, 4> eqBands;   // LF, LMF, HMF, HF
+        std::array<Biquad64, 4> eqDynDet;  // Per-band Dynamic EQ detector filters
         Biquad64 lfShoulderDip;            // Vintage resonant shelf shoulder
         Biquad64 hfShoulderDip;            // Vintage resonant shelf shoulder
         Biquad64 airShelf;                 // Silky 18 kHz passive air band
@@ -203,6 +206,7 @@ private:
             for (auto& s : hpfStages) s.reset();
             for (auto& s : lpfStages) s.reset();
             for (auto& b : eqBands)   b.reset();
+            for (auto& d : eqDynDet)  d.reset();
             lfShoulderDip.reset();
             hfShoulderDip.reset();
             airShelf.reset();
@@ -227,6 +231,12 @@ private:
     static void designButterworthLpf(std::array<Biquad64, 2>& stages, double sr, double freqHz, int slopeIdx) noexcept;
     static void designFirstOrderHpf(Biquad64& bq, double sr, double freqHz) noexcept;
     static void designFirstOrderLpf(Biquad64& bq, double sr, double freqHz) noexcept;
+    static void designDetectorBandpass(Biquad64& bq, double sr, double freqHz, double q) noexcept;
+    static void designSecondOrderLpf(Biquad64& bq, double sr, double freqHz, double q) noexcept;
+    static void designSecondOrderHpf(Biquad64& bq, double sr, double freqHz, double q) noexcept;
+
+    void designEqBandForChannel(int ch, int bandIdx, double osRate, int voicing, bool analogTol,
+                                bool enabled, bool bell, double freqHz, double q, double totalGainDb) noexcept;
 
     void updatePreampVoicing(double osRate, int model, bool isLine, int impIdx, bool analogTol) noexcept;
     void updateFiltersAndEq(double osRate, juce::AudioProcessorValueTreeState& state, bool analogTol) noexcept;
@@ -277,6 +287,11 @@ private:
     double gateGainSmooth { 1.0 };
     int gateHoldCounter { 0 };
     bool gateIsOpen { false };
+
+    // Per-band Dynamic EQ states (stereo-linked)
+    std::array<double, 4> eqDynEnv { 0.0, 0.0, 0.0, 0.0 };
+    std::array<double, 4> eqDynGainSmooth { 0.0, 0.0, 0.0, 0.0 };
+    std::array<std::atomic<float>, 4> meterEqDynGain {};
 
     // Auto-gain K-weighted ITU-R BS.1770-4 sample-by-sample loudness tracker
     double autoInPower { 0.0 };

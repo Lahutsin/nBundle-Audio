@@ -9,27 +9,27 @@ constexpr int kBaseHeight = 680;
 constexpr float kRotaryStart = juce::degreesToRadians(-138.0f);
 constexpr float kRotaryEnd = juce::degreesToRadians(138.0f);
 
-const juce::Colour kBgChassis     = juce::Colour::fromRGB(16, 18, 22);
-const juce::Colour kBgHeader      = juce::Colour::fromRGB(20, 23, 29);
-const juce::Colour kBgCard        = juce::Colour::fromRGB(23, 27, 34);
-const juce::Colour kBgSubCard     = juce::Colour::fromRGB(17, 20, 26);
-const juce::Colour kBgOled        = juce::Colour::fromRGB(10, 12, 16);
-const juce::Colour kBorderSubtle  = juce::Colour::fromRGBA(255, 255, 255, 20);
-const juce::Colour kBorderStrong  = juce::Colour::fromRGBA(255, 255, 255, 40);
-const juce::Colour kGold          = juce::Colour::fromRGB(226, 176, 94);
-const juce::Colour kGoldSoft      = juce::Colour::fromRGB(196, 148, 74);
-const juce::Colour kIceBlue       = juce::Colour::fromRGB(107, 168, 217);
-const juce::Colour kTextPrimary   = juce::Colour::fromRGB(234, 237, 242);
-const juce::Colour kTextSecondary = juce::Colour::fromRGB(142, 150, 164);
-const juce::Colour kTextMuted     = juce::Colour::fromRGB(92, 100, 114);
-const juce::Colour kAmberDyn      = juce::Colour::fromRGB(235, 148, 68);
-const juce::Colour kEmeraldDyn    = juce::Colour::fromRGB(82, 188, 136);
+const juce::Colour kBgChassis     = nbundle::theme::kBgObsidian;
+const juce::Colour kBgHeader      = nbundle::theme::kBgHeader;
+const juce::Colour kBgCard        = nbundle::theme::kCardBg;
+const juce::Colour kBgSubCard     = nbundle::theme::kCtrlBg;
+const juce::Colour kBgOled        = nbundle::theme::kSurfaceWell;
+const juce::Colour kBorderSubtle  = nbundle::theme::kCardBorder;
+const juce::Colour kBorderStrong  = nbundle::theme::kBorderLight;
+const juce::Colour kGold          = nbundle::theme::kGold;
+const juce::Colour kGoldSoft      = nbundle::theme::kGold.darker(0.18f);
+const juce::Colour kIceBlue       = nbundle::theme::kSky;
+const juce::Colour kTextPrimary   = nbundle::theme::kTextMain;
+const juce::Colour kTextSecondary = nbundle::theme::kTextMuted;
+const juce::Colour kTextMuted     = nbundle::theme::kTextDim;
+const juce::Colour kAmberDyn      = nbundle::theme::kAmber;
+const juce::Colour kEmeraldDyn    = nbundle::theme::kEmerald;
 
 const std::array<juce::Colour, 4> kBandColours {
-    juce::Colour::fromRGB(217, 133, 85),  // LF  - Warm Copper
-    juce::Colour::fromRGB(91, 155, 213),  // LMF - Sapphire
-    juce::Colour::fromRGB(82, 183, 136),  // HMF - Emerald
-    juce::Colour::fromRGB(226, 176, 94)   // HF  - Champagne Gold
+    nbundle::theme::kCoral,   // LF  - Warm Copper
+    nbundle::theme::kSky,     // LMF - Sapphire
+    nbundle::theme::kEmerald, // HMF - Emerald
+    nbundle::theme::kGold     // HF  - Champagne Gold
 };
 
 const std::array<const char*, 4> kBandNames { "LF", "LMF", "HMF", "HF" };
@@ -781,56 +781,15 @@ NEQAudioProcessorEditor::NEQAudioProcessorEditor(NEQAudioProcessor& p)
     addAndMakeVisible(powerButton);
     globalButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, NEQ::params::eqIn, powerButton));
 
-    prevPresetBtn.onClick = [this]
+    prevPresetBtn.onClick = [this] { if (presetBrowser) presetBrowser->step(-1); };
+    nextPresetBtn.onClick = [this] { if (presetBrowser) presetBrowser->step(1); };
+    presetDisplay.onClick = [this]
     {
-        const int count = processor.getNumPrograms();
-        if (count > 0)
-        {
-            processor.setCurrentProgram((processor.getCurrentProgram() - 1 + count) % count);
-            refreshHeaderState();
-        }
+        if (!presetBrowser) return;
+        if (presetBrowser->isOpen()) presetBrowser->close();
+        else presetBrowser->open();
     };
-    nextPresetBtn.onClick = [this]
-    {
-        const int count = processor.getNumPrograms();
-        if (count > 0)
-        {
-            processor.setCurrentProgram((processor.getCurrentProgram() + 1) % count);
-            refreshHeaderState();
-        }
-    };
-    presetNameBtn.onClick = [this] { showPresetMenu(); };
-
-    loadPresetBtn.onClick = [this]
-    {
-        fileChooser = std::make_unique<juce::FileChooser>("Load nEQ Preset", juce::File(), "*.neqpreset;*.xml");
-        fileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-            [this](const juce::FileChooser& fc)
-            {
-                const auto f = fc.getResult();
-                if (f.existsAsFile())
-                {
-                    processor.loadPresetFromFile(f);
-                    refreshHeaderState();
-                }
-            });
-    };
-
-    savePresetBtn.onClick = [this]
-    {
-        fileChooser = std::make_unique<juce::FileChooser>("Save nEQ Preset", juce::File(), "*.neqpreset");
-        fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-            [this](const juce::FileChooser& fc)
-            {
-                auto f = fc.getResult();
-                if (f != juce::File())
-                {
-                    if (!f.hasFileExtension("neqpreset"))
-                        f = f.withFileExtension("neqpreset");
-                    processor.savePresetToFile(f);
-                }
-            });
-    };
+    savePresetBtn.onClick = [this] { savePresetDialog(); };
 
     slotABtn.getProperties().set("goldPill", true);
     slotBBtn.getProperties().set("goldPill", true);
@@ -874,7 +833,7 @@ NEQAudioProcessorEditor::NEQAudioProcessorEditor(NEQAudioProcessor& p)
     };
 
     for (auto* b : std::initializer_list<juce::Component*>{
-             &prevPresetBtn, &presetNameBtn, &nextPresetBtn, &loadPresetBtn, &savePresetBtn,
+             &prevPresetBtn, &presetDisplay, &nextPresetBtn, &savePresetBtn,
              &slotABtn, &copyABBtn, &slotBBtn, &undoBtn, &redoBtn, &deltaBtn, &clipBtn,
              &phaseBtn, &osBtn, &scaleBtn })
         addAndMakeVisible(*b);
@@ -1015,6 +974,97 @@ NEQAudioProcessorEditor::NEQAudioProcessorEditor(NEQAudioProcessor& p)
             addAndMakeVisible(bc.qSlider);
     }
 
+    // Unified Overlay Preset Browser (added last so it renders on top)
+    {
+        nbundle::PresetBrowser::Adapter adapter;
+        adapter.pluginName = "nEQ";
+        adapter.filePatterns = "*.neqpreset;*.xml";
+        adapter.getUserDirectory = [] { return getUserPresetDir(); };
+        adapter.listPresets = []
+        {
+            std::vector<nbundle::PresetEntry> entries;
+            const auto& factory = NEQ::presets::kFactoryPresets;
+            entries.reserve(factory.size() + 16);
+            for (size_t i = 0; i < factory.size(); ++i)
+            {
+                nbundle::PresetEntry e;
+                e.key = "factory:" + juce::String(static_cast<int>(i));
+                e.name = factory[i].name;
+                e.category = nbundle::cleanCategoryName(factory[i].category);
+                e.isUser = false;
+                e.factoryIndex = static_cast<int>(i);
+                entries.push_back(std::move(e));
+            }
+            const auto userDir = getUserPresetDir();
+            if (userDir.isDirectory())
+            {
+                auto files = userDir.findChildFiles(juce::File::findFiles, true, "*.neqpreset;*.xml");
+                files.sort();
+                for (const auto& f : files)
+                {
+                    nbundle::PresetEntry e;
+                    e.key = "user:" + f.getFullPathName();
+                    e.name = f.getFileNameWithoutExtension();
+                    e.category = "User";
+                    e.isUser = true;
+                    e.file = f;
+                    entries.push_back(std::move(e));
+                }
+            }
+            return entries;
+        };
+        adapter.getCurrentKey = [this]() -> juce::String
+        {
+            if (currentUserPresetPath.isNotEmpty())
+                return "user:" + currentUserPresetPath;
+            return "factory:" + juce::String(processor.getCurrentProgram());
+        };
+        adapter.loadPreset = [this](const nbundle::PresetEntry& entry, juce::String& statusOut) -> bool
+        {
+            if (entry.isUser)
+            {
+                if (processor.loadPresetFromFile(entry.file))
+                {
+                    currentUserPresetPath = entry.file.getFullPathName();
+                    statusOut = "Loaded user preset: " + entry.name;
+                    return true;
+                }
+                statusOut = "Failed to load preset file.";
+                return false;
+            }
+            currentUserPresetPath.clear();
+            processor.setCurrentProgram(entry.factoryIndex);
+            statusOut = "Loaded: " + entry.name + " (" + entry.category + ")";
+            return true;
+        };
+        adapter.onSaveAs = [this] { savePresetDialog(); };
+        adapter.onInit = [this]
+        {
+            currentUserPresetPath.clear();
+            processor.setCurrentProgram(0);
+        };
+        adapter.importPreset = [this](const juce::File& src, juce::String& statusOut) -> bool
+        {
+            auto dir = getUserPresetDir();
+            dir.createDirectory();
+            auto dest = dir.getChildFile(src.getFileName());
+            if (src != dest)
+                src.copyFileTo(dest);
+            if (processor.loadPresetFromFile(dest))
+            {
+                currentUserPresetPath = dest.getFullPathName();
+                statusOut = "Imported: " + dest.getFileNameWithoutExtension();
+                return true;
+            }
+            statusOut = "Invalid nEQ preset file.";
+            return false;
+        };
+        adapter.onPresetChanged = [this] { refreshHeaderState(); };
+
+        presetBrowser = std::make_unique<nbundle::PresetBrowser>(std::move(adapter));
+        addChildComponent(*presetBrowser);
+    }
+
     rebuildPathAttachments();
     refreshHeaderState();
     setSize(kBaseWidth, kBaseHeight);
@@ -1092,37 +1142,56 @@ void NEQAudioProcessorEditor::applyUiScale(int newScaleIndex)
     scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
 }
 
-void NEQAudioProcessorEditor::showPresetMenu()
+juce::File NEQAudioProcessorEditor::getUserPresetDir()
 {
-    juce::PopupMenu root;
-    std::map<juce::String, juce::PopupMenu> categories;
+    return juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
+        .getChildFile("nBundle Audio")
+        .getChildFile("nEQ")
+        .getChildFile("Presets");
+}
 
-    for (size_t i = 0; i < NEQ::presets::kFactoryPresets.size(); ++i)
-    {
-        const auto& pr = NEQ::presets::kFactoryPresets[i];
-        const bool isCurrent = (static_cast<int>(i) == processor.getCurrentProgram());
-        categories[pr.category].addItem(static_cast<int>(i + 1), pr.name, true, isCurrent);
-    }
-
-    for (auto& [cat, sub] : categories)
-        root.addSubMenu(cat, sub);
-
-    root.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&presetNameBtn),
-        [this](int result)
+void NEQAudioProcessorEditor::savePresetDialog()
+{
+    auto dir = getUserPresetDir();
+    dir.createDirectory();
+    fileChooser = std::make_unique<juce::FileChooser>("Save nEQ Preset", dir, "*.neqpreset");
+    fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
+        [this](const juce::FileChooser& fc)
         {
-            if (result > 0)
+            auto f = fc.getResult();
+            if (f != juce::File())
             {
-                processor.setCurrentProgram(result - 1);
-                refreshHeaderState();
+                if (!f.hasFileExtension("neqpreset"))
+                    f = f.withFileExtension("neqpreset");
+                if (processor.savePresetToFile(f))
+                {
+                    currentUserPresetPath = f.getFullPathName();
+                    if (presetBrowser)
+                        presetBrowser->refresh();
+                    refreshHeaderState();
+                }
             }
         });
+}
+
+void NEQAudioProcessorEditor::updatePresetDisplay()
+{
+    const bool isUser = currentUserPresetPath.isNotEmpty();
+    juce::String cat;
+    if (!isUser)
+    {
+        const int idx = processor.getCurrentProgram();
+        if (idx >= 0 && idx < static_cast<int>(NEQ::presets::kFactoryPresets.size()))
+            cat = nbundle::cleanCategoryName(NEQ::presets::kFactoryPresets[static_cast<size_t>(idx)].category);
+    }
+    presetDisplay.setContent(isUser ? "USER" : "FACTORY", processor.getCurrentPresetName(), cat, kGold);
 }
 
 void NEQAudioProcessorEditor::refreshHeaderState()
 {
     const auto p = NEQ::Processor::readParameters(processor.getState());
 
-    presetNameBtn.setButtonText(processor.getCurrentPresetName());
+    updatePresetDisplay();
     slotABtn.setToggleState(!processor.isSlotBActive(), juce::dontSendNotification);
     slotBBtn.setToggleState(processor.isSlotBActive(), juce::dontSendNotification);
 
@@ -1318,10 +1387,11 @@ void NEQAudioProcessorEditor::resized()
     // Header Bar (y = 10, h = 28)
     powerButton.setBounds(96, 10, 30, 28);
     prevPresetBtn.setBounds(136, 10, 24, 28);
-    presetNameBtn.setBounds(164, 10, 232, 28);
-    nextPresetBtn.setBounds(400, 10, 24, 28);
-    loadPresetBtn.setBounds(432, 10, 48, 28);
+    presetDisplay.setBounds(164, 10, 284, 28);
+    nextPresetBtn.setBounds(452, 10, 24, 28);
     savePresetBtn.setBounds(484, 10, 48, 28);
+    if (presetBrowser)
+        presetBrowser->setBounds(0, 0, kBaseWidth, kBaseHeight);
 
     slotABtn.setBounds(546, 10, 26, 28);
     copyABBtn.setBounds(575, 10, 22, 28);

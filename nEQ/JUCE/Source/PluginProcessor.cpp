@@ -50,6 +50,7 @@ void NEQAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
         buffer.clear(channel, 0, buffer.getNumSamples());
 
     dsp.process(buffer, apvts);
+    safetyGuard.process(buffer);
 
     const int newLatency = dsp.getLatencySamples();
     if (newLatency != lastReportedLatency)

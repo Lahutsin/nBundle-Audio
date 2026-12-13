@@ -136,7 +136,7 @@ target_sources(nSynth PRIVATE
   Source/UiDialogs.h
 )
 
-target_include_directories(nSynth PRIVATE Source)
+target_include_directories(nSynth PRIVATE Source "${CMAKE_CURRENT_SOURCE_DIR}/../../Common")
 target_compile_definitions(nSynth PRIVATE ${NSYNTH_DEFINITIONS})
 target_link_libraries(nSynth
   PRIVATE
@@ -235,7 +235,7 @@ if(NSYNTH_BUILD_TESTS)
     Source/Tests/RealtimeSafetyTests.cpp
   )
 
-  target_include_directories(nSynthTests PRIVATE Source)
+  target_include_directories(nSynthTests PRIVATE Source "${CMAKE_CURRENT_SOURCE_DIR}/../../Common")
   target_compile_definitions(nSynthTests PRIVATE
     ${NSYNTH_DEFINITIONS}
     NSYNTH_TESTS=1

@@ -1,0 +1,464 @@
+#include "NDelayProcessor.h"
+#include <algorithm>
+
+namespace NDelay
+{
+// ============================================================================
+// FractionalDelayLine
+// ============================================================================
+void FractionalDelayLine::prepare(double sampleRate, double maxDelaySeconds)
+{
+    const int minSize = static_cast<int>(std::ceil(sampleRate * maxDelaySeconds)) + 16;
+    int pow2 = 1024;
+    while (pow2 < minSize)
+        pow2 <<= 1;
+
+    buffer.assign(static_cast<size_t>(pow2), 0.0f);
+    mask = pow2 - 1;
+    writePos = 0;
+    maxDelaySamples = static_cast<float>(sampleRate * (maxDelaySeconds - 0.05));
+}
+
+void FractionalDelayLine::reset() noexcept
+{
+    std::fill(buffer.begin(), buffer.end(), 0.0f);
+    writePos = 0;
+}
+
+// ============================================================================
+// Processor
+// ============================================================================
+void Processor::prepare(const juce::dsp::ProcessSpec& spec)
+{
+    sampleRate = std::max(8000.0, spec.sampleRate);
+    delayL.prepare(sampleRate, 2.65);
+    delayR.prepare(sampleRate, 2.65);
+    dcL.prepare(sampleRate, 5.0);
+    dcR.prepare(sampleRate, 5.0);
+
+    reset();
+    prepared = true;
+}
+
+void Processor::reset() noexcept
+{
+    delayL.reset();
+    delayR.reset();
+    hpfL.reset();
+    hpfR.reset();
+    lpfL.reset();
+    lpfR.reset();
+    modeLpfL.reset();
+    modeLpfR.reset();
+    satL.reset();
+    satR.reset();
+    dcL.reset();
+    dcR.reset();
+
+    lfoPhase = 0.0;
+    flutterPhase = 0.0;
+    wowPhase = 0.0;
+    duckEnv = 0.0f;
+    duckGainSmooth = 1.0f;
+
+    smoothDelaySamplesL = 0.375 * sampleRate;
+    smoothDelaySamplesR = 0.375 * sampleRate;
+    smoothOutputGain = 1.0f;
+}
+
+float Processor::toDb(float linear) noexcept
+{
+    return linear > 1.0e-5f ? std::max(-60.0f, 20.0f * std::log10(linear)) : -60.0f;
+}
+
+float Processor::safetySoftLimit(float x) noexcept
+{
+    // Musical soft-ceiling around +-1.15 that guarantees absolute stability even at 110% feedback
+    constexpr float ceiling = 1.15f;
+    const float y = ceiling * std::tanh(x / ceiling);
+    return juce::jlimit(-1.5f, 1.5f, y);
+}
+
+void Processor::process(juce::AudioBuffer<float>& buffer,
+                        juce::AudioProcessorValueTreeState& apvts,
+                        double hostBpm,
+                        const juce::AudioBuffer<float>* sidechainBuffer)
+{
+    if (!prepared)
+        return;
+
+    const int numChannels = buffer.getNumChannels();
+    const int numSamples  = buffer.getNumSamples();
+    if (numChannels <= 0 || numSamples <= 0)
+        return;
+
+    const double safeBpm = (hostBpm >= 20.0 && hostBpm <= 300.0) ? hostBpm : 120.0;
+
+    // Read parameters via shared NBundleDsp helpers
+    const bool powerOn  = nbundle::dsp::loadBool(apvts, params::power, true);
+    const int  modeIdx  = juce::jlimit(0, params::kModeCount - 1,
+                                       nbundle::dsp::loadInt(apvts, params::mode, params::kModeTape));
+    const bool syncOn   = nbundle::dsp::loadBool(apvts, params::sync, false);
+    const bool linkOn   = nbundle::dsp::loadBool(apvts, params::link, true);
+    const bool freezeOn = nbundle::dsp::loadBool(apvts, params::freeze, false);
+
+    const float rawTimeL  = nbundle::dsp::loadFloat(apvts, params::timeL, 375.0f);
+    const float rawTimeR  = nbundle::dsp::loadFloat(apvts, params::timeR, 375.0f);
+    const int   divLIdx   = juce::jlimit(0, params::kNoteDivCount - 1,
+                                         nbundle::dsp::loadInt(apvts, params::divL, 8));
+    const int   divRIdx   = juce::jlimit(0, params::kNoteDivCount - 1,
+                                         nbundle::dsp::loadInt(apvts, params::divR, 6));
+    const float offsetPct = juce::jlimit(-20.0f, 20.0f, nbundle::dsp::loadFloat(apvts, params::offset, 0.0f));
+
+    const float targetTimeLMs = syncOn ? params::divisionToMs(divLIdx, safeBpm)
+                                       : juce::jlimit(1.0f, 2000.0f, rawTimeL);
+    const float baseTimeRMs   = linkOn ? targetTimeLMs
+                                       : (syncOn ? params::divisionToMs(divRIdx, safeBpm)
+                                                 : juce::jlimit(1.0f, 2000.0f, rawTimeR));
+    // Apply Offset / Swing (-20..+20%) to the Right channel delay time
+    const float targetTimeRMs = juce::jlimit(1.0f, 2000.0f, baseTimeRMs * (1.0f + offsetPct * 0.01f));
+
+    const float targetFbPct = juce::jlimit(0.0f,   110.0f,   nbundle::dsp::loadFloat(apvts, params::feedback, 42.0f));
+    const float drivePct    = juce::jlimit(0.0f,   100.0f,   nbundle::dsp::loadFloat(apvts, params::drive, 18.0f));
+    const float hpfHz       = juce::jlimit(20.0f,  2000.0f,  nbundle::dsp::loadFloat(apvts, params::hpf, 120.0f));
+    const float lpfHz       = juce::jlimit(500.0f, 20000.0f, nbundle::dsp::loadFloat(apvts, params::lpf, 8500.0f));
+    const float modRateHz   = juce::jlimit(0.05f,  8.0f,     nbundle::dsp::loadFloat(apvts, params::modRate, 0.65f));
+    const float modDepthPct = juce::jlimit(0.0f,   100.0f,   nbundle::dsp::loadFloat(apvts, params::modDepth, 16.0f));
+    const float duckPct     = juce::jlimit(0.0f,   100.0f,   nbundle::dsp::loadFloat(apvts, params::duck, 22.0f));
+    const float duckThrDb   = juce::jlimit(-48.0f, 0.0f,     nbundle::dsp::loadFloat(apvts, params::duckThr, -24.0f));
+    const float duckRelMs   = juce::jlimit(20.0f,  500.0f,   nbundle::dsp::loadFloat(apvts, params::duckRel, 180.0f));
+    const bool  extScOn     = nbundle::dsp::loadBool(apvts, params::extSc, false);
+    const float widthPct    = juce::jlimit(0.0f,   200.0f,   nbundle::dsp::loadFloat(apvts, params::width, 100.0f));
+    const float mixPct      = juce::jlimit(0.0f,   100.0f,   nbundle::dsp::loadFloat(apvts, params::mix, 32.0f));
+    const float outputDb    = juce::jlimit(-12.0f, 12.0f,    nbundle::dsp::loadFloat(apvts, params::output, 0.0f));
+
+    const bool useHpf = (hpfHz > 20.5f);
+    const bool useLpf = (lpfHz < 19950.0f);
+
+    if (useHpf)
+    {
+        hpfL.setCutoff(hpfHz, 0.7071f, sampleRate);
+        hpfR.setCutoff(hpfHz, 0.7071f, sampleRate);
+    }
+    if (useLpf)
+    {
+        lpfL.setCutoff(lpfHz, 0.7071f, sampleRate);
+        lpfR.setCutoff(lpfHz, 0.7071f, sampleRate);
+    }
+
+    // Mode-specific character filter
+    const bool applyModeLpf = (modeIdx == params::kModeTape || modeIdx == params::kModeBbd);
+    if (modeIdx == params::kModeTape)
+    {
+        modeLpfL.setCutoff(10200.0f, 0.82f, sampleRate);
+        modeLpfR.setCutoff(10200.0f, 0.82f, sampleRate);
+    }
+    else if (modeIdx == params::kModeBbd)
+    {
+        modeLpfL.setCutoff(4800.0f, 0.95f, sampleRate);
+        modeLpfR.setCutoff(4800.0f, 0.95f, sampleRate);
+    }
+
+    // Smoothing coefficients
+    const float srF = static_cast<float>(sampleRate);
+    const float timeGlideSec = (modeIdx == params::kModeTape) ? 0.085f
+                             : (modeIdx == params::kModeBbd)  ? 0.045f
+                                                              : 0.015f;
+    const double timeCoeff  = 1.0 - std::exp(-1.0 / std::max(1.0, static_cast<double>(timeGlideSec) * sampleRate));
+    const float  paramCoeff = 1.0f - std::exp(-1.0f / std::max(1.0f, 0.012f * srF));
+
+    const double targetDelayL  = static_cast<double>(targetTimeLMs) * 0.001 * sampleRate;
+    const double targetDelayR  = static_cast<double>(targetTimeRMs) * 0.001 * sampleRate;
+    const float targetFb      = targetFbPct * 0.01f;
+    const float targetDrive   = drivePct * 0.01f;
+    const float targetModMs   = (modDepthPct * 0.01f) * 9.0f; // up to +-9 ms excursion
+    const float targetMix     = mixPct * 0.01f;
+    const float targetWidth   = widthPct * 0.01f;
+    const float targetOutGain = static_cast<float>(nbundle::dsp::dbToLin(outputDb));
+    const float targetPower   = powerOn ? 1.0f : 0.0f;
+    const float targetFreeze  = freezeOn ? 1.0f : 0.0f;
+
+    const double lfoInc     = nbundle::dsp::kTwoPi * static_cast<double>(modRateHz) / sampleRate;
+    const double flutterInc = nbundle::dsp::kTwoPi * 5.73 / sampleRate;
+    const double wowInc     = nbundle::dsp::kTwoPi * 0.37 / sampleRate;
+
+    // Ducking envelope coefficients
+    const float duckAtkCoeff  = 1.0f - std::exp(-1.0f / std::max(1.0f, 0.004f * srF));
+    const float duckRelCoeff  = 1.0f - std::exp(-1.0f / std::max(1.0f, duckRelMs * 0.001f * srF));
+    const float duckDepth     = duckPct * 0.01f;
+    const float duckThreshLin = static_cast<float>(nbundle::dsp::dbToLin(duckThrDb));
+
+    const bool useExtSc = extScOn
+                       && sidechainBuffer != nullptr
+                       && sidechainBuffer->getNumChannels() > 0
+                       && sidechainBuffer->getNumSamples() == numSamples;
+    const float* scL = useExtSc ? sidechainBuffer->getReadPointer(0) : nullptr;
+    const float* scR = (useExtSc && sidechainBuffer->getNumChannels() > 1)
+                     ? sidechainBuffer->getReadPointer(1)
+                     : scL;
+
+    auto* chL = buffer.getWritePointer(0);
+    auto* chR = (numChannels > 1) ? buffer.getWritePointer(1) : nullptr;
+
+    float blockInPeakL = 0.0f, blockInPeakR = 0.0f;
+    float blockOutPeakL = 0.0f, blockOutPeakR = 0.0f;
+    float blockWetPeakL = 0.0f, blockWetPeakR = 0.0f;
+    float maxDuckGrDb = 0.0f;
+
+    const float maxDelaySmp = delayL.getMaxDelaySamples();
+    const bool useDcBlock   = (modeIdx == params::kModeTape || modeIdx == params::kModeBbd || targetDrive > 0.001f);
+
+    for (int i = 0; i < numSamples; ++i)
+    {
+        const float inL = chL[i];
+        const float inR = (chR != nullptr) ? chR[i] : inL;
+
+        blockInPeakL = std::max(blockInPeakL, std::abs(inL));
+        blockInPeakR = std::max(blockInPeakR, std::abs(inR));
+
+        // Smooth parameters per sample
+        smoothDelaySamplesL += timeCoeff  * (targetDelayL  - smoothDelaySamplesL);
+        smoothDelaySamplesR += timeCoeff  * (targetDelayR  - smoothDelaySamplesR);
+        smoothFeedback      += paramCoeff * (targetFb      - smoothFeedback);
+        smoothDrive         += paramCoeff * (targetDrive   - smoothDrive);
+        smoothModDepthMs    += paramCoeff * (targetModMs   - smoothModDepthMs);
+        smoothMix           += paramCoeff * (targetMix     - smoothMix);
+        smoothWidth         += paramCoeff * (targetWidth   - smoothWidth);
+        smoothOutputGain    += paramCoeff * (targetOutGain - smoothOutputGain);
+        smoothPower         += paramCoeff * (targetPower   - smoothPower);
+        smoothFreeze        += paramCoeff * (targetFreeze  - smoothFreeze);
+
+        // Quadrature LFO + authentic mode-specific modulation
+        const float lfoL = static_cast<float>(std::sin(lfoPhase));
+        const float lfoR = static_cast<float>(std::cos(lfoPhase));
+        lfoPhase += lfoInc;
+        if (lfoPhase >= nbundle::dsp::kTwoPi)
+            lfoPhase -= nbundle::dsp::kTwoPi;
+
+        float modSmpL = lfoL * smoothModDepthMs * 0.001f * srF;
+        float modSmpR = lfoR * smoothModDepthMs * 0.001f * srF;
+
+        if (modeIdx == params::kModeTape)
+        {
+            const float wow     = static_cast<float>(std::sin(wowPhase))     * 0.55f * 0.001f * srF;
+            const float flutter = static_cast<float>(std::sin(flutterPhase)) * 0.30f * 0.001f * srF;
+            modSmpL += wow + flutter;
+            modSmpR += wow * 0.85f - flutter * 0.7f;
+            wowPhase     += wowInc;
+            flutterPhase += flutterInc;
+            if (wowPhase >= nbundle::dsp::kTwoPi)     wowPhase     -= nbundle::dsp::kTwoPi;
+            if (flutterPhase >= nbundle::dsp::kTwoPi) flutterPhase -= nbundle::dsp::kTwoPi;
+        }
+        else if (modeIdx == params::kModeBbd)
+        {
+            // BBD chorus shimmer & clock drift
+            const float shimmerL = static_cast<float>(std::sin(flutterPhase * 0.31)) * 0.45f * 0.001f * srF;
+            const float shimmerR = static_cast<float>(std::cos(flutterPhase * 0.31)) * 0.45f * 0.001f * srF;
+            modSmpL += shimmerL;
+            modSmpR += shimmerR;
+            flutterPhase += flutterInc;
+            if (flutterPhase >= nbundle::dsp::kTwoPi)
+                flutterPhase -= nbundle::dsp::kTwoPi;
+        }
+
+        const float readDelL = juce::jlimit(2.0f, maxDelaySmp, static_cast<float>(smoothDelaySamplesL) + modSmpL);
+        const float readDelR = juce::jlimit(2.0f, maxDelaySmp, static_cast<float>(smoothDelaySamplesR) + modSmpR);
+
+        // Read delayed taps (4-point Hermite)
+        const float tapL = delayL.read(readDelL);
+        const float tapR = delayR.read(readDelR);
+
+        // Tone shaping inside feedback/wet path
+        float filtL = tapL;
+        float filtR = tapR;
+        if (useHpf)
+        {
+            filtL = hpfL.processHighpass(filtL);
+            filtR = hpfR.processHighpass(filtR);
+        }
+        if (useLpf)
+        {
+            filtL = lpfL.processLowpass(filtL);
+            filtR = lpfR.processLowpass(filtR);
+        }
+        if (applyModeLpf)
+        {
+            filtL = modeLpfL.processLowpass(filtL);
+            filtR = modeLpfR.processLowpass(filtR);
+        }
+
+        // ADAA1 tanh saturation inside the feedback loop (mode-flavored + user Drive)
+        float modeDriveBias = 0.0f;
+        if (modeIdx == params::kModeTape)      modeDriveBias = 0.22f;
+        else if (modeIdx == params::kModeBbd)  modeDriveBias = 0.16f;
+
+        const float effDrive = juce::jlimit(0.0f, 1.0f, smoothDrive + modeDriveBias);
+        float satOutL = filtL;
+        float satOutR = filtR;
+        if (effDrive > 0.001f)
+        {
+            const double preGain  = 1.0 + 4.0 * static_cast<double>(effDrive);
+            const double invNorm  = 1.0 / std::tanh(preGain);
+            const double tapeBias = (modeIdx == params::kModeTape) ? (0.045 * static_cast<double>(effDrive)) : 0.0;
+            satOutL = static_cast<float>(satL.process(static_cast<double>(filtL) * preGain, tapeBias) * invNorm);
+            satOutR = static_cast<float>(satR.process(static_cast<double>(filtR) * preGain, tapeBias) * invNorm);
+        }
+
+        // DC block + soft safety ceiling in feedback path
+        const float dcOutL = useDcBlock ? static_cast<float>(dcL.process(satOutL)) : satOutL;
+        const float dcOutR = useDcBlock ? static_cast<float>(dcR.process(satOutR)) : satOutR;
+
+        const float fbCleanL = (std::abs(dcOutL) > 1.05f || effDrive > 0.001f || smoothFeedback > 0.95f)
+                             ? safetySoftLimit(dcOutL)
+                             : dcOutL;
+        const float fbCleanR = (std::abs(dcOutR) > 1.05f || effDrive > 0.001f || smoothFeedback > 0.95f)
+                             ? safetySoftLimit(dcOutR)
+                             : dcOutR;
+
+        // Compute feedback & input injection per mode & freeze state
+        const float inFeedGain = 1.0f - smoothFreeze;
+        const float effFb      = smoothFeedback * (1.0f - smoothFreeze) + 1.0f * smoothFreeze;
+
+        float writeL = 0.0f;
+        float writeR = 0.0f;
+
+        if (modeIdx == params::kModePingPong)
+        {
+            // True L -> R -> L stereo ping-pong alternation
+            const float monoIn = 0.5f * (inL + inR) * inFeedGain;
+            writeL = monoIn + effFb * fbCleanR;
+            writeR = effFb * fbCleanL;
+        }
+        else if (modeIdx == params::kModeDual)
+        {
+            // Independent dual-line stereo matrix
+            writeL = inL * inFeedGain + effFb * fbCleanL;
+            writeR = inR * inFeedGain + effFb * fbCleanR;
+        }
+        else
+        {
+            // Tape / BBD / Digital stereo (subtle natural cross-bleed in Tape/BBD)
+            const float cf = (modeIdx == params::kModeTape) ? 0.08f
+                           : (modeIdx == params::kModeBbd)  ? 0.12f
+                                                            : 0.0f;
+            const float fbMatL = (1.0f - cf) * fbCleanL + cf * fbCleanR;
+            const float fbMatR = (1.0f - cf) * fbCleanR + cf * fbCleanL;
+            writeL = inL * inFeedGain + effFb * fbMatL;
+            writeR = inR * inFeedGain + effFb * fbMatR;
+        }
+
+        if (std::abs(writeL) > 1.05f || smoothFeedback > 0.95f)
+            writeL = safetySoftLimit(writeL);
+        if (std::abs(writeR) > 1.05f || smoothFeedback > 0.95f)
+            writeR = safetySoftLimit(writeR);
+
+        delayL.write(writeL);
+        delayR.write(writeR);
+
+        // Built-in Ducking (keyed by dry input or external sidechain)
+        const float keyL = useExtSc ? scL[i] : inL;
+        const float keyR = useExtSc ? scR[i] : inR;
+        const float det = std::max(std::abs(keyL), std::abs(keyR));
+        const float envCoeff = (det > duckEnv) ? duckAtkCoeff : duckRelCoeff;
+        duckEnv += envCoeff * (det - duckEnv);
+
+        float targetDuckGain = 1.0f;
+        if (duckDepth > 0.001f && duckEnv > duckThreshLin)
+        {
+            const float overDb = 20.0f * std::log10(duckEnv / std::max(1.0e-6f, duckThreshLin));
+            const float grDb   = juce::jlimit(0.0f, 24.0f, overDb * duckDepth * 0.95f);
+            targetDuckGain = std::pow(10.0f, -grDb / 20.0f);
+        }
+        duckGainSmooth += paramCoeff * (targetDuckGain - duckGainSmooth);
+        const float currentGrDb = (duckGainSmooth < 0.999f)
+            ? juce::jlimit(0.0f, 24.0f, -20.0f * std::log10(std::max(1.0e-4f, duckGainSmooth)))
+            : 0.0f;
+        maxDuckGrDb = std::max(maxDuckGrDb, currentGrDb);
+
+        // Wet output with ducking and M/S stereo width
+        float wetL = fbCleanL * duckGainSmooth;
+        float wetR = fbCleanR * duckGainSmooth;
+
+        const float mid  = 0.5f * (wetL + wetR);
+        const float side = 0.5f * (wetL - wetR) * smoothWidth;
+        wetL = mid + side;
+        wetR = mid - side;
+
+        blockWetPeakL = std::max(blockWetPeakL, std::abs(wetL));
+        blockWetPeakR = std::max(blockWetPeakR, std::abs(wetR));
+
+        // Equal-power Dry/Wet mix, Output gain & Power bypass crossfade
+        const float dryGain = std::cos(smoothMix * juce::MathConstants<float>::halfPi);
+        const float wetGain = std::sin(smoothMix * juce::MathConstants<float>::halfPi);
+
+        const float procL = (inL * dryGain + wetL * wetGain) * smoothOutputGain;
+        const float procR = (inR * dryGain + wetR * wetGain) * smoothOutputGain;
+
+        const float outL = inL + smoothPower * (procL - inL);
+        const float outR = inR + smoothPower * (procR - inR);
+
+        chL[i] = outL;
+        if (chR != nullptr)
+            chR[i] = outR;
+
+        blockOutPeakL = std::max(blockOutPeakL, std::abs(outL));
+        blockOutPeakR = std::max(blockOutPeakR, std::abs(outR));
+    }
+
+    // Publish metering snapshot
+    mInPeakL.store(toDb(blockInPeakL), std::memory_order_relaxed);
+    mInPeakR.store(toDb(blockInPeakR), std::memory_order_relaxed);
+    mOutPeakL.store(toDb(blockOutPeakL), std::memory_order_relaxed);
+    mOutPeakR.store(toDb(blockOutPeakR), std::memory_order_relaxed);
+    mDuckGrDb.store(maxDuckGrDb, std::memory_order_relaxed);
+    mEffTimeLMs.store(targetTimeLMs, std::memory_order_relaxed);
+    mEffTimeRMs.store(targetTimeRMs, std::memory_order_relaxed);
+    mOffsetPct.store(offsetPct, std::memory_order_relaxed);
+    mFeedbackPct.store(targetFbPct, std::memory_order_relaxed);
+    mHpfHz.store(hpfHz, std::memory_order_relaxed);
+    mLpfHz.store(lpfHz, std::memory_order_relaxed);
+    mDrivePct.store(drivePct, std::memory_order_relaxed);
+    mModDepthPct.store(modDepthPct, std::memory_order_relaxed);
+    mMixPct.store(mixPct, std::memory_order_relaxed);
+    mOutputDb.store(outputDb, std::memory_order_relaxed);
+    mWetLevelL.store(juce::jlimit(0.0f, 1.0f, blockWetPeakL), std::memory_order_relaxed);
+    mWetLevelR.store(juce::jlimit(0.0f, 1.0f, blockWetPeakR), std::memory_order_relaxed);
+    mBpm.store(static_cast<float>(safeBpm), std::memory_order_relaxed);
+    mMode.store(modeIdx, std::memory_order_relaxed);
+    mFreeze.store(freezeOn, std::memory_order_relaxed);
+    mSync.store(syncOn, std::memory_order_relaxed);
+    mPower.store(powerOn, std::memory_order_relaxed);
+    mExtSc.store(extScOn, std::memory_order_relaxed);
+    mDuckThrDb.store(duckThrDb, std::memory_order_relaxed);
+}
+
+MeterSnapshot Processor::getMeterSnapshot() const noexcept
+{
+    MeterSnapshot s;
+    s.inPeakL          = mInPeakL.load(std::memory_order_relaxed);
+    s.inPeakR          = mInPeakR.load(std::memory_order_relaxed);
+    s.outPeakL         = mOutPeakL.load(std::memory_order_relaxed);
+    s.outPeakR         = mOutPeakR.load(std::memory_order_relaxed);
+    s.duckGrDb         = mDuckGrDb.load(std::memory_order_relaxed);
+    s.effectiveTimeLMs = mEffTimeLMs.load(std::memory_order_relaxed);
+    s.effectiveTimeRMs = mEffTimeRMs.load(std::memory_order_relaxed);
+    s.offsetPct        = mOffsetPct.load(std::memory_order_relaxed);
+    s.feedbackPct      = mFeedbackPct.load(std::memory_order_relaxed);
+    s.hpfHz            = mHpfHz.load(std::memory_order_relaxed);
+    s.lpfHz            = mLpfHz.load(std::memory_order_relaxed);
+    s.drivePct         = mDrivePct.load(std::memory_order_relaxed);
+    s.modDepthPct      = mModDepthPct.load(std::memory_order_relaxed);
+    s.mixPct           = mMixPct.load(std::memory_order_relaxed);
+    s.outputDb         = mOutputDb.load(std::memory_order_relaxed);
+    s.wetLevelL        = mWetLevelL.load(std::memory_order_relaxed);
+    s.wetLevelR        = mWetLevelR.load(std::memory_order_relaxed);
+    s.bpm              = mBpm.load(std::memory_order_relaxed);
+    s.mode             = mMode.load(std::memory_order_relaxed);
+    s.freezeActive     = mFreeze.load(std::memory_order_relaxed);
+    s.syncActive       = mSync.load(std::memory_order_relaxed);
+    s.powerActive      = mPower.load(std::memory_order_relaxed);
+    s.extScActive      = mExtSc.load(std::memory_order_relaxed);
+    s.duckThrDb        = mDuckThrDb.load(std::memory_order_relaxed);
+    return s;
+}
+} // namespace NDelay

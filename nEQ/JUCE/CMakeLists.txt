@@ -76,6 +76,11 @@ target_compile_definitions(nEQ
     JUCE_VST3_CAN_REPLACE_VST2=0
 )
 
+target_include_directories(nEQ
+  PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../Common"
+)
+
 target_link_libraries(nEQ
   PRIVATE
     ${NEQ_PRIVATE_LIBS}
@@ -98,7 +103,7 @@ if(NEQ_BUILD_ANALYSIS)
     Source/PresetLibrary.h
   )
 
-  target_include_directories(nEQAnalysis PRIVATE Source)
+  target_include_directories(nEQAnalysis PRIVATE Source "${CMAKE_CURRENT_SOURCE_DIR}/../../Common")
 
   target_compile_definitions(nEQAnalysis
     PRIVATE

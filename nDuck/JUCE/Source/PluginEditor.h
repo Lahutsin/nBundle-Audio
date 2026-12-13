@@ -6,6 +6,8 @@
 #include "PluginProcessor.h"
 #include "ScopeView.h"
 #include "Widgets.h"
+#include "NBundlePresetDisplay.h"
+#include "NBundlePresetBrowser.h"
 
 class NDuckAudioProcessorEditor : public juce::AudioProcessorEditor,
                                   private juce::Timer,
@@ -27,11 +29,9 @@ private:
     void changeListenerCallback(juce::ChangeBroadcaster*) override;
 
     void addButton(juce::TextButton& button, bool toggle = false);
-    void rebuildPresetMenu();
     void refreshPresetDisplay();
-    void stepPreset(int direction);
-    void openPreset();
     void savePreset();
+    void applyUiScale(int newScaleIndex);
     void updateHistoryButtons();
     void setScopeWindow(int index);
     void updateCenterView();
@@ -48,9 +48,12 @@ private:
     // Toolbar
     PowerButton powerButton;
     juce::TextButton presetPrevButton { "<" }, presetNextButton { ">" };
-    juce::ComboBox presetBox;
-    juce::TextButton loadButton { "LOAD" }, saveButton { "SAVE" };
+    nbundle::PresetDisplay presetDisplay;
+    juce::TextButton saveButton { "SAVE" };
     juce::TextButton abAButton { "A" }, abCopyButton { ">" }, abBButton { "B" };
+    juce::TextButton scaleButton { "100%" };
+    int scaleIndex { 1 };
+    std::unique_ptr<nbundle::PresetBrowser> presetBrowser;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> powerAttachment;
 
     // Left column

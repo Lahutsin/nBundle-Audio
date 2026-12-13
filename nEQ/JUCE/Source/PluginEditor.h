@@ -6,6 +6,8 @@
 #include <juce_dsp/juce_dsp.h>
 #include <juce_gui_extra/juce_gui_extra.h>
 #include "PluginProcessor.h"
+#include "NBundlePresetDisplay.h"
+#include "NBundlePresetBrowser.h"
 
 class NEQLookAndFeel : public juce::LookAndFeel_V4
 {
@@ -113,7 +115,9 @@ private:
     void configureRotary(juce::Slider& s, const juce::String& accentHex, bool bipolar = false, double defaultVal = 0.0);
     void rebuildPathAttachments();
     void applyUiScale(int scaleIndex);
-    void showPresetMenu();
+    void savePresetDialog();
+    void updatePresetDisplay();
+    static juce::File getUserPresetDir();
     void refreshHeaderState();
     void drawBandCard(juce::Graphics& g, juce::Rectangle<int> area, int bandIndex, const juce::String& title,
                       juce::Colour accent, float dynGainDb);
@@ -134,10 +138,11 @@ private:
     // Header bar controls
     juce::ToggleButton powerButton;
     juce::TextButton prevPresetBtn { "<" };
-    juce::TextButton presetNameBtn { "Init Mastering Clean" };
+    nbundle::PresetDisplay presetDisplay;
     juce::TextButton nextPresetBtn { ">" };
-    juce::TextButton loadPresetBtn { "LOAD" };
     juce::TextButton savePresetBtn { "SAVE" };
+    std::unique_ptr<nbundle::PresetBrowser> presetBrowser;
+    juce::String currentUserPresetPath;
     juce::TextButton slotABtn { "A" };
     juce::TextButton copyABBtn { ">" };
     juce::TextButton slotBBtn { "B" };

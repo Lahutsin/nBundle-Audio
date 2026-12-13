@@ -7,6 +7,7 @@
 #include "DuckCurve.h"
 #include "DuckEngine.h"
 #include "Parameters.h"
+#include "NBundleDsp.h"
 
 class NDuckAudioProcessor : public juce::AudioProcessor,
                             public juce::ChangeBroadcaster,
@@ -123,6 +124,7 @@ private:
 
     std::array<juce::ValueTree, 2> abSlots;
     int currentABSlot { 0 };
+    nbundle::dsp::OutputSafetyGuard safetyGuard;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NDuckAudioProcessor)
 };

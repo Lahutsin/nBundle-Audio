@@ -41,8 +41,15 @@ NSynthAudioProcessorEditor::NSynthAudioProcessorEditor (NSynthAudioProcessor& p)
     content.setBounds (0, 0, kDesignWidth, kDesignHeight);
 
     title.setText ("nSynth", juce::dontSendNotification);
-    title.setFont (juce::Font (juce::FontOptions (24.0f)).boldened());
+    title.setFont (juce::Font (juce::FontOptions (21.0f)).boldened());
+    title.setJustificationType (juce::Justification::bottomLeft);
     content.addAndMakeVisible (title);
+
+    subtitle.setText ("SYNTHESIZER", juce::dontSendNotification);
+    subtitle.setFont (juce::Font (juce::FontOptions (8.5f)).boldened());
+    subtitle.setColour (juce::Label::textColourId, kUpperAccent);
+    subtitle.setJustificationType (juce::Justification::topLeft);
+    content.addAndMakeVisible (subtitle);
 
     content.addAndMakeVisible (presetDisplay);
     presetDisplay.setTooltip ("Click to browse patches and performances");
@@ -475,7 +482,9 @@ void NSynthAudioProcessorEditor::layoutContent()
     auto r = juce::Rectangle<int> (0, 0, kDesignWidth, kDesignHeight).reduced (6);
 
     auto header = r.removeFromTop (kHeaderHeight);
-    title.setBounds (header.removeFromLeft (100));
+    auto brandArea = header.removeFromLeft (100);
+    title.setBounds (brandArea.removeFromTop (25));
+    subtitle.setBounds (brandArea);
     for (auto* tab : { &synthTab, &modTab, &fxTab })
         tab->setBounds (header.removeFromLeft (68).withSizeKeepingCentre (68, kHeaderButtonHeight));
     header.removeFromLeft (12);

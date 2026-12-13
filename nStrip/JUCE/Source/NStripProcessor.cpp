@@ -249,6 +249,129 @@ void Processor::designAnalogShelf(Biquad64& bq, double sr, double freqHz, double
     }
 }
 
+void Processor::designDetectorBandpass(Biquad64& bq, double sr, double freqHz, double q) noexcept
+{
+    const double fs = std::max(8000.0, sr);
+    const double fc = std::clamp(freqHz, 20.0, fs * 0.45);
+    const double w0 = 2.0 * juce::MathConstants<double>::pi * fc / fs;
+    const double cw = std::cos(w0);
+    const double alpha = std::sin(w0) / (2.0 * std::clamp(q, 0.4, 8.0));
+    const double inv = 1.0 / (1.0 + alpha);
+    bq.b0 = alpha * inv;
+    bq.b1 = 0.0;
+    bq.b2 = -alpha * inv;
+    bq.a1 = -2.0 * cw * inv;
+    bq.a2 = (1.0 - alpha) * inv;
+}
+
+void Processor::designSecondOrderLpf(Biquad64& bq, double sr, double freqHz, double q) noexcept
+{
+    const double fs = std::max(8000.0, sr);
+    const double fc = std::clamp(freqHz, 20.0, fs * 0.48);
+    const double w0 = 2.0 * juce::MathConstants<double>::pi * fc / fs;
+    const double cw = std::cos(w0);
+    const double alpha = std::sin(w0) / (2.0 * std::max(0.2, q));
+    const double inv = 1.0 / (1.0 + alpha);
+    bq.b0 = 0.5 * (1.0 - cw) * inv;
+    bq.b1 = (1.0 - cw) * inv;
+    bq.b2 = 0.5 * (1.0 - cw) * inv;
+    bq.a1 = -2.0 * cw * inv;
+    bq.a2 = (1.0 - alpha) * inv;
+}
+
+void Processor::designSecondOrderHpf(Biquad64& bq, double sr, double freqHz, double q) noexcept
+{
+    const double fs = std::max(8000.0, sr);
+    const double fc = std::clamp(freqHz, 20.0, fs * 0.45);
+    const double w0 = 2.0 * juce::MathConstants<double>::pi * fc / fs;
+    const double cw = std::cos(w0);
+    const double alpha = std::sin(w0) / (2.0 * std::max(0.2, q));
+    const double inv = 1.0 / (1.0 + alpha);
+    bq.b0 = 0.5 * (1.0 + cw) * inv;
+    bq.b1 = -(1.0 + cw) * inv;
+    bq.b2 = 0.5 * (1.0 + cw) * inv;
+    bq.a1 = -2.0 * cw * inv;
+    bq.a2 = (1.0 - alpha) * inv;
+}
+
+void Processor::designEqBandForChannel(int ch, int bandIdx, double osRate, int voicing, bool analogTol,
+                                       bool enabled, bool bell, double freqHz, double q, double totalGainDb) noexcept
+{
+    auto& fc = filterCh[static_cast<size_t>(ch)];
+    const double fTol = (analogTol && ch == 1) ? 1.014 : 1.0;
+    const double gTol = (analogTol && ch == 1) ? 0.985 : 1.0;
+
+    if (!enabled || std::abs(totalGainDb) <= 0.005)
+    {
+        fc.eqBands[static_cast<size_t>(bandIdx)].setUnity();
+        if (bandIdx == 0) fc.lfShoulderDip.setUnity();
+        if (bandIdx == 3) fc.hfShoulderDip.setUnity();
+        return;
+    }
+
+    if (bandIdx == 0)
+    {
+        if (bell)
+        {
+            double qEff = 1.0;
+            if (voicing == params::eqVint76)      qEff = 0.85;
+            else if (voicing == params::eqWide90) qEff = 0.75;
+            else if (voicing == params::eqClassA) qEff = 0.65;
+            else if (voicing == params::eqUsaPq)  qEff = 0.70 + 0.065 * std::abs(totalGainDb);
+            designVicanekPeak(fc.eqBands[0], osRate, freqHz * fTol, qEff, totalGainDb * gTol);
+            fc.lfShoulderDip.setUnity();
+        }
+        else
+        {
+            double shelfQ = 0.7071;
+            if (voicing == params::eqVint76)      shelfQ = 0.78;
+            else if (voicing == params::eqWide90) shelfQ = 0.65;
+            else if (voicing == params::eqClassA) shelfQ = 0.58;
+            else if (voicing == params::eqUsaPq)  shelfQ = 0.85;
+            designAnalogShelf(fc.eqBands[0], osRate, freqHz * fTol, shelfQ, totalGainDb * gTol, false);
+            if (voicing == params::eqVint76)
+                designVicanekPeak(fc.lfShoulderDip, osRate, std::min(freqHz * 2.15 * fTol, osRate * 0.42), 1.35, -totalGainDb * 0.14 * gTol);
+            else
+                fc.lfShoulderDip.setUnity();
+        }
+    }
+    else if (bandIdx == 1 || bandIdx == 2)
+    {
+        double qEff = q;
+        if (voicing == params::eqVint76)      qEff = q * ((bandIdx == 1 ? 0.78 : 0.80) + 0.032 * std::abs(totalGainDb));
+        else if (voicing == params::eqWide90) qEff = q * 0.92;
+        else if (voicing == params::eqClassA) qEff = q * 0.72;
+        else if (voicing == params::eqUsaPq)  qEff = q * (0.65 + 0.095 * std::abs(totalGainDb));
+        designVicanekPeak(fc.eqBands[static_cast<size_t>(bandIdx)], osRate, freqHz * fTol, qEff, totalGainDb * gTol);
+    }
+    else // bandIdx == 3 (HF)
+    {
+        if (bell)
+        {
+            double qEff = 1.0;
+            if (voicing == params::eqVint76)      qEff = 0.85;
+            else if (voicing == params::eqWide90) qEff = 0.75;
+            else if (voicing == params::eqClassA) qEff = 0.65;
+            else if (voicing == params::eqUsaPq)  qEff = 0.70 + 0.065 * std::abs(totalGainDb);
+            designVicanekPeak(fc.eqBands[3], osRate, freqHz * fTol, qEff, totalGainDb * gTol);
+            fc.hfShoulderDip.setUnity();
+        }
+        else
+        {
+            double shelfQ = 0.7071;
+            if (voicing == params::eqVint76)      shelfQ = 0.78;
+            else if (voicing == params::eqWide90) shelfQ = 0.64;
+            else if (voicing == params::eqClassA) shelfQ = 0.56;
+            else if (voicing == params::eqUsaPq)  shelfQ = 0.85;
+            designAnalogShelf(fc.eqBands[3], osRate, freqHz * fTol, shelfQ, totalGainDb * gTol, true);
+            if (voicing == params::eqVint76)
+                designVicanekPeak(fc.hfShoulderDip, osRate, std::max(400.0, freqHz * 0.46 * fTol), 1.35, -totalGainDb * 0.13 * gTol);
+            else
+                fc.hfShoulderDip.setUnity();
+        }
+    }
+}
+
 void Processor::KWeightFilter::prepare(double sr) noexcept
 {
     // Exact ITU-R BS.1770-4 K-weighting (matches nComp)
@@ -350,6 +473,10 @@ void Processor::reset()
     gateGainSmooth = 1.0;
     gateHoldCounter = 0;
     gateIsOpen = false;
+    eqDynEnv.fill(0.0);
+    eqDynGainSmooth.fill(0.0);
+    for (auto& m : meterEqDynGain)
+        m.store(0.0f, std::memory_order_relaxed);
 
     autoInPower = 0.0;
     autoOutPower = 0.0;
@@ -660,107 +787,25 @@ void Processor::updateFiltersAndEq(double osRate, juce::AudioProcessorValueTreeS
         else
             fc.airShelf.setUnity();
 
-        // LF Band
-        if (lfOn && std::abs(lfG) > 0.005)
-        {
-            if (lfBel)
-            {
-                double qEff = 1.0;
-                if (voicing == params::eqVint76)      qEff = 0.85;
-                else if (voicing == params::eqWide90) qEff = 0.75;
-                else if (voicing == params::eqClassA) qEff = 0.65;
-                else if (voicing == params::eqUsaPq)  qEff = 0.70 + 0.065 * std::abs(lfG);
-                designVicanekPeak(fc.eqBands[0], osRate, lfF * fTol, qEff, lfG * gTol);
-                fc.lfShoulderDip.setUnity();
-            }
-            else
-            {
-                double shelfQ = 0.7071;
-                if (voicing == params::eqVint76)      shelfQ = 0.78;
-                else if (voicing == params::eqWide90) shelfQ = 0.65;
-                else if (voicing == params::eqClassA) shelfQ = 0.58;
-                else if (voicing == params::eqUsaPq)  shelfQ = 0.85;
-                designAnalogShelf(fc.eqBands[0], osRate, lfF * fTol, shelfQ, lfG * gTol, false);
-                if (voicing == params::eqVint76)
-                    designVicanekPeak(fc.lfShoulderDip, osRate, std::min(lfF * 2.15 * fTol, osRate * 0.42), 1.35, -lfG * 0.14 * gTol);
-                else
-                    fc.lfShoulderDip.setUnity();
-            }
-        }
-        else
-        {
-            fc.eqBands[0].setUnity();
-            fc.lfShoulderDip.setUnity();
-        }
+        // Per-band Dynamic EQ detector filters + initial EQ band coefficients (including smoothed dynamic offset)
+        if (!lfBel) designSecondOrderLpf(fc.eqDynDet[0], osRate, lfF, 0.7071);
+        else        designDetectorBandpass(fc.eqDynDet[0], osRate, lfF, 1.0);
+        designDetectorBandpass(fc.eqDynDet[1], osRate, lmfF, std::clamp(lmfQ, 0.6, 4.0));
+        designDetectorBandpass(fc.eqDynDet[2], osRate, hmfF, std::clamp(hmfQ, 0.6, 4.0));
+        if (!hfBel) designSecondOrderHpf(fc.eqDynDet[3], osRate, hfF, 0.7071);
+        else        designDetectorBandpass(fc.eqDynDet[3], osRate, hfF, 1.0);
 
-        // LMF Band
-        if (lmfOn && std::abs(lmfG) > 0.005)
-        {
-            double qEff = lmfQ;
-            if (voicing == params::eqVint76)      qEff = lmfQ * (0.78 + 0.032 * std::abs(lmfG));
-            else if (voicing == params::eqWide90) qEff = lmfQ * 0.92;
-            else if (voicing == params::eqClassA) qEff = lmfQ * 0.72; // Broad lush inductor curve
-            else if (voicing == params::eqUsaPq)  qEff = lmfQ * (0.65 + 0.095 * std::abs(lmfG)); // Authentic proportional-Q
-            designVicanekPeak(fc.eqBands[1], osRate, lmfF * fTol, qEff, lmfG * gTol);
-        }
-        else
-        {
-            fc.eqBands[1].setUnity();
-        }
-
-        // HMF Band
-        if (hmfOn && std::abs(hmfG) > 0.005)
-        {
-            double qEff = hmfQ;
-            if (voicing == params::eqVint76)      qEff = hmfQ * (0.80 + 0.032 * std::abs(hmfG));
-            else if (voicing == params::eqWide90) qEff = hmfQ * 0.92;
-            else if (voicing == params::eqClassA) qEff = hmfQ * 0.72;
-            else if (voicing == params::eqUsaPq)  qEff = hmfQ * (0.65 + 0.095 * std::abs(hmfG));
-            designVicanekPeak(fc.eqBands[2], osRate, hmfF * fTol, qEff, hmfG * gTol);
-        }
-        else
-        {
-            fc.eqBands[2].setUnity();
-        }
-
-        // HF Band
-        if (hfOn && std::abs(hfG) > 0.005)
-        {
-            if (hfBel)
-            {
-                double qEff = 1.0;
-                if (voicing == params::eqVint76)      qEff = 0.85;
-                else if (voicing == params::eqWide90) qEff = 0.75;
-                else if (voicing == params::eqClassA) qEff = 0.65;
-                else if (voicing == params::eqUsaPq)  qEff = 0.70 + 0.065 * std::abs(hfG);
-                designVicanekPeak(fc.eqBands[3], osRate, hfF * fTol, qEff, hfG * gTol);
-                fc.hfShoulderDip.setUnity();
-            }
-            else
-            {
-                double shelfQ = 0.7071;
-                if (voicing == params::eqVint76)      shelfQ = 0.78;
-                else if (voicing == params::eqWide90) shelfQ = 0.64;
-                else if (voicing == params::eqClassA) shelfQ = 0.56;
-                else if (voicing == params::eqUsaPq)  shelfQ = 0.85;
-                designAnalogShelf(fc.eqBands[3], osRate, hfF * fTol, shelfQ, hfG * gTol, true);
-                if (voicing == params::eqVint76)
-                    designVicanekPeak(fc.hfShoulderDip, osRate, std::max(400.0, hfF * 0.46 * fTol), 1.35, -hfG * 0.13 * gTol);
-                else
-                    fc.hfShoulderDip.setUnity();
-            }
-        }
-        else
-        {
-            fc.eqBands[3].setUnity();
-            fc.hfShoulderDip.setUnity();
-        }
+        designEqBandForChannel(ch, 0, osRate, voicing, analogTol, lfOn,  lfBel, lfF,  1.0,  lfG  + eqDynGainSmooth[0]);
+        designEqBandForChannel(ch, 1, osRate, voicing, analogTol, lmfOn, true,  lmfF, lmfQ, lmfG + eqDynGainSmooth[1]);
+        designEqBandForChannel(ch, 2, osRate, voicing, analogTol, hmfOn, true,  hmfF, hmfQ, hmfG + eqDynGainSmooth[2]);
+        designEqBandForChannel(ch, 3, osRate, voicing, analogTol, hfOn,  hfBel, hfF,  1.0,  hfG  + eqDynGainSmooth[3]);
     }
 }
 
 double Processor::evaluateEqAndFilterMagnitudeDb(double freqHz,
                                                  juce::AudioProcessorValueTreeState& state,
-                                                 double sr) const noexcept
+                                                 double sr,
+                                                 const std::array<float, 4>* dynOffsetsDb) const noexcept
 {
     double mag = 1.0;
 
@@ -800,7 +845,8 @@ double Processor::evaluateEqAndFilterMagnitudeDb(double freqHz,
 
         if (loadBool(state, params::lfEnable, true))
         {
-            const double g = loadFloat(state, params::lfGain, 0.0f) * scale;
+            const double dOff = dynOffsetsDb ? static_cast<double>((*dynOffsetsDb)[0]) : 0.0;
+            const double g = loadFloat(state, params::lfGain, 0.0f) * scale + dOff;
             const double f = loadFloat(state, params::lfFreq, 80.0f);
             if (std::abs(g) > 0.005)
             {
@@ -834,7 +880,8 @@ double Processor::evaluateEqAndFilterMagnitudeDb(double freqHz,
 
         if (loadBool(state, params::lmfEnable, true))
         {
-            const double g = loadFloat(state, params::lmfGain, 0.0f) * scale;
+            const double dOff = dynOffsetsDb ? static_cast<double>((*dynOffsetsDb)[1]) : 0.0;
+            const double g = loadFloat(state, params::lmfGain, 0.0f) * scale + dOff;
             const double f = loadFloat(state, params::lmfFreq, 500.0f);
             double q = loadFloat(state, params::lmfQ, 1.0f);
             if (std::abs(g) > 0.005)
@@ -850,7 +897,8 @@ double Processor::evaluateEqAndFilterMagnitudeDb(double freqHz,
 
         if (loadBool(state, params::hmfEnable, true))
         {
-            const double g = loadFloat(state, params::hmfGain, 0.0f) * scale;
+            const double dOff = dynOffsetsDb ? static_cast<double>((*dynOffsetsDb)[2]) : 0.0;
+            const double g = loadFloat(state, params::hmfGain, 0.0f) * scale + dOff;
             const double f = loadFloat(state, params::hmfFreq, 2500.0f);
             double q = loadFloat(state, params::hmfQ, 1.0f);
             if (std::abs(g) > 0.005)
@@ -866,7 +914,8 @@ double Processor::evaluateEqAndFilterMagnitudeDb(double freqHz,
 
         if (loadBool(state, params::hfEnable, true))
         {
-            const double g = loadFloat(state, params::hfGain, 0.0f) * scale;
+            const double dOff = dynOffsetsDb ? static_cast<double>((*dynOffsetsDb)[3]) : 0.0;
+            const double g = loadFloat(state, params::hfGain, 0.0f) * scale + dOff;
             const double f = loadFloat(state, params::hfFreq, 8000.0f);
             if (std::abs(g) > 0.005)
             {
@@ -1241,8 +1290,119 @@ void Processor::processOversampledBlock(float* const* data,
         sR = filterCh[1].lpfStages[1].process(filterCh[1].lpfStages[0].process(sR));
     };
 
-    auto applyEq = [&](double& sL, double& sR) {
+    // Per-band Dynamic EQ parameters & frequency-tailored ballistics (matching nEQ)
+    const int eqVoicingVal   = loadInt(state, params::eqVoicing, 0);
+    const double eqScaleVal  = loadFloat(state, params::eqScale, 100.0f) * 0.01;
+    const std::array<bool, 4> bandEn {
+        loadBool(state, params::lfEnable, true),
+        loadBool(state, params::lmfEnable, true),
+        loadBool(state, params::hmfEnable, true),
+        loadBool(state, params::hfEnable, true)
+    };
+    const std::array<bool, 4> bandBell {
+        loadBool(state, params::lfBell, false),
+        true,
+        true,
+        loadBool(state, params::hfBell, false)
+    };
+    const std::array<double, 4> bandStaticG {
+        loadFloat(state, params::lfGain, 0.0f) * eqScaleVal,
+        loadFloat(state, params::lmfGain, 0.0f) * eqScaleVal,
+        loadFloat(state, params::hmfGain, 0.0f) * eqScaleVal,
+        loadFloat(state, params::hfGain, 0.0f) * eqScaleVal
+    };
+    const std::array<double, 4> bandFreq {
+        loadFloat(state, params::lfFreq, 80.0f),
+        loadFloat(state, params::lmfFreq, 500.0f),
+        loadFloat(state, params::hmfFreq, 2500.0f),
+        loadFloat(state, params::hfFreq, 8000.0f)
+    };
+    const std::array<double, 4> bandQ {
+        1.0,
+        loadFloat(state, params::lmfQ, 1.0f),
+        loadFloat(state, params::hmfQ, 1.0f),
+        1.0
+    };
+    const std::array<double, 4> bandDynThr {
+        loadFloat(state, params::lfDynThresh, -18.0f),
+        loadFloat(state, params::lmfDynThresh, -18.0f),
+        loadFloat(state, params::hmfDynThresh, -18.0f),
+        loadFloat(state, params::hfDynThresh, -18.0f)
+    };
+    const std::array<double, 4> bandDynRng {
+        loadFloat(state, params::lfDynRange, 0.0f),
+        loadFloat(state, params::lmfDynRange, 0.0f),
+        loadFloat(state, params::hmfDynRange, 0.0f),
+        loadFloat(state, params::hfDynRange, 0.0f)
+    };
+    static constexpr std::array<double, 4> kDynAtkMs { 22.0, 14.0, 8.0, 5.0 };
+    static constexpr std::array<double, 4> kDynRelMs { 180.0, 130.0, 95.0, 70.0 };
+    std::array<double, 4> dynAtkCoeff {}, dynRelCoeff {};
+    bool anyDynEqActive = false;
+    for (int b = 0; b < 4; ++b)
+    {
+        dynAtkCoeff[static_cast<size_t>(b)] = std::exp(-1.0 / (kDynAtkMs[static_cast<size_t>(b)] * 0.001 * osRate));
+        dynRelCoeff[static_cast<size_t>(b)] = std::exp(-1.0 / (kDynRelMs[static_cast<size_t>(b)] * 0.001 * osRate));
+        if (bandEn[static_cast<size_t>(b)] && std::abs(bandDynRng[static_cast<size_t>(b)]) >= 0.05)
+            anyDynEqActive = true;
+    }
+
+    auto applyEq = [&](double& sL, double& sR, int sampleIdx) {
         if (!isEqIn) return;
+
+        if (anyDynEqActive)
+        {
+            const bool updateCoeffsNow = ((sampleIdx & 15) == 0);
+            for (int b = 0; b < 4; ++b)
+            {
+                const size_t bi = static_cast<size_t>(b);
+                double targetDynDb = 0.0;
+                if (bandEn[bi] && std::abs(bandDynRng[bi]) >= 0.05)
+                {
+                    const double dL = std::abs(filterCh[0].eqDynDet[bi].process(sL));
+                    const double dR = std::abs(filterCh[1].eqDynDet[bi].process(sR));
+                    const double det = std::max(dL, dR);
+                    const double coeff = (det > eqDynEnv[bi]) ? dynAtkCoeff[bi] : dynRelCoeff[bi];
+                    eqDynEnv[bi] = coeff * eqDynEnv[bi] + (1.0 - coeff) * det;
+
+                    const double envDb = linToDb(eqDynEnv[bi] + 1.0e-9);
+                    constexpr double kneeDb = 6.0;
+                    const double diff = envDb - bandDynThr[bi];
+                    double overshoot = 0.0;
+                    if (diff >= kneeDb * 0.5)
+                        overshoot = diff;
+                    else if (diff > -kneeDb * 0.5)
+                    {
+                        const double t = diff + kneeDb * 0.5;
+                        overshoot = (t * t) / (2.0 * kneeDb);
+                    }
+                    const double amount = 1.0 - std::exp(-overshoot / 10.0);
+                    targetDynDb = amount * bandDynRng[bi];
+                }
+                else
+                {
+                    eqDynEnv[bi] *= 0.995;
+                }
+
+                eqDynGainSmooth[bi] += 0.015 * (targetDynDb - eqDynGainSmooth[bi]);
+
+                if (updateCoeffsNow)
+                {
+                    const double totalG = bandStaticG[bi] + eqDynGainSmooth[bi];
+                    designEqBandForChannel(0, b, osRate, eqVoicingVal, isAnalog, bandEn[bi], bandBell[bi], bandFreq[bi], bandQ[bi], totalG);
+                    designEqBandForChannel(1, b, osRate, eqVoicingVal, isAnalog, bandEn[bi], bandBell[bi], bandFreq[bi], bandQ[bi], totalG);
+                }
+            }
+        }
+        else
+        {
+            for (int b = 0; b < 4; ++b)
+            {
+                eqDynEnv[static_cast<size_t>(b)] *= 0.995;
+                eqDynGainSmooth[static_cast<size_t>(b)] *= 0.99;
+            }
+        }
+
         sL = filterCh[0].eqBands[0].process(sL);
         sL = filterCh[0].lfShoulderDip.process(sL);
         sL = filterCh[0].eqBands[1].process(sL);
@@ -1332,11 +1492,11 @@ void Processor::processOversampledBlock(float* const* data,
         // --------------------------------------------------------------------
         if (isEqToSc)
         {
-            applyEq(scL, scR);
+            applyEq(scL, scR, i);
         }
         else if (isEqPreDyn)
         {
-            applyEq(sL, sR);
+            applyEq(sL, sR, i);
             if (scData == nullptr && !isFiltToSc)
             {
                 scL = sL;
@@ -1485,7 +1645,7 @@ void Processor::processOversampledBlock(float* const* data,
         // --------------------------------------------------------------------
         if (!isEqPreDyn && !isEqToSc)
         {
-            applyEq(sL, sR);
+            applyEq(sL, sR, i);
         }
 
         // Decode M/S if active, and apply Stereo Width
@@ -1566,6 +1726,10 @@ void Processor::processOversampledBlock(float* const* data,
     smoothUpDown(meterPreHeadroom, static_cast<float>(linToDb(blockMaxPreLvl)), 0.84f);
     smoothUpDown(meterCompIn, static_cast<float>(linToDb(blockMaxCompIn)), 0.84f);
     smoothUpDown(meterCompOut, static_cast<float>(linToDb(blockMaxCompOut)), 0.84f);
+    for (int b = 0; b < 4; ++b)
+        meterEqDynGain[static_cast<size_t>(b)].store(
+            isEqIn ? static_cast<float>(eqDynGainSmooth[static_cast<size_t>(b)]) : 0.0f,
+            std::memory_order_relaxed);
 }
 
 // ============================================================================
@@ -1584,7 +1748,13 @@ MeterSnapshot Processor::getMeters() const noexcept
         meterPreHeadroom.load(std::memory_order_relaxed),
         meterAutoGain.load(std::memory_order_relaxed),
         meterCompIn.load(std::memory_order_relaxed),
-        meterCompOut.load(std::memory_order_relaxed)
+        meterCompOut.load(std::memory_order_relaxed),
+        {
+            meterEqDynGain[0].load(std::memory_order_relaxed),
+            meterEqDynGain[1].load(std::memory_order_relaxed),
+            meterEqDynGain[2].load(std::memory_order_relaxed),
+            meterEqDynGain[3].load(std::memory_order_relaxed)
+        }
     };
 }
 

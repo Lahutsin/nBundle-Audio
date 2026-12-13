@@ -1,0 +1,163 @@
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <vector>
+#include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_dsp/juce_dsp.h>
+#include "NBundleDsp.h"
+#include "Parameters.h"
+
+namespace NVerb
+{
+struct MeterSnapshot
+{
+    float inPeakL      { -72.0f };
+    float inPeakR      { -72.0f };
+    float outPeakL     { -72.0f };
+    float outPeakR     { -72.0f };
+    float duckGrDb     { 0.0f };   // positive attenuation in dB (0..24)
+    float tailEnergyDb { -72.0f }; // current wet tail RMS in dBFS
+};
+
+class Processor
+{
+public:
+    static constexpr int kNumLines    = 8;
+    static constexpr int kNumDiff     = 4;
+    static constexpr int kNumErTaps   = 6;
+    static constexpr int kHistorySize = 128;
+
+    static constexpr double kLowShelfHz  = 250.0;
+    static constexpr double kHighShelfHz = 4000.0;
+
+    Processor();
+
+    void prepare(const juce::dsp::ProcessSpec& spec);
+    void reset();
+
+    void process(juce::AudioBuffer<float>& buffer,
+                 juce::AudioProcessorValueTreeState& apvts,
+                 double hostBpm = 120.0);
+
+    MeterSnapshot getMeterSnapshot() const noexcept;
+    void copyHistory(std::array<float, kHistorySize>& tailDbOut,
+                     std::array<float, kHistorySize>& duckDbOut) const noexcept;
+
+    // Analytical magnitude response (dB) of the Tail EQ (HPF + LPF + Low/High Shelf) + Damping contour for the OLED display
+    static float computeTailResponseDb(float freqHz,
+                                       float hpfHz,
+                                       float lpfHz,
+                                       float lowShelfDb,
+                                       float highShelfDb,
+                                       float dampHz,
+                                       float sampleRate) noexcept;
+
+private:
+    struct DelayLine
+    {
+        std::vector<float> buf;
+        int mask { 0 };
+        int writePos { 0 };
+
+        void allocate(int minSamples);
+        void clear();
+        inline void write(float x) noexcept
+        {
+            buf[static_cast<size_t>(writePos)] = x;
+            writePos = (writePos + 1) & mask;
+        }
+        float readCubic(float delaySamples) const noexcept;
+        float readLinear(float delaySamples) const noexcept;
+    };
+
+    struct AllpassStage
+    {
+        DelayLine delay;
+        int delaySamples { 128 };
+        void allocate(int maxSamples) { delay.allocate(maxSamples); }
+        void clear() { delay.clear(); }
+        float process(float x, float g, float delaySamp) noexcept;
+    };
+
+    struct ShimmerShifter
+    {
+        std::vector<float> buf;
+        int mask { 0 };
+        int writePos { 0 };
+        float phase { 0.0f };
+        float initialPhase { 0.0f };
+        int grainSamples { 2048 };
+        float lpState { 0.0f };
+
+        void prepare(double sampleRate, float startPhase = 0.0f);
+        void clear();
+        float processSample(float x, float lpAlpha) noexcept;
+    };
+
+    static inline void hadamard8(std::array<float, kNumLines>& v) noexcept;
+
+    double sampleRate { 48000.0 };
+
+    // Pre-delay stereo lines
+    std::array<DelayLine, 2> preDelayLines;
+
+    // Early reflections stereo delay lines (tapped with 6 prime-spaced taps per side)
+    std::array<DelayLine, 2> erLines;
+
+    // Input allpass diffusers (2 channels x 4 stages)
+    std::array<std::array<AllpassStage, kNumDiff>, 2> diffusers;
+
+    // 8-channel FDN
+    std::array<DelayLine, kNumLines> fdnLines;
+    std::array<float, kNumLines> dampLpState {};
+    std::array<float, kNumLines> dampHpState {};
+    std::array<float, kNumLines> lfoPhase {};
+    std::array<float, kNumLines> currentDelaySamples {};
+
+    // Shimmer octave-up pitch shifter (stereo)
+    ShimmerShifter shimmerL;
+    ShimmerShifter shimmerR;
+
+    // 64-bit Tail EQ (HPF, LPF, Low Shelf, High Shelf)
+    std::array<nbundle::dsp::Biquad64, 2> tailHpf;
+    std::array<nbundle::dsp::Biquad64, 2> tailLpf;
+    std::array<nbundle::dsp::Biquad64, 2> tailLowShelf;
+    std::array<nbundle::dsp::Biquad64, 2> tailHighShelf;
+    float lastHpfHz       { -1.0f };
+    float lastLpfHz       { -1.0f };
+    float lastLowShelfDb  { -999.0f };
+    float lastHighShelfDb { -999.0f };
+
+    // Self-ducking envelope follower
+    float duckEnv { 0.0f };
+    float duckGainSmooth { 1.0f };
+
+    // Smoothed controls
+    float smoothPreDelaySamp { 0.0f };
+    float smoothSize         { 1.0f };
+    float smoothDiff         { 0.78f };
+    float smoothMix          { 0.32f };
+    float smoothWidth        { 1.0f };
+    float smoothPower        { 1.0f };
+    float smoothFreeze       { 0.0f };
+    float smoothKillDry      { 0.0f };
+    float freezeEnergyEst    { 0.0f };
+
+    // Metering & OLED history
+    std::atomic<float> meterInL      { -72.0f };
+    std::atomic<float> meterInR      { -72.0f };
+    std::atomic<float> meterOutL     { -72.0f };
+    std::atomic<float> meterOutR     { -72.0f };
+    std::atomic<float> meterDuckGr   { 0.0f };
+    std::atomic<float> meterTailDb   { -72.0f };
+
+    std::array<std::atomic<float>, kHistorySize> tailHistory {};
+    std::array<std::atomic<float>, kHistorySize> duckHistory {};
+    std::atomic<int> historyWriteIdx { 0 };
+    int historySampleCounter { 0 };
+    int historyStepSamples   { 768 };
+    float historyTailSqAccum { 0.0f };
+    float historyDuckMax     { 0.0f };
+};
+} // namespace NVerb

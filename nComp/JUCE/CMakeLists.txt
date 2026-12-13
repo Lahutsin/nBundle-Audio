@@ -88,6 +88,11 @@ target_compile_definitions(nComp
     JUCE_VST3_CAN_REPLACE_VST2=0
 )
 
+target_include_directories(nComp
+  PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../Common"
+)
+
 target_link_libraries(nComp
   PRIVATE
     ${NCOMP_PRIVATE_LIBS}
@@ -103,14 +108,19 @@ if(NCOMP_BUILD_ANALYSIS)
     Source/Parameters.h
     Source/NCompProcessor.cpp
     Source/NCompProcessor.h
+    Source/PluginProcessor.cpp
+    Source/PluginProcessor.h
+    Source/PluginEditor.cpp
+    Source/PluginEditor.h
   )
 
-  target_include_directories(nCompAnalysis PRIVATE Source)
+  target_include_directories(nCompAnalysis PRIVATE Source "${CMAKE_CURRENT_SOURCE_DIR}/../../Common")
 
   target_compile_definitions(nCompAnalysis
     PRIVATE
       JUCE_WEB_BROWSER=0
       JUCE_USE_CURL=0
+      JucePlugin_Name="nComp"
   )
 
   target_link_libraries(nCompAnalysis

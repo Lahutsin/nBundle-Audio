@@ -1,0 +1,817 @@
+#include "PluginEditor.h"
+#include <algorithm>
+#include <cmath>
+
+namespace
+{
+constexpr int kBaseWidth  = 1060;
+constexpr int kBaseHeight = 540;
+constexpr std::array<float, 4> kScaleFactors { 0.75f, 1.0f, 1.25f, 1.5f };
+constexpr std::array<const char*, 4> kScaleLabels { "75%", "100%", "125%", "150%" };
+
+constexpr float kMinPlotHz = 20.0f;
+constexpr float kMaxPlotHz = 20000.0f;
+} // namespace
+
+// ============================================================================
+// DeEssOledDisplay
+// ============================================================================
+
+DeEssOledDisplay::DeEssOledDisplay(NDeEssAudioProcessor& proc)
+    : processor(proc)
+{
+    setMouseCursor(juce::MouseCursor::CrosshairCursor);
+}
+
+void DeEssOledDisplay::updateData(const NDeEss::MeterSnapshot& meters)
+{
+    latestMeters = meters;
+    processor.getDsp().copySpectrum(spectrum);
+    repaint();
+}
+
+juce::Rectangle<float> DeEssOledDisplay::getPlotArea() const noexcept
+{
+    const auto b = getLocalBounds().toFloat();
+    return juce::Rectangle<float>(b.getX() + 14.0f, b.getY() + 34.0f,
+                                  b.getWidth() - 52.0f, b.getHeight() - 56.0f);
+}
+
+float DeEssOledDisplay::freqToX(float hz, const juce::Rectangle<float>& plot) const noexcept
+{
+    const float clamped = std::clamp(hz, kMinPlotHz, kMaxPlotHz);
+    const float norm = std::log(clamped / kMinPlotHz) / std::log(kMaxPlotHz / kMinPlotHz);
+    return plot.getX() + norm * plot.getWidth();
+}
+
+float DeEssOledDisplay::xToFreq(float x, const juce::Rectangle<float>& plot) const noexcept
+{
+    const float norm = std::clamp((x - plot.getX()) / std::max(1.0f, plot.getWidth()), 0.0f, 1.0f);
+    return kMinPlotHz * std::pow(kMaxPlotHz / kMinPlotHz, norm);
+}
+
+void DeEssOledDisplay::mouseDown(const juce::MouseEvent& e)
+{
+    dragStartThresh = nbundle::dsp::loadFloat(processor.getState(), NDeEss::params::threshold, -20.0f);
+    dragStartY = e.position.y;
+    mouseDrag(e);
+}
+
+void DeEssOledDisplay::mouseDrag(const juce::MouseEvent& e)
+{
+    const auto plot = getPlotArea();
+    if (!plot.contains(e.position.x, plot.getCentreY()) && !e.mouseWasDraggedSinceMouseDown())
+        return;
+
+    const float newFreq = std::clamp(xToFreq(e.position.x, plot), 1500.0f, 14000.0f);
+    nbundle::dsp::setParamPlain(processor.getState(), NDeEss::params::freq, newFreq);
+
+    if (e.mods.isShiftDown() || std::abs(e.position.y - dragStartY) > 6.0f)
+    {
+        const float dy = (e.position.y - dragStartY) * 0.16f;
+        const float newThresh = std::clamp(dragStartThresh - dy, -48.0f, 0.0f);
+        nbundle::dsp::setParamPlain(processor.getState(), NDeEss::params::threshold, newThresh);
+    }
+}
+
+void DeEssOledDisplay::paint(juce::Graphics& g)
+{
+    using namespace nbundle::theme;
+
+    const auto b = getLocalBounds().toFloat();
+    g.setColour(kSurfaceWell);
+    g.fillRoundedRectangle(b, 7.0f);
+
+    // Subtle OLED glass top gradient
+    g.setGradientFill(juce::ColourGradient(juce::Colour(0xff121620), b.getX(), b.getY(),
+                                           kSurfaceWell, b.getX(), b.getY() + 42.0f, false));
+    g.fillRoundedRectangle(b.reduced(1.0f), 6.0f);
+
+    g.setColour(kCardBorder);
+    g.drawRoundedRectangle(b.reduced(0.5f), 7.0f, 1.0f);
+
+    auto& state = processor.getState();
+    const int mode       = std::clamp(nbundle::dsp::loadInt(state, NDeEss::params::mode, 0), 0, NDeEss::params::kModeCount - 1);
+    const float freqHz   = nbundle::dsp::loadFloat(state, NDeEss::params::freq, 6500.0f);
+    const float widthQ   = nbundle::dsp::loadFloat(state, NDeEss::params::width, 1.6f);
+    const float maxRange = nbundle::dsp::loadFloat(state, NDeEss::params::range, 12.0f);
+    const bool relOn     = nbundle::dsp::loadBool(state, NDeEss::params::relative, true);
+    const bool deltaOn   = nbundle::dsp::loadBool(state, NDeEss::params::delta, false);
+    const bool bypassed  = nbundle::dsp::loadBool(state, NDeEss::params::bypass, false);
+
+    // ---- Top HUD Bar inside OLED ----
+    auto drawPill = [&](float x, float y, const juce::String& text, juce::Colour col) -> float
+    {
+        g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
+        const float w = static_cast<float>(juce::GlyphArrangement::getStringWidthInt(g.getCurrentFont(), text)) + 14.0f;
+        const juce::Rectangle<float> r(x, y, w, 17.0f);
+        g.setColour(col.withAlpha(0.16f));
+        g.fillRoundedRectangle(r, 3.5f);
+        g.setColour(col.withAlpha(0.55f));
+        g.drawRoundedRectangle(r, 3.5f, 0.8f);
+        g.setColour(col.brighter(0.20f));
+        g.drawText(text, r, juce::Justification::centred);
+        return x + w + 6.0f;
+    };
+
+    float pillX = 12.0f;
+    const juce::String modeLabel = (mode == NDeEss::params::kResonance)
+        ? "RESONANCE 16-BAND"
+        : juce::String(NDeEss::params::kModeNames[static_cast<size_t>(mode)]);
+    pillX = drawPill(pillX, 9.0f, modeLabel, bypassed ? kTextDim : kGold);
+    pillX = drawPill(pillX, 9.0f, relOn ? "AUTO RELATIVE" : "ABSOLUTE THRESH", relOn ? kSky : kTextMuted);
+    if (deltaOn)
+        pillX = drawPill(pillX, 9.0f, "DELTA LISTEN", kCoral);
+
+    // Top-right telemetry readouts
+    g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
+    g.setColour(kTextMuted);
+    g.drawText("FOCUS " + nbundle::fmtFreq(freqHz) + "   |   MAX " + juce::String(maxRange, 1) + " dB",
+               static_cast<int>(b.getWidth()) - 310, 9, 195, 17, juce::Justification::centredRight);
+
+    const juce::String grTxt = "GR -" + juce::String(latestMeters.currentGrDb, 1) + " dB";
+    g.setColour(latestMeters.currentGrDb > 0.3f ? kAmber : kTextMuted);
+    g.drawText(grTxt, static_cast<int>(b.getWidth()) - 108, 9, 96, 17, juce::Justification::centredRight);
+
+    // ---- Plot Area ----
+    const auto plot = getPlotArea();
+
+    // Subtle plot background
+    g.setColour(juce::Colour(0xff080a0e));
+    g.fillRoundedRectangle(plot, 4.0f);
+
+    // Focus Band Highlight Region
+    {
+        float x1 = plot.getX();
+        float x2 = plot.getRight();
+
+        if (mode == NDeEss::params::kSplit || mode == NDeEss::params::kMaster)
+        {
+            x1 = freqToX(freqHz, plot);
+            x2 = plot.getRight();
+        }
+        else if (mode == NDeEss::params::kResonance)
+        {
+            const float halfOct = std::clamp(1.22f / std::sqrt(std::max(0.4f, widthQ)), 0.30f, 1.55f);
+            x1 = freqToX(freqHz * std::pow(2.0f, -halfOct), plot);
+            x2 = freqToX(freqHz * std::pow(2.0f,  halfOct), plot);
+        }
+        else
+        {
+            const float bwOct = std::clamp(1.1f / std::max(0.4f, widthQ), 0.15f, 1.4f);
+            x1 = freqToX(freqHz * std::pow(2.0f, -0.5f * bwOct), plot);
+            x2 = freqToX(freqHz * std::pow(2.0f,  0.5f * bwOct), plot);
+        }
+
+        const juce::Colour bandCol = bypassed ? kTextDim : (mode == NDeEss::params::kResonance ? kSky : kGold);
+        g.setGradientFill(juce::ColourGradient(bandCol.withAlpha(0.11f), x1, plot.getY(),
+                                               bandCol.withAlpha(0.03f), x1, plot.getBottom(), false));
+        g.fillRect(x1, plot.getY(), std::max(4.0f, x2 - x1), plot.getHeight());
+
+        // Center focus frequency dashed line
+        const float cx = freqToX(freqHz, plot);
+        g.setColour(bandCol.withAlpha(0.45f));
+        const float dashes[2] = { 3.0f, 3.0f };
+        g.drawDashedLine(juce::Line<float>(cx, plot.getY(), cx, plot.getBottom()), dashes, 2, 1.0f);
+    }
+
+    // Frequency Gridlines & Labels
+    constexpr std::array<float, 9> kGridFreqs { 50.0f, 100.0f, 200.0f, 500.0f, 1000.0f, 2000.0f, 5000.0f, 10000.0f, 16000.0f };
+    constexpr std::array<const char*, 9> kGridLabels { "50", "100", "200", "500", "1k", "2k", "5k", "10k", "16k" };
+    g.setFont(juce::Font(juce::FontOptions(8.5f)));
+    for (size_t i = 0; i < kGridFreqs.size(); ++i)
+    {
+        const float gx = freqToX(kGridFreqs[i], plot);
+        g.setColour(kCardBorder.withAlpha(0.55f));
+        g.drawVerticalLine(juce::roundToInt(gx), plot.getY(), plot.getBottom());
+        g.setColour(kTextDim);
+        g.drawText(kGridLabels[i], juce::roundToInt(gx) - 16, juce::roundToInt(plot.getBottom()) + 3, 32, 12,
+                   juce::Justification::centred);
+    }
+
+    // Horizontal GR / dB Gridlines (0, -6, -12, -18, -24 dB)
+    constexpr std::array<int, 5> kGrTicks { 0, -6, -12, -18, -24 };
+    for (int i = 0; i < 5; ++i)
+    {
+        const float norm = static_cast<float>(i) / 4.0f;
+        const float gy = plot.getY() + norm * plot.getHeight();
+        g.setColour(i == 0 ? kBorderLight.withAlpha(0.65f) : kCardBorder.withAlpha(0.50f));
+        g.drawHorizontalLine(juce::roundToInt(gy), plot.getX(), plot.getRight());
+        g.setColour(i == 0 ? kTextMuted : kAmber.withAlpha(0.68f));
+        g.drawText(juce::String(kGrTicks[static_cast<size_t>(i)]) + " dB",
+                   juce::roundToInt(plot.getRight()) + 4, juce::roundToInt(gy) - 6, 32, 12,
+                   juce::Justification::centredLeft);
+    }
+
+    // Clip curves to plot area
+    {
+        juce::Graphics::ScopedSaveState ss(g);
+        g.reduceClipRegion(plot.toNearestInt());
+
+        auto specDbToY = [&](float db) -> float
+        {
+            const float norm = std::clamp((db + 72.0f) / 72.0f, 0.0f, 1.0f);
+            return plot.getBottom() - norm * plot.getHeight();
+        };
+
+        auto grDbToY = [&](float grDbNeg) -> float
+        {
+            const float norm = std::clamp(-grDbNeg / 24.0f, 0.0f, 1.0f);
+            return plot.getY() + norm * plot.getHeight();
+        };
+
+        // 1. Pre-processing FFT Spectrum (cool slate-blue)
+        juce::Path preStroke, preFill;
+        for (int i = 0; i < NDeEss::kSpectrumBins; ++i)
+        {
+            const float x = freqToX(NDeEss::Processor::binIndexToFreq(i), plot);
+            const float y = specDbToY(spectrum.preDb[static_cast<size_t>(i)]);
+            if (i == 0)
+            {
+                preStroke.startNewSubPath(x, y);
+                preFill.startNewSubPath(x, plot.getBottom());
+                preFill.lineTo(x, y);
+            }
+            else
+            {
+                preStroke.lineTo(x, y);
+                preFill.lineTo(x, y);
+            }
+        }
+        preFill.lineTo(plot.getRight(), plot.getBottom());
+        preFill.closeSubPath();
+
+        g.setColour(kSky.withAlpha(0.11f));
+        g.fillPath(preFill);
+        g.setColour(kSky.withAlpha(0.45f));
+        g.strokePath(preStroke, juce::PathStrokeType(1.1f));
+
+        // 2. Post-processing FFT Spectrum (crisp off-white / champagne)
+        juce::Path postStroke, postFill;
+        for (int i = 0; i < NDeEss::kSpectrumBins; ++i)
+        {
+            const float x = freqToX(NDeEss::Processor::binIndexToFreq(i), plot);
+            const float y = specDbToY(spectrum.postDb[static_cast<size_t>(i)]);
+            if (i == 0)
+            {
+                postStroke.startNewSubPath(x, y);
+                postFill.startNewSubPath(x, plot.getBottom());
+                postFill.lineTo(x, y);
+            }
+            else
+            {
+                postStroke.lineTo(x, y);
+                postFill.lineTo(x, y);
+            }
+        }
+        postFill.lineTo(plot.getRight(), plot.getBottom());
+        postFill.closeSubPath();
+
+        g.setColour(kGold.withAlpha(0.08f));
+        g.fillPath(postFill);
+        g.setColour(kTextMain.withAlpha(0.72f));
+        g.strokePath(postStroke, juce::PathStrokeType(1.3f));
+
+        // 3. Live Dynamic Attenuation Curve (anchored at 0 dB top line, dipping in amber/gold)
+        juce::Path grStroke, grFill;
+        for (int i = 0; i < NDeEss::kSpectrumBins; ++i)
+        {
+            const float x = freqToX(NDeEss::Processor::binIndexToFreq(i), plot);
+            const float y = grDbToY(spectrum.grCurveDb[static_cast<size_t>(i)]);
+            if (i == 0)
+            {
+                grStroke.startNewSubPath(x, y);
+                grFill.startNewSubPath(x, plot.getY());
+                grFill.lineTo(x, y);
+            }
+            else
+            {
+                grStroke.lineTo(x, y);
+                grFill.lineTo(x, y);
+            }
+        }
+        grFill.lineTo(plot.getRight(), plot.getY());
+        grFill.closeSubPath();
+
+        g.setGradientFill(juce::ColourGradient(kAmber.withAlpha(0.32f), plot.getX(), plot.getY(),
+                                               kCoral.withAlpha(0.14f), plot.getX(), plot.getBottom(), false));
+        g.fillPath(grFill);
+        g.setColour(bypassed ? kTextDim : kGoldBright);
+        g.strokePath(grStroke, juce::PathStrokeType(2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+        // 4. In Resonance mode, draw the 16 dynamic notch markers
+        if (mode == NDeEss::params::kResonance && !bypassed)
+        {
+            for (int r = 0; r < NDeEss::kResonanceBands; ++r)
+            {
+                const float rx = freqToX(spectrum.bandFreqsHz[static_cast<size_t>(r)], plot);
+                const float rGr = spectrum.bandGrDb[static_cast<size_t>(r)];
+                const float ry = grDbToY(-rGr);
+
+                g.setColour(kAmber.withAlpha(rGr > 0.25f ? 0.55f : 0.18f));
+                g.drawLine(rx, plot.getY(), rx, ry, 1.0f);
+
+                const float dotR = (rGr > 0.4f) ? 3.2f : 2.0f;
+                g.setColour(rGr > 0.4f ? kGoldBright : kTextMuted.withAlpha(0.45f));
+                g.fillEllipse(rx - dotR, ry - dotR, dotR * 2.0f, dotR * 2.0f);
+            }
+        }
+    }
+
+    // Subtle plot border
+    g.setColour(kCardBorder.withAlpha(0.85f));
+    g.drawRoundedRectangle(plot, 4.0f, 1.0f);
+
+    // Bottom-left legend
+    g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
+    g.setColour(kSky.withAlpha(0.75f));
+    g.drawText("PRE", 16, juce::roundToInt(b.getBottom()) - 18, 28, 12, juce::Justification::centredLeft);
+    g.setColour(kTextMain.withAlpha(0.80f));
+    g.drawText("POST", 46, juce::roundToInt(b.getBottom()) - 18, 32, 12, juce::Justification::centredLeft);
+    g.setColour(kGoldBright);
+    g.drawText("ATTEN", 82, juce::roundToInt(b.getBottom()) - 18, 40, 12, juce::Justification::centredLeft);
+}
+
+// ============================================================================
+// NDeEssAudioProcessorEditor
+// ============================================================================
+
+NDeEssAudioProcessorEditor::NDeEssAudioProcessorEditor(NDeEssAudioProcessor& p)
+    : AudioProcessorEditor(&p)
+    , processor(p)
+{
+    setLookAndFeel(&lookAndFeel);
+    auto& state = processor.getState();
+
+    // ---- Header Controls ----
+    powerBtn.setClickingTogglesState(true);
+    powerBtn.getProperties().set("powerIcon", true);
+    powerBtn.getProperties().set("accent", "eab354");
+    powerBtn.setToggleState(!nbundle::dsp::loadBool(state, NDeEss::params::bypass, false), juce::dontSendNotification);
+    powerBtn.onClick = [this]
+    {
+        nbundle::dsp::setParamPlain(processor.getState(), NDeEss::params::bypass,
+                                    powerBtn.getToggleState() ? 0.0f : 1.0f);
+    };
+    addAndMakeVisible(powerBtn);
+
+    prevPresetBtn.onClick = [this]
+    {
+        const int count = processor.getNumPrograms();
+        if (count > 0)
+        {
+            const int prev = (processor.getCurrentProgram() - 1 + count) % count;
+            processor.setCurrentProgram(prev);
+            currentUserPresetPath.clear();
+            updatePresetDisplay();
+        }
+    };
+    addAndMakeVisible(prevPresetBtn);
+
+    nextPresetBtn.onClick = [this]
+    {
+        const int count = processor.getNumPrograms();
+        if (count > 0)
+        {
+            const int next = (processor.getCurrentProgram() + 1) % count;
+            processor.setCurrentProgram(next);
+            currentUserPresetPath.clear();
+            updatePresetDisplay();
+        }
+    };
+    addAndMakeVisible(nextPresetBtn);
+
+    presetDisplay.onClick = [this]
+    {
+        if (presetBrowser)
+            presetBrowser->open();
+    };
+    addAndMakeVisible(presetDisplay);
+
+    savePresetBtn.getProperties().set("accent", "eab354");
+    savePresetBtn.onClick = [this] { savePresetDialog(); };
+    addAndMakeVisible(savePresetBtn);
+
+    // A/B Compare
+    slotABtn.setClickingTogglesState(false);
+    slotABtn.getProperties().set("accent", "eab354");
+    slotABtn.onClick = [this] { processor.selectSlot(false); refreshControlStates(); };
+    addAndMakeVisible(slotABtn);
+
+    copyABBtn.setTooltip("Copy active A/B slot to inactive slot");
+    copyABBtn.onClick = [this] { processor.copyActiveToInactive(); };
+    addAndMakeVisible(copyABBtn);
+
+    slotBBtn.setClickingTogglesState(false);
+    slotBBtn.getProperties().set("accent", "eab354");
+    slotBBtn.onClick = [this] { processor.selectSlot(true); refreshControlStates(); };
+    addAndMakeVisible(slotBBtn);
+
+    undoBtn.onClick = [this] { processor.getUndoManager().undo(); };
+    addAndMakeVisible(undoBtn);
+    redoBtn.onClick = [this] { processor.getUndoManager().redo(); };
+    addAndMakeVisible(redoBtn);
+
+    deltaBtn.getProperties().set("accent", "e87b4a");
+    deltaBtn.getProperties().set("solidOn", true);
+    deltaBtn.setTooltip("Audition only the removed sibilance & resonances");
+    addAndMakeVisible(deltaBtn);
+    buttonAttachments.push_back(std::make_unique<ButtonAttachment>(state, NDeEss::params::delta, deltaBtn));
+
+    autoBtn.getProperties().set("accent", "4ea8e8");
+    autoBtn.setTooltip("Relative/Auto Threshold: tracks sibilance relative to broadband vocal RMS");
+    addAndMakeVisible(autoBtn);
+    buttonAttachments.push_back(std::make_unique<ButtonAttachment>(state, NDeEss::params::relative, autoBtn));
+
+    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % static_cast<int>(kScaleFactors.size())); };
+    addAndMakeVisible(scaleBtn);
+
+    // ---- Upper Deck ----
+    oledDisplay = std::make_unique<DeEssOledDisplay>(processor);
+    addAndMakeVisible(*oledDisplay);
+    addAndMakeVisible(meterBridge);
+
+    // ---- Lower Deck: Mode Buttons ----
+    for (int m = 0; m < NDeEss::params::kModeCount; ++m)
+    {
+        auto& btn = modeBtns[static_cast<size_t>(m)];
+        btn.setButtonText(NDeEss::params::kModeShortNames[static_cast<size_t>(m)]);
+        btn.getProperties().set("accent", m == NDeEss::params::kResonance ? "4ea8e8" : "eab354");
+        btn.getProperties().set("solidOn", true);
+        btn.onClick = [this, m]
+        {
+            nbundle::dsp::setParamPlain(processor.getState(), NDeEss::params::mode, static_cast<float>(m));
+            refreshControlStates();
+        };
+        addAndMakeVisible(btn);
+    }
+
+    // ---- Lower Deck: Rotary Knobs ----
+    auto setupKnob = [this, &state](juce::Slider& s, const char* paramId,
+                                    const juce::String& accentHex, bool bipolar, double defVal)
+    {
+        nbundle::configureRotary(s, accentHex, bipolar, defVal);
+        addAndMakeVisible(s);
+        sliderAttachments.push_back(std::make_unique<SliderAttachment>(state, paramId, s));
+    };
+
+    setupKnob(freqSlider,      NDeEss::params::freq,      "eab354", false, 6500.0);
+    setupKnob(widthSlider,     NDeEss::params::width,     "eab354", false, 1.6);
+    setupKnob(thresholdSlider, NDeEss::params::threshold, "f0a038", false, -20.0);
+    setupKnob(rangeSlider,     NDeEss::params::range,     "f0a038", false, 12.0);
+    setupKnob(sharpnessSlider, NDeEss::params::sharpness, "4ea8e8", false, 55.0);
+    setupKnob(attackSlider,    NDeEss::params::attack,    "4ea8e8", false, 1.5);
+    setupKnob(releaseSlider,   NDeEss::params::release,   "4ea8e8", false, 65.0);
+    setupKnob(lookaheadSlider, NDeEss::params::lookahead, "4ea8e8", false, 1.5);
+    setupKnob(mixSlider,       NDeEss::params::mix,       "42c288", false, 100.0);
+    setupKnob(outputSlider,    NDeEss::params::output,    "42c288", true,  0.0);
+
+    // ---- Overlay Preset Browser (added LAST) ----
+    nbundle::PresetBrowser::Adapter adapter;
+    adapter.pluginName = "nDeEss";
+    adapter.filePatterns = "*.xml";
+    adapter.listPresets = [this]
+    {
+        std::vector<nbundle::PresetEntry> entries;
+        const int numFactory = static_cast<int>(NDeEss::presets::kFactoryPresets.size());
+        for (int i = 0; i < numFactory; ++i)
+        {
+            const auto& fp = NDeEss::presets::kFactoryPresets[static_cast<size_t>(i)];
+            nbundle::PresetEntry e;
+            e.key = "factory:" + juce::String(i);
+            e.name = fp.name;
+            e.category = fp.category;
+            e.isUser = false;
+            e.factoryIndex = i;
+            entries.push_back(std::move(e));
+        }
+
+        const auto userDir = getUserPresetDir();
+        if (userDir.isDirectory())
+        {
+            for (const auto& f : userDir.findChildFiles(juce::File::findFiles, true, "*.xml"))
+            {
+                nbundle::PresetEntry e;
+                e.key = "user:" + f.getFullPathName();
+                e.name = f.getFileNameWithoutExtension();
+                e.category = "User";
+                e.isUser = true;
+                e.file = f;
+                entries.push_back(std::move(e));
+            }
+        }
+        return entries;
+    };
+    adapter.getCurrentKey = [this]
+    {
+        if (currentUserPresetPath.isNotEmpty())
+            return "user:" + currentUserPresetPath;
+        return "factory:" + juce::String(processor.getCurrentProgram());
+    };
+    adapter.loadPreset = [this](const nbundle::PresetEntry& entry, juce::String& statusOut)
+    {
+        if (entry.isUser)
+        {
+            if (processor.loadPresetFromFile(entry.file))
+            {
+                currentUserPresetPath = entry.file.getFullPathName();
+                statusOut = "Loaded user preset: " + entry.name;
+                return true;
+            }
+            statusOut = "Failed to load preset.";
+            return false;
+        }
+        processor.setCurrentProgram(entry.factoryIndex);
+        currentUserPresetPath.clear();
+        statusOut = "Loaded factory preset: " + entry.name;
+        return true;
+    };
+    adapter.onSaveAs = [this] { savePresetDialog(); };
+    adapter.onInit = [this]
+    {
+        processor.setCurrentProgram(0);
+        currentUserPresetPath.clear();
+        updatePresetDisplay();
+    };
+    adapter.importPreset = [this](const juce::File& f, juce::String& statusOut)
+    {
+        if (processor.loadPresetFromFile(f))
+        {
+            currentUserPresetPath = f.getFullPathName();
+            statusOut = "Imported: " + f.getFileNameWithoutExtension();
+            return true;
+        }
+        statusOut = "Invalid preset XML file.";
+        return false;
+    };
+    adapter.getUserDirectory = [] { return getUserPresetDir(); };
+    adapter.onPresetChanged = [this]
+    {
+        updatePresetDisplay();
+        refreshControlStates();
+    };
+
+    presetBrowser = std::make_unique<nbundle::PresetBrowser>(std::move(adapter));
+    addChildComponent(*presetBrowser);
+
+    setSize(kBaseWidth, kBaseHeight);
+    updatePresetDisplay();
+    refreshControlStates();
+    startTimerHz(30);
+}
+
+NDeEssAudioProcessorEditor::~NDeEssAudioProcessorEditor()
+{
+    stopTimer();
+    setLookAndFeel(nullptr);
+}
+
+juce::File NDeEssAudioProcessorEditor::getUserPresetDir()
+{
+    auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+                   .getChildFile("nBundle Audio")
+                   .getChildFile("nDeEss")
+                   .getChildFile("Presets");
+    dir.createDirectory();
+    return dir;
+}
+
+void NDeEssAudioProcessorEditor::applyUiScale(int newScaleIndex)
+{
+    scaleIndex = std::clamp(newScaleIndex, 0, static_cast<int>(kScaleFactors.size()) - 1);
+    const float s = kScaleFactors[static_cast<size_t>(scaleIndex)];
+    scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
+    setTransform(juce::AffineTransform::scale(s));
+    setSize(kBaseWidth, kBaseHeight);
+}
+
+void NDeEssAudioProcessorEditor::savePresetDialog()
+{
+    fileChooser = std::make_unique<juce::FileChooser>(
+        "Save nDeEss Preset", getUserPresetDir().getChildFile("My DeEsser.xml"), "*.xml");
+
+    fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
+                             [this](const juce::FileChooser& fc)
+                             {
+                                 auto file = fc.getResult();
+                                 if (file != juce::File{})
+                                 {
+                                     if (!file.hasFileExtension(".xml"))
+                                         file = file.withFileExtension(".xml");
+                                     if (processor.savePresetToFile(file))
+                                     {
+                                         currentUserPresetPath = file.getFullPathName();
+                                         updatePresetDisplay();
+                                     }
+                                 }
+                             });
+}
+
+void NDeEssAudioProcessorEditor::updatePresetDisplay()
+{
+    if (currentUserPresetPath.isNotEmpty())
+    {
+        presetDisplay.setContent("USER", processor.getCurrentPresetName(), "User", nbundle::theme::kSky);
+        return;
+    }
+
+    const int idx = std::clamp(processor.getCurrentProgram(), 0,
+                               static_cast<int>(NDeEss::presets::kFactoryPresets.size()) - 1);
+    const auto& fp = NDeEss::presets::kFactoryPresets[static_cast<size_t>(idx)];
+    presetDisplay.setContent("FACTORY", fp.name, fp.category, nbundle::theme::kGold);
+}
+
+void NDeEssAudioProcessorEditor::refreshControlStates()
+{
+    auto& state = processor.getState();
+    const bool bypassed = nbundle::dsp::loadBool(state, NDeEss::params::bypass, false);
+    const int mode = std::clamp(nbundle::dsp::loadInt(state, NDeEss::params::mode, 0), 0, NDeEss::params::kModeCount - 1);
+
+    powerBtn.setToggleState(!bypassed, juce::dontSendNotification);
+    slotABtn.setToggleState(!processor.isSlotBActive(), juce::dontSendNotification);
+    slotBBtn.setToggleState(processor.isSlotBActive(), juce::dontSendNotification);
+
+    for (int m = 0; m < NDeEss::params::kModeCount; ++m)
+        modeBtns[static_cast<size_t>(m)].setToggleState(m == mode, juce::dontSendNotification);
+
+    undoBtn.setEnabled(processor.getUndoManager().canUndo());
+    redoBtn.setEnabled(processor.getUndoManager().canRedo());
+}
+
+void NDeEssAudioProcessorEditor::timerCallback()
+{
+    currentMeters = processor.getDsp().getMeters();
+    if (oledDisplay)
+        oledDisplay->updateData(currentMeters);
+
+    meterBridge.setLevels(currentMeters.inDbL, currentMeters.inDbR,
+                          currentMeters.outDbL, currentMeters.outDbR,
+                          currentMeters.currentGrDb, true);
+
+    refreshControlStates();
+    repaint();
+}
+
+void NDeEssAudioProcessorEditor::resized()
+{
+    // Header (y = 0..48)
+    const int hy = 11;
+    const int hh = 26;
+
+    powerBtn.setBounds(182, hy, 30, hh);
+
+    prevPresetBtn.setBounds(222, hy, 24, hh);
+    presetDisplay.setBounds(249, hy, 332, hh);
+    nextPresetBtn.setBounds(584, hy, 24, hh);
+    savePresetBtn.setBounds(612, hy, 48, hh);
+
+    slotABtn.setBounds(672, hy, 26, hh);
+    copyABBtn.setBounds(700, hy, 22, hh);
+    slotBBtn.setBounds(724, hy, 26, hh);
+
+    undoBtn.setBounds(760, hy, 48, hh);
+    redoBtn.setBounds(812, hy, 48, hh);
+
+    deltaBtn.setBounds(870, hy, 58, hh);
+    autoBtn.setBounds(934, hy, 54, hh);
+    scaleBtn.setBounds(996, hy, 52, hh);
+
+    // Upper Deck (y = 58..318, h = 260)
+    oledDisplay->setBounds(12, 58, 936, 260);
+    meterBridge.setBounds(958, 58, 90, 260);
+
+    // Lower Deck Cards (y = 328..528, h = 200)
+    focusCardRect     = { 12,  328, 310, 200 };
+    detectionCardRect = { 332, 328, 276, 200 };
+    dynamicsCardRect  = { 618, 328, 266, 200 };
+    outputCardRect    = { 894, 328, 154, 200 };
+
+    // Card 1: MODE & FOCUS
+    {
+        const int bx0 = focusCardRect.getX() + 10;
+        const int bw = 55;
+        const int bgap = 4;
+        for (int m = 0; m < NDeEss::params::kModeCount; ++m)
+            modeBtns[static_cast<size_t>(m)].setBounds(bx0 + m * (bw + bgap), focusCardRect.getY() + 30, bw, 24);
+
+        const int ky = focusCardRect.getY() + 94;
+        const int ks = 62;
+        freqSlider.setBounds(focusCardRect.getX() + 56, ky, ks, ks);
+        widthSlider.setBounds(focusCardRect.getX() + 192, ky, ks, ks);
+    }
+
+    // Card 2: DETECTION (3 knobs)
+    {
+        const int ks = 58;
+        const int ky = detectionCardRect.getY() + 74;
+        const int colW = (detectionCardRect.getWidth() - 18) / 3;
+        const int x0 = detectionCardRect.getX() + 9;
+        thresholdSlider.setBounds(x0 + colW * 0 + (colW - ks) / 2, ky, ks, ks);
+        rangeSlider.setBounds    (x0 + colW * 1 + (colW - ks) / 2, ky, ks, ks);
+        sharpnessSlider.setBounds(x0 + colW * 2 + (colW - ks) / 2, ky, ks, ks);
+    }
+
+    // Card 3: DYNAMICS (3 knobs)
+    {
+        const int ks = 58;
+        const int ky = dynamicsCardRect.getY() + 74;
+        const int colW = (dynamicsCardRect.getWidth() - 18) / 3;
+        const int x0 = dynamicsCardRect.getX() + 9;
+        attackSlider.setBounds   (x0 + colW * 0 + (colW - ks) / 2, ky, ks, ks);
+        releaseSlider.setBounds  (x0 + colW * 1 + (colW - ks) / 2, ky, ks, ks);
+        lookaheadSlider.setBounds(x0 + colW * 2 + (colW - ks) / 2, ky, ks, ks);
+    }
+
+    // Card 4: OUTPUT (2 knobs)
+    {
+        const int ks = 56;
+        const int ky = outputCardRect.getY() + 75;
+        const int colW = (outputCardRect.getWidth() - 14) / 2;
+        const int x0 = outputCardRect.getX() + 7;
+        mixSlider.setBounds   (x0 + colW * 0 + (colW - ks) / 2, ky, ks, ks);
+        outputSlider.setBounds(x0 + colW * 1 + (colW - ks) / 2, ky, ks, ks);
+    }
+
+    if (presetBrowser)
+        presetBrowser->setBounds(getLocalBounds());
+}
+
+void NDeEssAudioProcessorEditor::paint(juce::Graphics& g)
+{
+    using namespace nbundle::theme;
+
+    g.fillAll(kBgObsidian);
+
+    // Header surface
+    g.setColour(kBgHeader);
+    g.fillRect(0, 0, getWidth(), 48);
+    g.setColour(kCardBorder);
+    g.drawHorizontalLine(47, 0.0f, static_cast<float>(getWidth()));
+
+    // Brand badge
+    drawBrandBadge(g, { 14, 4, 162, 40 }, "nDeEss", "RESONANCE & DE-ESSER");
+
+    // Lower deck cards
+    nbundle::drawCard(g, focusCardRect,     "MODE & FOCUS", kGold);
+    nbundle::drawCard(g, detectionCardRect, "DETECTION",    kAmber);
+    nbundle::drawCard(g, dynamicsCardRect,  "DYNAMICS",     kSky);
+    nbundle::drawCard(g, outputCardRect,    "OUTPUT",       kEmerald);
+
+    auto& state = processor.getState();
+    const int mode       = std::clamp(nbundle::dsp::loadInt(state, NDeEss::params::mode, 0), 0, NDeEss::params::kModeCount - 1);
+    const float freqHz   = nbundle::dsp::loadFloat(state, NDeEss::params::freq, 6500.0f);
+    const float widthQ   = nbundle::dsp::loadFloat(state, NDeEss::params::width, 1.6f);
+    const float threshDb = nbundle::dsp::loadFloat(state, NDeEss::params::threshold, -20.0f);
+    const float rangeDb  = nbundle::dsp::loadFloat(state, NDeEss::params::range, 12.0f);
+    const float sharpPct = nbundle::dsp::loadFloat(state, NDeEss::params::sharpness, 55.0f);
+    const float attMs    = nbundle::dsp::loadFloat(state, NDeEss::params::attack, 1.5f);
+    const float relMs    = nbundle::dsp::loadFloat(state, NDeEss::params::release, 65.0f);
+    const float lookMs   = nbundle::dsp::loadFloat(state, NDeEss::params::lookahead, 1.5f);
+    const float mixPct   = nbundle::dsp::loadFloat(state, NDeEss::params::mix, 100.0f);
+    const float outDb    = nbundle::dsp::loadFloat(state, NDeEss::params::output, 0.0f);
+    const bool relOn     = nbundle::dsp::loadBool(state, NDeEss::params::relative, true);
+
+    // Knob readouts
+    nbundle::drawKnobReadout(g, freqSlider,      "FREQUENCY", nbundle::fmtFreq(freqHz));
+    nbundle::drawKnobReadout(g, widthSlider,     "WIDTH / Q", "Q " + juce::String(widthQ, 2));
+
+    nbundle::drawKnobReadout(g, thresholdSlider, "THRESH",    nbundle::fmtDb(threshDb, false));
+    nbundle::drawKnobReadout(g, rangeSlider,     "MAX RANGE", juce::String(rangeDb, 1) + " dB");
+    nbundle::drawKnobReadout(g, sharpnessSlider, "SHARPNESS", nbundle::fmtPct(sharpPct));
+
+    nbundle::drawKnobReadout(g, attackSlider,    "ATTACK",    nbundle::fmtMs(attMs));
+    nbundle::drawKnobReadout(g, releaseSlider,   "RELEASE",   nbundle::fmtMs(relMs));
+    nbundle::drawKnobReadout(g, lookaheadSlider, "LOOKAHEAD", nbundle::fmtMs(lookMs));
+
+    nbundle::drawKnobReadout(g, mixSlider,       "MIX",       nbundle::fmtPct(mixPct));
+    nbundle::drawKnobReadout(g, outputSlider,    "OUTPUT",    nbundle::fmtDb(outDb, true));
+
+    // Bottom status strips inside cards 2, 3, 4
+    auto drawCardFoot = [&](const juce::Rectangle<int>& card, const juce::String& text, juce::Colour col)
+    {
+        const auto strip = juce::Rectangle<float>(static_cast<float>(card.getX() + 10),
+                                                  static_cast<float>(card.getBottom() - 28),
+                                                  static_cast<float>(card.getWidth() - 20), 19.0f);
+        g.setColour(kSurfaceWell);
+        g.fillRoundedRectangle(strip, 4.0f);
+        g.setColour(kCardBorder);
+        g.drawRoundedRectangle(strip, 4.0f, 0.8f);
+        g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
+        g.setColour(col);
+        g.drawText(text, strip, juce::Justification::centred);
+    };
+
+    const juce::String detFoot = (mode == NDeEss::params::kResonance)
+        ? ("16-BAND NOTCH Q " + juce::String(2.4f + 6.6f * sharpPct * 0.01f, 1) + (relOn ? "  |  AUTO" : "  |  ABS"))
+        : (relOn ? "RELATIVE RMS TRACKING" : "ABSOLUTE LEVEL TRACKING");
+    drawCardFoot(detectionCardRect, detFoot, mode == NDeEss::params::kResonance ? kSky : kTextMuted);
+
+    const int latSmp = processor.getDsp().getLatencySamples();
+    drawCardFoot(dynamicsCardRect,
+                 "LATENCY: " + juce::String(lookMs, 2) + " ms (" + juce::String(latSmp) + " smp)",
+                 kTextMuted);
+
+    drawCardFoot(outputCardRect,
+                 "PEAK GR -" + juce::String(currentMeters.peakGrDb, 1) + " dB",
+                 currentMeters.peakGrDb > 0.3f ? kAmber : kTextMuted);
+}

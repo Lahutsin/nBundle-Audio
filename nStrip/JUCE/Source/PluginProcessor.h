@@ -5,6 +5,7 @@
 #include "Parameters.h"
 #include "NStripProcessor.h"
 #include "PresetLibrary.h"
+#include "NBundleDsp.h"
 
 class NStripAudioProcessor : public juce::AudioProcessor
 {
@@ -64,6 +65,7 @@ private:
     bool slotBActive { false };
     juce::ValueTree slotAState;
     juce::ValueTree slotBState;
+    nbundle::dsp::OutputSafetyGuard safetyGuard;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NStripAudioProcessor)
 };

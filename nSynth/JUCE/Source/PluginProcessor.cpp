@@ -111,6 +111,9 @@ void NSynthAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock
     constexpr int workers = -1;
 #endif
     engine.prepare (sampleRate, samplesPerBlock, workers);
+    safetyGuard.prepare (sampleRate);
+    safetyGuardUpper.prepare (sampleRate);
+    safetyGuardLower.prepare (sampleRate);
 }
 
 void NSynthAudioProcessor::audioWorkgroupContextChanged (const juce::AudioWorkgroup& workgroup)
@@ -144,6 +147,10 @@ void NSynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce:
     }
 
     engine.process (mix, upperPtr, lowerPtr, midi, bpm);
+
+    safetyGuard.process (mix);
+    if (upperPtr != nullptr) safetyGuardUpper.process (*upperPtr);
+    if (lowerPtr != nullptr) safetyGuardLower.process (*lowerPtr);
 
     for (auto l : { Layer::upper, Layer::lower })
         activeVoices[(size_t) toInt (l)] = engine.getActiveVoices (l);

@@ -18,6 +18,8 @@
 
 #include "NCompProcessor.h"
 #include "Parameters.h"
+#include "PluginProcessor.h"
+#include "PluginEditor.h"
 
 namespace
 {
@@ -971,6 +973,56 @@ int main(int argc, char* argv[])
 {
     juce::ScopedJuceInitialiser_GUI juceInitialiser;
     juce::ScopedNoDenormals noDenormals;
+
+    if (argc >= 3 && std::string(argv[1]) == "--screenshot")
+    {
+        NCompAudioProcessor processor;
+        processor.prepareToPlay(48000.0, 512);
+        // Load Classic VCA Glue (index 4 if available, else 1)
+        int presetIdx = 1;
+        for (int i = 1; i < processor.getNumPrograms(); ++i)
+        {
+            if (processor.getProgramName(i).containsIgnoreCase("Classic VCA Glue"))
+            {
+                presetIdx = i;
+                break;
+            }
+        }
+        processor.setCurrentProgram(presetIdx);
+
+        // Feed a warm signal so VU meters and OLED transfer dot show live compression
+        juce::AudioBuffer<float> buf(2, 512);
+        juce::MidiBuffer midi;
+        double phase = 0.0;
+        for (int block = 0; block < 40; ++block)
+        {
+            for (int i = 0; i < 512; ++i)
+            {
+                const float s = static_cast<float>(0.45 * std::sin(phase) + 0.15 * std::sin(phase * 3.0));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+                phase += kTwoPi * 220.0 / 48000.0;
+            }
+            processor.processBlock(buf, midi);
+        }
+
+        std::unique_ptr<juce::AudioProcessorEditor> editor(processor.createEditor());
+        editor->setVisible(true);
+
+        const auto img = editor->createComponentSnapshot(editor->getLocalBounds(), true, 2.0f);
+        const juce::File outFile(argv[2]);
+        outFile.deleteFile();
+        if (auto stream = outFile.createOutputStream())
+        {
+            juce::PNGImageFormat png;
+            png.writeImageToStream(img, *stream);
+            std::cout << "Saved 2x UI screenshot to " << outFile.getFullPathName()
+                      << " (" << img.getWidth() << "x" << img.getHeight() << ")\n";
+            return 0;
+        }
+        std::cerr << "Failed to write screenshot\n";
+        return 1;
+    }
 
     const std::string report = buildReport();
     std::cout << report;

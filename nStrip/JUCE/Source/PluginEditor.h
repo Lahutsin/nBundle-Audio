@@ -5,6 +5,8 @@
 #include <juce_dsp/juce_dsp.h>
 #include <juce_gui_extra/juce_gui_extra.h>
 #include "PluginProcessor.h"
+#include "NBundlePresetDisplay.h"
+#include "NBundlePresetBrowser.h"
 
 class NStripLookAndFeel : public juce::LookAndFeel_V4
 {
@@ -102,7 +104,9 @@ private:
     void timerCallback() override;
     void configureRotary(juce::Slider& s, const juce::String& accentHex, bool bipolar = false, double defaultVal = 0.0);
     void applyUiScale(int newScaleIndex);
-    void showPresetMenu();
+    void savePresetDialog();
+    void updatePresetDisplay();
+    static juce::File getUserPresetDir();
     void refreshControlStates();
 
     void drawCard(juce::Graphics& g, juce::Rectangle<int> area, const juce::String& title,
@@ -125,10 +129,11 @@ private:
     // Header Bar
     juce::ToggleButton powerBtn;
     juce::TextButton prevPresetBtn { "<" };
-    juce::TextButton presetNameBtn { "Init Console 76" };
+    nbundle::PresetDisplay presetDisplay;
     juce::TextButton nextPresetBtn { ">" };
-    juce::TextButton loadPresetBtn { "LOAD" };
     juce::TextButton savePresetBtn { "SAVE" };
+    std::unique_ptr<nbundle::PresetBrowser> presetBrowser;
+    juce::String currentUserPresetPath;
     juce::TextButton slotABtn { "A" };
     juce::TextButton copyABBtn { ">" };
     juce::TextButton slotBBtn { "B" };
@@ -215,21 +220,29 @@ private:
     juce::ToggleButton lfBellBtn { "BELL" };
     juce::Slider lfGainSlider;
     juce::Slider lfFreqSlider;
+    juce::Slider lfDynThreshSlider;
+    juce::Slider lfDynRangeSlider;
 
     juce::ToggleButton lmfEnableBtn { "ON" };
     juce::Slider lmfGainSlider;
     juce::Slider lmfFreqSlider;
     juce::Slider lmfQSlider;
+    juce::Slider lmfDynThreshSlider;
+    juce::Slider lmfDynRangeSlider;
 
     juce::ToggleButton hmfEnableBtn { "ON" };
     juce::Slider hmfGainSlider;
     juce::Slider hmfFreqSlider;
     juce::Slider hmfQSlider;
+    juce::Slider hmfDynThreshSlider;
+    juce::Slider hmfDynRangeSlider;
 
     juce::ToggleButton hfEnableBtn { "ON" };
     juce::ToggleButton hfBellBtn { "BELL" };
     juce::Slider hfGainSlider;
     juce::Slider hfFreqSlider;
+    juce::Slider hfDynThreshSlider;
+    juce::Slider hfDynRangeSlider;
 
     // Attachments
     std::vector<std::unique_ptr<SliderAttachment>> sliderAttachments;

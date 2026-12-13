@@ -1,0 +1,256 @@
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <vector>
+#include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_dsp/juce_dsp.h>
+#include "Parameters.h"
+#include "NBundleDsp.h"
+
+namespace NSat
+{
+struct MeterSnapshot
+{
+    float inDbL { -60.0f };
+    float inDbR { -60.0f };
+    float outDbL { -60.0f };
+    float outDbR { -60.0f };
+    float satActivityDb { 0.0f };
+    float autoGainDb { 0.0f };
+    std::array<float, 3> bandInDb { -60.0f, -60.0f, -60.0f };
+    std::array<float, 3> bandSatNorm { 0.0f, 0.0f, 0.0f };
+    float liveInPeak { 0.0f };
+    float liveOutPeak { 0.0f };
+};
+
+// First-order Antiderivative Antialiasing (ADAA1) Hard Clipper
+struct AdaaHardClip
+{
+    double xPrev { 0.0 };
+    bool initialized { false };
+
+    void reset() noexcept { xPrev = 0.0; initialized = false; }
+
+    static inline double f(double u) noexcept
+    {
+        return std::clamp(u, -1.0, 1.0);
+    }
+
+    static inline double F(double u) noexcept
+    {
+        const double au = std::abs(u);
+        return (au <= 1.0) ? (0.5 * u * u) : (au - 0.5);
+    }
+
+    inline double process(double x, double bias = 0.0) noexcept
+    {
+        const double fb = (bias == 0.0) ? 0.0 : f(bias);
+        if (!initialized)
+        {
+            initialized = true;
+            xPrev = x;
+            return f(x + bias) - fb;
+        }
+        const double dx = x - xPrev;
+        double y = 0.0;
+        if (std::abs(dx) < 1.0e-4)
+        {
+            y = f(0.5 * (x + xPrev) + bias) - fb;
+        }
+        else
+        {
+            const double F1 = F(x + bias) - x * fb;
+            const double F0 = F(xPrev + bias) - xPrev * fb;
+            y = (F1 - F0) / dx;
+        }
+        xPrev = x;
+        return y;
+    }
+};
+
+// First-order Antiderivative Antialiasing (ADAA1) Soft Clipper (atan-based)
+struct AdaaAtan
+{
+    double xPrev { 0.0 };
+    bool initialized { false };
+
+    void reset() noexcept { xPrev = 0.0; initialized = false; }
+
+    static inline double F(double u) noexcept
+    {
+        return u * std::atan(u) - 0.5 * std::log1p(u * u);
+    }
+
+    inline double process(double x, double bias = 0.0) noexcept
+    {
+        constexpr double invHalfPi = 2.0 / nbundle::dsp::kPi;
+        const double fb = (bias == 0.0) ? 0.0 : std::atan(bias);
+        if (!initialized)
+        {
+            initialized = true;
+            xPrev = x;
+            return (std::atan(x + bias) - fb) * invHalfPi;
+        }
+        const double dx = x - xPrev;
+        double y = 0.0;
+        if (std::abs(dx) < 1.0e-4)
+        {
+            y = (std::atan(0.5 * (x + xPrev) + bias) - fb) * invHalfPi;
+        }
+        else
+        {
+            const double F1 = F(x + bias) - x * fb;
+            const double F0 = F(xPrev + bias) - xPrev * fb;
+            y = ((F1 - F0) / dx) * invHalfPi;
+        }
+        xPrev = x;
+        return y;
+    }
+};
+
+class Processor
+{
+public:
+    Processor() = default;
+
+    void prepare(const juce::dsp::ProcessSpec& spec);
+    void reset();
+    void process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorValueTreeState& state);
+
+    int getLatencySamples() const noexcept { return currentLatencySamples.load(std::memory_order_relaxed); }
+    MeterSnapshot getMeterSnapshot() const noexcept;
+
+    // Pure mathematical transfer curve evaluation for UI visualization (x in [-1, 1])
+    static double evalTransferCurve(int modelIdx, double x, double drive01, double biasNorm) noexcept;
+
+private:
+    struct BandShaper
+    {
+        nbundle::dsp::AdaaTanh tanhShaper;
+        AdaaAtan atanShaper;
+        AdaaHardClip hardClipShaper;
+        nbundle::dsp::DcBlocker dcBlock;
+        nbundle::dsp::Biquad64 tapePreEmph;
+        nbundle::dsp::Biquad64 tapeDeEmph;
+        nbundle::dsp::Biquad64 tapeHeadBump;
+        int cachedTapeModel { -1 };
+        double cachedOsSr { 0.0 };
+        double tapeLpState { 0.0 };
+        double xfmrFluxState { 0.0 };
+
+        void prepare(double osSr) noexcept
+        {
+            dcBlock.prepare(osSr, 5.0);
+            reset();
+        }
+
+        void reset() noexcept
+        {
+            tanhShaper.reset();
+            atanShaper.reset();
+            hardClipShaper.reset();
+            dcBlock.reset();
+            tapePreEmph.reset();
+            tapeDeEmph.reset();
+            tapeHeadBump.reset();
+            cachedTapeModel = -1;
+            cachedOsSr = 0.0;
+            tapeLpState = 0.0;
+            xfmrFluxState = 0.0;
+        }
+
+        void updateTapeFilters(int modelIdx, double osSr) noexcept
+        {
+            if (cachedTapeModel == modelIdx && cachedOsSr == osSr)
+                return;
+            cachedTapeModel = modelIdx;
+            cachedOsSr = osSr;
+            if (modelIdx == 0) // TAPE 15: NAB pre/de-emphasis + 60 Hz head bump
+            {
+                tapePreEmph.setShelf(osSr, 2400.0, 0.65, 4.5, true);
+                tapeDeEmph.setShelf(osSr, 2400.0, 0.65, -4.5, true);
+                tapeHeadBump.setPeak(osSr, 60.0, 1.10, 1.5);
+            }
+            else if (modelIdx == 1) // TAPE 30: CCIR/AES pre/de-emphasis + 72 Hz head bump
+            {
+                tapePreEmph.setShelf(osSr, 3600.0, 0.65, 3.2, true);
+                tapeDeEmph.setShelf(osSr, 3600.0, 0.65, -3.2, true);
+                tapeHeadBump.setPeak(osSr, 72.0, 1.25, 0.9);
+            }
+            else
+            {
+                tapePreEmph.setUnity();
+                tapeDeEmph.setUnity();
+                tapeHeadBump.setUnity();
+            }
+        }
+    };
+
+    double processShaper(BandShaper& sh, int modelIdx, double x, double drive01, double biasNorm, double osSr) noexcept;
+    void updateOversampledState(int osIdx);
+
+    double baseSampleRate { 48000.0 };
+    int maxBlockSize { 512 };
+    int activeOsIdx { 1 };
+    double activeOsSampleRate { 96000.0 };
+
+    std::unique_ptr<juce::dsp::Oversampling<float>> os2x;
+    std::unique_ptr<juce::dsp::Oversampling<float>> os4x;
+
+    // Per-channel 3-band Linkwitz-Riley crossovers (at oversampled rate)
+    std::array<nbundle::dsp::LinkwitzRiley3Band, 2> crossovers;
+    double cachedLowXover { -1.0 };
+    double cachedHighXover { -1.0 };
+
+    // Per-channel, per-band shapers (2 channels x 3 bands)
+    std::array<std::array<BandShaper, 3>, 2> shapers;
+
+    // Wow & Flutter fractional delay lines (base sample rate)
+    static constexpr int kWowBufSize = 2048;
+    std::array<std::vector<double>, 2> wowBuffer;
+    int wowWritePos { 0 };
+    std::array<double, 2> wowPhase { 0.0, 1.3 };
+    std::array<double, 2> flutterPhase { 0.0, 2.1 };
+    double smoothedWowDepth { 0.0 };
+
+    // Latency-aligned dry delay buffer (base sample rate)
+    static constexpr int kDryDelaySize = 1024;
+    std::array<std::vector<float>, 2> dryDelayBuf;
+    int dryDelayWritePos { 0 };
+    juce::AudioBuffer<float> dryAlignedBuffer;
+
+    // Tilt Tone EQ (base sample rate)
+    std::array<nbundle::dsp::Biquad64, 2> toneLowShelf;
+    std::array<nbundle::dsp::Biquad64, 2> toneHighShelf;
+    double cachedToneDb { -999.0 };
+
+    // 1:1 K-Weighted Auto-Gain
+    std::array<nbundle::dsp::KWeightFilter, 2> kWeightIn;
+    std::array<nbundle::dsp::KWeightFilter, 2> kWeightWet;
+    double autoInEnergy { 1.0e-6 };
+    double autoWetEnergy { 1.0e-6 };
+    double smoothedAutoGain { 1.0 };
+
+    // Smoothers
+    double smoothedMix { 1.0 };
+    double smoothedOutGain { 1.0 };
+    double smoothedMsBal { 0.0 };
+    double smoothedBias { 0.0 };
+    std::array<double, 3> smoothedDrive { 0.32, 0.38, 0.25 };
+    std::array<double, 3> smoothedBandGain { 1.0, 1.0, 1.0 };
+
+    // Atomic meters
+    std::atomic<int> currentLatencySamples { 0 };
+    std::atomic<float> atomInDbL { -60.0f };
+    std::atomic<float> atomInDbR { -60.0f };
+    std::atomic<float> atomOutDbL { -60.0f };
+    std::atomic<float> atomOutDbR { -60.0f };
+    std::atomic<float> atomSatActivityDb { 0.0f };
+    std::atomic<float> atomAutoGainDb { 0.0f };
+    std::array<std::atomic<float>, 3> atomBandInDb;
+    std::array<std::atomic<float>, 3> atomBandSatNorm;
+    std::atomic<float> atomLiveInPeak { 0.0f };
+    std::atomic<float> atomLiveOutPeak { 0.0f };
+};
+} // namespace NSat

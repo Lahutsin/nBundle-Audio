@@ -190,6 +190,7 @@ void NDuckAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     }
 
     engine.process(mainBuffer, sidechain, midi, readSettings(), transport);
+    safetyGuard.process(mainBuffer);
     midi.clear();
 
     displayPhase.store(engine.getDisplayPhase());

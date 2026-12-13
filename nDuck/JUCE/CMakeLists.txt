@@ -113,6 +113,11 @@ foreach(plugin_target IN LISTS NDUCK_PLUGIN_TARGETS)
     ${NDUCK_UI_SOURCES}
   )
 
+  target_include_directories(${plugin_target}
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/../../Common"
+  )
+
   target_compile_definitions(${plugin_target}
     PRIVATE
       JUCE_WEB_BROWSER=0
@@ -166,7 +171,7 @@ if(NDUCK_BUILD_SNAPSHOT)
     ${NDUCK_UI_SOURCES}
   )
 
-  target_include_directories(nDuckSnapshot PRIVATE Source)
+  target_include_directories(nDuckSnapshot PRIVATE Source "${CMAKE_CURRENT_SOURCE_DIR}/../../Common")
 
   target_compile_definitions(nDuckSnapshot
     PRIVATE

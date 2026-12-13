@@ -1,0 +1,136 @@
+#pragma once
+
+#include <array>
+#include <memory>
+#include <juce_gui_extra/juce_gui_extra.h>
+#include "PluginProcessor.h"
+#include "NBundleTheme.h"
+#include "NBundleLookAndFeel.h"
+#include "NBundlePresetDisplay.h"
+#include "NBundlePresetBrowser.h"
+
+class VerbOledDisplay : public juce::Component
+{
+public:
+    explicit VerbOledDisplay(NVerbAudioProcessor& proc);
+
+    void updateData(const NVerb::MeterSnapshot& meters);
+    void paint(juce::Graphics& g) override;
+
+private:
+    float freqToX(float freqHz, juce::Rectangle<float> plot) const noexcept;
+    float dbToY(float db, juce::Rectangle<float> plot, float minDb, float maxDb) const noexcept;
+
+    NVerbAudioProcessor& processor;
+    NVerb::MeterSnapshot latestMeters {};
+    std::array<float, NVerb::Processor::kHistorySize> tailHistory {};
+    std::array<float, NVerb::Processor::kHistorySize> duckHistory {};
+};
+
+class VerbMeterBridge : public juce::Component
+{
+public:
+    void setMeters(const NVerb::MeterSnapshot& m);
+    void paint(juce::Graphics& g) override;
+
+private:
+    void drawLevelBar(juce::Graphics& g, juce::Rectangle<float> r, float levelDb, float peakDb);
+    void drawGrBar(juce::Graphics& g, juce::Rectangle<float> r, float grDb, float maxGrDb);
+
+    NVerb::MeterSnapshot snap {};
+    float peakInL  { -72.0f }, peakInR  { -72.0f };
+    float peakOutL { -72.0f }, peakOutR { -72.0f };
+};
+
+class NVerbAudioProcessorEditor : public juce::AudioProcessorEditor,
+                                  private juce::Timer
+{
+public:
+    explicit NVerbAudioProcessorEditor(NVerbAudioProcessor&);
+    ~NVerbAudioProcessorEditor() override;
+
+    void paint(juce::Graphics&) override;
+    void resized() override;
+    void refreshVisualsNow() { timerCallback(); }
+
+private:
+    using SliderAttachment = juce::AudioProcessorValueTreeState::SliderAttachment;
+    using ButtonAttachment = juce::AudioProcessorValueTreeState::ButtonAttachment;
+
+    void timerCallback() override;
+    void applyUiScale(int newScaleIndex);
+    void savePresetDialog();
+    void updatePresetDisplay();
+    void refreshControlStates();
+    static juce::File getUserPresetDir();
+    static juce::String fmtSec(double sec);
+    static juce::String fmtHz(double hz);
+
+    NVerbAudioProcessor& processor;
+    nbundle::LookAndFeel lookAndFeel;
+    int scaleIndex { 1 }; // 0=75%, 1=100%, 2=125%, 3=150%
+    NVerb::MeterSnapshot currentMeters {};
+    std::unique_ptr<juce::FileChooser> fileChooser;
+
+    // Header Bar
+    juce::ToggleButton powerBtn;
+    juce::TextButton prevPresetBtn { "<" };
+    nbundle::PresetDisplay presetDisplay;
+    juce::TextButton nextPresetBtn { ">" };
+    juce::TextButton savePresetBtn { "SAVE" };
+    std::unique_ptr<nbundle::PresetBrowser> presetBrowser;
+    juce::String currentUserPresetPath;
+
+    juce::TextButton slotABtn { "A" };
+    juce::TextButton copyABBtn { ">" };
+    juce::TextButton slotBBtn { "B" };
+    juce::TextButton undoBtn { "UNDO" };
+    juce::TextButton redoBtn { "REDO" };
+    juce::ToggleButton freezeBtn { "FREEZE" };
+    juce::ToggleButton killDryBtn { "KILL DRY" };
+    juce::TextButton scaleBtn { "100%" };
+
+    // Middle Row
+    std::array<juce::TextButton, NVerb::params::kModeCount> modeBtns;
+    std::unique_ptr<VerbOledDisplay> oledDisplay;
+    VerbMeterBridge meterBridge;
+
+    // Bottom Row: Main Space
+    juce::Slider decaySlider;
+    juce::Slider preDelaySlider;
+    juce::ToggleButton preDelaySyncBtn { "SYNC" };
+    juce::Slider sizeSlider;
+    juce::Slider diffusionSlider;
+    juce::Slider dampFreqSlider;
+
+    // Bottom Row: Mod & Ducking
+    juce::Slider modRateSlider;
+    juce::Slider modDepthSlider;
+    juce::Slider duckAmountSlider;
+    juce::Slider duckReleaseSlider;
+
+    // Bottom Row: Tail EQ
+    juce::Slider hpfFreqSlider;
+    juce::Slider lpfFreqSlider;
+    juce::Slider lowShelfSlider;
+    juce::Slider highShelfSlider;
+
+    // Bottom Row: Output & Mix
+    juce::Slider widthSlider;
+    juce::Slider mixSlider;
+
+    // Attachments
+    std::vector<std::unique_ptr<SliderAttachment>> sliderAttachments;
+    std::vector<std::unique_ptr<ButtonAttachment>> buttonAttachments;
+
+    // Card bounds for painting
+    juce::Rectangle<int> modeCardBounds;
+    juce::Rectangle<int> oledBounds;
+    juce::Rectangle<int> meterCardBounds;
+    juce::Rectangle<int> spaceCardBounds;
+    juce::Rectangle<int> modDuckCardBounds;
+    juce::Rectangle<int> tailEqCardBounds;
+    juce::Rectangle<int> outputCardBounds;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NVerbAudioProcessorEditor)
+};

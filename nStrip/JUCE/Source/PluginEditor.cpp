@@ -320,7 +320,29 @@ void StripOledDisplay::paintEqRta(juce::Graphics& g, juce::Rectangle<float> plot
         }
     }
 
-    // Composite EQ + Filter Curve
+    // Composite EQ + Filter Curve (live Dynamic EQ + subtle static reference when dynamic is active)
+    bool anyDynMoving = false;
+    for (float d : latestMeters.eqDynGainDb)
+        if (std::abs(d) > 0.05f) anyDynMoving = true;
+
+    if (anyDynMoving)
+    {
+        juce::Path staticCurve;
+        const int steps = std::max(64, static_cast<int>(plot.getWidth() * 0.5f));
+        for (int s = 0; s <= steps; ++s)
+        {
+            const float t = static_cast<float>(s) / static_cast<float>(steps);
+            const float x = plot.getX() + t * plot.getWidth();
+            const float f = xToFreq(x, plot);
+            const float db = static_cast<float>(processor.getDsp().evaluateEqAndFilterMagnitudeDb(f, state, sr, nullptr));
+            const float y = dbToY(db, plot);
+            if (s == 0) staticCurve.startNewSubPath(x, y);
+            else        staticCurve.lineTo(x, y);
+        }
+        g.setColour(kGold.withAlpha(0.32f));
+        g.strokePath(staticCurve, juce::PathStrokeType(1.1f));
+    }
+
     juce::Path curve;
     juce::Path fillCurve;
     const float zeroY = dbToY(0.0f, plot);
@@ -330,7 +352,7 @@ void StripOledDisplay::paintEqRta(juce::Graphics& g, juce::Rectangle<float> plot
         const float t = static_cast<float>(s) / static_cast<float>(steps);
         const float x = plot.getX() + t * plot.getWidth();
         const float f = xToFreq(x, plot);
-        const float db = static_cast<float>(processor.getDsp().evaluateEqAndFilterMagnitudeDb(f, state, sr));
+        const float db = static_cast<float>(processor.getDsp().evaluateEqAndFilterMagnitudeDb(f, state, sr, &latestMeters.eqDynGainDb));
         const float y = dbToY(db, plot);
         if (s == 0)
         {
@@ -673,46 +695,25 @@ NStripAudioProcessorEditor::NStripAudioProcessorEditor(NStripAudioProcessor& p)
     powerBtn.getProperties().set("powerIcon", true);
     attachToggle(powerBtn, NStrip::params::stripIn, "eab354", true);
 
-    for (auto* btn : { &prevPresetBtn, &presetNameBtn, &nextPresetBtn, &loadPresetBtn, &savePresetBtn,
+    for (auto* btn : { &prevPresetBtn, &nextPresetBtn, &savePresetBtn,
                        &slotABtn, &copyABBtn, &slotBBtn, &undoBtn, &redoBtn, &osBtn, &scaleBtn })
     {
         addAndMakeVisible(*btn);
     }
+    addAndMakeVisible(presetDisplay);
 
     slotABtn.getProperties().set("solidOn", true);
     slotBBtn.getProperties().set("solidOn", true);
 
-    prevPresetBtn.onClick = [this] {
-        const int n = processor.getNumPrograms();
-        if (n > 0) processor.setCurrentProgram((processor.getCurrentProgram() - 1 + n) % n);
+    prevPresetBtn.onClick = [this] { if (presetBrowser) presetBrowser->step(-1); };
+    nextPresetBtn.onClick = [this] { if (presetBrowser) presetBrowser->step(1); };
+    presetDisplay.onClick = [this]
+    {
+        if (!presetBrowser) return;
+        if (presetBrowser->isOpen()) presetBrowser->close();
+        else presetBrowser->open();
     };
-    nextPresetBtn.onClick = [this] {
-        const int n = processor.getNumPrograms();
-        if (n > 0) processor.setCurrentProgram((processor.getCurrentProgram() + 1) % n);
-    };
-    presetNameBtn.onClick = [this] { showPresetMenu(); };
-
-    loadPresetBtn.onClick = [this] {
-        fileChooser = std::make_unique<juce::FileChooser>("Load nStrip Preset", juce::File(), "*.nstrippreset");
-        fileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                                 [this](const juce::FileChooser& fc) {
-                                     if (fc.getResult().existsAsFile())
-                                         processor.loadPresetFromFile(fc.getResult());
-                                 });
-    };
-    savePresetBtn.onClick = [this] {
-        fileChooser = std::make_unique<juce::FileChooser>("Save nStrip Preset", juce::File(), "*.nstrippreset");
-        fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-                                 [this](const juce::FileChooser& fc) {
-                                     auto f = fc.getResult();
-                                     if (f != juce::File())
-                                     {
-                                         if (!f.hasFileExtension(".nstrippreset"))
-                                             f = f.withFileExtension(".nstrippreset");
-                                         processor.savePresetToFile(f);
-                                     }
-                                 });
-    };
+    savePresetBtn.onClick = [this] { savePresetDialog(); };
 
     slotABtn.onClick  = [this] { processor.selectSlot(false); };
     slotBBtn.onClick  = [this] { processor.selectSlot(true); };
@@ -842,23 +843,122 @@ NStripAudioProcessorEditor::NStripAudioProcessorEditor(NStripAudioProcessor& p)
 
     attachToggle(lfEnableBtn, NStrip::params::lfEnable, "e87b4a", false);
     attachToggle(lfBellBtn,   NStrip::params::lfBell,   "e87b4a", false);
-    attachSlider(lfGainSlider, NStrip::params::lfGain, "e87b4a", true,  0.0);
-    attachSlider(lfFreqSlider, NStrip::params::lfFreq, "e87b4a", false, 80.0);
+    attachSlider(lfGainSlider,      NStrip::params::lfGain,      "e87b4a", true,  0.0);
+    attachSlider(lfFreqSlider,      NStrip::params::lfFreq,      "e87b4a", false, 80.0);
+    attachSlider(lfDynThreshSlider, NStrip::params::lfDynThresh, "f0a038", false, -18.0);
+    attachSlider(lfDynRangeSlider,  NStrip::params::lfDynRange,  "42c288", true,  0.0);
 
     attachToggle(lmfEnableBtn, NStrip::params::lmfEnable, "4ea8e8", false);
-    attachSlider(lmfGainSlider, NStrip::params::lmfGain, "4ea8e8", true,  0.0);
-    attachSlider(lmfFreqSlider, NStrip::params::lmfFreq, "4ea8e8", false, 500.0);
-    attachSlider(lmfQSlider,    NStrip::params::lmfQ,    "4ea8e8", false, 1.0);
+    attachSlider(lmfGainSlider,      NStrip::params::lmfGain,      "4ea8e8", true,  0.0);
+    attachSlider(lmfFreqSlider,      NStrip::params::lmfFreq,      "4ea8e8", false, 500.0);
+    attachSlider(lmfQSlider,         NStrip::params::lmfQ,         "4ea8e8", false, 1.0);
+    attachSlider(lmfDynThreshSlider, NStrip::params::lmfDynThresh, "f0a038", false, -18.0);
+    attachSlider(lmfDynRangeSlider,  NStrip::params::lmfDynRange,  "42c288", true,  0.0);
 
     attachToggle(hmfEnableBtn, NStrip::params::hmfEnable, "42c288", false);
-    attachSlider(hmfGainSlider, NStrip::params::hmfGain, "42c288", true,  0.0);
-    attachSlider(hmfFreqSlider, NStrip::params::hmfFreq, "42c288", false, 2500.0);
-    attachSlider(hmfQSlider,    NStrip::params::hmfQ,    "42c288", false, 1.0);
+    attachSlider(hmfGainSlider,      NStrip::params::hmfGain,      "42c288", true,  0.0);
+    attachSlider(hmfFreqSlider,      NStrip::params::hmfFreq,      "42c288", false, 2500.0);
+    attachSlider(hmfQSlider,         NStrip::params::hmfQ,         "42c288", false, 1.0);
+    attachSlider(hmfDynThreshSlider, NStrip::params::hmfDynThresh, "f0a038", false, -18.0);
+    attachSlider(hmfDynRangeSlider,  NStrip::params::hmfDynRange,  "42c288", true,  0.0);
 
     attachToggle(hfEnableBtn, NStrip::params::hfEnable, "eab354", false);
     attachToggle(hfBellBtn,   NStrip::params::hfBell,   "eab354", false);
-    attachSlider(hfGainSlider, NStrip::params::hfGain, "eab354", true,  0.0);
-    attachSlider(hfFreqSlider, NStrip::params::hfFreq, "eab354", false, 8000.0);
+    attachSlider(hfGainSlider,      NStrip::params::hfGain,      "eab354", true,  0.0);
+    attachSlider(hfFreqSlider,      NStrip::params::hfFreq,      "eab354", false, 8000.0);
+    attachSlider(hfDynThreshSlider, NStrip::params::hfDynThresh, "f0a038", false, -18.0);
+    attachSlider(hfDynRangeSlider,  NStrip::params::hfDynRange,  "42c288", true,  0.0);
+
+    // Unified Overlay Preset Browser (added last so it renders on top)
+    {
+        nbundle::PresetBrowser::Adapter adapter;
+        adapter.pluginName = "nStrip";
+        adapter.filePatterns = "*.nstrippreset;*.xml";
+        adapter.getUserDirectory = [] { return getUserPresetDir(); };
+        adapter.listPresets = []
+        {
+            std::vector<nbundle::PresetEntry> entries;
+            const auto& factory = NStrip::presets::kFactoryPresets;
+            entries.reserve(factory.size() + 16);
+            for (size_t i = 0; i < factory.size(); ++i)
+            {
+                nbundle::PresetEntry e;
+                e.key = "factory:" + juce::String(static_cast<int>(i));
+                e.name = factory[i].name;
+                e.category = nbundle::cleanCategoryName(factory[i].category);
+                e.isUser = false;
+                e.factoryIndex = static_cast<int>(i);
+                entries.push_back(std::move(e));
+            }
+            const auto userDir = getUserPresetDir();
+            if (userDir.isDirectory())
+            {
+                auto files = userDir.findChildFiles(juce::File::findFiles, true, "*.nstrippreset;*.xml");
+                files.sort();
+                for (const auto& f : files)
+                {
+                    nbundle::PresetEntry e;
+                    e.key = "user:" + f.getFullPathName();
+                    e.name = f.getFileNameWithoutExtension();
+                    e.category = "User";
+                    e.isUser = true;
+                    e.file = f;
+                    entries.push_back(std::move(e));
+                }
+            }
+            return entries;
+        };
+        adapter.getCurrentKey = [this]() -> juce::String
+        {
+            if (currentUserPresetPath.isNotEmpty())
+                return "user:" + currentUserPresetPath;
+            return "factory:" + juce::String(processor.getCurrentProgram());
+        };
+        adapter.loadPreset = [this](const nbundle::PresetEntry& entry, juce::String& statusOut) -> bool
+        {
+            if (entry.isUser)
+            {
+                if (processor.loadPresetFromFile(entry.file))
+                {
+                    currentUserPresetPath = entry.file.getFullPathName();
+                    statusOut = "Loaded user preset: " + entry.name;
+                    return true;
+                }
+                statusOut = "Failed to load preset file.";
+                return false;
+            }
+            currentUserPresetPath.clear();
+            processor.setCurrentProgram(entry.factoryIndex);
+            statusOut = "Loaded: " + entry.name + " (" + entry.category + ")";
+            return true;
+        };
+        adapter.onSaveAs = [this] { savePresetDialog(); };
+        adapter.onInit = [this]
+        {
+            currentUserPresetPath.clear();
+            processor.setCurrentProgram(0);
+        };
+        adapter.importPreset = [this](const juce::File& src, juce::String& statusOut) -> bool
+        {
+            auto dir = getUserPresetDir();
+            dir.createDirectory();
+            auto dest = dir.getChildFile(src.getFileName());
+            if (src != dest)
+                src.copyFileTo(dest);
+            if (processor.loadPresetFromFile(dest))
+            {
+                currentUserPresetPath = dest.getFullPathName();
+                statusOut = "Imported: " + dest.getFileNameWithoutExtension();
+                return true;
+            }
+            statusOut = "Invalid nStrip preset file.";
+            return false;
+        };
+        adapter.onPresetChanged = [this] { updatePresetDisplay(); };
+
+        presetBrowser = std::make_unique<nbundle::PresetBrowser>(std::move(adapter));
+        addChildComponent(*presetBrowser);
+    }
 
     setSize(kBaseWidth, kBaseHeight);
     refreshControlStates();
@@ -891,32 +991,56 @@ void NStripAudioProcessorEditor::applyUiScale(int newScaleIndex)
     setSize(static_cast<int>(std::round(kBaseWidth * sc)), static_cast<int>(std::round(kBaseHeight * sc)));
 }
 
-void NStripAudioProcessorEditor::showPresetMenu()
+juce::File NStripAudioProcessorEditor::getUserPresetDir()
 {
-    juce::PopupMenu root;
-    std::map<juce::String, juce::PopupMenu> cats;
-    const auto& list = NStrip::presets::kFactoryPresets;
-    for (size_t i = 0; i < list.size(); ++i)
-    {
-        const juce::String cat(list[i].category);
-        cats[cat].addItem(static_cast<int>(i) + 1, juce::String(list[i].name), true,
-                          static_cast<int>(i) == processor.getCurrentProgram());
-    }
-    for (auto& kv : cats)
-        root.addSubMenu(kv.first, kv.second);
+    return juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
+        .getChildFile("nBundle Audio")
+        .getChildFile("nStrip")
+        .getChildFile("Presets");
+}
 
-    root.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&presetNameBtn),
-                       [this](int chosen) {
-                           if (chosen > 0)
-                               processor.setCurrentProgram(chosen - 1);
-                       });
+void NStripAudioProcessorEditor::savePresetDialog()
+{
+    auto dir = getUserPresetDir();
+    dir.createDirectory();
+    fileChooser = std::make_unique<juce::FileChooser>("Save nStrip Preset", dir, "*.nstrippreset");
+    fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
+                             [this](const juce::FileChooser& fc)
+                             {
+                                 auto f = fc.getResult();
+                                 if (f != juce::File())
+                                 {
+                                     if (!f.hasFileExtension(".nstrippreset"))
+                                         f = f.withFileExtension(".nstrippreset");
+                                     if (processor.savePresetToFile(f))
+                                     {
+                                         currentUserPresetPath = f.getFullPathName();
+                                         if (presetBrowser)
+                                             presetBrowser->refresh();
+                                         updatePresetDisplay();
+                                     }
+                                 }
+                             });
+}
+
+void NStripAudioProcessorEditor::updatePresetDisplay()
+{
+    const bool isUser = currentUserPresetPath.isNotEmpty();
+    juce::String cat;
+    if (!isUser)
+    {
+        const int idx = processor.getCurrentProgram();
+        if (idx >= 0 && idx < static_cast<int>(NStrip::presets::kFactoryPresets.size()))
+            cat = nbundle::cleanCategoryName(NStrip::presets::kFactoryPresets[static_cast<size_t>(idx)].category);
+    }
+    presetDisplay.setContent(isUser ? "USER" : "FACTORY", processor.getCurrentPresetName(), cat, kGold);
 }
 
 void NStripAudioProcessorEditor::refreshControlStates()
 {
     auto& state = processor.getState();
 
-    presetNameBtn.setButtonText(processor.getCurrentPresetName());
+    updatePresetDisplay();
     slotABtn.setToggleState(!processor.isSlotBActive(), juce::dontSendNotification);
     slotBBtn.setToggleState(processor.isSlotBActive(), juce::dontSendNotification);
 
@@ -970,10 +1094,11 @@ void NStripAudioProcessorEditor::resized()
     // Header Bar (y: 0..48)
     powerBtn.setBounds(108, 11, 28, 26);
     prevPresetBtn.setBounds(146, 11, 24, 26);
-    presetNameBtn.setBounds(174, 11, 224, 26);
-    nextPresetBtn.setBounds(402, 11, 24, 26);
-    loadPresetBtn.setBounds(434, 11, 48, 26);
+    presetDisplay.setBounds(174, 11, 276, 26);
+    nextPresetBtn.setBounds(454, 11, 24, 26);
     savePresetBtn.setBounds(486, 11, 48, 26);
+    if (presetBrowser)
+        presetBrowser->setBounds(0, 0, kBaseWidth, kBaseHeight);
 
     slotABtn.setBounds(546, 11, 26, 26);
     copyABBtn.setBounds(575, 11, 22, 26);
@@ -1137,26 +1262,34 @@ void NStripAudioProcessorEditor::resized()
     // LF Band Card
     lfEnableBtn.setBounds(eqBandCards[0].getRight() - 94, eqBandCards[0].getY() + 8, 38, 20);
     lfBellBtn.setBounds(eqBandCards[0].getRight() - 50, eqBandCards[0].getY() + 8, 42, 20);
-    lfGainSlider.setBounds(eqBandCards[0].getX() + 32, eqBandCards[0].getY() + 72, 74, 74);
-    lfFreqSlider.setBounds(eqBandCards[0].getRight() - 106, eqBandCards[0].getY() + 72, 74, 74);
+    lfGainSlider.setBounds(eqBandCards[0].getX() + 42, eqBandCards[0].getY() + 46, 56, 56);
+    lfFreqSlider.setBounds(eqBandCards[0].getRight() - 98, eqBandCards[0].getY() + 46, 56, 56);
+    lfDynThreshSlider.setBounds(eqBandCards[0].getX() + 50, eqBandCards[0].getY() + 154, 42, 42);
+    lfDynRangeSlider.setBounds(eqBandCards[0].getRight() - 92, eqBandCards[0].getY() + 154, 42, 42);
 
     // LMF Band Card
     lmfEnableBtn.setBounds(eqBandCards[1].getRight() - 48, eqBandCards[1].getY() + 8, 40, 20);
-    lmfGainSlider.setBounds(eqBandCards[1].getX() + 16, eqBandCards[1].getY() + 78, 62, 62);
-    lmfFreqSlider.setBounds(eqBandCards[1].getCentreX() - 31, eqBandCards[1].getY() + 78, 62, 62);
-    lmfQSlider.setBounds(eqBandCards[1].getRight() - 78, eqBandCards[1].getY() + 78, 62, 62);
+    lmfGainSlider.setBounds(eqBandCards[1].getX() + 18, eqBandCards[1].getY() + 48, 54, 54);
+    lmfFreqSlider.setBounds(eqBandCards[1].getCentreX() - 27, eqBandCards[1].getY() + 48, 54, 54);
+    lmfQSlider.setBounds(eqBandCards[1].getRight() - 72, eqBandCards[1].getY() + 48, 54, 54);
+    lmfDynThreshSlider.setBounds(eqBandCards[1].getX() + 50, eqBandCards[1].getY() + 154, 42, 42);
+    lmfDynRangeSlider.setBounds(eqBandCards[1].getRight() - 92, eqBandCards[1].getY() + 154, 42, 42);
 
     // HMF Band Card
     hmfEnableBtn.setBounds(eqBandCards[2].getRight() - 48, eqBandCards[2].getY() + 8, 40, 20);
-    hmfGainSlider.setBounds(eqBandCards[2].getX() + 16, eqBandCards[2].getY() + 78, 62, 62);
-    hmfFreqSlider.setBounds(eqBandCards[2].getCentreX() - 31, eqBandCards[2].getY() + 78, 62, 62);
-    hmfQSlider.setBounds(eqBandCards[2].getRight() - 78, eqBandCards[2].getY() + 78, 62, 62);
+    hmfGainSlider.setBounds(eqBandCards[2].getX() + 18, eqBandCards[2].getY() + 48, 54, 54);
+    hmfFreqSlider.setBounds(eqBandCards[2].getCentreX() - 27, eqBandCards[2].getY() + 48, 54, 54);
+    hmfQSlider.setBounds(eqBandCards[2].getRight() - 72, eqBandCards[2].getY() + 48, 54, 54);
+    hmfDynThreshSlider.setBounds(eqBandCards[2].getX() + 50, eqBandCards[2].getY() + 154, 42, 42);
+    hmfDynRangeSlider.setBounds(eqBandCards[2].getRight() - 92, eqBandCards[2].getY() + 154, 42, 42);
 
     // HF Band Card
     hfEnableBtn.setBounds(eqBandCards[3].getRight() - 94, eqBandCards[3].getY() + 8, 38, 20);
     hfBellBtn.setBounds(eqBandCards[3].getRight() - 50, eqBandCards[3].getY() + 8, 42, 20);
-    hfGainSlider.setBounds(eqBandCards[3].getX() + 32, eqBandCards[3].getY() + 72, 74, 74);
-    hfFreqSlider.setBounds(eqBandCards[3].getRight() - 106, eqBandCards[3].getY() + 72, 74, 74);
+    hfGainSlider.setBounds(eqBandCards[3].getX() + 42, eqBandCards[3].getY() + 46, 56, 56);
+    hfFreqSlider.setBounds(eqBandCards[3].getRight() - 98, eqBandCards[3].getY() + 46, 56, 56);
+    hfDynThreshSlider.setBounds(eqBandCards[3].getX() + 50, eqBandCards[3].getY() + 154, 42, 42);
+    hfDynRangeSlider.setBounds(eqBandCards[3].getRight() - 92, eqBandCards[3].getY() + 154, 42, 42);
 }
 
 void NStripAudioProcessorEditor::drawCard(juce::Graphics& g, juce::Rectangle<int> area,
@@ -1224,6 +1357,42 @@ void NStripAudioProcessorEditor::paint(juce::Graphics& g)
     drawCard(g, eqBandCards[1], "LMF", kSky);
     drawCard(g, eqBandCards[2], "HMF", kEmerald);
     drawCard(g, eqBandCards[3], "HF",  kGold);
+
+    // Dynamic EQ Sub-Panels + Live Bipolar Activity Bars inside each EQ Band Card
+    for (int b = 0; b < 4; ++b)
+    {
+        const auto& card = eqBandCards[static_cast<size_t>(b)];
+        const auto sub = juce::Rectangle<float>(static_cast<float>(card.getX() + 8),
+                                                static_cast<float>(card.getY() + 122),
+                                                static_cast<float>(card.getWidth() - 16), 92.0f);
+        g.setColour(juce::Colour(0xff0f131a));
+        g.fillRoundedRectangle(sub, 5.0f);
+        g.setColour(kCardBorder.withAlpha(0.85f));
+        g.drawRoundedRectangle(sub.reduced(0.5f), 5.0f, 1.0f);
+
+        g.setFont(juce::FontOptions(8.5f, juce::Font::bold));
+        g.setColour(kTextMuted);
+        g.drawText("DYNAMIC EQ", static_cast<int>(sub.getX()) + 8, static_cast<int>(sub.getY()) + 4, 80, 12,
+                   juce::Justification::centredLeft);
+
+        const auto bar = juce::Rectangle<float>(sub.getRight() - 116.0f, sub.getY() + 7.5f, 108.0f, 5.0f);
+        g.setColour(juce::Colour(0xff191e28));
+        g.fillRoundedRectangle(bar, 2.5f);
+
+        const float midX = bar.getCentreX();
+        g.setColour(kCardBorder);
+        g.drawVerticalLine(juce::roundToInt(midX), bar.getY(), bar.getBottom());
+
+        const float dynDb = currentMeters.eqDynGainDb[static_cast<size_t>(b)];
+        const float norm = std::clamp(dynDb / 12.0f, -1.0f, 1.0f);
+        if (std::abs(norm) > 0.01f)
+        {
+            const float halfW = bar.getWidth() * 0.5f;
+            const float w = std::abs(norm) * halfW;
+            g.setColour(norm < 0.0f ? kAmber : kEmerald);
+            g.fillRoundedRectangle(norm < 0.0f ? (midX - w) : midX, bar.getY(), w, bar.getHeight(), 2.0f);
+        }
+    }
 
     // Preamp Live Saturation LED Bar at bottom of preampCard
     {
@@ -1308,19 +1477,27 @@ void NStripAudioProcessorEditor::paint(juce::Graphics& g)
     drawKnobReadout(g, eqScaleSlider, "SCALE", fmtPct(eqScaleSlider.getValue()));
     drawKnobReadout(g, eqAirSlider,   "AIR",   fmtDb(eqAirSlider.getValue()));
 
-    drawKnobReadout(g, lfGainSlider, "GAIN", fmtDb(lfGainSlider.getValue()));
-    drawKnobReadout(g, lfFreqSlider, "FREQ", fmtFreq(lfFreqSlider.getValue()));
+    drawKnobReadout(g, lfGainSlider,      "GAIN",   fmtDb(lfGainSlider.getValue()));
+    drawKnobReadout(g, lfFreqSlider,      "FREQ",   fmtFreq(lfFreqSlider.getValue()));
+    drawKnobReadout(g, lfDynThreshSlider, "THRESH", fmtDb(lfDynThreshSlider.getValue(), false));
+    drawKnobReadout(g, lfDynRangeSlider,  "RANGE",  fmtDb(lfDynRangeSlider.getValue()));
 
-    drawKnobReadout(g, lmfGainSlider, "GAIN", fmtDb(lmfGainSlider.getValue()));
-    drawKnobReadout(g, lmfFreqSlider, "FREQ", fmtFreq(lmfFreqSlider.getValue()));
-    drawKnobReadout(g, lmfQSlider,    "Q",    fmtQ(lmfQSlider.getValue()));
+    drawKnobReadout(g, lmfGainSlider,      "GAIN",   fmtDb(lmfGainSlider.getValue()));
+    drawKnobReadout(g, lmfFreqSlider,      "FREQ",   fmtFreq(lmfFreqSlider.getValue()));
+    drawKnobReadout(g, lmfQSlider,         "Q",      fmtQ(lmfQSlider.getValue()));
+    drawKnobReadout(g, lmfDynThreshSlider, "THRESH", fmtDb(lmfDynThreshSlider.getValue(), false));
+    drawKnobReadout(g, lmfDynRangeSlider,  "RANGE",  fmtDb(lmfDynRangeSlider.getValue()));
 
-    drawKnobReadout(g, hmfGainSlider, "GAIN", fmtDb(hmfGainSlider.getValue()));
-    drawKnobReadout(g, hmfFreqSlider, "FREQ", fmtFreq(hmfFreqSlider.getValue()));
-    drawKnobReadout(g, hmfQSlider,    "Q",    fmtQ(hmfQSlider.getValue()));
+    drawKnobReadout(g, hmfGainSlider,      "GAIN",   fmtDb(hmfGainSlider.getValue()));
+    drawKnobReadout(g, hmfFreqSlider,      "FREQ",   fmtFreq(hmfFreqSlider.getValue()));
+    drawKnobReadout(g, hmfQSlider,         "Q",      fmtQ(hmfQSlider.getValue()));
+    drawKnobReadout(g, hmfDynThreshSlider, "THRESH", fmtDb(hmfDynThreshSlider.getValue(), false));
+    drawKnobReadout(g, hmfDynRangeSlider,  "RANGE",  fmtDb(hmfDynRangeSlider.getValue()));
 
-    drawKnobReadout(g, hfGainSlider, "GAIN", fmtDb(hfGainSlider.getValue()));
-    drawKnobReadout(g, hfFreqSlider, "FREQ", fmtFreq(hfFreqSlider.getValue()));
+    drawKnobReadout(g, hfGainSlider,      "GAIN",   fmtDb(hfGainSlider.getValue()));
+    drawKnobReadout(g, hfFreqSlider,      "FREQ",   fmtFreq(hfFreqSlider.getValue()));
+    drawKnobReadout(g, hfDynThreshSlider, "THRESH", fmtDb(hfDynThreshSlider.getValue(), false));
+    drawKnobReadout(g, hfDynRangeSlider,  "RANGE",  fmtDb(hfDynRangeSlider.getValue()));
 }
 
 juce::String NStripAudioProcessorEditor::fmtFreq(double hz)

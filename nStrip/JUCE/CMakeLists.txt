@@ -76,6 +76,11 @@ target_compile_definitions(nStrip
     JUCE_VST3_CAN_REPLACE_VST2=0
 )
 
+target_include_directories(nStrip
+  PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../Common"
+)
+
 target_link_libraries(nStrip
   PRIVATE
     ${NSTRIP_PRIVATE_LIBS}
@@ -98,7 +103,7 @@ if(NSTRIP_BUILD_ANALYSIS)
     Source/PresetLibrary.h
   )
 
-  target_include_directories(nStripAnalysis PRIVATE Source)
+  target_include_directories(nStripAnalysis PRIVATE Source "${CMAKE_CURRENT_SOURCE_DIR}/../../Common")
 
   target_compile_definitions(nStripAnalysis
     PRIVATE

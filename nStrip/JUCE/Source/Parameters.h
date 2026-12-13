@@ -91,21 +91,29 @@ static constexpr auto lfEnable      = "lfEnable";
 static constexpr auto lfBell        = "lfBell";
 static constexpr auto lfGain        = "lfGain";
 static constexpr auto lfFreq        = "lfFreq";
+static constexpr auto lfDynThresh   = "lfDynThresh";
+static constexpr auto lfDynRange    = "lfDynRange";
 
 static constexpr auto lmfEnable     = "lmfEnable";
 static constexpr auto lmfGain       = "lmfGain";
 static constexpr auto lmfFreq       = "lmfFreq";
 static constexpr auto lmfQ          = "lmfQ";
+static constexpr auto lmfDynThresh  = "lmfDynThresh";
+static constexpr auto lmfDynRange   = "lmfDynRange";
 
 static constexpr auto hmfEnable     = "hmfEnable";
 static constexpr auto hmfGain       = "hmfGain";
 static constexpr auto hmfFreq       = "hmfFreq";
 static constexpr auto hmfQ          = "hmfQ";
+static constexpr auto hmfDynThresh  = "hmfDynThresh";
+static constexpr auto hmfDynRange   = "hmfDynRange";
 
 static constexpr auto hfEnable      = "hfEnable";
 static constexpr auto hfBell        = "hfBell";
 static constexpr auto hfGain        = "hfGain";
 static constexpr auto hfFreq        = "hfFreq";
+static constexpr auto hfDynThresh   = "hfDynThresh";
+static constexpr auto hfDynRange    = "hfDynRange";
 
 // ============================================================================
 // Enumerations & Display Tables (100% Original Engineering Nomenclature)
@@ -318,6 +326,12 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     p.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID { lfFreq, 1 }, "LF Freq",
         juce::NormalisableRange<float>(30.0f, 450.0f, 0.5f, 0.45f), 80.0f));
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { lfDynThresh, 1 }, "LF Dyn Thresh",
+        juce::NormalisableRange<float>(-48.0f, 0.0f, 0.5f), -18.0f));
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { lfDynRange, 1 }, "LF Dyn Range",
+        juce::NormalisableRange<float>(-12.0f, 12.0f, 0.1f), 0.0f));
 
     // LMF Band
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { lmfEnable, 1 }, "LMF Enable", true));
@@ -330,6 +344,12 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     p.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID { lmfQ, 1 }, "LMF Q",
         juce::NormalisableRange<float>(0.40f, 4.00f, 0.01f, 0.50f), 1.00f));
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { lmfDynThresh, 1 }, "LMF Dyn Thresh",
+        juce::NormalisableRange<float>(-48.0f, 0.0f, 0.5f), -18.0f));
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { lmfDynRange, 1 }, "LMF Dyn Range",
+        juce::NormalisableRange<float>(-12.0f, 12.0f, 0.1f), 0.0f));
 
     // HMF Band
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { hmfEnable, 1 }, "HMF Enable", true));
@@ -342,6 +362,12 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     p.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID { hmfQ, 1 }, "HMF Q",
         juce::NormalisableRange<float>(0.40f, 4.00f, 0.01f, 0.50f), 1.00f));
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { hmfDynThresh, 1 }, "HMF Dyn Thresh",
+        juce::NormalisableRange<float>(-48.0f, 0.0f, 0.5f), -18.0f));
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { hmfDynRange, 1 }, "HMF Dyn Range",
+        juce::NormalisableRange<float>(-12.0f, 12.0f, 0.1f), 0.0f));
 
     // HF Band
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { hfEnable, 1 }, "HF Enable", true));
@@ -352,6 +378,12 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     p.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID { hfFreq, 1 }, "HF Freq",
         juce::NormalisableRange<float>(1500.0f, 22000.0f, 5.0f, 0.45f), 8000.0f));
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { hfDynThresh, 1 }, "HF Dyn Thresh",
+        juce::NormalisableRange<float>(-48.0f, 0.0f, 0.5f), -18.0f));
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { hfDynRange, 1 }, "HF Dyn Range",
+        juce::NormalisableRange<float>(-12.0f, 12.0f, 0.1f), 0.0f));
 
     return { p.begin(), p.end() };
 }

@@ -3,6 +3,8 @@
 #include <array>
 #include <juce_gui_extra/juce_gui_extra.h>
 #include "PluginProcessor.h"
+#include "NBundlePresetDisplay.h"
+#include "NBundlePresetBrowser.h"
 
 class MeterNeedleComponent : public juce::Component
 {
@@ -174,8 +176,9 @@ private:
     // Top toolbar buttons
     juce::TextButton presetPrevButton { "<" };
     juce::TextButton presetNextButton { ">" };
-    juce::TextButton presetOpenButton { "LOAD" };
     juce::TextButton presetSaveButton { "SAVE" };
+    nbundle::PresetDisplay presetDisplay;
+    std::unique_ptr<nbundle::PresetBrowser> presetBrowser;
     juce::TextButton abCopyButton { ">" };
     juce::TextButton abAButton { "A" };
     juce::TextButton abBButton { "B" };

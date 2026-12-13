@@ -72,6 +72,7 @@ void NStripAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     }
 
     dsp.process(mainBus, scPtr, apvts);
+    safetyGuard.process(mainBus);
 
     const int newLatency = dsp.getLatencySamples();
     if (newLatency != lastReportedLatency)

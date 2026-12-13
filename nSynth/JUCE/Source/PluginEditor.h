@@ -121,7 +121,7 @@ private:
         int limTicks { 0 };
     };
 
-    juce::Label title, voiceMeter, layerHint;
+    juce::Label title, subtitle, voiceMeter, layerHint;
     StereoMeter outputMeter;
     PresetDisplay presetDisplay;
     juce::TextButton prevPreset { "<" }, nextPreset { ">" }, savePreset { "SAVE" };

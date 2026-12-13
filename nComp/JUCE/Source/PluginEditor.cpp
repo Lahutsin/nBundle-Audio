@@ -125,16 +125,16 @@ void drawRecessedPanel(juce::Graphics& g, juce::Rectangle<float> area, float cor
     g.setColour(juce::Colours::black.withAlpha(0.45f));
     g.fillRoundedRectangle(area.expanded(0.5f).translated(0.0f, 1.0f), corner + 0.5f);
 
-    // Subtle vertical metallic gradient
-    juce::ColourGradient grad(juce::Colour::fromRGB(32, 36, 43), area.getX(), area.getY(),
-                              juce::Colour::fromRGB(23, 26, 32), area.getX(), area.getBottom(), false);
+    // Subtle vertical obsidian card gradient (unified nBundle Audio theme)
+    juce::ColourGradient grad(nbundle::theme::kCardTop, area.getX(), area.getY(),
+                              nbundle::theme::kCardBg, area.getX(), area.getBottom(), false);
     g.setGradientFill(grad);
     g.fillRoundedRectangle(area, corner);
 
-    // Inner dark bevel & top hairline sheen
-    g.setColour(juce::Colour::fromRGB(10, 12, 16));
-    g.drawRoundedRectangle(area, corner, 1.1f);
-    g.setColour(juce::Colours::white.withAlpha(0.06f));
+    // Crisp hairline border
+    g.setColour(nbundle::theme::kCardBorder);
+    g.drawRoundedRectangle(area, corner, 1.0f);
+    g.setColour(juce::Colours::white.withAlpha(0.04f));
     g.drawRoundedRectangle(area.reduced(1.0f), juce::jmax(1.0f, corner - 1.0f), 1.0f);
 }
 
@@ -1091,7 +1091,6 @@ NCompAudioProcessorEditor::NCompAudioProcessorEditor(NCompAudioProcessor& p)
     // Toolbar buttons
     configureToolbarButton(presetPrevButton);
     configureToolbarButton(presetNextButton);
-    configureToolbarButton(presetOpenButton);
     configureToolbarButton(presetSaveButton);
     configureToolbarButton(abCopyButton);
     configureToolbarButton(abAButton);
@@ -1104,6 +1103,14 @@ NCompAudioProcessorEditor::NCompAudioProcessorEditor(NCompAudioProcessor& p)
     configureToolbarButton(scaleButton);
     configureToolbarButton(meterModeButton);
 
+    addAndMakeVisible(presetDisplay);
+    presetDisplay.onClick = [this]
+    {
+        if (!presetBrowser) return;
+        if (presetBrowser->isOpen()) presetBrowser->close();
+        else presetBrowser->open();
+    };
+
     deltaButton.setTooltip("Audition Delta (Dry minus Wet) to hear exactly what is being compressed.");
     softClipButton.setTooltip("Enable transparent -0.3 dBFS mastering soft-clip ceiling on output.");
     osButton.setTooltip("Cycle oversampling factor (1x / 2x / 4x / 8x).");
@@ -1114,20 +1121,11 @@ NCompAudioProcessorEditor::NCompAudioProcessorEditor(NCompAudioProcessor& p)
     powerButton.setTooltip("Toggle processing bypass (click-free crossfade).");
     autoGainButton.setTooltip("Perceptual K-weighted automatic loudness compensation.");
 
-    presetBox.setTextWhenNothingSelected("Manual");
-    presetBox.setJustificationType(juce::Justification::centredLeft);
-    presetBox.setLookAndFeel(&lnf);
-    presetBox.setColour(juce::ComboBox::textColourId, juce::Colour::fromRGB(242, 238, 230));
-    presetBox.onChange = [this] { handlePresetSelectionChange(); };
-    addAndMakeVisible(presetBox);
-
-    rebuildPresetMenu();
     refreshPresetFileListAsync();
 
-    presetPrevButton.onClick = [this] { stepPreset(-1); };
-    presetNextButton.onClick = [this] { stepPreset(1); };
-    presetOpenButton.onClick = [this] { openPresetFile(); };
-    presetSaveButton.onClick = [this] { savePreset(false); };
+    presetPrevButton.onClick = [this] { if (presetBrowser) presetBrowser->step(-1); };
+    presetNextButton.onClick = [this] { if (presetBrowser) presetBrowser->step(1); };
+    presetSaveButton.onClick = [this] { savePreset(true); };
 
     abCopyButton.onClick = [this] { processor.copyActiveABSlotToInactive(); syncButtonsFromState(); };
     abAButton.onClick = [this] { processor.selectABSlot(0); setABButtonVisualState(true); };
@@ -1206,6 +1204,107 @@ NCompAudioProcessorEditor::NCompAudioProcessorEditor(NCompAudioProcessor& p)
     for (auto* s : getKnobSliders())
         s->addMouseListener(this, false);
 
+    // Unified Overlay Preset Browser (added last so it renders on top)
+    {
+        nbundle::PresetBrowser::Adapter adapter;
+        adapter.pluginName = "nComp";
+        adapter.filePatterns = "*.ncompreset;*.xml";
+        adapter.getUserDirectory = [this] { return processor.getUserPresetDirectory(); };
+        adapter.listPresets = [this]
+        {
+            std::vector<nbundle::PresetEntry> entries;
+            for (int i = 1; i < processor.getNumPrograms(); ++i)
+            {
+                const auto meta = processor.getFactoryPresetMeta(i);
+                nbundle::PresetEntry e;
+                e.key = "factory:" + juce::String(i);
+                e.name = meta.name;
+                e.category = nbundle::cleanCategoryName(meta.category);
+                e.isUser = false;
+                e.factoryIndex = i;
+                entries.push_back(std::move(e));
+            }
+            auto files = processor.getUserPresetFiles();
+            const auto dir = processor.getUserPresetDirectory();
+            for (const auto& f : files)
+            {
+                nbundle::PresetEntry e;
+                e.key = "user:" + f.getFullPathName();
+                auto rel = f.getRelativePathFrom(dir).replaceCharacter('\\', '/');
+                if (rel.endsWithIgnoreCase(".ncompreset"))
+                    rel = rel.dropLastCharacters(11);
+                e.name = rel;
+                e.category = "User";
+                e.isUser = true;
+                e.file = f;
+                entries.push_back(std::move(e));
+            }
+            return entries;
+        };
+        adapter.getCurrentKey = [this]() -> juce::String
+        {
+            if (processor.getCurrentPresetKind() == NCompAudioProcessor::PresetKind::factory)
+                return "factory:" + juce::String(processor.getCurrentProgram());
+            if (processor.getCurrentPresetKind() == NCompAudioProcessor::PresetKind::user)
+                return "user:" + processor.getCurrentPresetFile().getFullPathName();
+            return {};
+        };
+        adapter.loadPreset = [this](const nbundle::PresetEntry& entry, juce::String& statusOut) -> bool
+        {
+            if (entry.isUser)
+            {
+                juce::String err;
+                if (processor.loadPresetFromFile(entry.file, &err))
+                {
+                    syncButtonsFromState();
+                    syncPresetManager();
+                    repaint();
+                    statusOut = "Loaded user preset: " + entry.name;
+                    return true;
+                }
+                statusOut = err.isNotEmpty() ? err : "Failed to load preset.";
+                return false;
+            }
+            processor.setCurrentProgram(entry.factoryIndex);
+            syncButtonsFromState();
+            syncPresetManager();
+            repaint();
+            statusOut = "Loaded: " + entry.name + " (" + entry.category + ")";
+            return true;
+        };
+        adapter.onSaveAs = [this] { savePreset(true); };
+        adapter.onInit = [this]
+        {
+            processor.setCurrentProgram(1);
+            syncButtonsFromState();
+            syncPresetManager();
+            repaint();
+        };
+        adapter.importPreset = [this](const juce::File& src, juce::String& statusOut) -> bool
+        {
+            auto dir = processor.getUserPresetDirectory();
+            dir.createDirectory();
+            auto dest = dir.getChildFile(src.getFileName());
+            if (src != dest)
+                src.copyFileTo(dest);
+            juce::String err;
+            if (processor.loadPresetFromFile(dest, &err))
+            {
+                syncButtonsFromState();
+                syncPresetManager();
+                repaint();
+                statusOut = "Imported: " + dest.getFileNameWithoutExtension();
+                return true;
+            }
+            statusOut = err.isNotEmpty() ? err : "Invalid nComp preset file.";
+            return false;
+        };
+        adapter.onPresetChanged = [this] { syncPresetManager(); };
+
+        presetBrowser = std::make_unique<nbundle::PresetBrowser>(std::move(adapter));
+        addChildComponent(*presetBrowser);
+    }
+
     syncButtonsFromState();
     syncPresetManager();
 
@@ -1215,8 +1314,7 @@ NCompAudioProcessorEditor::NCompAudioProcessorEditor(NCompAudioProcessor& p)
 
 NCompAudioProcessorEditor::~NCompAudioProcessorEditor()
 {
-    presetBox.setLookAndFeel(nullptr);
-    for (auto* b : std::array<juce::TextButton*, 14>{ &presetPrevButton, &presetNextButton, &presetOpenButton, &presetSaveButton,
+    for (auto* b : std::array<juce::TextButton*, 13>{ &presetPrevButton, &presetNextButton, &presetSaveButton,
                                                       &abCopyButton, &abAButton, &abBButton, &undoButton, &redoButton,
                                                       &deltaButton, &softClipButton, &osButton, &scaleButton, &meterModeButton })
         b->setLookAndFeel(nullptr);
@@ -1236,9 +1334,9 @@ void NCompAudioProcessorEditor::rebuildCachedBackground()
     cachedBackground = juce::Image(juce::Image::ARGB, Layout::width, Layout::height, true);
     juce::Graphics g(cachedBackground);
 
-    // Obsidian anodized aluminum chassis gradient
-    juce::ColourGradient chassisGrad(juce::Colour::fromRGB(24, 27, 33), 0.0f, 0.0f,
-                                     juce::Colour::fromRGB(15, 17, 21), 0.0f, static_cast<float>(Layout::height), false);
+    // Obsidian anodized aluminum chassis gradient (unified nBundle Audio theme)
+    juce::ColourGradient chassisGrad(nbundle::theme::kBgObsidian.brighter(0.04f), 0.0f, 0.0f,
+                                     nbundle::theme::kSurfaceWell, 0.0f, static_cast<float>(Layout::height), false);
     g.setGradientFill(chassisGrad);
     g.fillAll();
 
@@ -1379,10 +1477,11 @@ void NCompAudioProcessorEditor::resized()
 
     powerButton.setBounds(100, ty, 30, bh);
     presetPrevButton.setBounds(142, ty, 26, bh);
-    presetBox.setBounds(172, ty, 316, bh);
-    presetNextButton.setBounds(492, ty, 26, bh);
-    presetOpenButton.setBounds(524, ty, 48, bh);
+    presetDisplay.setBounds(172, ty, 368, bh);
+    presetNextButton.setBounds(544, ty, 26, bh);
     presetSaveButton.setBounds(576, ty, 48, bh);
+    if (presetBrowser)
+        presetBrowser->setBounds(0, 0, Layout::width, Layout::height);
 
     abAButton.setBounds(638, ty, 26, bh);
     abCopyButton.setBounds(668, ty, 22, bh);
@@ -1690,7 +1789,9 @@ void NCompAudioProcessorEditor::refreshPresetFileListAsync()
 void NCompAudioProcessorEditor::applyUserPresetFiles(std::vector<juce::File> files)
 {
     userPresetFiles = std::move(files);
-    rebuildPresetMenu();
+    if (presetBrowser)
+        presetBrowser->refresh();
+    syncPresetManager();
 }
 
 void NCompAudioProcessorEditor::rebuildPresetMenu()
@@ -1744,15 +1845,25 @@ void NCompAudioProcessorEditor::syncPresetManager()
 {
     const bool dirty = processor.isCurrentPresetDirty();
     const auto presetName = processor.getCurrentPresetName();
-    const int currentItemId = getCurrentPresetItemId();
+    const auto kind = processor.getCurrentPresetKind();
 
-    syncingPresetBox = true;
-    presetBox.setTextWhenNothingSelected(dirty ? presetName + " *" : presetName);
-    if (currentItemId > 0)
-        presetBox.setSelectedId(currentItemId, juce::dontSendNotification);
-    syncingPresetBox = false;
+    juce::String tag = "MANUAL";
+    juce::String cat;
+    if (kind == NCompAudioProcessor::PresetKind::factory)
+    {
+        tag = "FACTORY";
+        const auto meta = processor.getFactoryPresetMeta(processor.getCurrentProgram());
+        cat = nbundle::cleanCategoryName(meta.category);
+    }
+    else if (kind == NCompAudioProcessor::PresetKind::user)
+    {
+        tag = "USER";
+        cat = "User";
+    }
 
-    presetBox.setTooltip(dirty ? presetName + " (Modified)" : presetName);
+    presetDisplay.setContent(tag, dirty ? (presetName + " *") : presetName, cat, lnf.getAccentColour());
+    presetDisplay.setTooltip(dirty ? presetName + " (Modified) — Click to browse presets"
+                                   : presetName + " — Click to browse presets");
 }
 
 void NCompAudioProcessorEditor::handlePresetSelectionChange()

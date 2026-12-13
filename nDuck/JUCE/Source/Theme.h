@@ -1,36 +1,34 @@
 #pragma once
 
 #include <juce_gui_basics/juce_gui_basics.h>
+#include "NBundleTheme.h"
 
-/** Colours and drawing helpers shared with the nComp look (dark panels, amber accent). */
+/** Colours and drawing helpers shared across the nBundle Audio Obsidian & Champagne Gold theme. */
 namespace NDuck::theme
 {
-inline juce::Colour lift(juce::Colour colour, float amount = 0.10f)
-{
-    const auto up = [amount] (float c) { return juce::jlimit(0.0f, 1.0f, c + (1.0f - c) * amount); };
-    return juce::Colour::fromFloatRGBA(up(colour.getFloatRed()), up(colour.getFloatGreen()), up(colour.getFloatBlue()), colour.getFloatAlpha());
-}
+// Keep helper signature for Widgets.cpp without washing out the Obsidian palette.
+inline juce::Colour lift(juce::Colour colour, float = 0.0f) { return colour; }
 
-inline const juce::Colour background = lift(juce::Colour::fromRGB(16, 18, 22));
-inline const juce::Colour body = lift(juce::Colour::fromRGB(23, 26, 31));
-inline const juce::Colour section = lift(juce::Colour::fromRGB(31, 35, 41));
-inline const juce::Colour toolbar = lift(juce::Colour::fromRGB(22, 25, 29));
-inline const juce::Colour glass = lift(juce::Colour::fromRGB(18, 21, 26));
-inline const juce::Colour outlineDark = juce::Colour::fromRGB(13, 16, 20);
-inline const juce::Colour outlineLight = juce::Colour::fromRGB(77, 83, 92).withAlpha(0.25f);
-inline const juce::Colour accent = juce::Colour::fromRGB(228, 166, 70);
-inline const juce::Colour accentBright = juce::Colour::fromRGB(241, 188, 97);
-inline const juce::Colour text = juce::Colour::fromRGB(238, 236, 228);
-inline const juce::Colour textDim = juce::Colour::fromRGB(160, 162, 166);
-inline const juce::Colour grid = juce::Colour::fromRGB(71, 76, 86);
+inline const juce::Colour background   = nbundle::theme::kBgObsidian;
+inline const juce::Colour body         = nbundle::theme::kBgObsidian;
+inline const juce::Colour section      = nbundle::theme::kCardBg;
+inline const juce::Colour toolbar      = nbundle::theme::kBgHeader;
+inline const juce::Colour glass        = nbundle::theme::kSurfaceWell;
+inline const juce::Colour outlineDark  = nbundle::theme::kCardBorder;
+inline const juce::Colour outlineLight = juce::Colours::white.withAlpha(0.05f);
+inline const juce::Colour accent       = nbundle::theme::kGold;
+inline const juce::Colour accentBright = nbundle::theme::kGoldBright;
+inline const juce::Colour text         = nbundle::theme::kTextMain;
+inline const juce::Colour textDim      = nbundle::theme::kTextMuted;
+inline const juce::Colour grid         = nbundle::theme::kBorderLight;
 
 // Signal colours (scope, analyzer)
-inline const juce::Colour scColour = juce::Colour::fromRGB(236, 104, 122);   // kick / sidechain
-inline const juce::Colour preColour = juce::Colour::fromRGB(132, 186, 110);  // track before ducking
-inline const juce::Colour postColour = juce::Colour::fromRGB(150, 196, 240); // track after ducking
-inline const juce::Colour good = juce::Colour::fromRGB(132, 206, 110);
-inline const juce::Colour warn = juce::Colour::fromRGB(236, 196, 92);
-inline const juce::Colour bad = juce::Colour::fromRGB(236, 104, 122);
+inline const juce::Colour scColour     = nbundle::theme::kRedAlert;  // kick / sidechain
+inline const juce::Colour preColour    = nbundle::theme::kEmerald;   // track before ducking
+inline const juce::Colour postColour   = nbundle::theme::kSky;       // track after ducking
+inline const juce::Colour good         = nbundle::theme::kEmerald;
+inline const juce::Colour warn         = nbundle::theme::kGold;
+inline const juce::Colour bad          = nbundle::theme::kRedAlert;
 
 inline juce::Font font(float height, int style = juce::Font::plain)
 {

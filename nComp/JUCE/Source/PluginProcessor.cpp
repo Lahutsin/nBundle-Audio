@@ -646,6 +646,7 @@ void NCompAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     }
 
     dsp.process(mainOutput, scBuffer, apvts, meterL, meterR, transferInputDb, transferOutputDb, transferReductionDb);
+    safetyGuard.process(mainOutput);
 
     const int currentLat = dsp.getLatencySamples();
     if (currentLat != lastReportedLatency.load(std::memory_order_relaxed))
