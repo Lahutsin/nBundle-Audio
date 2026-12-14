@@ -93,6 +93,8 @@ public:
     // Editor size persistence (uniform scale factor) - deliberately not a host parameter.
     float getSavedEditorScale() const noexcept { return editorScale.load(); }
     void setSavedEditorScale (float s) noexcept { editorScale = s; }
+    static float loadPersistedUiScale();
+    static void savePersistedUiScale (float s);
 
     int getActiveVoices (nsynth::Layer l) const noexcept { return activeVoices[(size_t) nsynth::toInt (l)].load(); }
 

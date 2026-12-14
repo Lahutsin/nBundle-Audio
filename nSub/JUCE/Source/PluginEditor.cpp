@@ -544,7 +544,7 @@ NSubAudioProcessorEditor::NSubAudioProcessorEditor(NSubAudioProcessor& p)
     addAndMakeVisible(autoGainBtn);
     buttonAttachments.push_back(std::make_unique<ButtonAttachment>(apvts, NSub::params::autoGain, autoGainBtn));
 
-    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4); };
+    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4, true); };
     addAndMakeVisible(scaleBtn);
 
     // Upper Deck
@@ -707,7 +707,9 @@ NSubAudioProcessorEditor::NSubAudioProcessorEditor(NSubAudioProcessor& p)
     updatePresetDisplay();
     refreshControlStates();
 
+    const float savedScale = nbundle::loadSavedUiScale("nSub", 1.0f);
     setSize(kBaseWidth, kBaseHeight);
+    applyUiScale(nbundle::nearestScaleIndex(savedScale, kScaleFactors), false);
     startTimerHz(30);
 }
 
@@ -790,14 +792,14 @@ void NSubAudioProcessorEditor::refreshControlStates()
     repaint();
 }
 
-void NSubAudioProcessorEditor::applyUiScale(int newScaleIndex)
+void NSubAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
 {
     scaleIndex = std::clamp(newScaleIndex, 0, 3);
     const float sc = kScaleFactors[static_cast<size_t>(scaleIndex)];
     scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
-    setTransform(juce::AffineTransform::scale(sc));
-    setSize(static_cast<int>(std::round(kBaseWidth * sc)),
-            static_cast<int>(std::round(kBaseHeight * sc)));
+    setScaleFactor(sc);
+    if (persist)
+        nbundle::saveUiScale("nSub", sc);
 }
 
 void NSubAudioProcessorEditor::timerCallback()

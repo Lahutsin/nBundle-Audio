@@ -11,6 +11,14 @@ juce::File userRootDirectory()
                .getChildFile ("nBundleAudio").getChildFile ("nSynth");
 }
 
+juce::File uiScaleFile()
+{
+    return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
+               .getChildFile ("nBundle Audio")
+               .getChildFile ("nSynth")
+               .getChildFile ("ui_scale.txt");
+}
+
 bool sameValues (const std::vector<float>& a, const std::vector<float>& b)
 {
     if (a.size() != b.size())
@@ -82,6 +90,31 @@ NSynthAudioProcessor::NSynthAudioProcessor()
     for (const auto& entry : nSynth::PresetLibrary::getFactoryEntries())
         if (entry.kind == nSynth::PresetKind::performance)
             factoryPerformances.push_back (entry);
+
+    editorScale.store (loadPersistedUiScale());
+}
+
+float NSynthAudioProcessor::loadPersistedUiScale()
+{
+    const auto file = uiScaleFile();
+    if (! file.existsAsFile())
+        return 1.0f;
+    const auto txt = file.loadFileAsString().trim();
+    if (txt.isEmpty())
+        return 1.0f;
+    const float val = txt.getFloatValue();
+    if (! std::isfinite (val) || val < 0.5f || val > 2.0f)
+        return 1.0f;
+    return val;
+}
+
+void NSynthAudioProcessor::savePersistedUiScale (float s)
+{
+    if (! std::isfinite (s) || s < 0.5f || s > 2.0f)
+        return;
+    const auto file = uiScaleFile();
+    file.getParentDirectory().createDirectory();
+    file.replaceWithText (juce::String (s, 3));
 }
 
 NSynthAudioProcessor::~NSynthAudioProcessor()

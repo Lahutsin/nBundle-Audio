@@ -457,7 +457,7 @@ NFilterAudioProcessorEditor::NFilterAudioProcessorEditor(NFilterAudioProcessor& 
     mixLockAtt = std::make_unique<ButtonAttachment>(apvts, NFilter::params::kMixLock, mixLockBtn);
     addAndMakeVisible(mixLockBtn);
 
-    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4); };
+    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4, true); };
     addAndMakeVisible(scaleBtn);
 
     // Upper Deck
@@ -693,7 +693,10 @@ NFilterAudioProcessorEditor::NFilterAudioProcessorEditor(NFilterAudioProcessor& 
     presetBrowser = std::make_unique<nbundle::PresetBrowser>(std::move(adapter));
     addChildComponent(*presetBrowser);
 
+    const float savedScale = nbundle::loadSavedUiScale("nFilter", 1.0f);
+    scaleIndex = nbundle::nearestScaleIndex(savedScale, kScales);
     setSize(kBaseW, kBaseH);
+    applyUiScale(scaleIndex, false);
     updatePresetDisplay();
     refreshControlStates();
     startTimerHz(30);
@@ -715,13 +718,14 @@ juce::File NFilterAudioProcessorEditor::getUserPresetDir()
     return dir;
 }
 
-void NFilterAudioProcessorEditor::applyUiScale(int newScaleIndex)
+void NFilterAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
 {
     scaleIndex = std::clamp(newScaleIndex, 0, 3);
     scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
     const float s = kScales[static_cast<size_t>(scaleIndex)];
-    setTransform(juce::AffineTransform::scale(s));
-    setSize(juce::roundToInt(kBaseW * s), juce::roundToInt(kBaseH * s));
+    setScaleFactor(s);
+    if (persist)
+        nbundle::saveUiScale("nFilter", s);
 }
 
 void NFilterAudioProcessorEditor::savePresetDialog()

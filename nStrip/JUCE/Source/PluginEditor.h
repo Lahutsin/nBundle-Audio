@@ -5,6 +5,7 @@
 #include <juce_dsp/juce_dsp.h>
 #include <juce_gui_extra/juce_gui_extra.h>
 #include "PluginProcessor.h"
+#include "NBundleLookAndFeel.h"
 #include "NBundlePresetDisplay.h"
 #include "NBundlePresetBrowser.h"
 
@@ -103,7 +104,7 @@ private:
 
     void timerCallback() override;
     void configureRotary(juce::Slider& s, const juce::String& accentHex, bool bipolar = false, double defaultVal = 0.0);
-    void applyUiScale(int newScaleIndex);
+    void applyUiScale(int newScaleIndex, bool persist = true);
     void savePresetDialog();
     void updatePresetDisplay();
     static juce::File getUserPresetDir();

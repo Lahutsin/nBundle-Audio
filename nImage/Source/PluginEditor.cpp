@@ -6,8 +6,8 @@ namespace
 {
 constexpr int kBaseW = 980;
 constexpr int kBaseH = 560;
-constexpr float kScaleFactors[4] = { 0.75f, 1.00f, 1.25f, 1.50f };
-constexpr const char* kScaleLabels[4] = { "75%", "100%", "125%", "150%" };
+constexpr std::array<float, 4> kScaleFactors { 0.75f, 1.00f, 1.25f, 1.50f };
+constexpr std::array<const char*, 4> kScaleLabels { "75%", "100%", "125%", "150%" };
 } // namespace
 
 // ============================================================================
@@ -522,7 +522,7 @@ NImageAudioProcessorEditor::NImageAudioProcessorEditor(NImageAudioProcessor& p)
         addAndMakeVisible(btn);
     }
 
-    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4); };
+    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4, true); };
     addAndMakeVisible(scaleBtn);
 
     // Upper Deck
@@ -692,6 +692,8 @@ NImageAudioProcessorEditor::NImageAudioProcessorEditor(NImageAudioProcessor& p)
     addChildComponent(*presetBrowser);
 
     setSize(kBaseW, kBaseH);
+    const int savedScaleIdx = nbundle::nearestScaleIndex(nbundle::loadSavedUiScale("nImage", 1.0f), kScaleFactors);
+    applyUiScale(savedScaleIdx, false);
     updatePresetDisplay();
     refreshControlStates();
     startTimerHz(30);
@@ -719,12 +721,15 @@ juce::String NImageAudioProcessorEditor::fmtBalance(double pct)
     return "R " + juce::String(v) + "%";
 }
 
-void NImageAudioProcessorEditor::applyUiScale(int newScaleIndex)
+void NImageAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
 {
     scaleIndex = std::clamp(newScaleIndex, 0, 3);
-    const float f = kScaleFactors[scaleIndex];
+    const float f = kScaleFactors[static_cast<size_t>(scaleIndex)];
+    scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
     setScaleFactor(f);
-    scaleBtn.setButtonText(kScaleLabels[scaleIndex]);
+    setSize(kBaseW, kBaseH);
+    if (persist)
+        nbundle::saveUiScale("nImage", f);
 }
 
 void NImageAudioProcessorEditor::savePresetDialog()

@@ -36,7 +36,7 @@ public:
     juce::Component& getContent() noexcept { return content; }
     static constexpr int kDesignWidth = NSynthAudioProcessor::kDesignWidth;
     static constexpr int kDesignHeight = NSynthAudioProcessor::kDesignHeight;
-    void setScale (float newScale);
+    void setScale (float newScale, bool persist = false);
     ModPage& getModPage (nsynth::Layer layer) noexcept { return *layers[(size_t) nsynth::toInt (layer)].modPage; }
     FxPage& getFxPage (nsynth::Layer layer) noexcept { return *layers[(size_t) nsynth::toInt (layer)].fxPage; }
     WaveBrowserPage& getWaveBrowserPage() noexcept { return *waveBrowserPage; }
@@ -100,6 +100,7 @@ private:
     NSynthLookAndFeel lnf;
     juce::Component content;
     float scale { 1.0f };
+    bool persistOnResize { false };
     uint32_t lastMidiParameterDrops { 0 };
     int midiWarningTicks { 0 };   // refresh ticks the MIDI overflow warning stays up
     int timerTicks { 0 };

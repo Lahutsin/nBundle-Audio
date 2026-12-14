@@ -1,6 +1,7 @@
 #include "PluginEditor.h"
 
 #include <cmath>
+#include "NBundleLookAndFeel.h"
 
 namespace
 {
@@ -1101,6 +1102,7 @@ NEQAudioProcessorEditor::NEQAudioProcessorEditor(NEQAudioProcessor& p)
     rebuildPathAttachments();
     refreshHeaderState();
     setSize(kBaseWidth, kBaseHeight);
+    applyUiScale(nbundle::nearestScaleIndex(nbundle::loadSavedUiScale("nEQ", 1.0f), kScaleFactors), false);
     startTimerHz(30);
 }
 
@@ -1170,11 +1172,15 @@ void NEQAudioProcessorEditor::rebuildPathAttachments()
     pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.hfDynRange, bands[3].dynRangeSlider));
 }
 
-void NEQAudioProcessorEditor::applyUiScale(int newScaleIndex)
+void NEQAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
 {
     scaleIndex = juce::jlimit(0, static_cast<int>(kScaleFactors.size()) - 1, newScaleIndex);
-    setScaleFactor(kScaleFactors[static_cast<size_t>(scaleIndex)]);
+    const float sc = kScaleFactors[static_cast<size_t>(scaleIndex)];
+    setScaleFactor(sc);
+    setSize(kBaseWidth, kBaseHeight);
     scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
+    if (persist)
+        nbundle::saveUiScale("nEQ", sc);
 }
 
 juce::File NEQAudioProcessorEditor::getUserPresetDir()

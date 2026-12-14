@@ -115,7 +115,7 @@ private:
     void timerCallback() override;
     void configureRotary(juce::Slider& s, const juce::String& accentHex, bool bipolar = false, double defaultVal = 0.0);
     void rebuildPathAttachments();
-    void applyUiScale(int scaleIndex);
+    void applyUiScale(int scaleIndex, bool persist = true);
     void savePresetDialog();
     void updatePresetDisplay();
     static juce::File getUserPresetDir();

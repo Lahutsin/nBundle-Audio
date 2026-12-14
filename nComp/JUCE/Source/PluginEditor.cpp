@@ -6,6 +6,7 @@
 #include <map>
 #include <thread>
 #include "Parameters.h"
+#include "NBundleLookAndFeel.h"
 
 namespace
 {
@@ -1319,6 +1320,7 @@ NCompAudioProcessorEditor::NCompAudioProcessorEditor(NCompAudioProcessor& p)
 
     startTimerHz(30);
     setSize(Layout::width, Layout::height);
+    applyUiScale(nbundle::loadSavedUiScale("nComp", 1.0f, 0.75f, 2.0f), false);
 }
 
 NCompAudioProcessorEditor::~NCompAudioProcessorEditor()
@@ -1762,11 +1764,14 @@ void NCompAudioProcessorEditor::updateTopologyAccent(int characterIdx)
         lbl->setColour(juce::Label::textColourId, accent);
 }
 
-void NCompAudioProcessorEditor::applyUiScale(float scale)
+void NCompAudioProcessorEditor::applyUiScale(float scale, bool persist)
 {
     currentUiScale = juce::jlimit(0.75f, 2.00f, scale);
     scaleButton.setButtonText(juce::String(juce::roundToInt(currentUiScale * 100.0f)) + "%");
     setScaleFactor(currentUiScale);
+    setSize(Layout::width, Layout::height);
+    if (persist)
+        nbundle::saveUiScale("nComp", currentUiScale);
 }
 
 void NCompAudioProcessorEditor::refreshPresetFileListAsync()

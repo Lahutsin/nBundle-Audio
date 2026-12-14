@@ -5,6 +5,8 @@ namespace
 {
 constexpr int kBaseWidth  = 1180;
 constexpr int kBaseHeight = 720;
+constexpr std::array<float, 4> kUiScales { 0.75f, 1.0f, 1.25f, 1.5f };
+constexpr std::array<const char*, 4> kScaleLabels { "75%", "100%", "125%", "150%" };
 
 const juce::Colour kBgObsidian   { 0xff0d0f13 };
 const juce::Colour kCardBg       { 0xff141820 };
@@ -733,7 +735,7 @@ NStripAudioProcessorEditor::NStripAudioProcessorEditor(NStripAudioProcessor& p)
         const int cur = static_cast<int>(std::lround(getParamPlain(processor.getState(), NStrip::params::oversampling, 1.0f)));
         setParamNormalized(processor.getState(), NStrip::params::oversampling, static_cast<float>((cur + 1) % 4));
     };
-    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4); };
+    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4, true); };
 
     // OLED Display & View Mode Buttons
     oledDisplay = std::make_unique<StripOledDisplay>(processor);
@@ -984,7 +986,9 @@ NStripAudioProcessorEditor::NStripAudioProcessorEditor(NStripAudioProcessor& p)
         addChildComponent(*presetBrowser);
     }
 
+    const float savedScale = nbundle::loadSavedUiScale("nStrip", 1.0f);
     setSize(kBaseWidth, kBaseHeight);
+    applyUiScale(nbundle::nearestScaleIndex(savedScale, kUiScales), false);
     refreshControlStates();
     startTimerHz(30);
 }
@@ -1004,15 +1008,14 @@ void NStripAudioProcessorEditor::configureRotary(juce::Slider& s, const juce::St
     s.getProperties().set("bipolar", bipolar);
 }
 
-void NStripAudioProcessorEditor::applyUiScale(int newScaleIndex)
+void NStripAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
 {
-    static constexpr std::array<float, 4> scales { 0.75f, 1.0f, 1.25f, 1.5f };
-    static constexpr std::array<const char*, 4> labels { "75%", "100%", "125%", "150%" };
     scaleIndex = std::clamp(newScaleIndex, 0, 3);
-    scaleBtn.setButtonText(labels[static_cast<size_t>(scaleIndex)]);
-    const float sc = scales[static_cast<size_t>(scaleIndex)];
-    setTransform(juce::AffineTransform::scale(sc));
-    setSize(static_cast<int>(std::round(kBaseWidth * sc)), static_cast<int>(std::round(kBaseHeight * sc)));
+    scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
+    const float sc = kUiScales[static_cast<size_t>(scaleIndex)];
+    setScaleFactor(sc);
+    if (persist)
+        nbundle::saveUiScale("nStrip", sc);
 }
 
 juce::File NStripAudioProcessorEditor::getUserPresetDir()

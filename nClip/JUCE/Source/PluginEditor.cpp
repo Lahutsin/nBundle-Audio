@@ -553,6 +553,7 @@ NClipAudioProcessorEditor::NClipAudioProcessorEditor(NClipAudioProcessor& p)
     refreshControlStates();
 
     setSize(kBaseWidth, kBaseHeight);
+    applyUiScale(nbundle::nearestScaleIndex(nbundle::loadSavedUiScale("nClip", 1.0f), kScales), false);
     startTimerHz(30);
 }
 
@@ -572,13 +573,15 @@ juce::File NClipAudioProcessorEditor::getUserPresetDir()
     return dir;
 }
 
-void NClipAudioProcessorEditor::applyUiScale(int newScaleIndex)
+void NClipAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
 {
     scaleIndex = std::clamp(newScaleIndex, 0, static_cast<int>(kScales.size()) - 1);
     const float sc = kScales[static_cast<size_t>(scaleIndex)];
     scaleBtn.setButtonText(juce::String(static_cast<int>(std::round(sc * 100.0f))) + "%");
     setScaleFactor(sc);
     setSize(kBaseWidth, kBaseHeight);
+    if (persist)
+        nbundle::saveUiScale("nClip", sc);
 }
 
 void NClipAudioProcessorEditor::savePresetDialog()

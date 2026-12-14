@@ -684,7 +684,7 @@ NVerbAudioProcessorEditor::NVerbAudioProcessorEditor(NVerbAudioProcessor& p)
     attachToggle(freezeBtn,  NVerb::params::freeze,  "42b8d4", true);
     attachToggle(mixLockBtn, NVerb::params::mixLock, "42c288", false);
     attachToggle(killDryBtn, NVerb::params::killDry, "e87b4a", false);
-    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4); };
+    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4, true); };
 
     // Middle Row: Mode Selector + OLED + Meter Bridge
     for (int i = 0; i < NVerb::params::kModeCount; ++i)
@@ -832,6 +832,8 @@ NVerbAudioProcessorEditor::NVerbAudioProcessorEditor(NVerbAudioProcessor& p)
     updatePresetDisplay();
     refreshControlStates();
     setSize(kBaseWidth, kBaseHeight);
+    const int savedScaleIdx = nbundle::nearestScaleIndex(nbundle::loadSavedUiScale("nVerb", 1.0f), kScaleFactors);
+    applyUiScale(savedScaleIdx, false);
     startTimerHz(30);
 }
 
@@ -851,13 +853,15 @@ juce::File NVerbAudioProcessorEditor::getUserPresetDir()
     return dir;
 }
 
-void NVerbAudioProcessorEditor::applyUiScale(int newScaleIndex)
+void NVerbAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
 {
     scaleIndex = juce::jlimit(0, 3, newScaleIndex);
     const float sc = kScaleFactors[static_cast<size_t>(scaleIndex)];
     scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
     setScaleFactor(sc);
     setSize(kBaseWidth, kBaseHeight);
+    if (persist)
+        nbundle::saveUiScale("nVerb", sc);
 }
 
 void NVerbAudioProcessorEditor::savePresetDialog()

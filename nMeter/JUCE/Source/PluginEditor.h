@@ -54,7 +54,7 @@ public:
 
 private:
     void timerCallback() override;
-    void applyScale(float newScale);
+    void applyUiScale(int newScaleIndex, bool persist = true);
     void syncPresetUi();
     void syncDynamicControls();
     void promptLoadReferenceFile();
@@ -133,7 +133,7 @@ private:
     NMeter::MeterSnapshot latestMeters;
     NMeter::VisualSnapshot latestVisual;
 
-    float uiScale { 1.0f };
+    int scaleIndex { 1 }; // 0=75%, 1=100%, 2=125%, 3=150%
     std::unique_ptr<nbundle::PresetBrowser> presetBrowser;
     std::unique_ptr<juce::FileChooser> fileChooser;
 

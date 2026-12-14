@@ -680,6 +680,7 @@ NTuneAudioProcessorEditor::NTuneAudioProcessorEditor(NTuneAudioProcessor& p)
     addChildComponent(*presetBrowser);
 
     setSize(kBaseW, kBaseH);
+    applyUiScale(nbundle::nearestScaleIndex(nbundle::loadSavedUiScale("nTune", 1.0f), kScales), false);
     updatePresetDisplay();
     refreshControlStates();
     startTimerHz(30);
@@ -701,13 +702,15 @@ juce::File NTuneAudioProcessorEditor::getUserPresetDir()
     return dir;
 }
 
-void NTuneAudioProcessorEditor::applyUiScale(int newScaleIndex)
+void NTuneAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
 {
-    scaleIndex = std::clamp(newScaleIndex, 0, 3);
+    scaleIndex = std::clamp(newScaleIndex, 0, static_cast<int>(kScales.size()) - 1);
     scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
-    const float s = kScales[static_cast<size_t>(scaleIndex)];
-    setTransform(juce::AffineTransform::scale(s));
-    setSize(juce::roundToInt(kBaseW * s), juce::roundToInt(kBaseH * s));
+    const float sc = kScales[static_cast<size_t>(scaleIndex)];
+    setScaleFactor(sc);
+    setSize(kBaseW, kBaseH);
+    if (persist)
+        nbundle::saveUiScale("nTune", sc);
 }
 
 void NTuneAudioProcessorEditor::savePresetDialog()

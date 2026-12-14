@@ -803,7 +803,7 @@ NConvAudioProcessorEditor::NConvAudioProcessorEditor(NConvAudioProcessor& p)
     loadIrBBtn.onClick = [this] { loadCustomIrDialog(true); };
     addAndMakeVisible(loadIrBBtn);
 
-    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4); };
+    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4, true); };
     addAndMakeVisible(scaleBtn);
 
     // Upper Deck
@@ -982,7 +982,10 @@ NConvAudioProcessorEditor::NConvAudioProcessorEditor(NConvAudioProcessor& p)
     presetBrowser = std::make_unique<nbundle::PresetBrowser>(std::move(adapter));
     addChildComponent(*presetBrowser);
 
+    const float savedScale = nbundle::loadSavedUiScale("nConv", 1.0f);
+    scaleIndex = nbundle::nearestScaleIndex(savedScale, kScales);
     setSize(kBaseW, kBaseH);
+    applyUiScale(scaleIndex, false);
     updatePresetDisplay();
     refreshControlStates();
     startTimerHz(30);
@@ -1004,13 +1007,14 @@ juce::File NConvAudioProcessorEditor::getUserPresetDir()
     return dir;
 }
 
-void NConvAudioProcessorEditor::applyUiScale(int newScaleIndex)
+void NConvAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
 {
     scaleIndex = std::clamp(newScaleIndex, 0, 3);
     scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
     const float s = kScales[static_cast<size_t>(scaleIndex)];
-    setTransform(juce::AffineTransform::scale(s));
-    setSize(juce::roundToInt(kBaseW * s), juce::roundToInt(kBaseH * s));
+    setScaleFactor(s);
+    if (persist)
+        nbundle::saveUiScale("nConv", s);
 }
 
 void NConvAudioProcessorEditor::savePresetDialog()

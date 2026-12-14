@@ -6,6 +6,8 @@ namespace
 {
 constexpr int kBaseWidth  = 1080;
 constexpr int kBaseHeight = 560;
+constexpr std::array<float, 4> kScales { 0.75f, 1.0f, 1.25f, 1.5f };
+constexpr std::array<const char*, 4> kScaleLabels { "75%", "100%", "125%", "150%" };
 
 juce::String fmtHzRate(double hz)
 {
@@ -446,7 +448,7 @@ NDelayAudioProcessorEditor::NDelayAudioProcessorEditor(NDelayAudioProcessor& p)
     copyABBtn.onClick = [this] { processor.copyActiveToInactive(); };
     undoBtn.onClick   = [this] { processor.getUndoManager().undo(); };
     redoBtn.onClick   = [this] { processor.getUndoManager().redo(); };
-    scaleBtn.onClick  = [this] { applyUiScale((scaleIndex + 1) % 4); };
+    scaleBtn.onClick  = [this] { applyUiScale((scaleIndex + 1) % 4, true); };
 
     // Upper OLED & shared MeterBridge
     oledDisplay = std::make_unique<DelayOledDisplay>(processor);
@@ -684,7 +686,10 @@ NDelayAudioProcessorEditor::NDelayAudioProcessorEditor(NDelayAudioProcessor& p)
         addChildComponent(*presetBrowser);
     }
 
+    const float savedScale = nbundle::loadSavedUiScale("nDelay", 1.0f);
+    scaleIndex = nbundle::nearestScaleIndex(savedScale, kScales);
     setSize(kBaseWidth, kBaseHeight);
+    applyUiScale(scaleIndex, false);
     refreshControlStates();
     startTimerHz(30);
 }
@@ -695,15 +700,14 @@ NDelayAudioProcessorEditor::~NDelayAudioProcessorEditor()
     setLookAndFeel(nullptr);
 }
 
-void NDelayAudioProcessorEditor::applyUiScale(int newScaleIndex)
+void NDelayAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
 {
-    static constexpr std::array<float, 4> scales { 0.75f, 1.0f, 1.25f, 1.5f };
-    static constexpr std::array<const char*, 4> labels { "75%", "100%", "125%", "150%" };
     scaleIndex = std::clamp(newScaleIndex, 0, 3);
-    scaleBtn.setButtonText(labels[static_cast<size_t>(scaleIndex)]);
-    const float sc = scales[static_cast<size_t>(scaleIndex)];
-    setTransform(juce::AffineTransform::scale(sc));
-    setSize(static_cast<int>(std::round(kBaseWidth * sc)), static_cast<int>(std::round(kBaseHeight * sc)));
+    scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
+    const float sc = kScales[static_cast<size_t>(scaleIndex)];
+    setScaleFactor(sc);
+    if (persist)
+        nbundle::saveUiScale("nDelay", sc);
 }
 
 juce::File NDelayAudioProcessorEditor::getUserPresetDir()

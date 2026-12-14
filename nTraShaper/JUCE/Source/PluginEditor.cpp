@@ -338,7 +338,7 @@ NTraShaperAudioProcessorEditor::NTraShaperAudioProcessorEditor(NTraShaperAudioPr
     clipAtt      = std::make_unique<ButtonAttachment>(state, NTraShaper::params::softClip,  clipBtn);
     autoAtt      = std::make_unique<ButtonAttachment>(state, NTraShaper::params::autoGain,  autoBtn);
 
-    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % static_cast<int>(kUiScales.size())); };
+    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % static_cast<int>(kUiScales.size()), true); };
     addAndMakeVisible(scaleBtn);
 
     // --- Upper OLED & MeterBridge ---
@@ -564,7 +564,9 @@ NTraShaperAudioProcessorEditor::NTraShaperAudioProcessorEditor(NTraShaperAudioPr
         }
     };
 
+    const float savedScale = nbundle::loadSavedUiScale("nTraShaper", 1.0f);
     setSize(kBaseWidth, kBaseHeight);
+    applyUiScale(nbundle::nearestScaleIndex(savedScale, kUiScales), false);
     refreshControlStates();
     updatePresetDisplay();
     startTimerHz(30);
@@ -586,13 +588,14 @@ juce::File NTraShaperAudioProcessorEditor::getUserPresetDir()
     return dir;
 }
 
-void NTraShaperAudioProcessorEditor::applyUiScale(int newScaleIndex)
+void NTraShaperAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
 {
     scaleIndex = std::clamp(newScaleIndex, 0, static_cast<int>(kUiScales.size()) - 1);
     const float sc = kUiScales[static_cast<size_t>(scaleIndex)];
     scaleBtn.setButtonText(juce::String(static_cast<int>(std::round(sc * 100.0f))) + "%");
-    setTransform(juce::AffineTransform::scale(sc));
-    setSize(kBaseWidth, kBaseHeight);
+    setScaleFactor(sc);
+    if (persist)
+        nbundle::saveUiScale("nTraShaper", sc);
 }
 
 void NTraShaperAudioProcessorEditor::savePresetDialog()

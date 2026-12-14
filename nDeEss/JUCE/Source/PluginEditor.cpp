@@ -651,7 +651,7 @@ NDeEssAudioProcessorEditor::NDeEssAudioProcessorEditor(NDeEssAudioProcessor& p)
     addAndMakeVisible(autoBtn);
     buttonAttachments.push_back(std::make_unique<ButtonAttachment>(state, NDeEss::params::relative, autoBtn));
 
-    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % static_cast<int>(kScaleFactors.size())); };
+    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % static_cast<int>(kScaleFactors.size()), true); };
     addAndMakeVisible(scaleBtn);
 
     // ---- Upper Deck ----
@@ -798,7 +798,10 @@ NDeEssAudioProcessorEditor::NDeEssAudioProcessorEditor(NDeEssAudioProcessor& p)
     presetBrowser = std::make_unique<nbundle::PresetBrowser>(std::move(adapter));
     addChildComponent(*presetBrowser);
 
+    const float savedScale = nbundle::loadSavedUiScale("nDeEss", 1.0f);
+    scaleIndex = nbundle::nearestScaleIndex(savedScale, kScaleFactors);
     setSize(kBaseWidth, kBaseHeight);
+    applyUiScale(scaleIndex, false);
     updatePresetDisplay();
     refreshControlStates();
     startTimerHz(30);
@@ -820,13 +823,14 @@ juce::File NDeEssAudioProcessorEditor::getUserPresetDir()
     return dir;
 }
 
-void NDeEssAudioProcessorEditor::applyUiScale(int newScaleIndex)
+void NDeEssAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
 {
     scaleIndex = std::clamp(newScaleIndex, 0, static_cast<int>(kScaleFactors.size()) - 1);
     const float s = kScaleFactors[static_cast<size_t>(scaleIndex)];
     scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
-    setTransform(juce::AffineTransform::scale(s));
-    setSize(kBaseWidth, kBaseHeight);
+    setScaleFactor(s);
+    if (persist)
+        nbundle::saveUiScale("nDeEss", s);
 }
 
 void NDeEssAudioProcessorEditor::savePresetDialog()

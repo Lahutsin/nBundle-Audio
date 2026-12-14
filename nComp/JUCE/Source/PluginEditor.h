@@ -133,7 +133,7 @@ private:
     bool syncButtonsFromState();
     void setABButtonVisualState(bool slotAActive);
     void updateTopologyAccent(int characterIdx);
-    void applyUiScale(float scale);
+    void applyUiScale(float scale, bool persist = true);
     std::array<juce::Slider*, 16> getKnobSliders();
     std::array<const juce::Slider*, 16> getKnobSliders() const;
     juce::Slider* findSliderForCaptionPoint(juce::Point<float> point);

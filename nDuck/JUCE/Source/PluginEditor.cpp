@@ -3,6 +3,7 @@
 #include <cmath>
 #include "FactoryPresets.h"
 #include "Theme.h"
+#include "NBundleLookAndFeel.h"
 
 using namespace NDuck::theme;
 namespace P = NDuck::params;
@@ -11,6 +12,7 @@ namespace
 {
 constexpr int kUserPresetIdBase = 1000;
 constexpr double kMatchMessageSeconds = 10.0;
+constexpr std::array<float, 4> kUiScales { 0.75f, 1.0f, 1.25f, 1.5f };
 
 struct Layout
 {
@@ -285,6 +287,7 @@ NDuckAudioProcessorEditor::NDuckAudioProcessorEditor(NDuckAudioProcessor& p)
     duckProcessor.addChangeListener(this);
 
     setSize(Layout::width, Layout::height);
+    applyUiScale(nbundle::nearestScaleIndex(nbundle::loadSavedUiScale("nDuck", 1.0f), kUiScales), false);
     updateCenterView();
     refreshPresetDisplay();
     timerCallback();
@@ -562,13 +565,16 @@ void NDuckAudioProcessorEditor::changeListenerCallback(juce::ChangeBroadcaster*)
     refreshPresetDisplay();
 }
 
-void NDuckAudioProcessorEditor::applyUiScale(int newScaleIndex)
+void NDuckAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
 {
-    static constexpr std::array<float, 4> kScales { 0.75f, 1.0f, 1.25f, 1.5f };
     static constexpr std::array<const char*, 4> kLabels { "75%", "100%", "125%", "150%" };
-    scaleIndex = juce::jlimit(0, 3, newScaleIndex);
+    scaleIndex = juce::jlimit(0, static_cast<int>(kUiScales.size()) - 1, newScaleIndex);
+    const float sc = kUiScales[static_cast<size_t>(scaleIndex)];
     scaleButton.setButtonText(kLabels[static_cast<size_t>(scaleIndex)]);
-    setScaleFactor(kScales[static_cast<size_t>(scaleIndex)]);
+    setScaleFactor(sc);
+    setSize(Layout::width, Layout::height);
+    if (persist)
+        nbundle::saveUiScale("nDuck", sc);
 }
 
 //==============================================================================

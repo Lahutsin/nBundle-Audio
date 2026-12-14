@@ -5,6 +5,8 @@ namespace
 {
 constexpr int kBaseWidth  = 980;
 constexpr int kBaseHeight = 560;
+constexpr std::array<float, 4> kScaleFactors { 0.75f, 1.0f, 1.25f, 1.5f };
+constexpr std::array<const char*, 4> kScaleLabels { "75%", "100%", "125%", "150%" };
 
 void setParamNormalized(juce::AudioProcessorValueTreeState& state, const juce::String& id, float plainVal)
 {
@@ -527,7 +529,7 @@ NLimitAudioProcessorEditor::NLimitAudioProcessorEditor(NLimitAudioProcessor& p)
     };
     addAndMakeVisible(osBtn);
 
-    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4); };
+    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4, true); };
     addAndMakeVisible(scaleBtn);
 
     resetMetersBtn.setTooltip("Reset LUFS & Peak Hold");
@@ -689,6 +691,8 @@ NLimitAudioProcessorEditor::NLimitAudioProcessorEditor(NLimitAudioProcessor& p)
     }
 
     setSize(kBaseWidth, kBaseHeight);
+    const int savedScaleIdx = nbundle::nearestScaleIndex(nbundle::loadSavedUiScale("nLimit", 1.0f), kScaleFactors);
+    applyUiScale(savedScaleIdx, false);
     updatePresetDisplay();
     refreshControlStates();
     startTimerHz(30);
@@ -708,14 +712,15 @@ juce::File NLimitAudioProcessorEditor::getUserPresetDir()
     return dir;
 }
 
-void NLimitAudioProcessorEditor::applyUiScale(int newScaleIndex)
+void NLimitAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
 {
     scaleIndex = juce::jlimit(0, 3, newScaleIndex);
-    static constexpr std::array<float, 4> scales { 0.75f, 1.0f, 1.25f, 1.5f };
-    static constexpr std::array<const char*, 4> labels { "75%", "100%", "125%", "150%" };
-    scaleBtn.setButtonText(labels[static_cast<size_t>(scaleIndex)]);
-    setScaleFactor(scales[static_cast<size_t>(scaleIndex)]);
+    const float sc = kScaleFactors[static_cast<size_t>(scaleIndex)];
+    scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
+    setScaleFactor(sc);
     setSize(kBaseWidth, kBaseHeight);
+    if (persist)
+        nbundle::saveUiScale("nLimit", sc);
 }
 
 void NLimitAudioProcessorEditor::savePresetDialog()

@@ -445,7 +445,7 @@ NAlignAudioProcessorEditor::NAlignAudioProcessorEditor(NAlignAudioProcessor& p)
     };
     addAndMakeVisible(resetBtn);
 
-    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4); };
+    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4, true); };
     addAndMakeVisible(scaleBtn);
 
     // Upper Deck
@@ -601,7 +601,10 @@ NAlignAudioProcessorEditor::NAlignAudioProcessorEditor(NAlignAudioProcessor& p)
     presetBrowser = std::make_unique<nbundle::PresetBrowser>(std::move(adapter));
     addChildComponent(*presetBrowser);
 
+    const float savedScale = nbundle::loadSavedUiScale("nAlign", 1.0f);
+    scaleIndex = nbundle::nearestScaleIndex(savedScale, kScales);
     setSize(kBaseW, kBaseH);
+    applyUiScale(scaleIndex, false);
     updatePresetDisplay();
     refreshControlStates();
     startTimerHz(30);
@@ -623,13 +626,14 @@ juce::File NAlignAudioProcessorEditor::getUserPresetDir()
     return dir;
 }
 
-void NAlignAudioProcessorEditor::applyUiScale(int newScaleIndex)
+void NAlignAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
 {
     scaleIndex = std::clamp(newScaleIndex, 0, 3);
     scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
     const float s = kScales[static_cast<size_t>(scaleIndex)];
-    setTransform(juce::AffineTransform::scale(s));
-    setSize(juce::roundToInt(kBaseW * s), juce::roundToInt(kBaseH * s));
+    setScaleFactor(s);
+    if (persist)
+        nbundle::saveUiScale("nAlign", s);
 }
 
 void NAlignAudioProcessorEditor::savePresetDialog()

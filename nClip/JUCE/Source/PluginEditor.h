@@ -40,7 +40,7 @@ private:
     using ButtonAttachment = juce::AudioProcessorValueTreeState::ButtonAttachment;
 
     void timerCallback() override;
-    void applyUiScale(int newScaleIndex);
+    void applyUiScale(int newScaleIndex, bool persist = true);
     void savePresetDialog();
     void updatePresetDisplay();
     void refreshControlStates();

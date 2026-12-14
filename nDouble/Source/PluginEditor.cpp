@@ -487,7 +487,7 @@ NDoubleAudioProcessorEditor::NDoubleAudioProcessorEditor(NDoubleAudioProcessor& 
     addAndMakeVisible(killDryBtn);
     killDryAtt = std::make_unique<ButtonAttachment>(processor.getState(), NDouble::params::kKillDry, killDryBtn);
 
-    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4); };
+    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4, true); };
     addAndMakeVisible(scaleBtn);
 
     // Upper Deck
@@ -671,7 +671,10 @@ NDoubleAudioProcessorEditor::NDoubleAudioProcessorEditor(NDoubleAudioProcessor& 
     presetBrowser = std::make_unique<nbundle::PresetBrowser>(std::move(adapter));
     addChildComponent(*presetBrowser);
 
+    const float savedScale = nbundle::loadSavedUiScale("nDouble", 1.0f);
+    scaleIndex = nbundle::nearestScaleIndex(savedScale, kScales);
     setSize(kBaseW, kBaseH);
+    applyUiScale(scaleIndex, false);
     updatePresetDisplay();
     refreshControlStates();
     startTimerHz(30);
@@ -704,13 +707,14 @@ juce::String NDoubleAudioProcessorEditor::fmtCents(double cents, bool showPlus)
     return prefix + juce::String(cents, 1) + " ct";
 }
 
-void NDoubleAudioProcessorEditor::applyUiScale(int newScaleIndex)
+void NDoubleAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
 {
     scaleIndex = std::clamp(newScaleIndex, 0, 3);
     scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
     const float s = kScales[static_cast<size_t>(scaleIndex)];
-    setTransform(juce::AffineTransform::scale(s));
-    setSize(juce::roundToInt(kBaseW * s), juce::roundToInt(kBaseH * s));
+    setScaleFactor(s);
+    if (persist)
+        nbundle::saveUiScale("nDouble", s);
 }
 
 void NDoubleAudioProcessorEditor::savePresetDialog()

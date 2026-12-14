@@ -368,6 +368,56 @@ inline juce::String fmtPct(double pct)
     return juce::String(static_cast<int>(std::round(pct))) + "%";
 }
 
+// Persistent per-plugin UI scale storage (~/Library/Application Support/nBundle Audio/<plugin>/ui_scale.txt).
+inline juce::File getUiScaleFile(const juce::String& pluginName)
+{
+    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+        .getChildFile("nBundle Audio")
+        .getChildFile(pluginName)
+        .getChildFile("ui_scale.txt");
+}
+
+inline float loadSavedUiScale(const juce::String& pluginName, float defaultScale = 1.0f,
+                              float minScale = 0.5f, float maxScale = 2.0f)
+{
+    const auto file = getUiScaleFile(pluginName);
+    if (!file.existsAsFile())
+        return defaultScale;
+    const auto txt = file.loadFileAsString().trim();
+    if (txt.isEmpty())
+        return defaultScale;
+    const float val = txt.getFloatValue();
+    if (!std::isfinite(val) || val < minScale || val > maxScale)
+        return defaultScale;
+    return val;
+}
+
+inline void saveUiScale(const juce::String& pluginName, float scale)
+{
+    if (!std::isfinite(scale) || scale < 0.5f || scale > 2.0f)
+        return;
+    const auto file = getUiScaleFile(pluginName);
+    file.getParentDirectory().createDirectory();
+    file.replaceWithText(juce::String(scale, 3));
+}
+
+template <size_t N>
+inline int nearestScaleIndex(float scale, const std::array<float, N>& scales) noexcept
+{
+    int best = 0;
+    float bestDiff = std::abs(scale - scales[0]);
+    for (size_t i = 1; i < N; ++i)
+    {
+        const float d = std::abs(scale - scales[i]);
+        if (d < bestDiff)
+        {
+            bestDiff = d;
+            best = static_cast<int>(i);
+        }
+    }
+    return best;
+}
+
 // Reusable Stereo IN / GR / OUT vertical LED meter bridge with time-based peak hold & click-to-reset.
 class MeterBridge : public juce::Component
 {

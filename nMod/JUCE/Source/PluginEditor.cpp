@@ -6,6 +6,8 @@ namespace
 {
 constexpr int kBaseWidth  = 1060;
 constexpr int kBaseHeight = 540;
+constexpr std::array<float, 4> kUiScales { 0.75f, 1.0f, 1.25f, 1.50f };
+constexpr std::array<const char*, 4> kScaleLabels { "75%", "100%", "125%", "150%" };
 
 juce::String fmtRateHz(double hz)
 {
@@ -509,7 +511,7 @@ NModAudioProcessorEditor::NModAudioProcessorEditor(NModAudioProcessor& p)
     copyABBtn.onClick = [this] { processor.copyActiveToInactive(); };
     undoBtn.onClick   = [this] { processor.getUndoManager().undo(); };
     redoBtn.onClick   = [this] { processor.getUndoManager().redo(); };
-    scaleBtn.onClick  = [this] { applyUiScale((scaleIndex + 1) % 4); };
+    scaleBtn.onClick  = [this] { applyUiScale((scaleIndex + 1) % 4, true); };
 
     // Upper OLED & shared MeterBridge
     oledDisplay = std::make_unique<ModOledDisplay>(processor);
@@ -739,8 +741,9 @@ NModAudioProcessorEditor::NModAudioProcessorEditor(NModAudioProcessor& p)
         presetBrowser->refresh();
     }
 
-    setResizable(false, false);
-    applyUiScale(1);
+    const float savedScale = nbundle::loadSavedUiScale("nMod", 1.0f);
+    setSize(kBaseWidth, kBaseHeight);
+    applyUiScale(nbundle::nearestScaleIndex(savedScale, kUiScales), false);
     refreshControlStates();
     updatePresetDisplay();
     startTimerHz(30);
@@ -762,20 +765,14 @@ juce::File NModAudioProcessorEditor::getUserPresetDir()
     return dir;
 }
 
-void NModAudioProcessorEditor::applyUiScale(int newScaleIndex)
+void NModAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
 {
-    static constexpr std::array<float, 4> kScales { 0.75f, 1.0f, 1.25f, 1.50f };
-    static constexpr std::array<const char*, 4> kLabels { "75%", "100%", "125%", "150%" };
-
     scaleIndex = juce::jlimit(0, 3, newScaleIndex);
-    const float sc = kScales[static_cast<size_t>(scaleIndex)];
-    scaleBtn.setButtonText(kLabels[static_cast<size_t>(scaleIndex)]);
-    setSize(juce::roundToInt(kBaseWidth * sc), juce::roundToInt(kBaseHeight * sc));
-    setTransform(juce::AffineTransform::scale(sc));
-    setSize(kBaseWidth, kBaseHeight);
-    if (auto* peer = getPeer())
-        peer->setBounds(peer->getBounds().withSize(juce::roundToInt(kBaseWidth * sc),
-                                                   juce::roundToInt(kBaseHeight * sc)), false);
+    const float sc = kUiScales[static_cast<size_t>(scaleIndex)];
+    scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
+    setScaleFactor(sc);
+    if (persist)
+        nbundle::saveUiScale("nMod", sc);
 }
 
 void NModAudioProcessorEditor::savePresetDialog()

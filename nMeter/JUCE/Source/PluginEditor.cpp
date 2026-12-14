@@ -6,6 +6,8 @@ namespace
 {
 constexpr int kBaseWidth  = 1140;
 constexpr int kBaseHeight = 620;
+constexpr std::array<float, 4> kUiScales { 0.75f, 1.0f, 1.25f, 1.5f };
+constexpr std::array<const char*, 4> kScaleLabels { "75%", "100%", "125%", "150%" };
 
 struct DeliveryTargetPreset
 {
@@ -802,13 +804,7 @@ NMeterAudioProcessorEditor::NMeterAudioProcessorEditor(NMeterAudioProcessor& p)
         refreshVisualsNow();
     };
 
-    scaleBtn.onClick = [this]
-    {
-        if (uiScale < 0.95f)      applyScale(1.0f);
-        else if (uiScale < 1.10f) applyScale(1.15f);
-        else if (uiScale < 1.20f) applyScale(1.25f);
-        else                      applyScale(0.85f);
-    };
+    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % static_cast<int>(kUiScales.size()), true); };
 
     addAndMakeVisible(prevPresetBtn);
     addAndMakeVisible(presetDisplay);
@@ -1057,7 +1053,9 @@ NMeterAudioProcessorEditor::NMeterAudioProcessorEditor(NMeterAudioProcessor& p)
     presetBrowser = std::make_unique<nbundle::PresetBrowser>(std::move(adapter));
     addChildComponent(*presetBrowser);
 
+    const float savedScale = nbundle::loadSavedUiScale("nMeter", 1.0f);
     setSize(kBaseWidth, kBaseHeight);
+    applyUiScale(nbundle::nearestScaleIndex(savedScale, kUiScales), false);
     syncPresetUi();
     syncDynamicControls();
     startTimerHz(30);
@@ -1069,13 +1067,14 @@ NMeterAudioProcessorEditor::~NMeterAudioProcessorEditor()
     setLookAndFeel(nullptr);
 }
 
-void NMeterAudioProcessorEditor::applyScale(float newScale)
+void NMeterAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
 {
-    uiScale = std::clamp(newScale, 0.75f, 1.5f);
-    scaleBtn.setButtonText(juce::String(static_cast<int>(std::round(uiScale * 100.0f))) + "%");
-    setTransform(juce::AffineTransform::scale(uiScale));
-    setSize(static_cast<int>(std::round(kBaseWidth * uiScale)),
-            static_cast<int>(std::round(kBaseHeight * uiScale)));
+    scaleIndex = std::clamp(newScaleIndex, 0, static_cast<int>(kUiScales.size()) - 1);
+    const float sc = kUiScales[static_cast<size_t>(scaleIndex)];
+    scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
+    setScaleFactor(sc);
+    if (persist)
+        nbundle::saveUiScale("nMeter", sc);
 }
 
 void NMeterAudioProcessorEditor::syncPresetUi()

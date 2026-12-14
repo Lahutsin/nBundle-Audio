@@ -31,7 +31,7 @@ private:
     void addButton(juce::TextButton& button, bool toggle = false);
     void refreshPresetDisplay();
     void savePreset();
-    void applyUiScale(int newScaleIndex);
+    void applyUiScale(int newScaleIndex, bool persist = true);
     void updateHistoryButtons();
     void setScopeWindow(int index);
     void updateCenterView();

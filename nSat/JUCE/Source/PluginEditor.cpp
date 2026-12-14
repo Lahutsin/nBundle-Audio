@@ -5,6 +5,8 @@ namespace
 {
 constexpr int kBaseWidth  = 1100;
 constexpr int kBaseHeight = 580;
+constexpr std::array<float, 4> kScaleFactors { 0.75f, 1.0f, 1.25f, 1.5f };
+constexpr std::array<const char*, 4> kScaleLabels { "75%", "100%", "125%", "150%" };
 
 float getPlain(juce::AudioProcessorValueTreeState& st, const char* id, float defVal = 0.0f)
 {
@@ -428,7 +430,7 @@ NSatAudioProcessorEditor::NSatAudioProcessorEditor(NSatAudioProcessor& p)
     };
     addAndMakeVisible(osBtn);
 
-    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4); };
+    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4, true); };
     addAndMakeVisible(scaleBtn);
 
     // Upper Deck
@@ -601,6 +603,8 @@ NSatAudioProcessorEditor::NSatAudioProcessorEditor(NSatAudioProcessor& p)
     }
 
     setSize(kBaseWidth, kBaseHeight);
+    const int savedScaleIdx = nbundle::nearestScaleIndex(nbundle::loadSavedUiScale("nSat", 1.0f), kScaleFactors);
+    applyUiScale(savedScaleIdx, false);
     updatePresetDisplay();
     refreshControlStates();
     startTimerHz(30);
@@ -620,14 +624,15 @@ juce::File NSatAudioProcessorEditor::getUserPresetDir()
     return dir;
 }
 
-void NSatAudioProcessorEditor::applyUiScale(int newScaleIndex)
+void NSatAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
 {
     scaleIndex = juce::jlimit(0, 3, newScaleIndex);
-    static constexpr std::array<float, 4> scales { 0.75f, 1.0f, 1.25f, 1.5f };
-    static constexpr std::array<const char*, 4> labels { "75%", "100%", "125%", "150%" };
-    scaleBtn.setButtonText(labels[static_cast<size_t>(scaleIndex)]);
-    setScaleFactor(scales[static_cast<size_t>(scaleIndex)]);
+    const float sc = kScaleFactors[static_cast<size_t>(scaleIndex)];
+    scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
+    setScaleFactor(sc);
     setSize(kBaseWidth, kBaseHeight);
+    if (persist)
+        nbundle::saveUiScale("nSat", sc);
 }
 
 void NSatAudioProcessorEditor::savePresetDialog()

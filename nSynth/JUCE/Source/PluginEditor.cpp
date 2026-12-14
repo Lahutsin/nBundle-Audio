@@ -204,7 +204,7 @@ NSynthAudioProcessorEditor::NSynthAudioProcessorEditor (NSynthAudioProcessor& p)
 
     for (int pct : { 50, 75, 100, 125, 150, 200 })
         sizeBox.addItem (juce::String (pct) + " %", pct);
-    sizeBox.onChange = [this] { if (sizeBox.getSelectedId() > 0) setScale ((float) sizeBox.getSelectedId() / 100.0f); };
+    sizeBox.onChange = [this] { if (sizeBox.getSelectedId() > 0) setScale ((float) sizeBox.getSelectedId() / 100.0f, true); };
     content.addAndMakeVisible (sizeBox);
     // The full-size page covers the header, including the size box added after it.
     waveBrowserPage->toFront (false);
@@ -224,7 +224,8 @@ NSynthAudioProcessorEditor::NSynthAudioProcessorEditor (NSynthAudioProcessor& p)
     setResizeLimits (kDesignWidth / 2, kDesignHeight / 2, kDesignWidth * 2, kDesignHeight * 2);
     if (auto* c = getConstrainer())
         c->setFixedAspectRatio ((double) kDesignWidth / (double) kDesignHeight);
-    setScale (savedScale);
+    setScale (savedScale, false);
+    persistOnResize = true;
 
     refreshDisplay();
     startTimerHz (kTimerHz);
@@ -475,9 +476,10 @@ void NSynthAudioProcessorEditor::updateModulationDisplay()
     }
 }
 
-void NSynthAudioProcessorEditor::setScale (float newScale)
+void NSynthAudioProcessorEditor::setScale (float newScale, bool persist)
 {
     newScale = juce::jlimit (0.5f, 2.0f, newScale);
+    const juce::ScopedValueSetter<bool> guard (persistOnResize, persist);
     setSize (juce::roundToInt (kDesignWidth * newScale), juce::roundToInt (kDesignHeight * newScale));
 }
 
@@ -588,6 +590,8 @@ void NSynthAudioProcessorEditor::resized()
     scale = (float) getWidth() / (float) kDesignWidth;
     content.setTransform (juce::AffineTransform::scale (scale));
     synth.setSavedEditorScale (scale);
+    if (persistOnResize)
+        NSynthAudioProcessor::savePersistedUiScale (scale);
 
     const int pct = juce::roundToInt (scale * 100.0f);
     sizeBox.setSelectedId (sizeBox.indexOfItemId (pct) >= 0 ? pct : 0, juce::dontSendNotification);

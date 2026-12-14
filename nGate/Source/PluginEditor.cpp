@@ -478,7 +478,7 @@ NGateAudioProcessorEditor::NGateAudioProcessorEditor(NGateAudioProcessor& p)
     extScAtt = std::make_unique<ButtonAttachment>(apvts, NGate::params::kExtSc, extScBtn);
     deltaAtt = std::make_unique<ButtonAttachment>(apvts, NGate::params::kDelta, deltaBtn);
 
-    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4); };
+    scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4, true); };
     addAndMakeVisible(scaleBtn);
 
     // Upper Deck
@@ -681,7 +681,9 @@ NGateAudioProcessorEditor::NGateAudioProcessorEditor(NGateAudioProcessor& p)
     presetBrowser = std::make_unique<nbundle::PresetBrowser>(std::move(adapter));
     addChildComponent(*presetBrowser);
 
+    const float savedScale = nbundle::loadSavedUiScale("nGate", 1.0f);
     setSize(kBaseW, kBaseH);
+    applyUiScale(nbundle::nearestScaleIndex(savedScale, kScales), false);
     updatePresetDisplay();
     refreshControlStates();
     startTimerHz(30);
@@ -703,13 +705,14 @@ juce::File NGateAudioProcessorEditor::getUserPresetDir()
     return dir;
 }
 
-void NGateAudioProcessorEditor::applyUiScale(int newScaleIndex)
+void NGateAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
 {
     scaleIndex = std::clamp(newScaleIndex, 0, 3);
     scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
     const float s = kScales[static_cast<size_t>(scaleIndex)];
-    setTransform(juce::AffineTransform::scale(s));
-    setSize(juce::roundToInt(kBaseW * s), juce::roundToInt(kBaseH * s));
+    setScaleFactor(s);
+    if (persist)
+        nbundle::saveUiScale("nGate", s);
 }
 
 void NGateAudioProcessorEditor::savePresetDialog()
