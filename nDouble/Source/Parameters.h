@@ -8,6 +8,8 @@ namespace NDouble::params
 inline constexpr const char* kPower         = "power";
 inline constexpr const char* kVoices        = "voices";
 inline constexpr const char* kHarmonyMode   = "harmonyMode";
+inline constexpr const char* kHarmKey       = "harmKey";
+inline constexpr const char* kHarmScale     = "harmScale";
 inline constexpr const char* kDetune        = "detune";
 inline constexpr const char* kDelaySpread   = "delaySpread";
 inline constexpr const char* kPreDelay      = "preDelay";
@@ -17,6 +19,7 @@ inline constexpr const char* kModulation    = "modulation";
 inline constexpr const char* kFormantSpread = "formantSpread";
 inline constexpr const char* kFormantLock   = "formantLock";
 inline constexpr const char* kWidth         = "width";
+inline constexpr const char* kLowMonoFreq   = "lowMonoFreq";
 inline constexpr const char* kHpf           = "hpf";
 inline constexpr const char* kLpf           = "lpf";
 inline constexpr const char* kDuck          = "duck";
@@ -37,9 +40,20 @@ inline constexpr std::array<const char*, kVoiceModeCount> kVoiceModeNames {
     "2 VOICES", "4 VOICES"
 };
 
-inline constexpr int kHarmonyModeCount = 5;
+inline constexpr int kHarmonyModeCount = 10;
 inline constexpr std::array<const char*, kHarmonyModeCount> kHarmonyModeNames {
-    "UNISON", "+12 ST", "-12 ST", "OCT +/-", "+7 ST"
+    "UNISON", "+12 ST", "-12 ST", "OCT +/-", "+7 ST",
+    "3RD UP", "3RD DN", "3RD +/-", "6TH UP", "5TH/3RD"
+};
+
+inline constexpr int kHarmKeyCount = 12;
+inline constexpr std::array<const char*, kHarmKeyCount> kHarmKeyNames {
+    "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"
+};
+
+inline constexpr int kHarmScaleCount = 5;
+inline constexpr std::array<const char*, kHarmScaleCount> kHarmScaleNames {
+    "Major", "Minor", "Dorian", "Mixolydian", "Pentatonic"
 };
 
 inline constexpr int kPreSyncDivCount = 7;
@@ -69,7 +83,18 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
 
     params.push_back(std::make_unique<juce::AudioParameterChoice>(
         juce::ParameterID(kHarmonyMode, 1), "Harmony Mode",
-        juce::StringArray { "UNISON", "+12 ST", "-12 ST", "OCT +/-", "+7 ST" }, 0));
+        juce::StringArray {
+            "UNISON", "+12 ST", "-12 ST", "OCT +/-", "+7 ST",
+            "3RD UP", "3RD DN", "3RD +/-", "6TH UP", "5TH/3RD"
+        }, 0));
+
+    params.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID(kHarmKey, 1), "Harmony Key",
+        juce::StringArray { "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B" }, 0));
+
+    params.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID(kHarmScale, 1), "Harmony Scale",
+        juce::StringArray { "Major", "Minor", "Dorian", "Mixolydian", "Pentatonic" }, 0));
 
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID(kDetune, 1), "Detune",
@@ -104,6 +129,10 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID(kWidth, 1), "Width",
         juce::NormalisableRange<float>(0.0f, 200.0f, 0.5f), 120.0f));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID(kLowMonoFreq, 1), "Low Mono",
+        juce::NormalisableRange<float>(20.0f, 250.0f, 1.0f, 0.6f), 20.0f));
 
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID(kHpf, 1), "Wet HPF",

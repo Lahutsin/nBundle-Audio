@@ -21,6 +21,12 @@ juce::String fmtCents(double ct)
     const juce::String prefix = (r > 0) ? "+" : "";
     return prefix + juce::String(r) + " ct";
 }
+
+juce::String fmtTolCents(double ct)
+{
+    const int r = static_cast<int>(std::lround(ct));
+    return juce::String(r) + " ct";
+}
 } // namespace
 
 //==============================================================================
@@ -571,13 +577,19 @@ NTuneAudioProcessorEditor::NTuneAudioProcessorEditor(NTuneAudioProcessor& p)
         addAndMakeVisible(s);
     };
 
-    initKnob(retuneSpeedSlider, "eab354", 25.0);
-    initKnob(humanizeSlider,    "4ea8e8", 20.0);
-    initKnob(vibratoSlider,     "c78cff", 50.0);
+    initKnob(retuneSpeedSlider,    "eab354", 25.0);
+    initKnob(amountSlider,         "42c288", 100.0);
+    initKnob(toleranceSlider,      "f0a038", 0.0);
+    initKnob(noteTransitionSlider, "42b8d4", 10.0);
+    initKnob(humanizeSlider,       "4ea8e8", 20.0);
+    initKnob(vibratoSlider,        "c78cff", 50.0);
 
-    retuneSpeedAtt = std::make_unique<SliderAttachment>(apvts, NTune::params::kRetuneSpeed, retuneSpeedSlider);
-    humanizeAtt    = std::make_unique<SliderAttachment>(apvts, NTune::params::kHumanize, humanizeSlider);
-    vibratoAtt     = std::make_unique<SliderAttachment>(apvts, NTune::params::kVibrato, vibratoSlider);
+    retuneSpeedAtt    = std::make_unique<SliderAttachment>(apvts, NTune::params::kRetuneSpeed, retuneSpeedSlider);
+    amountAtt         = std::make_unique<SliderAttachment>(apvts, NTune::params::kAmount, amountSlider);
+    toleranceAtt      = std::make_unique<SliderAttachment>(apvts, NTune::params::kTolerance, toleranceSlider);
+    noteTransitionAtt = std::make_unique<SliderAttachment>(apvts, NTune::params::kNoteTransition, noteTransitionSlider);
+    humanizeAtt       = std::make_unique<SliderAttachment>(apvts, NTune::params::kHumanize, humanizeSlider);
+    vibratoAtt        = std::make_unique<SliderAttachment>(apvts, NTune::params::kVibrato, vibratoSlider);
 
     // Card 2: Formant & Tone
     initKnob(formantSlider,  "42b8d4", 0.0, true);
@@ -771,6 +783,9 @@ void NTuneAudioProcessorEditor::refreshControlStates()
 
     const bool tuningActive = (scale != NTune::params::kScaleBypass);
     retuneSpeedSlider.setEnabled(tuningActive);
+    amountSlider.setEnabled(tuningActive);
+    toleranceSlider.setEnabled(tuningActive);
+    noteTransitionSlider.setEnabled(tuningActive);
     humanizeSlider.setEnabled(tuningActive);
     vibratoSlider.setEnabled(tuningActive);
 
@@ -839,9 +854,12 @@ void NTuneAudioProcessorEditor::resized()
         s.setBounds(cx - size / 2, y, size, size);
     };
 
-    placeKnob(retuneSpeedSlider, 124, 418, 62);
-    placeKnob(humanizeSlider,    322, 418, 62);
-    placeKnob(vibratoSlider,     520, 418, 62);
+    placeKnob(retuneSpeedSlider,     74, 424, 58);
+    placeKnob(amountSlider,         173, 424, 58);
+    placeKnob(toleranceSlider,      272, 424, 58);
+    placeKnob(noteTransitionSlider, 371, 424, 58);
+    placeKnob(humanizeSlider,       470, 424, 58);
+    placeKnob(vibratoSlider,        569, 424, 58);
 
     // Card 2: Formant & Tone (x=644..1128, y=286..588)
     placeKnob(formantSlider,  696, 394, 58);
@@ -877,9 +895,12 @@ void NTuneAudioProcessorEditor::paint(juce::Graphics& g)
     g.drawText("RANGE", 24, 378, 52, 22, juce::Justification::centredLeft);
 
     // Knob readouts - Card 1
-    nbundle::drawKnobReadout(g, retuneSpeedSlider, "RETUNE SPEED", nbundle::fmtMs(retuneSpeedSlider.getValue()));
-    nbundle::drawKnobReadout(g, humanizeSlider,    "HUMANIZE",     nbundle::fmtPct(humanizeSlider.getValue()));
-    nbundle::drawKnobReadout(g, vibratoSlider,     "VIBRATO",      nbundle::fmtPct(vibratoSlider.getValue()));
+    nbundle::drawKnobReadout(g, retuneSpeedSlider,    "RETUNE",     nbundle::fmtMs(retuneSpeedSlider.getValue()));
+    nbundle::drawKnobReadout(g, amountSlider,         "AMOUNT",     nbundle::fmtPct(amountSlider.getValue()));
+    nbundle::drawKnobReadout(g, toleranceSlider,      "TOLERANCE",  fmtTolCents(toleranceSlider.getValue()));
+    nbundle::drawKnobReadout(g, noteTransitionSlider, "TRANSITION", nbundle::fmtMs(noteTransitionSlider.getValue()));
+    nbundle::drawKnobReadout(g, humanizeSlider,       "HUMANIZE",   nbundle::fmtPct(humanizeSlider.getValue()));
+    nbundle::drawKnobReadout(g, vibratoSlider,        "VIBRATO",    nbundle::fmtPct(vibratoSlider.getValue()));
 
     // Knob readouts - Card 2
     nbundle::drawKnobReadout(g, formantSlider,  "FORMANT", fmtSt(formantSlider.getValue()));

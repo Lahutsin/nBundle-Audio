@@ -91,6 +91,7 @@ void SatOledDisplay::paint(juce::Graphics& g)
     const bool highSolo = nbundle::dsp::loadBool(st, NSat::params::highSolo, false);
     const float biasN   = getPlain(st, NSat::params::bias, 12.0f) * 0.01f;
     const float sagPct  = getPlain(st, NSat::params::sag, 0.0f);
+    const float envDrv  = getPlain(st, NSat::params::envDrive, 0.0f);
     const float wowPct  = getPlain(st, NSat::params::wowFlutter, 8.0f);
     const float toneDb  = getPlain(st, NSat::params::tone, 0.0f);
     const float msBal   = getPlain(st, NSat::params::msBalance, 0.0f);
@@ -207,6 +208,8 @@ void SatOledDisplay::paint(juce::Graphics& g)
             + "   |   SAG " + nbundle::fmtPct(sagPct)
             + "   |   TILT " + nbundle::fmtDb(toneDb)
             + "   |   " + fmtMsBal(msBal);
+        if (std::abs(envDrv) > 0.5f)
+            telem += "   |   DYN " + fmtSignedPct(envDrv);
         if (wowPct > 0.5f)
             telem += "   |   WOW " + nbundle::fmtPct(wowPct);
         g.setColour(kTextMuted);
@@ -457,11 +460,12 @@ NSatAudioProcessorEditor::NSatAudioProcessorEditor(NSatAudioProcessor& p)
         sliderAttachments.push_back(std::make_unique<SliderAttachment>(st, id, s));
     };
 
-    bindKnob(biasSlider, NSat::params::bias,       "eab354", true,  12.0);
-    bindKnob(sagSlider,  NSat::params::sag,        "e87b4a", false,  0.0);
-    bindKnob(wowSlider,  NSat::params::wowFlutter, "c78cff", false,  8.0);
-    bindKnob(toneSlider, NSat::params::tone,       "4ea8e8", true,   0.0);
-    bindKnob(msSlider,   NSat::params::msBalance,  "42b8d4", true,   0.0);
+    bindKnob(biasSlider,     NSat::params::bias,       "eab354", true,  12.0);
+    bindKnob(sagSlider,      NSat::params::sag,        "e87b4a", false,  0.0);
+    bindKnob(wowSlider,      NSat::params::wowFlutter, "c78cff", false,  8.0);
+    bindKnob(envDriveSlider, NSat::params::envDrive,   "42c288", true,   0.0);
+    bindKnob(toneSlider,     NSat::params::tone,       "4ea8e8", true,   0.0);
+    bindKnob(msSlider,       NSat::params::msBalance,  "42b8d4", true,   0.0);
 
     // Low Band
     lowModelBtn.getProperties().set("accent", "e87b4a");
@@ -807,16 +811,17 @@ void NSatAudioProcessorEditor::resized()
             modelBtns[static_cast<size_t>(i + 4)].setBounds(mx + i * (bw + gap), modelCardRect.getY() + 58, bw, bh);
         multibandBtn.setBounds(mx + 3 * (bw + gap), modelCardRect.getY() + 58, bw, bh);
 
-        // Analog Character Knobs: Row 1 (BIAS, SAG, WOW/FLUT), Row 2 (TONE, M/S BAL)
+        // Analog Character Knobs: Row 1 (BIAS, SAG, WOW/FLUT), Row 2 (DYN DRIVE, TONE, M/S BAL)
         const int r1Y = modelCardRect.getY() + 112;
         const int r2Y = modelCardRect.getY() + 196;
 
-        biasSlider.setBounds(modelCardRect.getX() + 52  - 23, r1Y, 46, 46);
-        sagSlider.setBounds (modelCardRect.getX() + 148 - 23, r1Y, 46, 46);
-        wowSlider.setBounds (modelCardRect.getX() + 244 - 23, r1Y, 46, 46);
+        biasSlider.setBounds    (modelCardRect.getX() + 52  - 23, r1Y, 46, 46);
+        sagSlider.setBounds     (modelCardRect.getX() + 148 - 23, r1Y, 46, 46);
+        wowSlider.setBounds     (modelCardRect.getX() + 244 - 23, r1Y, 46, 46);
 
-        toneSlider.setBounds(modelCardRect.getX() + 96  - 23, r2Y, 46, 46);
-        msSlider.setBounds  (modelCardRect.getX() + 200 - 23, r2Y, 46, 46);
+        envDriveSlider.setBounds(modelCardRect.getX() + 52  - 23, r2Y, 46, 46);
+        toneSlider.setBounds    (modelCardRect.getX() + 148 - 23, r2Y, 46, 46);
+        msSlider.setBounds      (modelCardRect.getX() + 244 - 23, r2Y, 46, 46);
     }
 
     // Inside LOW BAND card
@@ -903,11 +908,12 @@ void NSatAudioProcessorEditor::paint(juce::Graphics& g)
                          static_cast<float>(masterCardRect.getRight() - 10));
 
     // Knob readouts: MODEL & ANALOG
-    nbundle::drawKnobReadout(g, biasSlider, "BIAS",     fmtSignedPct(biasSlider.getValue()));
-    nbundle::drawKnobReadout(g, sagSlider,  "SAG",      nbundle::fmtPct(sagSlider.getValue()));
-    nbundle::drawKnobReadout(g, wowSlider,  "WOW/FLUT", nbundle::fmtPct(wowSlider.getValue()));
-    nbundle::drawKnobReadout(g, toneSlider, "TONE",     nbundle::fmtDb(toneSlider.getValue()));
-    nbundle::drawKnobReadout(g, msSlider,   "M/S BAL",  fmtMsBal(msSlider.getValue()));
+    nbundle::drawKnobReadout(g, biasSlider,     "BIAS",      fmtSignedPct(biasSlider.getValue()));
+    nbundle::drawKnobReadout(g, sagSlider,      "SAG",       nbundle::fmtPct(sagSlider.getValue()));
+    nbundle::drawKnobReadout(g, wowSlider,      "WOW/FLUT",  nbundle::fmtPct(wowSlider.getValue()));
+    nbundle::drawKnobReadout(g, envDriveSlider, "DYN DRIVE", fmtSignedPct(envDriveSlider.getValue()));
+    nbundle::drawKnobReadout(g, toneSlider,     "TONE",      nbundle::fmtDb(toneSlider.getValue()));
+    nbundle::drawKnobReadout(g, msSlider,       "M/S BAL",   fmtMsBal(msSlider.getValue()));
 
     // Knob readouts: LOW BAND
     nbundle::drawKnobReadout(g, lowDriveSlider, "DRIVE", nbundle::fmtPct(lowDriveSlider.getValue()));

@@ -168,6 +168,8 @@ void FilterOledDisplay::paint(juce::Graphics& g)
     g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
     g.setColour(kTextMuted);
     juce::String headerText = "FILTER A  //  " + juce::String(NFilter::params::kFilterModeNames[static_cast<size_t>(mode)]);
+    if (mode == 6)
+        headerText += " [" + juce::String(NFilter::Processor::getVowelLabel(modFcL)) + "]";
     if (dualActive)
     {
         const juce::String sep = (routing == 1) ? "  ->  " : "  ||  ";
@@ -382,8 +384,9 @@ void FilterOledDisplay::paint(juce::Graphics& g)
         g.fillRoundedRectangle(barBg.withWidth(std::max(2.0f, barBg.getWidth() * std::clamp(norm01, 0.0f, 1.0f))), 3.0f);
     };
 
+    const bool midiEnvOn = nbundle::dsp::loadBool(apvts, NFilter::params::kMidiEnv, false);
     drawMiniMod(0, "LFO",  0.5f + 0.5f * latestMeters.lfoValue, kGold);
-    drawMiniMod(1, "ENV",  latestMeters.envValue,               kAmber);
+    drawMiniMod(1, midiEnvOn ? "M-ENV" : "ENV", latestMeters.envValue, midiEnvOn ? kModAccent : kAmber);
     drawMiniMod(2, "STEP", latestMeters.stepValue,              kModAccent);
 }
 
@@ -493,6 +496,18 @@ NFilterAudioProcessorEditor::NFilterAudioProcessorEditor(NFilterAudioProcessor& 
         addAndMakeVisible(b);
     }
 
+    for (int i = 0; i < NFilter::params::kDrivePosCount; ++i)
+    {
+        auto& b = drivePosBtns[static_cast<size_t>(i)];
+        b.setButtonText(NFilter::params::kDrivePosNames[static_cast<size_t>(i)]);
+        b.getProperties().set("accent", "e87b4a");
+        b.onClick = [this, i]
+        {
+            nbundle::dsp::setParamPlain(processor.getState(), NFilter::params::kDrivePos, static_cast<float>(i));
+        };
+        addAndMakeVisible(b);
+    }
+
     for (int i = 0; i < NFilter::params::kFilterModeCount; ++i)
         filterBModeBox.addItem("B: " + juce::String(NFilter::params::kFilterBModeNames[static_cast<size_t>(i)]), i + 1);
     filterBModeAtt = std::make_unique<ComboAttachment>(apvts, NFilter::params::kFilterBMode, filterBModeBox);
@@ -506,6 +521,7 @@ NFilterAudioProcessorEditor::NFilterAudioProcessorEditor(NFilterAudioProcessor& 
     initKnob(mixSlider,          "42c288", 100.0);
     initKnob(outputSlider,       "eab354", 0.0, true);
     initKnob(midiTrackSlider,    "c78cff", 0.0);
+    initKnob(midiVelSlider,      "c78cff", 0.0);
 
     cutoffAtt       = std::make_unique<SliderAttachment>(apvts, NFilter::params::kCutoff, cutoffSlider);
     resonanceAtt    = std::make_unique<SliderAttachment>(apvts, NFilter::params::kResonance, resonanceSlider);
@@ -515,6 +531,7 @@ NFilterAudioProcessorEditor::NFilterAudioProcessorEditor(NFilterAudioProcessor& 
     mixAtt          = std::make_unique<SliderAttachment>(apvts, NFilter::params::kMix, mixSlider);
     outputAtt       = std::make_unique<SliderAttachment>(apvts, NFilter::params::kOutput, outputSlider);
     midiTrackAtt    = std::make_unique<SliderAttachment>(apvts, NFilter::params::kMidiTrack, midiTrackSlider);
+    midiVelAtt      = std::make_unique<SliderAttachment>(apvts, NFilter::params::kMidiVel, midiVelSlider);
 
     // Card 2: Modulation Matrix
     for (int i = 0; i < NFilter::params::kLfoShapeCount; ++i)
@@ -595,6 +612,10 @@ NFilterAudioProcessorEditor::NFilterAudioProcessorEditor(NFilterAudioProcessor& 
     midiRetrigBtn.getProperties().set("accent", "c78cff");
     midiRetrigAtt = std::make_unique<ButtonAttachment>(apvts, NFilter::params::kMidiRetrig, midiRetrigBtn);
     addAndMakeVisible(midiRetrigBtn);
+
+    midiEnvBtn.getProperties().set("accent", "c78cff");
+    midiEnvAtt = std::make_unique<ButtonAttachment>(apvts, NFilter::params::kMidiEnv, midiEnvBtn);
+    addAndMakeVisible(midiEnvBtn);
 
     // Preset Browser Overlay
     nbundle::PresetBrowser::Adapter adapter;
@@ -739,6 +760,7 @@ void NFilterAudioProcessorEditor::refreshControlStates()
     auto& apvts = processor.getState();
     const int filterMode    = nbundle::dsp::loadInt(apvts, NFilter::params::kFilterMode, 0);
     const int filterRouting = nbundle::dsp::loadInt(apvts, NFilter::params::kFilterRouting, 0);
+    const int drivePos      = nbundle::dsp::loadInt(apvts, NFilter::params::kDrivePos, 0);
     const int lfoShape      = nbundle::dsp::loadInt(apvts, NFilter::params::kLfoShape, 0);
     const bool lfoSync      = nbundle::dsp::loadBool(apvts, NFilter::params::kLfoSync, false);
     const bool stepSync     = nbundle::dsp::loadBool(apvts, NFilter::params::kStepSync, true);
@@ -750,6 +772,9 @@ void NFilterAudioProcessorEditor::refreshControlStates()
 
     for (int i = 0; i < NFilter::params::kFilterRoutingCount; ++i)
         filterRoutingBtns[static_cast<size_t>(i)].setToggleState(i == filterRouting, juce::dontSendNotification);
+
+    for (int i = 0; i < NFilter::params::kDrivePosCount; ++i)
+        drivePosBtns[static_cast<size_t>(i)].setToggleState(i == drivePos, juce::dontSendNotification);
 
     const bool dualActive = (filterRouting != 0);
     filterBModeBox.setEnabled(dualActive);
@@ -808,12 +833,12 @@ void NFilterAudioProcessorEditor::resized()
     meterBridge.setBounds(1050, 56, 78, 200);
 
     // Card 1: Filter Core (x=12..522, y=266..588, w=510)
-    for (int i = 0; i < NFilter::params::kFilterModeCount; ++i)
-    {
-        const int col = i % 3;
-        const int row = i / 3;
-        filterModeBtns[static_cast<size_t>(i)].setBounds(24 + col * 98, 298 + row * 26, 92, 22);
-    }
+    // Row 0: LP 24, LP 12, HP 24, BP 12 (4 x 68px, gap 5px -> right edge 311)
+    for (int i = 0; i < 4; ++i)
+        filterModeBtns[static_cast<size_t>(i)].setBounds(24 + i * 73, 298, 68, 22);
+    // Row 1: NOTCH, COMB, FORMANT (3 x 92px, gap 6px -> right edge 312)
+    for (int i = 4; i < NFilter::params::kFilterModeCount; ++i)
+        filterModeBtns[static_cast<size_t>(i)].setBounds(24 + (i - 4) * 98, 324, 92, 22);
 
     for (int i = 0; i < NFilter::params::kFilterRoutingCount; ++i)
         filterRoutingBtns[static_cast<size_t>(i)].setBounds(326 + i * 62, 298, 58, 22);
@@ -826,15 +851,20 @@ void NFilterAudioProcessorEditor::resized()
     };
 
     const int filterCx[4] = { 76, 198, 320, 442 };
-    placeKnob(cutoffSlider,       filterCx[0], 376, 50);
-    placeKnob(resonanceSlider,    filterCx[1], 376, 50);
-    placeKnob(driveSlider,        filterCx[2], 376, 50);
-    placeKnob(filterBMorphSlider, filterCx[3], 376, 50);
+    placeKnob(cutoffSlider,       filterCx[0], 372, 48);
+    placeKnob(resonanceSlider,    filterCx[1], 372, 48);
+    placeKnob(driveSlider,        filterCx[2], 372, 48);
+    placeKnob(filterBMorphSlider, filterCx[3], 372, 48);
 
-    placeKnob(spreadSlider,       filterCx[0], 488, 50);
-    placeKnob(mixSlider,          filterCx[1], 488, 50);
-    placeKnob(outputSlider,       filterCx[2], 488, 50);
-    placeKnob(midiTrackSlider,    filterCx[3], 488, 50);
+    const int filterRow2Cx[5] = { 64, 165, 266, 367, 468 };
+    placeKnob(spreadSlider,       filterRow2Cx[0], 474, 48);
+    placeKnob(mixSlider,          filterRow2Cx[1], 474, 48);
+    placeKnob(outputSlider,       filterRow2Cx[2], 474, 48);
+    placeKnob(midiTrackSlider,    filterRow2Cx[3], 474, 48);
+    placeKnob(midiVelSlider,      filterRow2Cx[4], 474, 48);
+
+    for (int i = 0; i < NFilter::params::kDrivePosCount; ++i)
+        drivePosBtns[static_cast<size_t>(i)].setBounds(192 + i * 66, 554, 60, 20);
 
     // Card 2: Modulation Matrix (x=532..1128, y=266..588, w=596)
     for (int i = 0; i < NFilter::params::kLfoShapeCount; ++i)
@@ -842,6 +872,7 @@ void NFilterAudioProcessorEditor::resized()
 
     extScBtn.setBounds(822, 298, 56, 22);
     midiRetrigBtn.setBounds(882, 298, 54, 22);
+    midiEnvBtn.setBounds(822, 324, 114, 22);
 
     lfoSyncBtn.setBounds(546, 324, 76, 22);
     lfoSyncDivBox.setBounds(628, 324, 76, 22);
@@ -910,6 +941,12 @@ void NFilterAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawKnobReadout(g, mixSlider,          "MIX",       nbundle::fmtPct(mixSlider.getValue()));
     nbundle::drawKnobReadout(g, outputSlider,       "OUTPUT",    nbundle::fmtDb(outputSlider.getValue()));
     nbundle::drawKnobReadout(g, midiTrackSlider,    "KEY TRK",   nbundle::fmtPct(midiTrackSlider.getValue()));
+    nbundle::drawKnobReadout(g, midiVelSlider,      "VEL",       nbundle::fmtPct(midiVelSlider.getValue()));
+
+    // Drive Routing label
+    g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
+    g.setColour(kTextMuted);
+    g.drawText("DRIVE STAGE", 94, 554, 90, 20, juce::Justification::centredRight);
 
     // Card 2 knob readouts
     const bool lfoSyncOn = lfoSyncBtn.getToggleState();

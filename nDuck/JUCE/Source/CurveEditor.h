@@ -26,6 +26,8 @@ public:
     int getGridDivisions() const noexcept { return gridDivisions; }
     void setGridY(int divisions);
     int getGridY() const noexcept { return gridY; }
+    void setSnapEnabled(bool enabled);
+    bool isSnapEnabled() const noexcept { return snapEnabled; }
     juce::Rectangle<float> getPlotArea() const;
     void setDepth(float newDepth);
     void setPlayhead(float phase, float duckGain, bool visible);
@@ -61,7 +63,10 @@ private:
     juce::Point<float> toScreen(float x, float y) const;
     juce::Point<float> fromScreen(juce::Point<float> position) const;
     int hitTestPoint(juce::Point<float> position) const;
+    int hitTestTensionHandle(juce::Point<float> position) const;
     int hitTestSegment(juce::Point<float> position) const;
+    bool getTensionHandlePos(int segmentIndex, juce::Point<float>& screenPos) const;
+    juce::Point<float> applySnap(juce::Point<float> value, bool shiftHeld) const noexcept;
     static float magnetY(float y) noexcept;
     void pushUndo();
     void commitChange();
@@ -74,6 +79,7 @@ private:
 
     int gridDivisions { 4 };
     int gridY { 4 };
+    bool snapEnabled { false };
     float depth { 1.0f };
     float playPhase { 0.0f };
     float playGain { 1.0f };
@@ -81,6 +87,7 @@ private:
 
     int dragIndex { -1 };
     int tensionSegment { -1 };
+    int hoverTensionSegment { -1 };
     float tensionAtDragStart { 0.0f };
     float dragStartY { 0.0f };
     int hoverIndex { -1 };

@@ -130,6 +130,8 @@ private:
     juce::ToggleButton echoSyncBtn { "SYNC" };
     juce::ComboBox echoSyncDivBox;
     juce::ComboBox echoSyncDivRBox;
+    juce::ComboBox echoPitchBox;
+    juce::ComboBox echoPatternBox;
     juce::ToggleButton echoPingPongBtn { "PING-PONG" };
     juce::ToggleButton echoFreezeBtn { "E-FREEZE" };
 
@@ -144,6 +146,8 @@ private:
     juce::Slider widthSlider;
     juce::Slider duckSlider;
     juce::Slider duckReleaseSlider;
+    juce::Slider duckHpfSlider;
+    juce::Slider duckLpfSlider;
     juce::Slider crossSendSlider;
     juce::Slider mixSlider;
     juce::Slider outputSlider;
@@ -160,6 +164,8 @@ private:
     std::unique_ptr<ButtonAttachment> echoSyncAtt;
     std::unique_ptr<ComboAttachment>  echoSyncDivAtt;
     std::unique_ptr<ComboAttachment>  echoSyncDivRAtt;
+    std::unique_ptr<ComboAttachment>  echoPitchAtt;
+    std::unique_ptr<ComboAttachment>  echoPatternAtt;
     std::unique_ptr<ButtonAttachment> echoPingPongAtt;
     std::unique_ptr<ButtonAttachment> echoFreezeAtt;
     std::unique_ptr<ButtonAttachment> extScAtt;
@@ -167,7 +173,7 @@ private:
     std::unique_ptr<SliderAttachment> revDecayAtt, revPreDelayAtt, revSizeAtt, revModRateAtt;
     std::unique_ptr<SliderAttachment> revModDepthAtt, revDiffusionAtt, revHpfAtt, revLpfAtt, revShimmerAtt, revLevelAtt;
     std::unique_ptr<SliderAttachment> echoDelayAtt, echoFeedbackAtt, echoSpreadAtt, echoOffsetAtt, echoDriveDetuneAtt, echoHpfAtt, echoLpfAtt, echoLevelAtt;
-    std::unique_ptr<SliderAttachment> widthAtt, duckAtt, duckReleaseAtt, crossSendAtt, mixAtt, outputAtt;
+    std::unique_ptr<SliderAttachment> widthAtt, duckAtt, duckReleaseAtt, duckHpfAtt, duckLpfAtt, crossSendAtt, mixAtt, outputAtt;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NVerDelAudioProcessorEditor)
 };

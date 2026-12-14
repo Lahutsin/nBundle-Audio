@@ -598,6 +598,130 @@ int main()
         expectNear(rms(heard.left, 2400), 0.5 / std::sqrt(2.0), 0.01, "listen outputs the sidechain");
     });
 
+    run("audio lookahead: PDC reported and ducking precedes transient", [&]
+    {
+        auto engine = prepared([] { DuckCurve::Lut l; DuckCurve::fromShape(0).renderLut(l); return l; }());
+        DuckEngine::Settings s = dryTestSettings();
+        s.mode = NDuck::params::TriggerMode::audio;
+        s.thresholdDb = -20.0f;
+        s.lookaheadMs = 5.0f; // 240 samples at 48 kHz
+
+        constexpr int hit = 3000;
+        const Gen pulse = [] (int n) { return (n >= hit && n < hit + 100) ? 0.9f : 0.0f; };
+        const Gen stepMain = [] (int n) { return n >= hit ? 1.0f : 0.5f; };
+        const auto out = renderStereo(*engine, s, 8000, stepMain, stepMain, pulse);
+
+        expect(engine->getLatencySamples() == 240, "5 ms lookahead at 48 kHz reports 240 samples PDC, got " + juce::String(engine->getLatencySamples()));
+        // Before hit, delayed main is 0.5 and unducked.
+        expectNear(out.left[hit - 10], 0.5, 1e-3, "unducked before transient");
+        // At sample hit, detector fires immediately -> delayed main is ducked 240 samples BEFORE stepMain's jump arrives at hit+240!
+        expectNear(out.left[hit], 0.0, 2e-3, "ducking starts on detector hit, 5 ms ahead of delayed main");
+
+        // Switching back to SYNC must report 0 latency.
+        DuckEngine::Settings syncS = s;
+        syncS.mode = NDuck::params::TriggerMode::sync;
+        renderStereo(*engine, syncS, 1024, stepMain, stepMain, {});
+        expect(engine->getLatencySamples() == 0, "SYNC mode reports 0 samples PDC");
+    });
+
+    run("2-band split: ducks low band while preserving high band", [&]
+    {
+        DuckEngine::Settings s = dryTestSettings();
+        s.splitMode = true;
+        s.splitFreq = 200.0f;
+        s.depth = 1.0f;
+        s.highDepth = 0.0f;
+
+        auto lowEng = prepared(closedLut);
+        const auto lowOut = renderStereo(*lowEng, s, 24000, sine(50.0), sine(50.0), {});
+        auto highEng = prepared(closedLut);
+        const auto highOut = renderStereo(*highEng, s, 24000, sine(3000.0), sine(3000.0), {});
+
+        const double inRms = 0.5 / std::sqrt(2.0);
+        expect(rms(lowOut.left, 9600) < inRms * 0.05, "50 Hz low band is heavily ducked, rms " + juce::String(rms(lowOut.left, 9600)));
+        expectNear(rms(highOut.left, 9600), inRms, inRms * 0.05, "3 kHz high band is untouched with highDepth=0%");
+
+        s.highDepth = 0.5f;
+        auto highHalfEng = prepared(closedLut);
+        const auto highHalfOut = renderStereo(*highHalfEng, s, 24000, sine(3000.0), sine(3000.0), {});
+        expectNear(rms(highHalfOut.left, 9600), inRms * 0.5, inRms * 0.05, "3 kHz high band ducks 50% with highDepth=50%");
+    });
+
+    run("channel target: MID and SIDE duck independently", [&]
+    {
+        const double inRms = 0.5 / std::sqrt(2.0);
+        const auto negSine = [&] (double hz) { return sine(hz, juce::MathConstants<double>::pi); };
+
+        // MID mode: pure Mid ducks to 0, pure Side passes untouched.
+        {
+            DuckEngine::Settings s = dryTestSettings();
+            s.channelMode = NDuck::params::ChannelMode::mid;
+            auto midEng = prepared(closedLut);
+            const auto midOut = renderStereo(*midEng, s, 12000, sine(200.0), sine(200.0), {});
+            auto sideEng = prepared(closedLut);
+            const auto sideOut = renderStereo(*sideEng, s, 12000, sine(200.0), negSine(200.0), {});
+
+            expect(rms(midOut.left, 4800) < 1e-4, "MID mode ducks pure Mid to silence");
+            expectNear(rms(sideOut.left, 4800), inRms, inRms * 0.02, "MID mode leaves pure Side untouched");
+        }
+
+        // SIDE mode: pure Side ducks to 0, pure Mid passes untouched.
+        {
+            DuckEngine::Settings s = dryTestSettings();
+            s.channelMode = NDuck::params::ChannelMode::side;
+            auto midEng = prepared(closedLut);
+            const auto midOut = renderStereo(*midEng, s, 12000, sine(200.0), sine(200.0), {});
+            auto sideEng = prepared(closedLut);
+            const auto sideOut = renderStereo(*sideEng, s, 12000, sine(200.0), negSine(200.0), {});
+
+            expectNear(rms(midOut.left, 4800), inRms, inRms * 0.02, "SIDE mode leaves pure Mid untouched");
+            expect(rms(sideOut.left, 4800) < 1e-4, "SIDE mode ducks pure Side to silence");
+        }
+    });
+
+    run("delta audition: nulls when unducked and isolates carved-out audio (with lookahead)", [&]
+    {
+        const double inRms = 0.5 / std::sqrt(2.0);
+
+        // Unducked (depth=0) in AUDIO mode with 5 ms lookahead must null cleanly!
+        {
+            DuckEngine::Settings s = dryTestSettings();
+            s.mode = NDuck::params::TriggerMode::audio;
+            s.lookaheadMs = 5.0f;
+            s.depth = 0.0f;
+            s.delta = true;
+            auto eng = prepared(closedLut);
+            const auto out = renderStereo(*eng, s, 12000, sine(220.0), sine(220.0), {});
+            expect(rms(out.left, 4800) < 1e-5, "DELTA nulls cleanly with depth=0 and 5 ms lookahead, rms " + juce::String(rms(out.left, 4800)));
+        }
+
+        // Fully ducked (closedLut, depth=1) in DELTA outputs the carved-out signal.
+        {
+            DuckEngine::Settings s = dryTestSettings();
+            s.depth = 1.0f;
+            s.delta = true;
+            auto eng = prepared(closedLut);
+            const auto out = renderStereo(*eng, s, 12000, sine(220.0), sine(220.0), {});
+            expectNear(rms(out.left, 4800), inRms, inRms * 0.02, "DELTA outputs full carved-out signal at 100% duck");
+        }
+
+        // Split mode + DELTA: untouched high band nulls, ducked low band is audible.
+        {
+            DuckEngine::Settings s = dryTestSettings();
+            s.splitMode = true;
+            s.splitFreq = 200.0f;
+            s.depth = 1.0f;
+            s.highDepth = 0.0f;
+            s.delta = true;
+            auto lowEng = prepared(closedLut);
+            const auto lowOut = renderStereo(*lowEng, s, 24000, sine(50.0), sine(50.0), {});
+            auto highEng = prepared(closedLut);
+            const auto highOut = renderStereo(*highEng, s, 24000, sine(3000.0), sine(3000.0), {});
+            expectNear(rms(lowOut.left, 9600), inRms, inRms * 0.05, "SPLIT DELTA isolates carved-out 50 Hz low band");
+            expect(rms(highOut.left, 9600) < inRms * 0.05, "SPLIT DELTA nulls untouched 3 kHz high band");
+        }
+    });
+
     run("performance: all tools on, 48 kHz stereo", [&]
     {
         DuckEngine::Settings s = dryTestSettings();

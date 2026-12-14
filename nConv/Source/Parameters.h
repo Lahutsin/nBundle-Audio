@@ -9,6 +9,7 @@ inline constexpr const char* kPower     = "power";
 inline constexpr const char* kIrBank    = "irBank";
 inline constexpr const char* kIrBankB   = "irBankB";
 inline constexpr const char* kIrBlend   = "irBlend";
+inline constexpr const char* kIrAutoNorm = "irAutoNorm";
 inline constexpr const char* kPreDelay     = "preDelay";
 inline constexpr const char* kPreDelaySync = "preDelaySync";
 inline constexpr const char* kPreDelayDiv  = "preDelayDiv";
@@ -19,7 +20,16 @@ inline constexpr const char* kIrStretch    = "irStretch";
 inline constexpr const char* kDecay        = "decay";
 inline constexpr const char* kReverse      = "reverse";
 inline constexpr const char* kHpf          = "hpf";
+inline constexpr const char* kEqLowGain    = "eqLowGain";
+inline constexpr const char* kEqMidGain    = "eqMidGain";
+inline constexpr const char* kEqHighGain   = "eqHighGain";
 inline constexpr const char* kLpf          = "lpf";
+
+inline constexpr double kEqLowFreqHz  = 220.0;
+inline constexpr double kEqMidFreqHz  = 1200.0;
+inline constexpr double kEqHighFreqHz = 4500.0;
+inline constexpr double kEqShelfQ     = 0.70710678;
+inline constexpr double kEqMidQ       = 1.0;
 inline constexpr const char* kWidth        = "width";
 inline constexpr const char* kTailMod      = "tailMod";
 inline constexpr const char* kDuck         = "duck";
@@ -97,6 +107,7 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
     }
 
     addFloat(kIrBlend,      "IR Blend",       0.0f,    100.0f,   0.5f,  1.0f,  0.0f);
+    addBool (kIrAutoNorm,   "Auto Norm",      false);
     addFloat(kPreDelay,     "Pre-Delay",      0.0f,    250.0f,   0.1f,  0.60f, 12.0f);
     addBool (kPreDelaySync, "Pre-Delay Sync", false);
     {
@@ -112,6 +123,9 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
     addFloat(kDecay,        "Decay",          10.0f,   100.0f,   0.5f,  1.0f,  100.0f);
     addBool (kReverse,      "Reverse IR",     false);
     addFloat(kHpf,          "HPF",            20.0f,   800.0f,   1.0f,  0.40f, 60.0f);
+    addFloat(kEqLowGain,    "EQ Low",        -12.0f,   12.0f,    0.1f,  1.0f,  0.0f);
+    addFloat(kEqMidGain,    "EQ Mid",        -12.0f,   12.0f,    0.1f,  1.0f,  0.0f);
+    addFloat(kEqHighGain,   "EQ High",       -12.0f,   12.0f,    0.1f,  1.0f,  0.0f);
     addFloat(kLpf,          "LPF",            1000.0f, 20000.0f, 1.0f,  0.40f, 14000.0f);
     addFloat(kWidth,        "Width",          0.0f,    200.0f,   0.5f,  1.0f,  100.0f);
     addFloat(kTailMod,      "Tail Mod",       0.0f,    100.0f,   0.5f,  1.0f,  0.0f);

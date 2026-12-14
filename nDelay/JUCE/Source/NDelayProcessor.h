@@ -41,6 +41,9 @@ struct MeterSnapshot
     float duckThrDb        { -24.0f };
     float crossFbPct       { 0.0f };
     float diffusionPct     { 0.0f };
+    int   tapPattern       { params::kTapPatternSingle };
+    int   pitchFb          { params::kPitchFbOff };
+    bool  msModeActive     { false };
 };
 
 // Power-of-two ring buffer with 4-point Hermite cubic interpolation (click-free modulation & pitch glide).
@@ -183,6 +186,84 @@ private:
     std::array<Stage, kStages> stages;
 };
 
+// Dual-Hann granular pitch shifter / micro-detuner for Eventide-style shimmer & detuned feedback.
+class GranularPitchShifter
+{
+public:
+    void prepare(double sampleRate)
+    {
+        grainSize = juce::jlimit(512.0f, 8192.0f, static_cast<float>(std::round(0.032 * sampleRate)));
+        const int minSize = static_cast<int>(grainSize) + 64;
+        int pow2 = 1024;
+        while (pow2 < minSize)
+            pow2 <<= 1;
+        buffer.assign(static_cast<size_t>(pow2), 0.0f);
+        mask = pow2 - 1;
+        reset();
+    }
+
+    void reset() noexcept
+    {
+        std::fill(buffer.begin(), buffer.end(), 0.0f);
+        writePos = 0;
+        phase = 0.0f;
+    }
+
+    inline float process(float x, float ratio) noexcept
+    {
+        buffer[static_cast<size_t>(writePos)] = x;
+        writePos = (writePos + 1) & mask;
+
+        const float phaseInc = (1.0f - ratio) / grainSize;
+        phase += phaseInc;
+        if (phase >= 1.0f)      phase -= std::floor(phase);
+        else if (phase < 0.0f)  phase -= std::floor(phase);
+
+        float phaseB = phase + 0.5f;
+        if (phaseB >= 1.0f)
+            phaseB -= 1.0f;
+
+        const float delayA = 4.0f + phase  * grainSize;
+        const float delayB = 4.0f + phaseB * grainSize;
+
+        const float sA = std::sin(juce::MathConstants<float>::pi * phase);
+        const float wA = sA * sA;
+        const float wB = 1.0f - wA;
+
+        return readHermite(delayA) * wA + readHermite(delayB) * wB;
+    }
+
+private:
+    inline float readHermite(float delaySamples) const noexcept
+    {
+        const float readPos  = static_cast<float>(writePos) - delaySamples;
+        const float floorPos = std::floor(readPos);
+        const float frac     = readPos - floorPos;
+
+        const int i1 = static_cast<int>(floorPos) & mask;
+        const int i0 = (i1 - 1) & mask;
+        const int i2 = (i1 + 1) & mask;
+        const int i3 = (i1 + 2) & mask;
+
+        const float y0 = buffer[static_cast<size_t>(i0)];
+        const float y1 = buffer[static_cast<size_t>(i1)];
+        const float y2 = buffer[static_cast<size_t>(i2)];
+        const float y3 = buffer[static_cast<size_t>(i3)];
+
+        const float c0 = y1;
+        const float c1 = 0.5f * (y2 - y0);
+        const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+        const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+        return ((c3 * frac + c2) * frac + c1) * frac + c0;
+    }
+
+    std::vector<float> buffer;
+    int   mask      { 0 };
+    int   writePos  { 0 };
+    float grainSize { 1536.0f };
+    float phase     { 0.0f };
+};
+
 class Processor
 {
 public:
@@ -217,6 +298,7 @@ private:
     nbundle::dsp::AdaaTanh satL, satR;
     nbundle::dsp::DcBlocker dcL, dcR;
     AllpassDiffuser diffL, diffR;
+    GranularPitchShifter pitchL, pitchR;
 
     // Dual-tap crossfade state for pitch-free FADE time-change mode
     struct FadeTapState
@@ -250,6 +332,8 @@ private:
     float smoothPower         { 1.0f };
     float smoothFreeze        { 0.0f };
     float smoothKillDry       { 0.0f };
+    float smoothMsMode        { 0.0f };
+    float smoothPitchMix      { 0.0f };
 
     // Clean Freeze RMS stabilization state
     float freezeRmsSq     { 0.0f };
@@ -295,5 +379,8 @@ private:
     std::atomic<float> mDuckThrDb   { -24.0f };
     std::atomic<float> mCrossFbPct  { 0.0f };
     std::atomic<float> mDiffPct     { 0.0f };
+    std::atomic<int>   mTapPattern  { params::kTapPatternSingle };
+    std::atomic<int>   mPitchFb     { params::kPitchFbOff };
+    std::atomic<bool>  mMsMode      { false };
 };
 } // namespace NDelay

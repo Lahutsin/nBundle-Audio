@@ -101,7 +101,7 @@ int main(int argc, char* argv[])
 
     auto resetCleanDigital = [&]()
     {
-        proc.setCurrentProgram(static_cast<int>(NDelay::presets::kFactoryPresets.size()) - 1); // Init Clean Studio Delay
+        proc.setCurrentProgram(15); // Init Clean Studio Delay
         setParam(state, NDelay::params::power, 1.0f);
         setParam(state, NDelay::params::mode, static_cast<float>(NDelay::params::kModeDigital));
         setParam(state, NDelay::params::pingPong, 0.0f);
@@ -109,6 +109,9 @@ int main(int argc, char* argv[])
         setParam(state, NDelay::params::link, 1.0f);
         setParam(state, NDelay::params::freeze, 0.0f);
         setParam(state, NDelay::params::timeMode, static_cast<float>(NDelay::params::kTimeModeRepitch));
+        setParam(state, NDelay::params::tapPattern, static_cast<float>(NDelay::params::kTapPatternSingle));
+        setParam(state, NDelay::params::pitchFb, static_cast<float>(NDelay::params::kPitchFbOff));
+        setParam(state, NDelay::params::msMode, 0.0f);
         setParam(state, NDelay::params::offset, 0.0f);
         setParam(state, NDelay::params::crossFb, 0.0f);
         setParam(state, NDelay::params::hpf, 20.0f);
@@ -696,6 +699,194 @@ int main(int argc, char* argv[])
               "Dry0=" + std::to_string(dryAtZero).substr(0, 5)
               + ", WetDel=" + std::to_string(wetAtDelay).substr(0, 4)
               + ", LockedMix=" + std::to_string(mixAfterPreset).substr(0, 4) + "%");
+    }
+
+    // 13. Multi-Tap 4-TAP Distinct Timed Stereo Taps (50/100/150/200 ms, L-R-L-R pan bounce)
+    {
+        resetCleanDigital();
+        setParam(state, NDelay::params::timeL, 200.0f);
+        setParam(state, NDelay::params::link, 1.0f);
+        setParam(state, NDelay::params::feedback, 0.0f);
+        setParam(state, NDelay::params::tapPattern, static_cast<float>(NDelay::params::kTapPattern4Tap));
+        setParam(state, NDelay::params::mix, 100.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        for (int b = 0; b < 80; ++b)
+        {
+            buf.clear();
+            dsp.process(buf, state, 120.0);
+        }
+
+        std::vector<float> outL, outR;
+        const int totalSmp = 12288; // 256 ms
+        outL.reserve(static_cast<size_t>(totalSmp));
+        outR.reserve(static_cast<size_t>(totalSmp));
+        for (int off = 0; off < totalSmp; off += blockSize)
+        {
+            buf.clear();
+            if (off == 0)
+            {
+                buf.setSample(0, 0, 1.0f);
+                buf.setSample(1, 0, 1.0f);
+            }
+            dsp.process(buf, state, 120.0);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                outL.push_back(std::abs(buf.getSample(0, i)));
+                outR.push_back(std::abs(buf.getSample(1, i)));
+            }
+        }
+
+        auto winPk = [](const std::vector<float>& v, int center, int hw)
+        {
+            float m = 0.0f;
+            for (int i = std::max(0, center - hw); i <= std::min(static_cast<int>(v.size()) - 1, center + hw); ++i)
+                m = std::max(m, v[static_cast<size_t>(i)]);
+            return m;
+        };
+
+        // 200 ms @ 48kHz = 9600 smp -> taps at 2400 (L), 4800 (R), 7200 (L), 9600 (R)
+        const float t1L = winPk(outL, 2400, 16), t1R = winPk(outR, 2400, 16);
+        const float t2L = winPk(outL, 4800, 16), t2R = winPk(outR, 4800, 16);
+        const float t3L = winPk(outL, 7200, 16), t3R = winPk(outR, 7200, 16);
+        const float t4L = winPk(outL, 9600, 16), t4R = winPk(outR, 9600, 16);
+
+        const bool ok = (t1L > 0.35f && t1L > t1R * 3.0f)
+                     && (t2R > 0.30f && t2R > t2L * 3.0f)
+                     && (t3L > 0.25f && t3L > t3R * 1.4f)
+                     && (t4R > 0.30f && t4R > t4L * 1.4f);
+
+        check("Multi-Tap 4-TAP Stereo Timing & Pan", ok,
+              "T1(" + std::to_string(t1L).substr(0, 4) + "/" + std::to_string(t1R).substr(0, 4)
+              + ") T2(" + std::to_string(t2L).substr(0, 4) + "/" + std::to_string(t2R).substr(0, 4)
+              + ") T3(" + std::to_string(t3L).substr(0, 4) + "/" + std::to_string(t3R).substr(0, 4)
+              + ") T4(" + std::to_string(t4L).substr(0, 4) + "/" + std::to_string(t4R).substr(0, 4) + ")");
+    }
+
+    // 14. Pitch-Shifted Feedback (+12 ST) Octave-Up Shimmer Energy
+    {
+        auto measure880Energy = [&](int pitchMode) -> double
+        {
+            resetCleanDigital();
+            setParam(state, NDelay::params::timeL, 60.0f);
+            setParam(state, NDelay::params::link, 1.0f);
+            setParam(state, NDelay::params::feedback, 72.0f);
+            setParam(state, NDelay::params::pitchFb, static_cast<float>(pitchMode));
+            setParam(state, NDelay::params::mix, 100.0f);
+
+            juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+            dsp.prepare(spec);
+            juce::AudioBuffer<float> buf(2, blockSize);
+            for (int b = 0; b < 40; ++b)
+            {
+                buf.clear();
+                dsp.process(buf, state, 120.0);
+            }
+
+            // Feed 440 Hz tone for 80 ms, then capture 220 ms of feedback tail
+            double ph = 0.0;
+            const double inc440 = 2.0 * juce::MathConstants<double>::pi * 440.0 / sr;
+            std::vector<float> tail;
+            tail.reserve(16384);
+
+            for (int b = 0; b < 60; ++b)
+            {
+                buf.clear();
+                if (b < 16)
+                {
+                    for (int i = 0; i < blockSize; ++i)
+                    {
+                        const float x = static_cast<float>(0.5 * std::sin(ph));
+                        buf.setSample(0, i, x);
+                        buf.setSample(1, i, x);
+                        ph += inc440;
+                    }
+                }
+                dsp.process(buf, state, 120.0);
+                if (b >= 22 && b < 56)
+                {
+                    for (int i = 0; i < blockSize; ++i)
+                        tail.push_back(buf.getSample(0, i));
+                }
+            }
+
+            // Single-bin DFT magnitude at 880 Hz (octave up from 440 Hz)
+            double re = 0.0, im = 0.0;
+            const double w880 = 2.0 * juce::MathConstants<double>::pi * 880.0 / sr;
+            for (size_t n = 0; n < tail.size(); ++n)
+            {
+                const double win = 0.5 * (1.0 - std::cos(2.0 * juce::MathConstants<double>::pi * static_cast<double>(n) / static_cast<double>(tail.size())));
+                const double s = static_cast<double>(tail[n]) * win;
+                re += s * std::cos(w880 * static_cast<double>(n));
+                im += s * std::sin(w880 * static_cast<double>(n));
+            }
+            return std::sqrt(re * re + im * im) / std::max<double>(1.0, static_cast<double>(tail.size()));
+        };
+
+        const double eOff = measure880Energy(NDelay::params::kPitchFbOff);
+        const double eOct = measure880Energy(NDelay::params::kPitchFbOctUp);
+        const double gainDb = 20.0 * std::log10(std::max(1.0e-7, eOct) / std::max(1.0e-7, eOff));
+        check("Pitch Feedback +12 ST Octave-Up", eOct > 0.015 && gainDb > 20.0,
+              "880Hz Off=" + std::to_string(eOff).substr(0, 6)
+              + ", +12ST=" + std::to_string(eOct).substr(0, 6)
+              + " (+" + std::to_string(gainDb).substr(0, 4) + " dB)");
+    }
+
+    // 15. Mid / Side Delay Matrix Independent Delay Times (Mid=50 ms, Side=120 ms)
+    {
+        resetCleanDigital();
+        setParam(state, NDelay::params::msMode, 1.0f);
+        setParam(state, NDelay::params::link, 0.0f);
+        setParam(state, NDelay::params::timeL, 50.0f);  // Mid = 2400 smp
+        setParam(state, NDelay::params::timeR, 120.0f); // Side = 5760 smp
+        setParam(state, NDelay::params::feedback, 0.0f);
+        setParam(state, NDelay::params::mix, 100.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        for (int b = 0; b < 80; ++b)
+        {
+            buf.clear();
+            dsp.process(buf, state, 120.0);
+        }
+
+        // Send L=1.0, R=0.0 impulse -> Mid = +0.5, Side = +0.5
+        // Expected: at 2400 smp -> L=+0.5, R=+0.5 (pure Mid); at 5760 smp -> L=+0.5, R=-0.5 (pure Side)
+        float midTapL = 0.0f, midTapR = 0.0f;
+        float sideTapL = 0.0f, sideTapR = 0.0f;
+        for (int off = 0; off < 8192; off += blockSize)
+        {
+            buf.clear();
+            if (off == 0)
+            {
+                buf.setSample(0, 0, 1.0f);
+                buf.setSample(1, 0, 0.0f);
+            }
+            dsp.process(buf, state, 120.0);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const int idx = off + i;
+                if (idx == 2400)
+                {
+                    midTapL = buf.getSample(0, i);
+                    midTapR = buf.getSample(1, i);
+                }
+                if (idx == 5760)
+                {
+                    sideTapL = buf.getSample(0, i);
+                    sideTapR = buf.getSample(1, i);
+                }
+            }
+        }
+
+        const bool midOk  = (std::abs(midTapL - 0.5f) < 0.03f && std::abs(midTapR - 0.5f) < 0.03f);
+        const bool sideOk = (std::abs(sideTapL - 0.5f) < 0.03f && std::abs(sideTapR + 0.5f) < 0.03f);
+        check("Mid/Side Matrix Independent Delays", midOk && sideOk,
+              "50ms Mid(L=" + std::to_string(midTapL).substr(0, 5) + ",R=" + std::to_string(midTapR).substr(0, 5)
+              + ") 120ms Side(L=" + std::to_string(sideTapL).substr(0, 5) + ",R=" + std::to_string(sideTapR).substr(0, 6) + ")");
     }
 
     std::cout << "\nSummary: " << (failures == 0 ? "ALL GATES PASSED" : (std::to_string(failures) + " FAILED")) << "\n";

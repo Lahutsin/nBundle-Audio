@@ -218,6 +218,8 @@ void VerDelOledDisplay::paint(juce::Graphics& g)
     const float revLpf = nbundle::dsp::loadFloat(apvts, NVerDel::params::kRevLpf, 12000.0f);
     const float echoFb = nbundle::dsp::loadFloat(apvts, NVerDel::params::kEchoFeedback, 38.0f) * 0.01f;
     const float echoSpread = nbundle::dsp::loadFloat(apvts, NVerDel::params::kEchoSpread, 30.0f) * 0.01f;
+    const int echoPitch = nbundle::dsp::loadInt(apvts, NVerDel::params::kEchoPitch, 0);
+    const int echoPattern = nbundle::dsp::loadInt(apvts, NVerDel::params::kEchoPattern, 0);
     const float duckAmt = nbundle::dsp::loadFloat(apvts, NVerDel::params::kDuck, 15.0f);
     const bool freezeOn = nbundle::dsp::loadBool(apvts, NVerDel::params::kFreeze, false) || (revMode == 6);
 
@@ -252,29 +254,54 @@ void VerDelOledDisplay::paint(juce::Graphics& g)
     g.drawVerticalLine(juce::roundToInt(eqZone.getRight() + 6.0f), plotArea.getY() + 2.0f, plotArea.getBottom() - 2.0f);
 
     //--------------------------------------------------------------------------
-    // ZONE 1: Echo Taps + Spread Cloud
+    // ZONE 1: Echo Taps + Spread Cloud + Pattern Groove
     //--------------------------------------------------------------------------
     {
         g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
         g.setColour(kGold);
-        g.drawText("ECHO TAPS & SPREAD", echoZone.getX(), echoZone.getY(), echoZone.getWidth(), 14.0f, juce::Justification::centredLeft);
+        g.drawText("ECHO TAPS & SPREAD", echoZone.getX(), echoZone.getY(), echoZone.getWidth() * 0.56f, 14.0f, juce::Justification::centredLeft);
+
+        {
+            juce::String tag = NVerDel::params::kEchoPatternNames[static_cast<size_t>(std::clamp(echoPattern, 0, NVerDel::params::kEchoPatternCount - 1))];
+            if (echoPitch > 0 && echoPitch < NVerDel::params::kEchoPitchCount)
+                tag += "  " + juce::String(NVerDel::params::kEchoPitchNames[static_cast<size_t>(echoPitch)]);
+            g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
+            g.setColour(echoPitch > 0 ? juce::Colour(0xffc78cff) : (echoPattern > 0 ? kCyan : kTextMuted));
+            g.drawText(tag, echoZone.getX() + echoZone.getWidth() * 0.52f, echoZone.getY(),
+                       echoZone.getWidth() * 0.48f, 14.0f, juce::Justification::centredRight);
+        }
 
         const auto tapBox = echoZone.withTrimmedTop(18.0f).withTrimmedBottom(14.0f);
         g.setColour(kCardBorder.withAlpha(0.35f));
         g.drawHorizontalLine(juce::roundToInt(tapBox.getBottom()), tapBox.getX(), tapBox.getRight());
 
-        const int numTaps = 8;
-        const float tapSpacing = tapBox.getWidth() / static_cast<float>(numTaps + 1);
+        constexpr int numTaps = 8;
+        constexpr std::array<std::array<float, numTaps>, NVerDel::params::kEchoPatternCount> kVisualTapPos {{
+            { 0.111f, 0.222f, 0.333f, 0.444f, 0.556f, 0.667f, 0.778f, 0.889f }, // STRAIGHT
+            { 0.118f, 0.191f, 0.309f, 0.500f, 0.618f, 0.691f, 0.809f, 0.935f }, // GOLDEN
+            { 0.167f, 0.333f, 0.417f, 0.500f, 0.667f, 0.833f, 0.900f, 0.955f }, // TRIPLET
+            { 0.125f, 0.250f, 0.375f, 0.500f, 0.625f, 0.750f, 0.875f, 0.955f }  // CASCADE
+        }};
+        const auto& tapPos = kVisualTapPos[static_cast<size_t>(std::clamp(echoPattern, 0, NVerDel::params::kEchoPatternCount - 1))];
         const float livePulse = std::clamp(latestMeters.echoEnv * 2.4f, 0.25f, 1.0f);
+
+        auto tapAmpFor = [&](int t) -> float
+        {
+            float base = std::pow(std::max(0.16f, echoFb), static_cast<float>(t)) * livePulse;
+            if (echoPattern == 3) // CASCADE ascending 4-tap emphasis
+                base *= (0.55f + 0.16f * static_cast<float>(t % 4));
+            else if (echoPattern == 2 && (t % 4 == 2)) // TRIPLET shuffle accent
+                base *= 0.78f;
+            return std::clamp(base, 0.08f, 1.0f);
+        };
 
         // Spread cloud halo behind taps
         if (echoSpread > 0.02f)
         {
-            juce::Path cloud;
             for (int t = 0; t < numTaps; ++t)
             {
-                const float x = tapBox.getX() + tapSpacing * static_cast<float>(t + 1);
-                const float amp = std::pow(std::max(0.18f, echoFb), static_cast<float>(t)) * livePulse;
+                const float x = tapBox.getX() + tapBox.getWidth() * tapPos[static_cast<size_t>(t)];
+                const float amp = tapAmpFor(t);
                 const float h = amp * tapBox.getHeight() * 0.85f;
                 const float radius = 6.0f + echoSpread * 18.0f * (0.4f + 0.6f * amp);
                 g.setColour(kSky.withAlpha(0.08f + 0.10f * echoSpread));
@@ -285,13 +312,19 @@ void VerDelOledDisplay::paint(juce::Graphics& g)
         // Delay tap stems + caps
         for (int t = 0; t < numTaps; ++t)
         {
-            const float x = tapBox.getX() + tapSpacing * static_cast<float>(t + 1);
-            const float amp = std::pow(std::max(0.16f, echoFb), static_cast<float>(t)) * livePulse;
+            const float x = tapBox.getX() + tapBox.getWidth() * tapPos[static_cast<size_t>(t)];
+            const float amp = tapAmpFor(t);
             const float barH = std::max(4.0f, amp * tapBox.getHeight() * 0.88f);
             const float yTop = tapBox.getBottom() - barH;
 
-            const auto col = (t % 2 == 0) ? kGold : kGoldBright;
-            g.setColour(col.withAlpha(0.85f - 0.06f * static_cast<float>(t)));
+            auto col = (t % 2 == 0) ? kGold : kGoldBright;
+            if (echoPitch > 0 && t > 0)
+            {
+                const float pitchBlend = std::clamp(static_cast<float>(t) / 5.0f, 0.15f, 0.85f);
+                const auto pitchCol = (echoPitch == 1 || echoPitch == 3) ? juce::Colour(0xffc78cff) : kCyan;
+                col = col.interpolatedWith(pitchCol, pitchBlend);
+            }
+            g.setColour(col.withAlpha(0.85f - 0.05f * static_cast<float>(t)));
             g.fillRoundedRectangle(x - 3.0f, yTop, 6.0f, barH, 2.0f);
 
             // Stereo spread twin offsets
@@ -691,6 +724,16 @@ NVerDelAudioProcessorEditor::NVerDelAudioProcessorEditor(NVerDelAudioProcessor& 
     echoSyncDivRAtt = std::make_unique<ComboAttachment>(apvts, NVerDel::params::kEchoSyncDivR, echoSyncDivRBox);
     addAndMakeVisible(echoSyncDivRBox);
 
+    for (int i = 0; i < NVerDel::params::kEchoPitchCount; ++i)
+        echoPitchBox.addItem(NVerDel::params::kEchoPitchNames[static_cast<size_t>(i)], i + 1);
+    echoPitchAtt = std::make_unique<ComboAttachment>(apvts, NVerDel::params::kEchoPitch, echoPitchBox);
+    addAndMakeVisible(echoPitchBox);
+
+    for (int i = 0; i < NVerDel::params::kEchoPatternCount; ++i)
+        echoPatternBox.addItem(NVerDel::params::kEchoPatternNames[static_cast<size_t>(i)], i + 1);
+    echoPatternAtt = std::make_unique<ComboAttachment>(apvts, NVerDel::params::kEchoPattern, echoPatternBox);
+    addAndMakeVisible(echoPatternBox);
+
     echoPingPongBtn.getProperties().set("accent", "42b8d4");
     echoPingPongAtt = std::make_unique<ButtonAttachment>(apvts, NVerDel::params::kEchoPingPong, echoPingPongBtn);
     addAndMakeVisible(echoPingPongBtn);
@@ -728,6 +771,8 @@ NVerDelAudioProcessorEditor::NVerDelAudioProcessorEditor(NVerDelAudioProcessor& 
     initKnob(widthSlider,       "42b8d4", 100.0);
     initKnob(duckSlider,        "f0a038", 15.0);
     initKnob(duckReleaseSlider, "f0a038", 140.0);
+    initKnob(duckHpfSlider,     "f0a038", 20.0);
+    initKnob(duckLpfSlider,     "f0a038", 20000.0);
     initKnob(crossSendSlider,   "eab354", 100.0);
     initKnob(mixSlider,         "eab354", 42.0);
     initKnob(outputSlider,      "eab354", 0.0, true);
@@ -735,6 +780,8 @@ NVerDelAudioProcessorEditor::NVerDelAudioProcessorEditor(NVerDelAudioProcessor& 
     widthAtt       = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kWidth, widthSlider);
     duckAtt        = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kDuck, duckSlider);
     duckReleaseAtt = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kDuckRelease, duckReleaseSlider);
+    duckHpfAtt     = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kDuckHpf, duckHpfSlider);
+    duckLpfAtt     = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kDuckLpf, duckLpfSlider);
     crossSendAtt   = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kCrossSend, crossSendSlider);
     mixAtt         = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kMix, mixSlider);
     outputAtt      = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kOutput, outputSlider);
@@ -1030,9 +1077,10 @@ void NVerDelAudioProcessorEditor::resized()
     placeKnob(revLevelSlider,     revCx2[4], 486, 46);
 
     // Card 2: Echo Engine (x=442..872, y=266..588)
-    echoTapBtn.setBounds(678, 270, 44, 20);
-    echoTimeModeBtn.setBounds(726, 270, 54, 20);
-    echoFreezeBtn.setBounds(784, 270, 76, 20);
+    echoPitchBox.setBounds(590, 270, 82, 20);
+    echoTapBtn.setBounds(676, 270, 42, 20);
+    echoTimeModeBtn.setBounds(722, 270, 54, 20);
+    echoFreezeBtn.setBounds(780, 270, 80, 20);
 
     for (int i = 0; i < NVerDel::params::kEchoModeCount; ++i)
     {
@@ -1052,10 +1100,11 @@ void NVerDelAudioProcessorEditor::resized()
     placeKnob(echoLpfSlider,         echoCx[2], 466, 42);
     placeKnob(echoLevelSlider,       echoCx[3], 466, 42);
 
-    echoSyncBtn.setBounds(454, 546, 58, 24);
-    echoSyncDivBox.setBounds(518, 546, 88, 24);
-    echoSyncDivRBox.setBounds(612, 546, 88, 24);
-    echoPingPongBtn.setBounds(708, 546, 152, 24);
+    echoSyncBtn.setBounds(454, 546, 50, 24);
+    echoSyncDivBox.setBounds(508, 546, 72, 24);
+    echoSyncDivRBox.setBounds(584, 546, 74, 24);
+    echoPatternBox.setBounds(664, 546, 104, 24);
+    echoPingPongBtn.setBounds(774, 546, 86, 24);
 
     // Card 3: Color & Master (x=882..1128, y=266..588)
     extScBtn.setBounds(1054, 270, 64, 20);
@@ -1066,14 +1115,16 @@ void NVerDelAudioProcessorEditor::resized()
         colorModeBtns[static_cast<size_t>(i)].setBounds(894 + col * 114, 296 + row * 24, 108, 21);
     }
 
-    const int masterCx[3] = { 926, 1005, 1084 };
-    placeKnob(widthSlider,       masterCx[0], 368, 42);
-    placeKnob(duckSlider,        masterCx[1], 368, 42);
-    placeKnob(duckReleaseSlider, masterCx[2], 368, 42);
+    const int masterCx[4] = { 916, 976, 1036, 1096 };
+    placeKnob(widthSlider,       masterCx[0], 368, 38);
+    placeKnob(duckSlider,        masterCx[1], 368, 38);
+    placeKnob(duckReleaseSlider, masterCx[2], 368, 38);
+    placeKnob(crossSendSlider,   masterCx[3], 368, 38);
 
-    placeKnob(crossSendSlider,   masterCx[0], 456, 42);
-    placeKnob(mixSlider,         masterCx[1], 456, 42);
-    placeKnob(outputSlider,      masterCx[2], 456, 42);
+    placeKnob(duckHpfSlider,     masterCx[0], 456, 38);
+    placeKnob(duckLpfSlider,     masterCx[1], 456, 38);
+    placeKnob(mixSlider,         masterCx[2], 456, 38);
+    placeKnob(outputSlider,      masterCx[3], 456, 38);
 
     for (int i = 0; i < 3; ++i)
         duckTargetBtns[static_cast<size_t>(i)].setBounds(894 + i * 76, 546, 72, 24);
@@ -1143,8 +1194,14 @@ void NVerDelAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawKnobReadout(g, duckSlider,        "DUCK",     nbundle::fmtPct(duckSlider.getValue()));
     nbundle::drawKnobReadout(g, duckReleaseSlider, "DUCK REL", nbundle::fmtMs(duckReleaseSlider.getValue()));
     nbundle::drawKnobReadout(g, crossSendSlider,   "X-SEND",   nbundle::fmtPct(crossSendSlider.getValue()));
+    nbundle::drawKnobReadout(g, duckHpfSlider,     "DUCK HP",  duckHpfSlider.getValue() <= 20.5 ? "OFF" : nbundle::fmtFreq(duckHpfSlider.getValue()));
+    nbundle::drawKnobReadout(g, duckLpfSlider,     "DUCK LP",  duckLpfSlider.getValue() >= 19950.0 ? "OFF" : nbundle::fmtFreq(duckLpfSlider.getValue()));
     nbundle::drawKnobReadout(g, mixSlider,         "MIX",      nbundle::fmtPct(mixSlider.getValue()));
     nbundle::drawKnobReadout(g, outputSlider,      "OUTPUT",   nbundle::fmtDb(outputSlider.getValue()));
+
+    g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
+    g.setColour(kTextMuted);
+    g.drawText("PITCH", 548, 270, 38, 20, juce::Justification::centredRight);
 
     g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
     g.setColour(kTextMuted);

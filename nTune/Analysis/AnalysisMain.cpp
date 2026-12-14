@@ -618,6 +618,343 @@ int main(int argc, char* argv[])
                   << "Hz, centsErr=" << m.centsError << "ct\n";
     }
 
+    // Gate 12: Tolerance / Deadzone (25 ct passes +15 ct untouched; 0 ct pulls to A4)
+    {
+        auto runTol = [&](float tolCt, float& outCorrCt, double& outTargetHz)
+        {
+            NTuneAudioProcessor proc;
+            proc.prepareToPlay(sr, blockSize);
+            setParam(proc.getState(), NTune::params::kPower, 1.0f);
+            setParam(proc.getState(), NTune::params::kKey, 0.0f);
+            setParam(proc.getState(), NTune::params::kScale, 0.0f); // Chromatic
+            setParam(proc.getState(), NTune::params::kRetuneSpeed, 0.0f);
+            setParam(proc.getState(), NTune::params::kAmount, 100.0f);
+            setParam(proc.getState(), NTune::params::kTolerance, tolCt);
+            setParam(proc.getState(), NTune::params::kNoteTransition, 0.0f);
+            setParam(proc.getState(), NTune::params::kHumanize, 0.0f);
+            setParam(proc.getState(), NTune::params::kVibrato, 0.0f);
+
+            const double inHz = 440.0 * std::pow(2.0, 15.0 / 1200.0); // +15 ct sharp of A4
+            juce::AudioBuffer<float> buf(2, blockSize);
+            juce::MidiBuffer midi;
+            double ph = 0.0;
+            for (int blk = 0; blk < 30; ++blk)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float s = 0.5f * static_cast<float>(std::sin(ph));
+                    ph += 2.0 * juce::MathConstants<double>::pi * inHz / sr;
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                }
+                proc.processBlock(buf, midi);
+            }
+            const auto m = proc.getDsp().getMeterSnapshot();
+            outCorrCt = m.corrCents;
+            outTargetHz = m.targetHz;
+            return checkFinite(buf);
+        };
+
+        float corrTol25 = 0.0f, corrTol0 = 0.0f;
+        double tgtTol25 = 0.0, tgtTol0 = 0.0;
+        const bool finA = runTol(25.0f, corrTol25, tgtTol25);
+        const bool finB = runTol(0.0f, corrTol0, tgtTol0);
+        const bool pass12 = finA && finB
+                         && std::abs(corrTol25) < 2.0f
+                         && std::abs(corrTol0) > 10.0f
+                         && std::abs(tgtTol0 - 440.0) < 2.0;
+        allPassed &= pass12;
+        std::cout << "[Gate 12] Tolerance Deadzone: " << (pass12 ? "PASS" : "FAIL")
+                  << " | tol=25ct -> corr=" << std::setprecision(2) << corrTol25 << "ct"
+                  << " | tol=0ct -> corr=" << corrTol0 << "ct (tgt=" << tgtTol0 << "Hz)\n";
+    }
+
+    // Gate 13: Correction Amount (50% pulls halfway; 0% bypasses pull)
+    {
+        auto runAmt = [&](float amtPct, float& outCorrCt, double& outTargetHz)
+        {
+            NTuneAudioProcessor proc;
+            proc.prepareToPlay(sr, blockSize);
+            setParam(proc.getState(), NTune::params::kPower, 1.0f);
+            setParam(proc.getState(), NTune::params::kKey, 0.0f);
+            setParam(proc.getState(), NTune::params::kScale, 1.0f); // C Major
+            setParam(proc.getState(), NTune::params::kRetuneSpeed, 0.0f);
+            setParam(proc.getState(), NTune::params::kAmount, amtPct);
+            setParam(proc.getState(), NTune::params::kTolerance, 0.0f);
+            setParam(proc.getState(), NTune::params::kNoteTransition, 0.0f);
+            setParam(proc.getState(), NTune::params::kHumanize, 0.0f);
+            setParam(proc.getState(), NTune::params::kVibrato, 0.0f);
+
+            const double inHz = 440.0 * std::pow(2.0, 50.0 / 1200.0); // +50 ct sharp of A4
+            juce::AudioBuffer<float> buf(2, blockSize);
+            juce::MidiBuffer midi;
+            double ph = 0.0;
+            for (int blk = 0; blk < 30; ++blk)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float s = 0.5f * static_cast<float>(std::sin(ph));
+                    ph += 2.0 * juce::MathConstants<double>::pi * inHz / sr;
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                }
+                proc.processBlock(buf, midi);
+            }
+            const auto m = proc.getDsp().getMeterSnapshot();
+            outCorrCt = m.corrCents;
+            outTargetHz = m.targetHz;
+            return checkFinite(buf);
+        };
+
+        float corr50 = 0.0f, corr0 = 0.0f;
+        double tgt50 = 0.0, tgt0 = 0.0;
+        const bool finA = runAmt(50.0f, corr50, tgt50);
+        const bool finB = runAmt(0.0f, corr0, tgt0);
+        const bool pass13 = finA && finB
+                         && corr50 < -18.0f && corr50 > -32.0f
+                         && std::abs(corr0) < 2.0f;
+        allPassed &= pass13;
+        std::cout << "[Gate 13] Correction Amount (50% / 0%): " << (pass13 ? "PASS" : "FAIL")
+                  << " | amt=50% -> corr=" << std::setprecision(2) << corr50 << "ct (tgt=" << tgt50 << "Hz)"
+                  << " | amt=0% -> corr=" << corr0 << "ct\n";
+    }
+
+    // Gate 14: Note Transition (80 ms slews C4->E4 smoothly vs 0 ms instant snap)
+    {
+        auto runTrans = [&](float transMs, double& midTargetHz, double& endTargetHz)
+        {
+            NTuneAudioProcessor proc;
+            proc.prepareToPlay(sr, blockSize);
+            setParam(proc.getState(), NTune::params::kPower, 1.0f);
+            setParam(proc.getState(), NTune::params::kKey, 0.0f);
+            setParam(proc.getState(), NTune::params::kScale, 1.0f); // C Major
+            setParam(proc.getState(), NTune::params::kRetuneSpeed, 0.0f);
+            setParam(proc.getState(), NTune::params::kAmount, 100.0f);
+            setParam(proc.getState(), NTune::params::kTolerance, 0.0f);
+            setParam(proc.getState(), NTune::params::kNoteTransition, transMs);
+            setParam(proc.getState(), NTune::params::kHumanize, 0.0f);
+            setParam(proc.getState(), NTune::params::kVibrato, 0.0f);
+
+            juce::AudioBuffer<float> buf(2, blockSize);
+            juce::MidiBuffer midi;
+            double ph = 0.0;
+            // 20 blocks of C4 (261.63 Hz), then 25 blocks of E4 (329.63 Hz)
+            for (int blk = 0; blk < 45; ++blk)
+            {
+                const double hz = (blk < 20) ? 261.63 : 329.63;
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float s = 0.5f * static_cast<float>(std::sin(ph));
+                    ph += 2.0 * juce::MathConstants<double>::pi * hz / sr;
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                }
+                proc.processBlock(buf, midi);
+                if (blk == 23) // ~32 ms after step to E4
+                    midTargetHz = proc.getDsp().getMeterSnapshot().targetHz;
+            }
+            endTargetHz = proc.getDsp().getMeterSnapshot().targetHz;
+            return checkFinite(buf);
+        };
+
+        double mid80 = 0.0, end80 = 0.0, mid0 = 0.0, end0 = 0.0;
+        const bool finA = runTrans(80.0f, mid80, end80);
+        const bool finB = runTrans(0.0f, mid0, end0);
+        const bool pass14 = finA && finB
+                         && mid80 > 268.0 && mid80 < 318.0
+                         && std::abs(mid0 - 329.63) < 4.0
+                         && std::abs(end80 - 329.63) < 6.0;
+        allPassed &= pass14;
+        std::cout << "[Gate 14] Note Transition (80 ms vs 0 ms): " << (pass14 ? "PASS" : "FAIL")
+                  << " | 80ms mid=" << std::setprecision(2) << mid80 << "Hz end=" << end80 << "Hz"
+                  << " | 0ms mid=" << mid0 << "Hz\n";
+    }
+
+    // Gate 15: HPR Breath Preservation in STUDIO mode on +7 st shifted breathy vocal
+    {
+        auto runBreathy = [&](bool liveMode, double& outHfCorr, double& outFundHz)
+        {
+            NTuneAudioProcessor proc;
+            proc.prepareToPlay(sr, blockSize);
+            setParam(proc.getState(), NTune::params::kPower, 1.0f);
+            setParam(proc.getState(), NTune::params::kLiveMode, liveMode ? 1.0f : 0.0f);
+            setParam(proc.getState(), NTune::params::kMidiTarget, 1.0f);
+            setParam(proc.getState(), NTune::params::kRetuneSpeed, 0.0f);
+            setParam(proc.getState(), NTune::params::kAmount, 100.0f);
+            setParam(proc.getState(), NTune::params::kTolerance, 0.0f);
+            setParam(proc.getState(), NTune::params::kNoteTransition, 0.0f);
+            setParam(proc.getState(), NTune::params::kHumanize, 0.0f);
+            setParam(proc.getState(), NTune::params::kVibrato, 0.0f);
+            setParam(proc.getState(), NTune::params::kMix, 100.0f);
+
+            const int latency = proc.getDsp().getLatencySamples();
+            constexpr int totalBlocks = 48;
+            std::vector<float> dryBreath(static_cast<size_t>(totalBlocks * blockSize), 0.0f);
+            std::vector<float> wetFull(static_cast<size_t>(totalBlocks * blockSize), 0.0f);
+            juce::AudioBuffer<float> wetCap(2, blockSize * 8);
+
+            // 2nd-order HPF at 5 kHz to generate realistic vocal breath noise and to measure output HF
+            nbundle::dsp::Biquad64 breathGenHp, wetMeasHp, dryMeasHp;
+            breathGenHp.setHighpass(sr, 5200.0, 0.70710678);
+            wetMeasHp.setHighpass(sr, 5200.0, 0.70710678);
+            dryMeasHp.setHighpass(sr, 5200.0, 0.70710678);
+
+            juce::AudioBuffer<float> buf(2, blockSize);
+            juce::MidiBuffer midi;
+            uint32_t rng = 0x5A3C9E17u;
+            double ph = 0.0;
+
+            for (int blk = 0; blk < totalBlocks; ++blk)
+            {
+                midi.clear();
+                if (blk == 0)
+                    midi.addEvent(juce::MidiMessage::noteOn(1, 64, 0.9f), 0); // E4 = 329.63 Hz (+7 st above A3=220 Hz)
+
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    // Voiced 220 Hz (A3) harmonic vocal + 5.2 kHz+ breath aspiration
+                    const double voiced = 0.42 * std::sin(ph) + 0.16 * std::sin(2.0 * ph) + 0.08 * std::sin(3.0 * ph);
+                    ph += 2.0 * juce::MathConstants<double>::pi * 220.0 / sr;
+
+                    rng = rng * 1664525u + 1013904223u;
+                    const double white = (static_cast<double>((rng >> 8) & 0xFFFFu) / 32768.0) - 1.0;
+                    const double breath = 0.09 * breathGenHp.process(white);
+
+                    const float s = static_cast<float>(voiced + breath);
+                    dryBreath[static_cast<size_t>(blk * blockSize + i)] = static_cast<float>(breath);
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                }
+                proc.processBlock(buf, midi);
+                for (int i = 0; i < blockSize; ++i)
+                    wetFull[static_cast<size_t>(blk * blockSize + i)] = buf.getSample(0, i);
+                if (blk >= totalBlocks - 8)
+                {
+                    const int off = (blk - (totalBlocks - 8)) * blockSize;
+                    wetCap.copyFrom(0, off, buf, 0, 0, blockSize);
+                    wetCap.copyFrom(1, off, buf, 1, 0, blockSize);
+                }
+            }
+
+            // Compute normalized correlation between time-aligned dry breath and high-passed wet output
+            // (accounting for LR4 crossover allpass group delay by searching small lag window +-8 samples)
+            const int startIdx = (totalBlocks - 12) * blockSize;
+            const int endIdx = totalBlocks * blockSize;
+            std::vector<double> dHp(static_cast<size_t>(endIdx - startIdx), 0.0);
+            std::vector<double> wHp(static_cast<size_t>(endIdx - startIdx), 0.0);
+            for (int idx = startIdx; idx < endIdx; ++idx)
+            {
+                dHp[static_cast<size_t>(idx - startIdx)] = dryMeasHp.process(static_cast<double>(dryBreath[static_cast<size_t>(idx - latency)]));
+                wHp[static_cast<size_t>(idx - startIdx)] = wetMeasHp.process(static_cast<double>(wetFull[static_cast<size_t>(idx)]));
+            }
+            double bestCorr = 0.0;
+            const int N = static_cast<int>(dHp.size());
+            for (int lag = -8; lag <= 8; ++lag)
+            {
+                double num = 0.0, dd = 0.0, ww = 0.0;
+                for (int k = 16; k < N - 16; ++k)
+                {
+                    const double a = dHp[static_cast<size_t>(k)];
+                    const double b = wHp[static_cast<size_t>(k + lag)];
+                    num += a * b;
+                    dd += a * a;
+                    ww += b * b;
+                }
+                const double c = std::abs(num) / std::sqrt(std::max(1.0e-12, dd * ww));
+                if (c > bestCorr) bestCorr = c;
+            }
+            outHfCorr = bestCorr;
+            outFundHz = estimateDominantFreq(wetCap, sr);
+            return checkFinite(wetCap);
+        };
+
+        double corrStudio = 0.0, fundStudio = 0.0;
+        double corrLive = 0.0, fundLive = 0.0;
+        const bool finS = runBreathy(false, corrStudio, fundStudio);
+        const bool finL = runBreathy(true, corrLive, fundLive);
+        const bool pass15 = finS && finL
+                         && corrStudio > 0.70
+                         && corrStudio > corrLive + 0.30
+                         && std::abs(fundStudio - 329.63) < 10.0;
+        allPassed &= pass15;
+        std::cout << "[Gate 15] STUDIO HPR Breath Preservation (+7 st): " << (pass15 ? "PASS" : "FAIL")
+                  << " | studioHfCorr=" << std::setprecision(3) << corrStudio
+                  << " vs liveHfCorr=" << corrLive
+                  << " | fundHz=" << std::setprecision(1) << fundStudio << "Hz\n";
+    }
+
+    // Gate 16: MIDI Pitch Bend (+2 st) & CC1 ModWheel Vibrato (5.5 Hz +/-50 ct)
+    {
+        NTuneAudioProcessor proc;
+        proc.prepareToPlay(sr, blockSize);
+        setParam(proc.getState(), NTune::params::kPower, 1.0f);
+        setParam(proc.getState(), NTune::params::kMidiTarget, 1.0f);
+        setParam(proc.getState(), NTune::params::kRetuneSpeed, 0.0f);
+        setParam(proc.getState(), NTune::params::kAmount, 100.0f);
+        setParam(proc.getState(), NTune::params::kTolerance, 0.0f);
+        setParam(proc.getState(), NTune::params::kNoteTransition, 0.0f);
+        setParam(proc.getState(), NTune::params::kHumanize, 0.0f);
+        setParam(proc.getState(), NTune::params::kVibrato, 0.0f);
+
+        juce::AudioBuffer<float> buf(2, blockSize);
+        juce::MidiBuffer midi;
+        double ph = 0.0;
+
+        // Phase A: MIDI Note 69 (A4=440 Hz) + Pitch Bend full up (+2 st -> B4=493.88 Hz)
+        for (int blk = 0; blk < 28; ++blk)
+        {
+            midi.clear();
+            if (blk == 0)
+            {
+                midi.addEvent(juce::MidiMessage::noteOn(1, 69, 0.9f), 0);
+                midi.addEvent(juce::MidiMessage::pitchWheel(1, 16383), 0);
+            }
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float s = 0.5f * static_cast<float>(std::sin(ph));
+                ph += 2.0 * juce::MathConstants<double>::pi * 440.0 / sr;
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            proc.processBlock(buf, midi);
+        }
+        const double bentTargetHz = proc.getDsp().getMeterSnapshot().targetHz;
+
+        // Phase B: Center Pitch Bend + CC1 ModWheel = 127 (5.5 Hz +/-50 ct vibrato around 440 Hz)
+        double minVibHz = 1.0e9, maxVibHz = 0.0;
+        for (int blk = 0; blk < 36; ++blk)
+        {
+            midi.clear();
+            if (blk == 0)
+            {
+                midi.addEvent(juce::MidiMessage::pitchWheel(1, 8192), 0);
+                midi.addEvent(juce::MidiMessage::controllerEvent(1, 1, 127), 0);
+            }
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float s = 0.5f * static_cast<float>(std::sin(ph));
+                ph += 2.0 * juce::MathConstants<double>::pi * 440.0 / sr;
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            proc.processBlock(buf, midi);
+            if (blk >= 8)
+            {
+                const double thz = proc.getDsp().getMeterSnapshot().targetHz;
+                if (thz < minVibHz) minVibHz = thz;
+                if (thz > maxVibHz) maxVibHz = thz;
+            }
+        }
+        const double vibSpreadCents = 1200.0 * std::log2(maxVibHz / std::max(1.0, minVibHz));
+        const bool pass16 = checkFinite(buf)
+                         && std::abs(bentTargetHz - 493.88) < 4.0
+                         && vibSpreadCents > 70.0 && vibSpreadCents < 115.0;
+        allPassed &= pass16;
+        std::cout << "[Gate 16] MIDI Pitch Bend & ModWheel: " << (pass16 ? "PASS" : "FAIL")
+                  << " | bend+2st=" << std::setprecision(2) << bentTargetHz << "Hz (exp 493.88)"
+                  << " | modVibSpread=" << std::setprecision(1) << vibSpreadCents << "ct (exp ~100ct)\n";
+    }
+
     std::cout << "======================================\n";
     std::cout << "OVERALL: " << (allPassed ? "ALL GATES PASSED" : "FAILED") << "\n";
     return allPassed ? 0 : 1;

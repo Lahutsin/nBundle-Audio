@@ -417,6 +417,27 @@ NTraShaperAudioProcessorEditor::NTraShaperAudioProcessorEditor(NTraShaperAudioPr
         addAndMakeVisible(bc.soloBtn);
         addAndMakeVisible(bc.muteBtn);
 
+        const std::array<const char*, NTraShaper::params::kShapeCount> shapeTips {
+            "Tight timing (0.6x envelope length)",
+            "Normal timing (1.0x envelope length)",
+            "Loose timing (1.6x envelope length)"
+        };
+        for (int s = 0; s < NTraShaper::params::kShapeCount; ++s)
+        {
+            auto& sBtn = bc.shapeBtns[static_cast<size_t>(s)];
+            sBtn.setButtonText(NTraShaper::params::kShapeShortNames[static_cast<size_t>(s)]);
+            sBtn.setTooltip(shapeTips[static_cast<size_t>(s)]);
+            sBtn.getProperties().set("accent", bandAccents[ub]);
+            sBtn.getProperties().set("solidOn", true);
+            sBtn.onClick = [this, ub, s]
+            {
+                nbundle::dsp::setParamPlain(processor.getState(), NTraShaper::params::kShapeIds[ub], static_cast<float>(s));
+                refreshControlStates();
+                repaint();
+            };
+            addAndMakeVisible(sBtn);
+        }
+
         bc.attackAtt  = std::make_unique<SliderAttachment>(state, NTraShaper::params::kAttackIds[ub],  bc.attackSlider);
         bc.sustainAtt = std::make_unique<SliderAttachment>(state, NTraShaper::params::kSustainIds[ub], bc.sustainSlider);
         bc.gainAtt    = std::make_unique<SliderAttachment>(state, NTraShaper::params::kGainIds[ub],    bc.gainSlider);
@@ -424,13 +445,21 @@ NTraShaperAudioProcessorEditor::NTraShaperAudioProcessorEditor(NTraShaperAudioPr
         bc.muteAtt    = std::make_unique<ButtonAttachment>(state, NTraShaper::params::kMuteIds[ub],    bc.muteBtn);
     }
 
-    // --- Output Card ---
+    // --- Tone Tilt & Output Card ---
+    nbundle::configureRotary(attTiltSlider,     "e87b4a", true,  0.0);
+    nbundle::configureRotary(susTiltSlider,     "4ea8e8", true,  0.0);
     nbundle::configureRotary(mixSlider,         "eab354", false, 100.0);
     nbundle::configureRotary(clipCeilingSlider, "e87b4a", false, -0.3);
     nbundle::configureRotary(outputSlider,      "f0a038", true,  0.0);
+    attTiltSlider.setTooltip("Dynamic Attack Tone Tilt (1.2 kHz pivot): brighten or warm transients only");
+    susTiltSlider.setTooltip("Dynamic Sustain Tone Tilt (1.2 kHz pivot): warm or brighten sustain/room tail only");
+    addAndMakeVisible(attTiltSlider);
+    addAndMakeVisible(susTiltSlider);
     addAndMakeVisible(mixSlider);
     addAndMakeVisible(clipCeilingSlider);
     addAndMakeVisible(outputSlider);
+    attTiltAtt     = std::make_unique<SliderAttachment>(state, NTraShaper::params::attTilt,     attTiltSlider);
+    susTiltAtt     = std::make_unique<SliderAttachment>(state, NTraShaper::params::susTilt,     susTiltSlider);
     mixAtt         = std::make_unique<SliderAttachment>(state, NTraShaper::params::mix,         mixSlider);
     clipCeilingAtt = std::make_unique<SliderAttachment>(state, NTraShaper::params::clipCeiling, clipCeilingSlider);
     outputAtt      = std::make_unique<SliderAttachment>(state, NTraShaper::params::output,      outputSlider);
@@ -621,14 +650,27 @@ void NTraShaperAudioProcessorEditor::refreshControlStates()
     highXoverSlider.setEnabled(isMb);
     clipCeilingSlider.setEnabled(clipOn);
 
-    for (int b = 1; b < NTraShaper::params::kNumBands; ++b)
+    for (int b = 0; b < NTraShaper::params::kNumBands; ++b)
     {
-        auto& bc = bands[static_cast<size_t>(b)];
-        bc.attackSlider.setEnabled(isMb);
-        bc.sustainSlider.setEnabled(isMb);
-        bc.gainSlider.setEnabled(isMb);
-        bc.soloBtn.setEnabled(isMb);
-        bc.muteBtn.setEnabled(isMb);
+        const size_t ub = static_cast<size_t>(b);
+        auto& bc = bands[ub];
+        const int shapeIdx = std::clamp(nbundle::dsp::loadInt(state, NTraShaper::params::kShapeIds[ub], 1),
+                                        0, NTraShaper::params::kShapeCount - 1);
+        const bool bandEnabled = (b == 0) || isMb;
+        for (int s = 0; s < NTraShaper::params::kShapeCount; ++s)
+        {
+            bc.shapeBtns[static_cast<size_t>(s)].setToggleState(s == shapeIdx, juce::dontSendNotification);
+            bc.shapeBtns[static_cast<size_t>(s)].setEnabled(bandEnabled);
+        }
+
+        if (b >= 1)
+        {
+            bc.attackSlider.setEnabled(isMb);
+            bc.sustainSlider.setEnabled(isMb);
+            bc.gainSlider.setEnabled(isMb);
+            bc.soloBtn.setEnabled(isMb);
+            bc.muteBtn.setEnabled(isMb);
+        }
     }
 
     const bool slotB = processor.isSlotBActive();
@@ -675,7 +717,7 @@ void NTraShaperAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawCard(g, bandCardRects[0], isMb ? "LOW BAND" : "FULLBAND", kCoral);
     nbundle::drawCard(g, bandCardRects[1], "MID BAND",  isMb ? kSky : kCardBorder);
     nbundle::drawCard(g, bandCardRects[2], "HIGH BAND", isMb ? kEmerald : kCardBorder);
-    nbundle::drawCard(g, outputCardRect, "OUTPUT", kAmber);
+    nbundle::drawCard(g, outputCardRect, "TONE & OUTPUT", kAmber);
 
     // Crossover & Detection readouts
     nbundle::drawKnobReadout(g, lowXoverSlider,     "LOW XOVER",  nbundle::fmtFreq(lowXoverSlider.getValue()));
@@ -685,25 +727,32 @@ void NTraShaperAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawKnobReadout(g, scLpfSlider,        "SC LPF",     fmtScLpf(scLpfSlider.getValue()));
     nbundle::drawKnobReadout(g, sustainSpeedSlider, "SUS SPEED",  nbundle::fmtPct(sustainSpeedSlider.getValue()));
 
-    // Per-band readouts
+    // Per-band readouts & timing label
     for (int b = 0; b < NTraShaper::params::kNumBands; ++b)
     {
         const auto& bc = bands[static_cast<size_t>(b)];
+        const auto& r = bandCardRects[static_cast<size_t>(b)];
         nbundle::drawKnobReadout(g, bc.attackSlider,  "ATTACK",  fmtSignedPct(bc.attackSlider.getValue()));
         nbundle::drawKnobReadout(g, bc.sustainSlider, "SUSTAIN", fmtSignedPct(bc.sustainSlider.getValue()));
         nbundle::drawKnobReadout(g, bc.gainSlider,    "GAIN",    nbundle::fmtDb(bc.gainSlider.getValue(), true));
+
+        g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
+        g.setColour((b == 0 || isMb) ? kTextDim : kTextDim.withAlpha(0.45f));
+        g.drawText("TIMING", r.getX() + 12, r.getBottom() - 42, r.getWidth() - 24, 12, juce::Justification::centred);
     }
 
-    // Output readouts
+    // Tone Tilt & Output readouts
+    nbundle::drawKnobReadout(g, attTiltSlider,     "ATT TILT",  nbundle::fmtDb(attTiltSlider.getValue(), true));
+    nbundle::drawKnobReadout(g, susTiltSlider,     "SUS TILT",  nbundle::fmtDb(susTiltSlider.getValue(), true));
     nbundle::drawKnobReadout(g, mixSlider,         "MIX",       nbundle::fmtPct(mixSlider.getValue()));
     nbundle::drawKnobReadout(g, clipCeilingSlider, "CLIP CEIL", nbundle::fmtDb(clipCeilingSlider.getValue(), false));
     nbundle::drawKnobReadout(g, outputSlider,      "OUTPUT",    nbundle::fmtDb(outputSlider.getValue(), true));
 
     // Output status pill at bottom of OUTPUT card
-    const auto pill = juce::Rectangle<float>(static_cast<float>(outputCardRect.getX() + 14),
+    const auto pill = juce::Rectangle<float>(static_cast<float>(outputCardRect.getX() + 12),
                                              static_cast<float>(outputCardRect.getBottom() - 28),
-                                             static_cast<float>(outputCardRect.getWidth() - 28),
-                                             19.0f);
+                                             static_cast<float>(outputCardRect.getWidth() - 24),
+                                             20.0f);
     g.setColour(kSurfaceWell);
     g.fillRoundedRectangle(pill, 4.0f);
     g.setColour(kCardBorder);
@@ -715,7 +764,7 @@ void NTraShaperAudioProcessorEditor::paint(juce::Graphics& g)
     if (autoOn)
         statusTxt = "AUTO " + nbundle::fmtDb(currentMeters.autoGainDb, true);
     else if (clipOn)
-        statusTxt = "ADAA1 CLIP " + nbundle::fmtDb(clipCeilingSlider.getValue(), false);
+        statusTxt = "2x OS CLIP " + nbundle::fmtDb(clipCeilingSlider.getValue(), false);
     else
         statusTxt = "CLEAN LINEAR OUT";
 
@@ -758,11 +807,11 @@ void NTraShaperAudioProcessorEditor::resized()
     // --- Lower deck (y = 282 .. 578, h = 296) ---
     const int ly = 282;
     const int lh = 296;
-    xoverCardRect    = { 12,  ly, 266, lh };
-    bandCardRects[0] = { 286, ly, 184, lh };
-    bandCardRects[1] = { 478, ly, 184, lh };
-    bandCardRects[2] = { 670, ly, 184, lh };
-    outputCardRect   = { 862, ly, 206, lh };
+    xoverCardRect    = { 12,  ly, 260, lh };
+    bandCardRects[0] = { 280, ly, 178, lh };
+    bandCardRects[1] = { 466, ly, 178, lh };
+    bandCardRects[2] = { 652, ly, 178, lh };
+    outputCardRect   = { 838, ly, 230, lh };
 
     // Crossover, Channel Mode & Detection controls
     {
@@ -777,9 +826,9 @@ void NTraShaperAudioProcessorEditor::resized()
         chModeBtns[2].setBounds(r.getX() + 18 + cw * 2, r.getY() + 54, r.getWidth() - 28 - cw * 2, 20);
 
         const int ks = 48;
-        const int c0 = r.getX() + 48 - ks / 2;
-        const int c1 = r.getX() + 133 - ks / 2;
-        const int c2 = r.getX() + 218 - ks / 2;
+        const int c0 = r.getX() + 46 - ks / 2;
+        const int c1 = r.getX() + 130 - ks / 2;
+        const int c2 = r.getX() + 214 - ks / 2;
         const int row1Y = r.getY() + 102;
         const int row2Y = r.getY() + 206;
 
@@ -801,21 +850,33 @@ void NTraShaperAudioProcessorEditor::resized()
         bc.muteBtn.setBounds(r.getRight() - 32, r.getY() + 7, 22, 18);
         bc.soloBtn.setBounds(r.getRight() - 57, r.getY() + 7, 22, 18);
 
-        const int ks = 58;
-        bc.attackSlider.setBounds(r.getX() + 18, r.getY() + 64, ks, ks);
-        bc.sustainSlider.setBounds(r.getRight() - 18 - ks, r.getY() + 64, ks, ks);
-        bc.gainSlider.setBounds(r.getCentreX() - ks / 2, r.getY() + 184, ks, ks);
+        const int ks = 54;
+        bc.attackSlider.setBounds(r.getX() + 18, r.getY() + 56, ks, ks);
+        bc.sustainSlider.setBounds(r.getRight() - 18 - ks, r.getY() + 56, ks, ks);
+        bc.gainSlider.setBounds(r.getCentreX() - ks / 2, r.getY() + 158, ks, ks);
+
+        const int pad = 12;
+        const int gap = 4;
+        const int totalW = r.getWidth() - pad * 2;
+        const int pillW = (totalW - gap * 2) / 3;
+        const int pillY = r.getBottom() - 28;
+        bc.shapeBtns[0].setBounds(r.getX() + pad, pillY, pillW, 20);
+        bc.shapeBtns[1].setBounds(r.getX() + pad + pillW + gap, pillY, pillW, 20);
+        bc.shapeBtns[2].setBounds(r.getX() + pad + (pillW + gap) * 2, pillY, totalW - (pillW + gap) * 2, 20);
     }
 
-    // Output card
+    // Tone Tilt & Output card
     {
         const auto& r = outputCardRect;
-        const int ks = 54;
-        mixSlider.setBounds(r.getX() + 24, r.getY() + 56, ks, ks);
-        clipCeilingSlider.setBounds(r.getRight() - 24 - ks, r.getY() + 56, ks, ks);
+        const int tiltKs = 48;
+        attTiltSlider.setBounds(r.getX() + 62 - tiltKs / 2, r.getY() + 56, tiltKs, tiltKs);
+        susTiltSlider.setBounds(r.getX() + 168 - tiltKs / 2, r.getY() + 56, tiltKs, tiltKs);
 
-        const int outKs = 62;
-        outputSlider.setBounds(r.getCentreX() - outKs / 2, r.getY() + 168, outKs, outKs);
+        const int outKs = 46;
+        const int row2Y = r.getY() + 172;
+        mixSlider.setBounds(r.getX() + 39 - outKs / 2, row2Y, outKs, outKs);
+        clipCeilingSlider.setBounds(r.getX() + 115 - outKs / 2, row2Y, outKs, outKs);
+        outputSlider.setBounds(r.getX() + 191 - outKs / 2, row2Y, outKs, outKs);
     }
 
     if (presetBrowser)

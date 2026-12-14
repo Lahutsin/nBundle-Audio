@@ -66,8 +66,20 @@ NDuckAudioProcessor::~NDuckAudioProcessor()
 void NDuckAudioProcessor::prepareToPlay(double sampleRate, int)
 {
     engine.prepare(sampleRate);
+    safetyGuard.prepare(sampleRate);
     lutDirty.store(true);
     sidechainSignalHold = 0;
+
+    const auto s = readSettings();
+    const int initLatency = (s.mode == NDuck::params::TriggerMode::audio)
+        ? juce::roundToInt(juce::jlimit(0.0f, static_cast<float>(NDuck::DuckEngine::kMaxLookaheadMs), s.lookaheadMs) * 0.001 * sampleRate)
+        : 0;
+    latencyReporter.reportImmediate(initLatency);
+}
+
+void NDuckAudioProcessor::releaseResources()
+{
+    safetyGuard.reset();
 }
 
 bool NDuckAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
@@ -99,9 +111,7 @@ NDuck::DuckEngine::Settings NDuckAudioProcessor::readSettings() const noexcept
 
     NDuck::DuckEngine::Settings s;
     s.power = on(power);
-    // The trigger-mode UI was removed in v0.3.2: the curve always follows the host grid,
-    // even in projects saved with MIDI/AUDIO mode.
-    s.mode = TriggerMode::sync;
+    s.mode = static_cast<TriggerMode>(juce::jlimit(0, 2, juce::roundToInt(get(mode))));
     s.cycleQuarterNotes = rateQuarterNotes(juce::roundToInt(get(rate)));
     s.depth = get(depth) * 0.01f;
     s.offset = get(offset) * 0.01f;
@@ -112,11 +122,18 @@ NDuck::DuckEngine::Settings NDuckAudioProcessor::readSettings() const noexcept
 
     s.thresholdDb = get(threshold);
     s.holdMs = get(hold);
+    s.lookaheadMs = get(lookahead);
     s.scGainDb = get(scGain);
     s.scFilter = static_cast<ScFilterType>(juce::jlimit(0, 3, juce::roundToInt(get(scFilter))));
     s.scFreq = get(scFreq);
     s.scQ = get(scQ);
     s.scListen = on(scListen);
+
+    s.splitMode = on(splitMode);
+    s.splitFreq = get(splitFreq);
+    s.highDepth = get(highDepth) * 0.01f;
+    s.channelMode = static_cast<ChannelMode>(juce::jlimit(0, 2, juce::roundToInt(get(channelMode))));
+    s.delta = on(delta);
 
     s.rotateOn = on(rotateOn);
     s.rotateDeg = get(rotateAngle);
@@ -190,6 +207,7 @@ void NDuckAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     }
 
     engine.process(mainBuffer, sidechain, midi, readSettings(), transport);
+    latencyReporter.report(engine.getLatencySamples());
     safetyGuard.process(mainBuffer);
     midi.clear();
 

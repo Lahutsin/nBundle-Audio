@@ -150,6 +150,9 @@ void GateOledDisplay::paint(juce::Graphics& g)
     const bool extSc     = nbundle::dsp::loadBool(apvts, NGate::params::kExtSc, false);
     const bool delta     = nbundle::dsp::loadBool(apvts, NGate::params::kDelta, false);
     const int stereoMode = std::clamp(nbundle::dsp::loadInt(apvts, NGate::params::kStereoMode, 0), 0, NGate::params::kStereoModeCount - 1);
+    const int trigMode   = std::clamp(nbundle::dsp::loadInt(apvts, NGate::params::kTrigMode, 0), 0, NGate::params::kTrigModeCount - 1);
+    const bool splitGate = nbundle::dsp::loadBool(apvts, NGate::params::kSplitGate, false);
+    const float splitHz  = nbundle::dsp::loadFloat(apvts, NGate::params::kSplitFreq, 800.0f);
     const bool midiTrig  = nbundle::dsp::loadBool(apvts, NGate::params::kMidiTrigger, false);
     const bool midiOutOn = nbundle::dsp::loadBool(apvts, NGate::params::kMidiOut, false);
 
@@ -260,6 +263,28 @@ void GateOledDisplay::paint(juce::Graphics& g)
         g.drawRoundedRectangle(moRect, 4.0f, 1.0f);
         g.drawText("MIDI OUT", moRect, juce::Justification::centred);
         badgeRight = moRect.getRight();
+    }
+    if (trigMode == NGate::params::kTrigTransient)
+    {
+        const auto trRect = juce::Rectangle<float>(badgeRight + 6.0f, 7.0f, 72.0f, 18.0f);
+        g.setColour(kAmber.withAlpha(0.20f));
+        g.fillRoundedRectangle(trRect, 4.0f);
+        g.setColour(kAmber);
+        g.drawRoundedRectangle(trRect, 4.0f, 1.0f);
+        g.drawText("TRANSIENT", trRect, juce::Justification::centred);
+        badgeRight = trRect.getRight();
+    }
+    if (splitGate)
+    {
+        const juce::String spText = "SPLIT " + nbundle::fmtFreq(splitHz);
+        const int spW = juce::GlyphArrangement::getStringWidthInt(g.getCurrentFont(), spText) + 12;
+        const auto spRect = juce::Rectangle<float>(badgeRight + 6.0f, 7.0f, static_cast<float>(spW), 18.0f);
+        g.setColour(kModAccent.withAlpha(0.20f));
+        g.fillRoundedRectangle(spRect, 4.0f);
+        g.setColour(kModAccent);
+        g.drawRoundedRectangle(spRect, 4.0f, 1.0f);
+        g.drawText(spText, spRect, juce::Justification::centred);
+        badgeRight = spRect.getRight();
     }
 
     // Top-right telemetry
@@ -496,6 +521,20 @@ NGateAudioProcessorEditor::NGateAudioProcessorEditor(NGateAudioProcessor& p)
         addAndMakeVisible(btn);
     }
 
+    // Card 1: Trigger Mode segmented buttons (LEVEL | TRANSIENT)
+    for (int i = 0; i < NGate::params::kTrigModeCount; ++i)
+    {
+        auto& btn = trigModeBtns[static_cast<size_t>(i)];
+        btn.setButtonText(NGate::params::kTrigModeNames[static_cast<size_t>(i)]);
+        btn.getProperties().set("accent", i == NGate::params::kTrigTransient ? "f0a038" : "eab354");
+        btn.onClick = [this, i]
+        {
+            nbundle::dsp::setParamPlain(processor.getState(), NGate::params::kTrigMode, static_cast<float>(i));
+            refreshControlStates();
+        };
+        addAndMakeVisible(btn);
+    }
+
     auto setupKnob = [this](juce::Slider& s, const juce::String& accent, bool bipolar, double defVal)
     {
         nbundle::configureRotary(s, accent, bipolar, defVal);
@@ -516,7 +555,11 @@ NGateAudioProcessorEditor::NGateAudioProcessorEditor(NGateAudioProcessor& p)
     kneeAtt       = std::make_unique<SliderAttachment>(apvts, NGate::params::kKnee,       kneeSlider);
     lookaheadAtt  = std::make_unique<SliderAttachment>(apvts, NGate::params::kLookahead,  lookaheadSlider);
 
-    // Card 2: SC Slope & MIDI controls
+    // Card 2: Split-Band Gate, SC Slope & MIDI controls
+    splitGateBtn.getProperties().set("accent", "c78cff");
+    addAndMakeVisible(splitGateBtn);
+    splitGateAtt = std::make_unique<ButtonAttachment>(apvts, NGate::params::kSplitGate, splitGateBtn);
+
     scSlopeBtn.getProperties().set("accent", "42b8d4");
     scSlopeBtn.onClick = [this]
     {
@@ -547,19 +590,21 @@ NGateAudioProcessorEditor::NGateAudioProcessorEditor(NGateAudioProcessor& p)
     setupKnob(holdSlider,    "f0a038", false, 80.0);
     setupKnob(releaseSlider, "4ea8e8", false, 180.0);
     setupKnob(mixSlider,     "42c288", false, 100.0);
-    setupKnob(scHpfSlider,    "42b8d4", false, 60.0);
-    setupKnob(scLpfSlider,    "42b8d4", false, 16000.0);
-    setupKnob(dynCloseSlider, "e87b4a", false, 0.0);
-    setupKnob(outputSlider,   "eab354", true,  0.0);
+    setupKnob(scHpfSlider,     "42b8d4", false, 60.0);
+    setupKnob(scLpfSlider,     "42b8d4", false, 16000.0);
+    setupKnob(splitFreqSlider, "c78cff", false, 800.0);
+    setupKnob(dynCloseSlider,  "e87b4a", false, 0.0);
+    setupKnob(outputSlider,    "eab354", true,  0.0);
 
-    attackAtt   = std::make_unique<SliderAttachment>(apvts, NGate::params::kAttack,   attackSlider);
-    holdAtt     = std::make_unique<SliderAttachment>(apvts, NGate::params::kHold,     holdSlider);
-    releaseAtt  = std::make_unique<SliderAttachment>(apvts, NGate::params::kRelease,  releaseSlider);
-    mixAtt      = std::make_unique<SliderAttachment>(apvts, NGate::params::kMix,      mixSlider);
-    scHpfAtt    = std::make_unique<SliderAttachment>(apvts, NGate::params::kScHpf,    scHpfSlider);
-    scLpfAtt    = std::make_unique<SliderAttachment>(apvts, NGate::params::kScLpf,    scLpfSlider);
-    dynCloseAtt = std::make_unique<SliderAttachment>(apvts, NGate::params::kDynClose, dynCloseSlider);
-    outputAtt   = std::make_unique<SliderAttachment>(apvts, NGate::params::kOutput,   outputSlider);
+    attackAtt    = std::make_unique<SliderAttachment>(apvts, NGate::params::kAttack,    attackSlider);
+    holdAtt      = std::make_unique<SliderAttachment>(apvts, NGate::params::kHold,      holdSlider);
+    releaseAtt   = std::make_unique<SliderAttachment>(apvts, NGate::params::kRelease,   releaseSlider);
+    mixAtt       = std::make_unique<SliderAttachment>(apvts, NGate::params::kMix,       mixSlider);
+    scHpfAtt     = std::make_unique<SliderAttachment>(apvts, NGate::params::kScHpf,     scHpfSlider);
+    scLpfAtt     = std::make_unique<SliderAttachment>(apvts, NGate::params::kScLpf,     scLpfSlider);
+    splitFreqAtt = std::make_unique<SliderAttachment>(apvts, NGate::params::kSplitFreq, splitFreqSlider);
+    dynCloseAtt  = std::make_unique<SliderAttachment>(apvts, NGate::params::kDynClose,  dynCloseSlider);
+    outputAtt    = std::make_unique<SliderAttachment>(apvts, NGate::params::kOutput,    outputSlider);
 
     // Preset Browser
     nbundle::PresetBrowser::Adapter adapter;
@@ -703,6 +748,8 @@ void NGateAudioProcessorEditor::refreshControlStates()
     auto& apvts = processor.getState();
     const int mode = nbundle::dsp::loadInt(apvts, NGate::params::kMode, 0);
     const int stereoMode = std::clamp(nbundle::dsp::loadInt(apvts, NGate::params::kStereoMode, 0), 0, NGate::params::kStereoModeCount - 1);
+    const int trigMode = std::clamp(nbundle::dsp::loadInt(apvts, NGate::params::kTrigMode, 0), 0, NGate::params::kTrigModeCount - 1);
+    const bool splitGateOn = nbundle::dsp::loadBool(apvts, NGate::params::kSplitGate, false);
     const int scSlope = std::clamp(nbundle::dsp::loadInt(apvts, NGate::params::kScSlope, 1), 0, 1);
     const bool midiOutOn = nbundle::dsp::loadBool(apvts, NGate::params::kMidiOut, false);
 
@@ -712,9 +759,13 @@ void NGateAudioProcessorEditor::refreshControlStates()
     for (int i = 0; i < NGate::params::kStereoModeCount; ++i)
         stereoModeBtns[static_cast<size_t>(i)].setToggleState(i == stereoMode, juce::dontSendNotification);
 
+    for (int i = 0; i < NGate::params::kTrigModeCount; ++i)
+        trigModeBtns[static_cast<size_t>(i)].setToggleState(i == trigMode, juce::dontSendNotification);
+
     const bool isExpanderMode = (mode == NGate::params::kExpander || mode == NGate::params::kUpwardExp);
     ratioSlider.setEnabled(isExpanderMode);
     kneeSlider.setEnabled(isExpanderMode);
+    splitFreqSlider.setEnabled(splitGateOn);
 
     scSlopeBtn.setButtonText(scSlope == 1 ? "24 dB" : "12 dB");
     scSlopeBtn.setToggleState(scSlope == 1, juce::dontSendNotification);
@@ -755,6 +806,11 @@ void NGateAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawCard(g, { 12, 276, 446, 272 }, "GATE ENGINE", kGold);
     nbundle::drawCard(g, { 468, 276, 540, 272 }, "ENVELOPE & SIDECHAIN", kSky);
 
+    // Trigger row label in Card 1
+    g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
+    g.setColour(kTextMuted);
+    g.drawText("TRIGGER", 24, 335, 64, 20, juce::Justification::centredLeft);
+
     auto& apvts = processor.getState();
     const int mode = nbundle::dsp::loadInt(apvts, NGate::params::kMode, 0);
     const double rawRange = rangeSlider.getValue();
@@ -777,10 +833,11 @@ void NGateAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawKnobReadout(g, holdSlider,    "HOLD",    nbundle::fmtMs(holdSlider.getValue()));
     nbundle::drawKnobReadout(g, releaseSlider, "RELEASE", nbundle::fmtMs(releaseSlider.getValue()));
     nbundle::drawKnobReadout(g, mixSlider,     "MIX",     nbundle::fmtPct(mixSlider.getValue()));
-    nbundle::drawKnobReadout(g, scHpfSlider,    "SC HPF",    hpfHz <= 21.0 ? "OFF" : nbundle::fmtFreq(hpfHz));
-    nbundle::drawKnobReadout(g, scLpfSlider,    "SC LPF",    lpfHz >= 19500.0 ? "OFF" : nbundle::fmtFreq(lpfHz));
-    nbundle::drawKnobReadout(g, dynCloseSlider, "DYN CLOSE", nbundle::fmtPct(dynCloseSlider.getValue()));
-    nbundle::drawKnobReadout(g, outputSlider,   "OUTPUT",    nbundle::fmtDb(outputSlider.getValue(), true));
+    nbundle::drawKnobReadout(g, scHpfSlider,     "SC HPF",     hpfHz <= 21.0 ? "OFF" : nbundle::fmtFreq(hpfHz));
+    nbundle::drawKnobReadout(g, scLpfSlider,     "SC LPF",     lpfHz >= 19500.0 ? "OFF" : nbundle::fmtFreq(lpfHz));
+    nbundle::drawKnobReadout(g, splitFreqSlider, "SPLIT FREQ", nbundle::fmtFreq(splitFreqSlider.getValue()));
+    nbundle::drawKnobReadout(g, dynCloseSlider,  "DYN CLOSE",  nbundle::fmtPct(dynCloseSlider.getValue()));
+    nbundle::drawKnobReadout(g, outputSlider,    "OUTPUT",     nbundle::fmtDb(outputSlider.getValue(), true));
 }
 
 void NGateAudioProcessorEditor::resized()
@@ -817,39 +874,47 @@ void NGateAudioProcessorEditor::resized()
     const int modeW = 98;
     const int modeGap = 6;
     for (int i = 0; i < NGate::params::kModeCount; ++i)
-        modeBtns[static_cast<size_t>(i)].setBounds(24 + i * (modeW + modeGap), 310, modeW, 24);
+        modeBtns[static_cast<size_t>(i)].setBounds(24 + i * (modeW + modeGap), 308, modeW, 22);
 
-    const int c1Knob = 54;
-    const int c1Row1Y = 362;
-    const int c1Row2Y = 460;
+    // Trigger Mode segmented buttons (LEVEL | TRANSIENT)
+    trigModeBtns[0].setBounds(94, 335, 166, 20);
+    trigModeBtns[1].setBounds(266, 335, 168, 20);
+
+    const int c1Knob = 50;
+    const int c1Row1Y = 380;
+    const int c1Row2Y = 472;
     const int c1Step = 142;
-    thresholdSlider.setBounds(66 + 0 * c1Step, c1Row1Y, c1Knob, c1Knob);
-    hysteresisSlider.setBounds(66 + 1 * c1Step, c1Row1Y, c1Knob, c1Knob);
-    rangeSlider.setBounds(66 + 2 * c1Step, c1Row1Y, c1Knob, c1Knob);
+    thresholdSlider.setBounds(68 + 0 * c1Step, c1Row1Y, c1Knob, c1Knob);
+    hysteresisSlider.setBounds(68 + 1 * c1Step, c1Row1Y, c1Knob, c1Knob);
+    rangeSlider.setBounds(68 + 2 * c1Step, c1Row1Y, c1Knob, c1Knob);
 
-    ratioSlider.setBounds(66 + 0 * c1Step, c1Row2Y, c1Knob, c1Knob);
-    kneeSlider.setBounds(66 + 1 * c1Step, c1Row2Y, c1Knob, c1Knob);
-    lookaheadSlider.setBounds(66 + 2 * c1Step, c1Row2Y, c1Knob, c1Knob);
+    ratioSlider.setBounds(68 + 0 * c1Step, c1Row2Y, c1Knob, c1Knob);
+    kneeSlider.setBounds(68 + 1 * c1Step, c1Row2Y, c1Knob, c1Knob);
+    lookaheadSlider.setBounds(68 + 2 * c1Step, c1Row2Y, c1Knob, c1Knob);
 
     // Card 2: Envelope & Sidechain (x=468..1008, y=276..548)
-    // Header right: SC Slope, MIDI Trigger, MIDI Out, MIDI Note
-    scSlopeBtn.setBounds(664, 282, 54, 20);
-    midiTriggerBtn.setBounds(724, 282, 68, 20);
-    midiOutBtn.setBounds(798, 282, 74, 20);
-    midiNoteBox.setBounds(878, 282, 118, 20);
-    const int c2Knob = 58;
-    const int c2Row1Y = 326;
-    const int c2Row2Y = 436;
-    const int c2Step4 = 128;
-    attackSlider.setBounds(496 + 0 * c2Step4, c2Row1Y, c2Knob, c2Knob);
-    holdSlider.setBounds(496 + 1 * c2Step4, c2Row1Y, c2Knob, c2Knob);
-    releaseSlider.setBounds(496 + 2 * c2Step4, c2Row1Y, c2Knob, c2Knob);
-    mixSlider.setBounds(496 + 3 * c2Step4, c2Row1Y, c2Knob, c2Knob);
+    // Header right: SPLIT, SC Slope, MIDI Trigger, MIDI Out, MIDI Note
+    splitGateBtn.setBounds(668, 282, 54, 20);
+    scSlopeBtn.setBounds(726, 282, 48, 20);
+    midiTriggerBtn.setBounds(778, 282, 58, 20);
+    midiOutBtn.setBounds(840, 282, 64, 20);
+    midiNoteBox.setBounds(908, 282, 88, 20);
 
-    scHpfSlider.setBounds(496 + 0 * c2Step4, c2Row2Y, c2Knob, c2Knob);
-    scLpfSlider.setBounds(496 + 1 * c2Step4, c2Row2Y, c2Knob, c2Knob);
-    dynCloseSlider.setBounds(496 + 2 * c2Step4, c2Row2Y, c2Knob, c2Knob);
-    outputSlider.setBounds(496 + 3 * c2Step4, c2Row2Y, c2Knob, c2Knob);
+    const int c2Knob = 54;
+    const int c2Row1Y = 328;
+    const int c2Row2Y = 438;
+    const int c2Step4 = 128;
+    attackSlider.setBounds(498 + 0 * c2Step4, c2Row1Y, c2Knob, c2Knob);
+    holdSlider.setBounds(498 + 1 * c2Step4, c2Row1Y, c2Knob, c2Knob);
+    releaseSlider.setBounds(498 + 2 * c2Step4, c2Row1Y, c2Knob, c2Knob);
+    mixSlider.setBounds(498 + 3 * c2Step4, c2Row1Y, c2Knob, c2Knob);
+
+    const int c2Step5 = 104;
+    scHpfSlider.setBounds(503 + 0 * c2Step5, c2Row2Y, c2Knob, c2Knob);
+    scLpfSlider.setBounds(503 + 1 * c2Step5, c2Row2Y, c2Knob, c2Knob);
+    splitFreqSlider.setBounds(503 + 2 * c2Step5, c2Row2Y, c2Knob, c2Knob);
+    dynCloseSlider.setBounds(503 + 3 * c2Step5, c2Row2Y, c2Knob, c2Knob);
+    outputSlider.setBounds(503 + 4 * c2Step5, c2Row2Y, c2Knob, c2Knob);
 
     if (presetBrowser)
         presetBrowser->setBounds(0, 0, kBaseW, kBaseH);

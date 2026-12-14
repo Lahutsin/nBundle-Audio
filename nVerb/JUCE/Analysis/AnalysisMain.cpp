@@ -157,8 +157,9 @@ int main(int argc, char* argv[])
             if (tailSq < 1.0e-7)
                 allNonZero = false;
         }
-        check("All 5 Modes Finite & Non-Zero Tail", allFinite && allNonZero && maxPeakAll < 4.0f,
-              "finite=" + std::string(allFinite ? "yes" : "no")
+        check("All 8 Modes Finite & Non-Zero Tail", allFinite && allNonZero && maxPeakAll < 4.0f,
+              "modes=" + std::to_string(NVerb::params::kModeCount)
+              + ", finite=" + std::string(allFinite ? "yes" : "no")
               + ", peak=" + std::to_string(maxPeakAll).substr(0, 5));
     }
 
@@ -570,6 +571,237 @@ int main(int argc, char* argv[])
         check("ER Level & Bass Mult (LF RT60)",
               (er100 > er0 + 2.0) && (bassLong > bassShort + 8.0),
               "ER100-ER0=" + std::to_string(er100 - er0).substr(0, 4) + " dB, Bass2x-0.5x=" + std::to_string(bassLong - bassShort).substr(0, 5) + " dB");
+    }
+
+    // 11. NONLIN / Gated Reverb: Dense Flat Burst & Steep Cutoff
+    {
+        proc.setCurrentProgram(proc.getNumPrograms() - 1);
+        setParam(state, NVerb::params::mode, static_cast<float>(NVerb::params::kNonlin));
+        setParam(state, NVerb::params::decay, 1.0f); // hold ~0.30s
+        setParam(state, NVerb::params::preDelay, 0.0f);
+        setParam(state, NVerb::params::killDry, 1.0f);
+        setParam(state, NVerb::params::duckAmount, 0.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+
+        double burstEarlySq = 0.0, burstLateSq = 0.0, postGateSq = 0.0;
+        int burstEarlyCnt = 0, burstLateCnt = 0, postGateCnt = 0;
+        bool finite = true;
+        for (int blk = 0; blk < 90; ++blk)
+        {
+            buf.clear();
+            if (blk < 2)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const double t = static_cast<double>(blk * blockSize + i) / sr;
+                    const float x = static_cast<float>(0.45 * std::sin(2.0 * juce::MathConstants<double>::pi * 260.0 * t)
+                                                     + 0.30 * std::sin(2.0 * juce::MathConstants<double>::pi * 1240.0 * t));
+                    buf.setSample(0, i, x);
+                    buf.setSample(1, i, x);
+                }
+            }
+            dsp.process(buf, state, 120.0);
+            const double tSec = static_cast<double>(blk * blockSize) / sr;
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float y = buf.getSample(0, i);
+                if (!std::isfinite(y)) finite = false;
+                if (tSec >= 0.06 && tSec < 0.14)      { burstEarlySq += y * y; ++burstEarlyCnt; }
+                else if (tSec >= 0.16 && tSec < 0.25) { burstLateSq  += y * y; ++burstLateCnt;  }
+                else if (tSec >= 0.55 && tSec < 0.75) { postGateSq   += y * y; ++postGateCnt;   }
+            }
+        }
+        const double burstEarlyDb = toDb(std::sqrt(burstEarlySq / std::max(1, burstEarlyCnt)));
+        const double burstLateDb  = toDb(std::sqrt(burstLateSq  / std::max(1, burstLateCnt)));
+        const double postGateDb   = toDb(std::sqrt(postGateSq   / std::max(1, postGateCnt)));
+        const double flatnessDb   = std::abs(burstEarlyDb - burstLateDb);
+        const double cutoffDropDb = burstLateDb - postGateDb;
+        check("NONLIN Flat Burst & Steep Gate Cutoff",
+              finite && burstLateDb > -32.0 && flatnessDb < 6.0 && cutoffDropDb > 22.0,
+              "flatness=" + std::to_string(flatnessDb).substr(0, 4) + " dB, gateDrop=" + std::to_string(cutoffDropDb).substr(0, 5) + " dB");
+    }
+
+    // 12. SPRING & BLACKHOLE Distinct Tail Signatures vs HALL
+    {
+        auto renderModeTail = [&](int modeIdx, std::vector<float>& outSamples) {
+            proc.setCurrentProgram(proc.getNumPrograms() - 1);
+            setParam(state, NVerb::params::mode, static_cast<float>(modeIdx));
+            setParam(state, NVerb::params::decay, 3.0f);
+            setParam(state, NVerb::params::preDelay, 0.0f);
+            setParam(state, NVerb::params::dampFreq, 14000.0f);
+            setParam(state, NVerb::params::lpfFreq, 18000.0f);
+            setParam(state, NVerb::params::modDepth, 50.0f);
+            setParam(state, NVerb::params::killDry, 1.0f);
+
+            juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+            dsp.prepare(spec);
+            juce::AudioBuffer<float> buf(2, blockSize);
+            outSamples.clear();
+            outSamples.reserve(60 * blockSize);
+            bool finite = true;
+            for (int blk = 0; blk < 60; ++blk)
+            {
+                buf.clear();
+                if (blk == 0)
+                {
+                    for (int i = 0; i < 64; ++i)
+                    {
+                        const float x = 0.6f * std::sin(0.28f * static_cast<float>(i));
+                        buf.setSample(0, i, x);
+                        buf.setSample(1, i, x);
+                    }
+                }
+                dsp.process(buf, state, 120.0);
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float y = buf.getSample(0, i);
+                    if (!std::isfinite(y)) finite = false;
+                    outSamples.push_back(y);
+                }
+            }
+            return finite;
+        };
+
+        auto relDiffRatio = [](const std::vector<float>& a, const std::vector<float>& b) {
+            double diffSq = 0.0;
+            double refSq  = 0.0;
+            const size_t n = std::min(a.size(), b.size());
+            for (size_t i = 0; i < n; ++i)
+            {
+                const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+                diffSq += d * d;
+                refSq  += 0.5 * (static_cast<double>(a[i]) * a[i] + static_cast<double>(b[i]) * b[i]);
+            }
+            return std::sqrt(diffSq / std::max(1.0e-12, refSq));
+        };
+
+        std::vector<float> hallSig, springSig, blackholeSig, shimmerSig;
+        const bool okH = renderModeTail(NVerb::params::kHall, hallSig);
+        const bool okS = renderModeTail(NVerb::params::kSpring, springSig);
+        const bool okB = renderModeTail(NVerb::params::kBlackhole, blackholeSig);
+        const bool okM = renderModeTail(NVerb::params::kShimmer, shimmerSig);
+
+        const double springVsHall = relDiffRatio(springSig, hallSig);
+        const double bhVsHall     = relDiffRatio(blackholeSig, hallSig);
+        const double bhVsShimmer  = relDiffRatio(blackholeSig, shimmerSig);
+        check("SPRING & BLACKHOLE Distinct Tails",
+              okH && okS && okB && okM && springVsHall > 0.8 && bhVsHall > 0.8 && bhVsShimmer > 0.8,
+              "SPRING/HALL diff=" + std::to_string(springVsHall).substr(0, 4)
+              + "x, BH/HALL=" + std::to_string(bhVsHall).substr(0, 4)
+              + "x, BH/SHIM=" + std::to_string(bhVsShimmer).substr(0, 4) + "x");
+    }
+
+    // 13. High RT60 Multiplier (True 3-Band FDN Decay EQ)
+    {
+        auto measureHighTailDb = [&](float hMult) {
+            proc.setCurrentProgram(proc.getNumPrograms() - 1);
+            setParam(state, NVerb::params::mode, static_cast<float>(NVerb::params::kHall));
+            setParam(state, NVerb::params::decay, 1.8f);
+            setParam(state, NVerb::params::bassMult, 1.0f);
+            setParam(state, NVerb::params::highMult, hMult);
+            setParam(state, NVerb::params::dampFreq, 18000.0f);
+            setParam(state, NVerb::params::lpfFreq, 20000.0f);
+            setParam(state, NVerb::params::preDelay, 0.0f);
+            setParam(state, NVerb::params::killDry, 1.0f);
+
+            juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+            dsp.prepare(spec);
+            juce::AudioBuffer<float> buf(2, blockSize);
+
+            double sq = 0.0;
+            int cnt = 0;
+            bool finite = true;
+            for (int blk = 0; blk < 85; ++blk)
+            {
+                buf.clear();
+                if (blk < 5)
+                {
+                    for (int i = 0; i < blockSize; ++i)
+                    {
+                        const double t = static_cast<double>(blk * blockSize + i) / sr;
+                        const float x = static_cast<float>(0.40 * std::sin(2.0 * juce::MathConstants<double>::pi * 6000.0 * t));
+                        buf.setSample(0, i, x);
+                        buf.setSample(1, i, x);
+                    }
+                }
+                dsp.process(buf, state, 120.0);
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float y = buf.getSample(0, i);
+                    if (!std::isfinite(y)) finite = false;
+                    if (blk >= 50 && blk < 75)
+                    {
+                        sq += static_cast<double>(y) * static_cast<double>(y);
+                        ++cnt;
+                    }
+                }
+            }
+            return finite ? toDb(std::sqrt(sq / std::max(1, cnt))) : -999.0;
+        };
+
+        const double hiShort = measureHighTailDb(0.25f);
+        const double hiMid   = measureHighTailDb(1.00f);
+        const double hiLong  = measureHighTailDb(1.50f);
+        check("High RT60 Multiplier (0.25x..1.5x)",
+              hiShort > -200.0 && hiMid > hiShort + 8.0 && hiLong > hiMid + 1.5,
+              "0.25x=" + std::to_string(hiShort).substr(0, 6) + " dB, 1.0x=" + std::to_string(hiMid).substr(0, 6)
+              + " dB, 1.5x=" + std::to_string(hiLong).substr(0, 6) + " dB");
+    }
+
+    // 14. Diffusion Control (4-Stage Allpass Input Diffuser Density)
+    {
+        auto measureEarlyCrestDb = [&](float diffPct) {
+            proc.setCurrentProgram(proc.getNumPrograms() - 1);
+            setParam(state, NVerb::params::mode, static_cast<float>(NVerb::params::kHall));
+            setParam(state, NVerb::params::decay, 2.0f);
+            setParam(state, NVerb::params::preDelay, 0.0f);
+            setParam(state, NVerb::params::erLevel, 0.0f);
+            setParam(state, NVerb::params::diffusion, diffPct);
+            setParam(state, NVerb::params::killDry, 1.0f);
+
+            juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+            dsp.prepare(spec);
+            juce::AudioBuffer<float> buf(2, blockSize);
+
+            // Settle parameter smoothers (smoothDiff) before injecting the test impulse
+            for (int blk = 0; blk < 8; ++blk)
+            {
+                buf.clear();
+                dsp.process(buf, state, 120.0);
+            }
+
+            double sq = 0.0;
+            double peak = 0.0;
+            int cnt = 0;
+            for (int blk = 0; blk < 12; ++blk)
+            {
+                buf.clear();
+                if (blk == 0)
+                {
+                    buf.setSample(0, 0, 0.9f);
+                    buf.setSample(1, 0, 0.9f);
+                }
+                dsp.process(buf, state, 120.0);
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const double y = std::abs(static_cast<double>(buf.getSample(0, i)));
+                    peak = std::max(peak, y);
+                    sq += y * y;
+                    ++cnt;
+                }
+            }
+            const double rms = std::sqrt(sq / std::max(1, cnt));
+            return toDb(peak / std::max(1.0e-9, rms));
+        };
+
+        const double crest0   = measureEarlyCrestDb(0.0f);
+        const double crest100 = measureEarlyCrestDb(100.0f);
+        check("Diffusion Control (0% vs 100% Smear)",
+              crest0 > crest100 + 3.0,
+              "crest0%=" + std::to_string(crest0).substr(0, 5) + " dB, crest100%=" + std::to_string(crest100).substr(0, 5) + " dB");
     }
 
     std::cout << "\nSummary: " << (failures == 0 ? "ALL GATES PASSED" : (std::to_string(failures) + " FAILED")) << "\n";

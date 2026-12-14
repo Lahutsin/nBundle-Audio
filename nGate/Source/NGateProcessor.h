@@ -116,18 +116,33 @@ private:
     };
     std::array<OnePoleLpf, 2> dynCloseLpf;
 
+    // 2-Band Split-Band Gate LR4 crossover (2 cascaded Butterworth 2nd-order LPFs & HPFs per channel)
+    std::array<nbundle::dsp::Biquad64, 2> splitLpfA;
+    std::array<nbundle::dsp::Biquad64, 2> splitLpfB;
+    std::array<nbundle::dsp::Biquad64, 2> splitHpfA;
+    std::array<nbundle::dsp::Biquad64, 2> splitHpfB;
+    double lastSplitFreqHz { -1.0 };
+    bool wasSplitGateActive { false };
+    double smoothedSplitGate { 0.0 };
+
     // Per-channel Detector & Gate envelope state (supports LINKED, DUAL-MONO, M-S)
     struct GateChannelState
     {
         double detectorEnv { 0.0 };
+        double envFast { 0.0 };
+        double envSlow { 0.0 };
         double currentGainDb { 0.0 };
+        double highGainDb { 0.0 };
         int gateState { 0 }; // 0=CLOSED, 1=OPEN, 2=HOLD
         int holdCounter { 0 };
 
         void reset() noexcept
         {
             detectorEnv = 0.0;
+            envFast = 0.0;
+            envSlow = 0.0;
             currentGainDb = 0.0;
+            highGainDb = 0.0;
             gateState = 0;
             holdCounter = 0;
         }
@@ -135,6 +150,8 @@ private:
     std::array<GateChannelState, 2> gateCh;
     double detAttCoeff { 0.5 };
     double detRelCoeff { 0.01 };
+    double transFastCoeff { 0.05 };
+    double transSlowCoeff { 0.001 };
 
     // Per-sample smoothers (bypass, scListen, delta, mix, outGain)
     double bypassBlend { 1.0 };

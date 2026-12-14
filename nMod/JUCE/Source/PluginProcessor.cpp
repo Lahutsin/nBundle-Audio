@@ -4,7 +4,8 @@
 NModAudioProcessor::NModAudioProcessor()
     : AudioProcessor(BusesProperties()
                          .withInput("Input", juce::AudioChannelSet::stereo(), true)
-                         .withOutput("Output", juce::AudioChannelSet::stereo(), true))
+                         .withOutput("Output", juce::AudioChannelSet::stereo(), true)
+                         .withInput("Sidechain", juce::AudioChannelSet::stereo(), false))
     , apvts(*this, &undoManager, "nmod_params", NMod::params::createLayout())
 {
     slotAState = apvts.copyState();
@@ -42,6 +43,15 @@ bool NModAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) cons
     if (mainIn != juce::AudioChannelSet::mono() && mainIn != juce::AudioChannelSet::stereo())
         return false;
 
+    if (layouts.inputBuses.size() > 1)
+    {
+        const auto scIn = layouts.getChannelSet(true, 1);
+        if (!scIn.isDisabled()
+            && scIn != juce::AudioChannelSet::mono()
+            && scIn != juce::AudioChannelSet::stereo())
+            return false;
+    }
+
     return true;
 }
 
@@ -69,9 +79,22 @@ void NModAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
         }
     }
 
-    dsp.process(buffer, apvts, bpm, isPlaying, hasPpq, ppqPosition);
+    auto mainBus = getBusBuffer(buffer, true, 0);
+    const juce::AudioBuffer<float>* scBusPtr = nullptr;
+    juce::AudioBuffer<float> scBus;
+    if (getBusCount(true) > 1)
+    {
+        if (auto* bus = getBus(true, 1); bus != nullptr && bus->isEnabled())
+        {
+            scBus = getBusBuffer(buffer, true, 1);
+            if (scBus.getNumChannels() > 0 && scBus.getNumSamples() == mainBus.getNumSamples())
+                scBusPtr = &scBus;
+        }
+    }
+
+    dsp.process(mainBus, apvts, bpm, isPlaying, hasPpq, ppqPosition, scBusPtr);
     latencyReporter.report(dsp.getCurrentLatencySamples());
-    safetyGuard.process(buffer);
+    safetyGuard.process(mainBus);
 }
 
 juce::AudioProcessorEditor* NModAudioProcessor::createEditor()

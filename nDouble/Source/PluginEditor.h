@@ -94,6 +94,8 @@ private:
     // Card 1: Voice Engine
     std::array<juce::TextButton, NDouble::params::kVoiceModeCount> voiceModeBtns;
     juce::ComboBox harmonyBox;
+    juce::ComboBox harmKeyBox;
+    juce::ComboBox harmScaleBox;
     juce::Slider detuneSlider;
     juce::Slider delaySpreadSlider;
     juce::Slider preDelaySlider;
@@ -106,6 +108,7 @@ private:
     // Card 2: Tone & Master
     juce::Slider hpfSlider;
     juce::Slider lpfSlider;
+    juce::Slider lowMonoSlider;
     juce::Slider widthSlider;
     juce::Slider duckSlider;
     juce::Slider sibGuardSlider;
@@ -117,9 +120,9 @@ private:
     std::unique_ptr<ButtonAttachment> killDryAtt;
     std::unique_ptr<ButtonAttachment> preSyncAtt;
     std::unique_ptr<ButtonAttachment> formantLockAtt;
-    std::unique_ptr<ComboBoxAttachment> harmonyAtt, preSyncDivAtt;
+    std::unique_ptr<ComboBoxAttachment> harmonyAtt, harmKeyAtt, harmScaleAtt, preSyncDivAtt;
     std::unique_ptr<SliderAttachment> detuneAtt, delaySpreadAtt, preDelayAtt, modulationAtt, formantSpreadAtt;
-    std::unique_ptr<SliderAttachment> hpfAtt, lpfAtt, widthAtt, duckAtt, sibGuardAtt, mixAtt, outputAtt;
+    std::unique_ptr<SliderAttachment> hpfAtt, lpfAtt, lowMonoAtt, widthAtt, duckAtt, sibGuardAtt, mixAtt, outputAtt;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NDoubleAudioProcessorEditor)
 };

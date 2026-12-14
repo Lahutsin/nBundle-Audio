@@ -142,6 +142,8 @@ private:
     double targetMidi { 69.0 };
     double correctedMidi { 69.0 };
     double lastQuantizedMidi { 69.0 };
+    double slewedQuantizedMidi { 69.0 };
+    bool slewInitialized { false };
     double noteSustainSec { 0.0 };
     nbundle::dsp::Biquad64 vibratoBp;
     double pitchConfidence { 0.0 };
@@ -152,22 +154,38 @@ private:
     double lastEpochSample { 0.0 };
     float gciPolarity { 1.0f };
 
-    // MIDI target (monophonic last-note priority)
+    // MIDI target (monophonic last-note priority + Pitch Bend & CC1 ModWheel vibrato)
     static constexpr int kMaxHeldNotes = 16;
     std::array<int, kMaxHeldNotes> heldMidiNotes {};
     int heldMidiCount { 0 };
     int activeMidiNote { -1 };
+    double midiPitchBendSemis { 0.0 };
+    double smoothedMidiPitchBend { 0.0 };
+    double midiModWheelNorm { 0.0 };
+    double smoothedMidiModWheel { 0.0 };
+    double midiVibPhase { 0.0 };
 
     // Pitch-class histogram for 1-click Auto Key Detect
     std::array<double, 12> pitchClassHist {};
     std::array<std::atomic<float>, 12> pitchClassHistAtomic {};
 
-    // TD-PSOLA ring buffers (stereo-linked)
+    // TD-PSOLA ring buffers (stereo-linked) + STUDIO HPR breath residual buffers
     static constexpr int kRingSize = 16384;
     static constexpr int kRingMask = kRingSize - 1;
     std::array<std::vector<float>, 2> inRing;
+    std::array<std::vector<float>, 2> psolaRing;
+    std::array<std::vector<float>, 2> resRing;
     std::array<std::vector<float>, 2> outRing;
     std::vector<float> winRing;
+    std::array<nbundle::dsp::Biquad64, 2> hprLp1;
+    std::array<nbundle::dsp::Biquad64, 2> hprLp2;
+    std::array<nbundle::dsp::Biquad64, 2> hprHp1;
+    std::array<nbundle::dsp::Biquad64, 2> hprHp2;
+    double hprGain { 0.0 };
+    double hprTargetGain { 0.0 };
+    double hprSmoothAlpha { 0.002 };
+    double hprLfEnergySum { 0.0 };
+    double hprHfEnergySum { 0.0 };
     int ringWritePos { 0 };
     int inLookback { 2048 };
     int outLookback { 1024 };

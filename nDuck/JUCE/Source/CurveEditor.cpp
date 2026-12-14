@@ -76,6 +76,15 @@ void CurveEditor::setGridY(int divisions)
     }
 }
 
+void CurveEditor::setSnapEnabled(bool enabled)
+{
+    if (enabled != snapEnabled)
+    {
+        snapEnabled = enabled;
+        repaint();
+    }
+}
+
 void CurveEditor::setDepth(float newDepth)
 {
     if (std::abs(newDepth - depth) < 1.0e-4f)
@@ -135,6 +144,51 @@ int CurveEditor::hitTestPoint(juce::Point<float> position) const
     return best;
 }
 
+bool CurveEditor::getTensionHandlePos(int segmentIndex, juce::Point<float>& screenPos) const
+{
+    const auto& points = curve.getPoints();
+    if (!juce::isPositiveAndBelow(segmentIndex, static_cast<int>(points.size()) - 1))
+        return false;
+
+    const auto& a = points[static_cast<size_t>(segmentIndex)];
+    const auto& b = points[static_cast<size_t>(segmentIndex + 1)];
+    if (b.x - a.x <= 1.0e-4f || std::abs(b.y - a.y) < 1.0e-4f)
+        return false;
+
+    const auto sa = toScreen(a.x, a.y);
+    const auto sb = toScreen(b.x, b.y);
+    if (std::abs(sb.x - sa.x) < 18.0f)
+        return false;
+
+    const float midX = 0.5f * (a.x + b.x);
+    const float midY = a.y + (b.y - a.y) * NDuck::DuckCurve::shapeSegment(0.5f, a.tension);
+    screenPos = toScreen(midX, midY);
+    return true;
+}
+
+int CurveEditor::hitTestTensionHandle(juce::Point<float> position) const
+{
+    int best = -1;
+    float bestDistance = kHitRadius;
+    const int numSegments = curve.getNumPoints() - 1;
+
+    for (int i = 0; i < numSegments; ++i)
+    {
+        juce::Point<float> handlePos;
+        if (getTensionHandlePos(i, handlePos))
+        {
+            const float distance = handlePos.getDistanceFrom(position);
+            if (distance < bestDistance)
+            {
+                bestDistance = distance;
+                best = i;
+            }
+        }
+    }
+
+    return best;
+}
+
 int CurveEditor::hitTestSegment(juce::Point<float> position) const
 {
     const auto x = fromScreen(position).x;
@@ -148,6 +202,21 @@ int CurveEditor::hitTestSegment(juce::Point<float> position) const
         return -1; // flat segment: bending has no effect
 
     return segment;
+}
+
+juce::Point<float> CurveEditor::applySnap(juce::Point<float> value, bool shiftHeld) const noexcept
+{
+    const bool active = snapEnabled != shiftHeld;
+    if (active)
+    {
+        if (gridDivisions > 0)
+            value.x = std::round(value.x * static_cast<float>(gridDivisions)) / static_cast<float>(gridDivisions);
+        if (gridY > 0)
+            value.y = std::round(value.y * static_cast<float>(gridY)) / static_cast<float>(gridY);
+        return { juce::jlimit(0.0f, 1.0f, value.x), juce::jlimit(0.0f, 1.0f, value.y) };
+    }
+
+    return { value.x, magnetY(value.y) };
 }
 
 float CurveEditor::magnetY(float y) noexcept
@@ -340,13 +409,43 @@ void CurveEditor::paint(juce::Graphics& g)
         g.fillEllipse(juce::Rectangle<float>(7.0f, 7.0f).withCentre(dot));
     }
 
-    // Points.
+    // Midpoint tension handles (diamond markers on every curved/sloped segment).
     const auto& points = curve.getPoints();
+    for (int i = 0; i < static_cast<int>(points.size()) - 1; ++i)
+    {
+        juce::Point<float> handlePos;
+        if (!getTensionHandlePos(i, handlePos))
+            continue;
+
+        const bool active = (i == tensionSegment) || (dragIndex < 0 && tensionSegment < 0 && hoverIndex < 0 && i == hoverTensionSegment);
+        const bool bent = std::abs(points[static_cast<size_t>(i)].tension) > 0.02f;
+        const float r = active ? 5.0f : 3.8f;
+
+        juce::Path diamond;
+        diamond.startNewSubPath(handlePos.x, handlePos.y - r);
+        diamond.lineTo(handlePos.x + r, handlePos.y);
+        diamond.lineTo(handlePos.x, handlePos.y + r);
+        diamond.lineTo(handlePos.x - r, handlePos.y);
+        diamond.closeSubPath();
+
+        g.setColour(glass.withAlpha(0.95f));
+        g.fillPath(diamond);
+        g.setColour(active ? accentBright : accent.withAlpha(bent ? 0.92f : 0.68f));
+        g.strokePath(diamond, juce::PathStrokeType(active ? 1.8f : 1.3f));
+
+        if (active || bent)
+        {
+            g.setColour(active ? accentBright : accent.withAlpha(0.85f));
+            g.fillEllipse(juce::Rectangle<float>(2.8f, 2.8f).withCentre(handlePos));
+        }
+    }
+
+    // Points.
     for (int i = 0; i < static_cast<int>(points.size()); ++i)
     {
         const auto& p = points[static_cast<size_t>(i)];
         const auto centre = toScreen(p.x, p.y);
-        const bool active = i == dragIndex || (dragIndex < 0 && i == hoverIndex);
+        const bool active = i == dragIndex || (dragIndex < 0 && tensionSegment < 0 && i == hoverIndex);
         const float radius = active ? kPointRadius + 1.5f : kPointRadius;
         const auto area = juce::Rectangle<float>(radius * 2.0f, radius * 2.0f).withCentre(centre);
 
@@ -363,15 +462,17 @@ void CurveEditor::paint(juce::Graphics& g)
     if (dragIndex >= 0)
         readout = formatPosition(points[static_cast<size_t>(dragIndex)].x, gridDivisions) + "  " + formatGain(points[static_cast<size_t>(dragIndex)].y);
     else if (tensionSegment >= 0)
-        readout = "Bend " + juce::String(juce::roundToInt(points[static_cast<size_t>(tensionSegment)].tension * 100.0f));
+        readout = "Bend " + juce::String(juce::roundToInt(points[static_cast<size_t>(tensionSegment)].tension * 100.0f)) + "%";
     else if (hoverIndex >= 0)
         readout = formatPosition(points[static_cast<size_t>(hoverIndex)].x, gridDivisions) + "  " + formatGain(points[static_cast<size_t>(hoverIndex)].y);
+    else if (hoverTensionSegment >= 0)
+        readout = "Bend " + juce::String(juce::roundToInt(points[static_cast<size_t>(hoverTensionSegment)].tension * 100.0f)) + "%  (drag to bend, dbl-click reset)";
     else if (hovering)
-        readout = "Click: add  |  Dbl-click: remove  |  Alt-drag: bend  |  Right-click: menu";
+        readout = "Click: add  |  Dbl-click: remove  |  Drag diamond: bend  |  Shift: snap  |  Right-click: menu";
 
     if (readout.isNotEmpty())
         drawShadowedText(g, readout, { plot.getX(), plot.getBottom() - 16.0f, plot.getWidth() - 4.0f, 14.0f },
-                         juce::Justification::centredRight, font(10.0f), text.withAlpha(dragIndex >= 0 || hoverIndex >= 0 ? 0.95f : 0.45f));
+                         juce::Justification::centredRight, font(10.0f), text.withAlpha(dragIndex >= 0 || hoverIndex >= 0 || tensionSegment >= 0 || hoverTensionSegment >= 0 ? 0.95f : 0.45f));
 }
 
 //==============================================================================
@@ -399,12 +500,25 @@ void CurveEditor::mouseDown(const juce::MouseEvent& e)
     }
 
     dragIndex = hitTestPoint(position);
+    if (dragIndex < 0)
+    {
+        tensionSegment = hitTestTensionHandle(position);
+        if (tensionSegment >= 0)
+        {
+            pushUndo();
+            tensionAtDragStart = curve.getPoints()[static_cast<size_t>(tensionSegment)].tension;
+            dragStartY = position.y;
+            repaint();
+            return;
+        }
+    }
+
     pushUndo();
 
     if (dragIndex < 0 && getPlotArea().expanded(kHitRadius).contains(position))
     {
-        const auto value = fromScreen(position);
-        dragIndex = curve.addPoint(value.x, magnetY(value.y));
+        const auto value = applySnap(fromScreen(position), e.mods.isShiftDown());
+        dragIndex = curve.addPoint(value.x, value.y);
         if (dragIndex >= 0)
             commitChange();
     }
@@ -430,8 +544,7 @@ void CurveEditor::mouseDrag(const juce::MouseEvent& e)
     if (dragIndex < 0)
         return;
 
-    auto value = fromScreen(e.position);
-    value.y = magnetY(value.y);
+    const auto value = applySnap(fromScreen(e.position), e.mods.isShiftDown());
 
     curve.movePoint(dragIndex, value.x, value.y);
     commitChange();
@@ -456,11 +569,14 @@ void CurveEditor::mouseMove(const juce::MouseEvent& e)
     hovering = true;
     hoverPosition = e.position;
     const int hit = hitTestPoint(e.position);
+    const int hitTension = hit < 0 ? hitTestTensionHandle(e.position) : -1;
 
     setMouseCursor(hit >= 0 ? juce::MouseCursor::DraggingHandCursor
-                            : (e.mods.isAltDown() ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::CrosshairCursor));
+                            : ((hitTension >= 0 || e.mods.isAltDown()) ? juce::MouseCursor::UpDownResizeCursor
+                                                                       : juce::MouseCursor::CrosshairCursor));
 
     hoverIndex = hit;
+    hoverTensionSegment = hitTension;
     repaint();
 }
 
@@ -468,6 +584,7 @@ void CurveEditor::mouseExit(const juce::MouseEvent&)
 {
     hovering = false;
     hoverIndex = -1;
+    hoverTensionSegment = -1;
     repaint();
 }
 
@@ -492,6 +609,15 @@ void CurveEditor::mouseDoubleClick(const juce::MouseEvent& e)
         curve.removePoint(hit);
         hoverIndex = -1;
         dragIndex = -1;
+        commitChange();
+        return;
+    }
+
+    const int hitTension = hitTestTensionHandle(e.position);
+    if (hitTension >= 0)
+    {
+        pushUndo();
+        curve.setTension(hitTension, 0.0f);
         commitChange();
     }
 }

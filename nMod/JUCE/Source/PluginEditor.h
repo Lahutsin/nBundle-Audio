@@ -75,11 +75,14 @@ private:
     std::array<juce::TextButton, NMod::params::kLfoShapeCount> lfoShapeBtns;
     juce::ToggleButton tzfBtn { "TZF" };
     juce::ToggleButton harmTremBtn { "HARM" };
+    juce::TextButton barberpoleBtn { "BP: OFF" };
     juce::Slider rateSlider;
     juce::Slider syncDivSlider;
     juce::Slider spreadSlider;
 
     // Card 2: MODULATION
+    juce::ToggleButton extScBtn { "EXT SC" };
+    juce::ToggleButton envDuckBtn { "DUCK" };
     juce::Slider depthSlider;
     juce::Slider feedbackSlider;
     juce::Slider envSlider;
@@ -99,7 +102,7 @@ private:
     juce::String currentUserPresetPath;
 
     // APVTS attachments
-    std::unique_ptr<ButtonAttachment> powerAtt, syncAtt, tzfAtt, harmTremAtt;
+    std::unique_ptr<ButtonAttachment> powerAtt, syncAtt, tzfAtt, harmTremAtt, extScAtt, envDuckAtt;
     std::unique_ptr<SliderAttachment> rateAtt, syncDivAtt, spreadAtt;
     std::unique_ptr<SliderAttachment> depthAtt, feedbackAtt, envAtt;
     std::unique_ptr<SliderAttachment> centerFreqAtt, warmthAtt, hpfAtt;

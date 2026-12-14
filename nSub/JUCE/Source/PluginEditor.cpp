@@ -23,6 +23,22 @@ juce::String fmtDeg(double deg)
 {
     return juce::String(static_cast<int>(std::round(deg))) + juce::String::fromUTF8("\xc2\xb0");
 }
+
+juce::String fmtHarmShape(double v)
+{
+    if (std::abs(v) < 3.0)
+        return "FLAT";
+    if (v < 0.0)
+        return "WARM " + juce::String(static_cast<int>(std::round(-v))) + "%";
+    return "CUT " + juce::String(static_cast<int>(std::round(v))) + "%";
+}
+
+juce::String fmtSubLimit(double db)
+{
+    if (db >= -0.05)
+        return "OFF";
+    return juce::String(db, 1) + " dB";
+}
 } // namespace
 
 //==============================================================================
@@ -580,6 +596,7 @@ NSubAudioProcessorEditor::NSubAudioProcessorEditor(NSubAudioProcessor& p)
     addKnob(harmonicsSlider,  NSub::params::harmonics,  "eab354", false, 45.0);
     addKnob(oddEvenSlider,    NSub::params::oddEven,    "eab354", true,  -20.0);
     addKnob(harmCutoffSlider, NSub::params::harmCutoff, "eab354", false, 280.0);
+    addKnob(harmShapeSlider,  NSub::params::harmShape,  "eab354", true,  0.0);
 
     // Lower Deck: LOW-END CONTROL
     addKnob(punchSlider,    NSub::params::punch,    "4ea8e8", false, 30.0);
@@ -596,8 +613,9 @@ NSubAudioProcessorEditor::NSubAudioProcessorEditor(NSubAudioProcessor& p)
     buttonAttachments.push_back(std::make_unique<ButtonAttachment>(apvts, NSub::params::hpfOn, hpfOnBtn));
 
     // Lower Deck: OUTPUT & MIX
-    addKnob(mixSlider,    NSub::params::mix,    "42c288", false, 100.0);
-    addKnob(outputSlider, NSub::params::output, "42c288", true,  0.0);
+    addKnob(mixSlider,      NSub::params::mix,      "42c288", false, 100.0);
+    addKnob(outputSlider,   NSub::params::output,   "42c288", true,  0.0);
+    addKnob(subLimitSlider, NSub::params::subLimit, "e87b4a", false, 0.0);
 
     // Overlay PresetBrowser (added last so it renders above all controls)
     nbundle::PresetBrowser::Adapter adapter;
@@ -787,9 +805,10 @@ void NSubAudioProcessorEditor::timerCallback()
     currentMeters = processor.getDsp().getMeterSnapshot();
     if (oledDisplay)
         oledDisplay->updateData(currentMeters);
+    const bool subLimOn = nbundle::dsp::loadFloat(processor.getState(), NSub::params::subLimit, 0.0f) < -0.05f;
     meterBridge.setLevels(currentMeters.inDbL, currentMeters.inDbR,
                           currentMeters.outDbL, currentMeters.outDbR,
-                          0.0f, false);
+                          currentMeters.subLimGrDb, subLimOn);
     refreshControlStates();
 }
 
@@ -821,17 +840,19 @@ void NSubAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawKnobReadout(g, subLpSlider,      subMode == 2 ? "RES FREQ" : "SUB LP", nbundle::fmtFreq(subLpSlider.getValue()));
     nbundle::drawKnobReadout(g, subPhaseSlider,   "PHASE",     fmtDeg(subPhaseSlider.getValue()));
 
-    nbundle::drawKnobReadout(g, harmonicsSlider,  "HARMONICS", nbundle::fmtPct(harmonicsSlider.getValue()));
+    nbundle::drawKnobReadout(g, harmonicsSlider,  "HARMONICS",  nbundle::fmtPct(harmonicsSlider.getValue()));
     nbundle::drawKnobReadout(g, oddEvenSlider,    "ODD / EVEN", fmtOddEven(oddEvenSlider.getValue()));
-    nbundle::drawKnobReadout(g, harmCutoffSlider, "CEILING",   nbundle::fmtFreq(harmCutoffSlider.getValue()));
+    nbundle::drawKnobReadout(g, harmCutoffSlider, "CEILING",    nbundle::fmtFreq(harmCutoffSlider.getValue()));
+    nbundle::drawKnobReadout(g, harmShapeSlider,  "ORDER TILT", fmtHarmShape(harmShapeSlider.getValue()));
 
-    nbundle::drawKnobReadout(g, punchSlider,      "PUNCH",     nbundle::fmtPct(punchSlider.getValue()));
-    nbundle::drawKnobReadout(g, subTightSlider,   "SUB TIGHT", nbundle::fmtPct(subTightSlider.getValue()));
-    nbundle::drawKnobReadout(g, origBassSlider,   "ORIG BASS", nbundle::fmtDb(origBassSlider.getValue()));
-    nbundle::drawKnobReadout(g, hpfFreqSlider,    "HPF FREQ",  nbundle::fmtFreq(hpfFreqSlider.getValue()));
+    nbundle::drawKnobReadout(g, punchSlider,      "PUNCH",      nbundle::fmtPct(punchSlider.getValue()));
+    nbundle::drawKnobReadout(g, subTightSlider,   "SUB TIGHT",  nbundle::fmtPct(subTightSlider.getValue()));
+    nbundle::drawKnobReadout(g, origBassSlider,   "ORIG BASS",  nbundle::fmtDb(origBassSlider.getValue()));
+    nbundle::drawKnobReadout(g, hpfFreqSlider,    "HPF FREQ",   nbundle::fmtFreq(hpfFreqSlider.getValue()));
 
-    nbundle::drawKnobReadout(g, mixSlider,        "MIX",       nbundle::fmtPct(mixSlider.getValue()));
-    nbundle::drawKnobReadout(g, outputSlider,     "OUTPUT",    nbundle::fmtDb(outputSlider.getValue()));
+    nbundle::drawKnobReadout(g, mixSlider,        "MIX",        nbundle::fmtPct(mixSlider.getValue()));
+    nbundle::drawKnobReadout(g, outputSlider,     "OUTPUT",     nbundle::fmtDb(outputSlider.getValue()));
+    nbundle::drawKnobReadout(g, subLimitSlider,   "SUB LIMIT",  fmtSubLimit(subLimitSlider.getValue()));
 }
 
 void NSubAudioProcessorEditor::resized()
@@ -883,9 +904,6 @@ void NSubAudioProcessorEditor::resized()
     controlCardRect = { harmCardRect.getRight() + gap,      lowerY, w3, lowerH };
     outputCardRect  = { controlCardRect.getRight() + gap,   lowerY, w4, lowerH };
 
-    const int knobSize = 62;
-    const int knobY = lowerY + 68;
-
     auto placeRow = [&](const juce::Rectangle<int>& card, std::initializer_list<juce::Slider*> sliders, int yPos, int size)
     {
         const int count = static_cast<int>(sliders.size());
@@ -920,7 +938,11 @@ void NSubAudioProcessorEditor::resized()
     subPhaseSlider.setBounds(pairLeft, phaseKnobY, phaseKnobSize, phaseKnobSize);
     autoPhaseBtn.setBounds(pairLeft + phaseKnobSize + pairGap, phaseKnobY + 9, autoBtnW, 24);
 
-    placeRow(harmCardRect, { &harmonicsSlider, &oddEvenSlider, &harmCutoffSlider }, knobY, knobSize);
+    const int harmKnobSize = 48;
+    const int row1Y = lowerY + 46;
+    const int row2Y = lowerY + 132;
+    placeRow(harmCardRect, { &harmonicsSlider, &oddEvenSlider }, row1Y, harmKnobSize);
+    placeRow(harmCardRect, { &harmCutoffSlider, &harmShapeSlider }, row2Y, harmKnobSize);
 
     // Low-End Control: 4 knobs on upper row + 2 crisp toggle pills below
     const int ctrlKnobSize = 54;
@@ -931,8 +953,9 @@ void NSubAudioProcessorEditor::resized()
     subMonoBtn.setBounds(controlCardRect.getX() + 10, pillY, pillW, 24);
     hpfOnBtn.setBounds(controlCardRect.getX() + 20 + pillW, pillY, pillW, 24);
 
-    // Output & Mix: 2 knobs centered
-    placeRow(outputCardRect, { &mixSlider, &outputSlider }, knobY, knobSize);
+    // Output & Mix: 2 knobs on upper row + SUB LIMIT ceiling centered below
+    placeRow(outputCardRect, { &mixSlider, &outputSlider }, row1Y, harmKnobSize);
+    subLimitSlider.setBounds(outputCardRect.getCentreX() - harmKnobSize / 2, row2Y, harmKnobSize, harmKnobSize);
 
     if (presetBrowser)
         presetBrowser->setBounds(0, 0, kBaseWidth, kBaseHeight);

@@ -17,33 +17,33 @@ A suite of **23 studio audio plugins** for mixing, mastering, vocal production, 
 | **[nStrip](./nStrip/)** | Channel Strip | Gate (`Lookahead`, `Hysteresis`, `2:1/4:1`), unlinked `M/S` dynamics, per-band `ST/M/S` Dynamic EQ, `SC LISTEN`, preamp & saturation | [Plugin.png](./nStrip/docs/Plugin.png) |
 | **[nLimit](./nLimit/)** | True Peak Mastering Limiter | 5 algorithms, BS.1770-4 4x FIR True Peak + ISP catch, `Transient/Release Link`, Noise-Shaped Dither + Auto-Blanking, LUFS target presets, `Unity` & `Delta` | [Plugin.png](./nLimit/docs/Plugin.png) |
 | **[nClip](./nClip/)** | Mastering Clipper | ADAA1 `Hard`/`Soft`/`Tube`/`Cubic` + Multiband (`Solo`/`Bypass` & curve selector), `STRICT CEILING` ISP guard, `GAIN LINK`, `L/R \| M/S \| LINKED` | [Plugin.png](./nClip/docs/Plugin.png) |
-| **[nTraShaper](./nTraShaper/)** | Multiband Transient Shaper | Independent Attack / Sustain (`Att Speed` / `Sus Speed`) across 1–3 bands, `STEREO/M-S/DUAL`, `EXT SC` + SC `HPF/LPF`, adjustable `Clip Ceiling` | [Plugin.png](./nTraShaper/docs/Plugin.png) |
-| **[nGate](./nGate/)** | Precision Gate & Expander | `GATE`/`EXPANDER`/`UPWARD EXP`/`DUCK GATE`, `Ratio`/`Knee`, PDC `Lookahead`, 12/24 dB/oct SC filters, `LINKED/DUAL/M-S`, `MIDI IN/OUT`, draggable OLED | [Plugin.png](./nGate/docs/Plugin.png) |
-| **[nDeEss](./nDeEss/)** | De-Esser & Resonance Suppressor | TPT SVF dynamic/overlap-normalized 16-band resonance control, `STEREO/MID/SIDE/DUAL`, `Voiced Guard`, `SC LISTEN`, `EXT SC`, `Delta` audition | [Plugin.png](./nDeEss/docs/Plugin.png) |
-| **[nDuck](./nDuck/)** | Ducking / Sidechain Shaper | Custom ducking curve editor, audio and MIDI triggering (`nDuck` + `nDuck MIDI`) | [Plugin.png](./nDuck/docs/Plugin.png) |
+| **[nTraShaper](./nTraShaper/)** | Multiband Transient Shaper | 1–3 bands LR4, per-band `TIGHT/NORM/LOOSE`, separate `Att/Sus Tone Tilt`, 2x OS clipper, `STEREO/M-S/DUAL`, `EXT SC` + SC `HPF/LPF` | [Plugin.png](./nTraShaper/docs/Plugin.png) |
+| **[nGate](./nGate/)** | Precision Gate & Expander | `GATE`/`EXP`/`UPWARD`/`DUCK`, `TRANSIENT` trigger, 2-band `Split-Band Gate`, `Ratio`/`Knee`, PDC `Lookahead`, 12/24 dB SC, `MIDI IN/OUT` | [Plugin.png](./nGate/docs/Plugin.png) |
+| **[nDeEss](./nDeEss/)** | De-Esser & Resonance Suppressor | 513-bin `SPECTRAL` (STFT 1024-pt OLA) + TPT SVF 16-band resonance, 3-node OLED sensitivity curve, `STEREO/MID/SIDE/DUAL`, `Voiced Guard`, `EXT SC` | [Plugin.png](./nDeEss/docs/Plugin.png) |
+| **[nDuck](./nDuck/)** | Ducking & Phase Shaper | `SYNC/MIDI/AUDIO` trigger + PDC `Lookahead`, 2-band LR4 `SPLIT` ducking, `STEREO/MID/SIDE`, `DELTA`, `SNAP` + tension handles, Hilbert `Phase Match` & `Bass Mono` | [Plugin.png](./nDuck/docs/Plugin.png) |
 
 ### 2. EQ, Saturation & Bass
 | Plugin | Purpose | Key Features | UI |
 | :--- | :--- | :--- | :---: |
 | **[nEQ](./nEQ/)** | Parametric Equalizer | 6 models, TPT SVF Dynamic EQ with `EXT SC`, selectable Linear-Phase (`LOW/MED/HIGH`), per-band `ST/M/S`, `LF/HF Q`, spectrum analyzer | [Plugin.png](./nEQ/docs/Plugin.png) |
-| **[nSat](./nSat/)** | Multiband Saturator | 7 models with per-band model override, true pre-shaper `M/S`, `Sag/Dynamics`, phase-coherent Multiband Mix, `Pre HPF`/`Post LPF`, OS + Auto-Gain | [Plugin.png](./nSat/docs/Plugin.png) |
-| **[nSub](./nSub/)** | Sub-Bass & Harmonic Enhancer | Tri-engine sub (`Divider`/`PLL Synth`/`Resonator`), psychoacoustic harmonics, `AUTO PHASE` correlator, `Orig Bass` trim & `Sub Tight` | [Plugin.png](./nSub/docs/Plugin.png) |
+| **[nSat](./nSat/)** | Multiband Saturator | 7 models (magnetic hysteresis + HF self-erasure on `TAPE`/`XFMR`), per-band override, bipolar `Dyn Drive`, `Sag`, pre-shaper `M/S`, `Pre HPF`/`Post LPF` | [Plugin.png](./nSat/docs/Plugin.png) |
+| **[nSub](./nSub/)** | Sub-Bass & Harmonic Enhancer | Tri-engine sub (`Divider` / YIN-tracked `PLL Synth` / `Resonator`), `Order Tilt` harmonics, `AUTO PHASE` correlator, `Orig Bass` trim, `Sub Tight` & `Sub Limiter` | [Plugin.png](./nSub/docs/Plugin.png) |
 
 ### 3. Vocals & Pitch
 | Plugin | Purpose | Key Features | UI |
 | :--- | :--- | :--- | :---: |
-| **[nTune](./nTune/)** | Pitch & Formant Correction | Pre-filtered YIN + `Voice Range`, GCI-locked TD-PSOLA, `LIVE` low-latency mode, `MIDI Target`, `DETECT KEY`, A4 ref calibration, `CONS BYPASS` | [Plugin.png](./nTune/docs/Plugin.png) |
-| **[nDouble](./nDouble/)** | Vocal Doubler & Harmonizer | 2/4 stereo voices with `HARMONY` in both modes, WSOLA + `VOCAL LOCK` PSOLA formant preservation, wet `Sibilance Guard`, draggable OLED voice stage | [Plugin.png](./nDouble/docs/Plugin.png) |
+| **[nTune](./nTune/)** | Pitch & Formant Correction | HPR breath-preserving GCI-locked TD-PSOLA, `LIVE` 14.7 ms mode, `Amount`/`Tolerance`/`Transition`, `MIDI Target` (+ Bend/ModWheel), `DETECT KEY`, A4 ref | [Plugin.png](./nTune/docs/Plugin.png) |
+| **[nDouble](./nDouble/)** | Vocal Doubler & Harmonizer | 2/4 stereo voices, scale-aware Diatonic Harmonizer (`3rd`/`6th`/`5th-3rd`), WSOLA + true PSOLA `VOCAL LOCK` formant shift, `Sibilance Guard`, `Low Mono` | [Plugin.png](./nDouble/docs/Plugin.png) |
 
 ### 4. Space, Delay, Filters & Modulation
 | Plugin | Purpose | Key Features | UI |
 | :--- | :--- | :--- | :---: |
-| **[nVerDel](./nVerDel/)** | Hybrid Reverb + Echo | 8 FDN reverb modes + 12 echo modes, clean `Freeze`, `Echo HPF/LPF`, series `Cross-Send`, Duck `BOTH/REV/ECHO` + Release, `TAP`, `GLIDE/FADE` | [Plugin.png](./nVerDel/docs/Plugin.png) |
-| **[nVerb](./nVerb/)** | Algorithmic Reverb | Plate / Hall / Room / Chamber / Shimmer, `ER/Late` balance, `Bass RT60` multiplier, `Mono→Stereo`, `EXT SC`, `Mix Lock`, interactive OLED Tail EQ | [Plugin.png](./nVerb/docs/Plugin.png) |
-| **[nDelay](./nDelay/)** | Studio & Creative Delay | Tape / BBD / Digital decoupled from `Ping-Pong`/`Cross FB`, clean `Freeze`, 4-stage `Diffusion`, `REPITCH/FADE`, `Kill Dry`, `Mix Lock`, `TAP` | [Plugin.png](./nDelay/docs/Plugin.png) |
-| **[nConv](./nConv/)** | Convolution IR Processor | Off-thread IR builder, 4-ch `True Stereo`, Dual Custom IR A+B Blend + Drag-and-Drop, `Start/End Trim` & `Attack`, Hermite stretch, `Pre-Delay Sync`, `EXT SC` | [Plugin.png](./nConv/docs/Plugin.png) |
-| **[nMod](./nMod/)** | Multi-Modulator | BBD Chorus, Flanger (`TZF` phase-aligned), Phaser, Dimension, `Harmonic Tremolo`, `SINE/TRI/DRIFT` + Host PPQ Lock, `Manual/Center Freq` | [Plugin.png](./nMod/docs/Plugin.png) |
-| **[nFilter](./nFilter/)** | Creative Modulated Filter | Dual Filter A+B, nonlinear 4-pole ZDF Ladder + self-oscillation + 2x OS/ADAA1, Hermite `COMB`, PPQ Lock, `Step Glide` & 2–8 steps, `EXT SC` + MIDI | [Plugin.png](./nFilter/docs/Plugin.png) |
+| **[nVerDel](./nVerDel/)** | Hybrid Reverb + Echo | 8 FDN reverb + 12 echo modes, Echo Feedback `Pitch-Shift` (`±12/±7 st`), multi-tap `Pattern`, clean `Freeze`, `Cross-Send`, Duck `HPF/LPF`, `TAP`, `GLIDE/FADE` | [Plugin.png](./nVerDel/docs/Plugin.png) |
+| **[nVerb](./nVerb/)** | Algorithmic Reverb | 8 modes (`Plate`/`Hall`/`Room`/`Chamber`/`Shimmer`/`Nonlin`/`Spring`/`Blackhole`), 3-band FDN `Low/Mid/High RT60`, `ER/Late`, `Diffusion`, `EXT SC`, interactive OLED EQ | [Plugin.png](./nVerb/docs/Plugin.png) |
+| **[nDelay](./nDelay/)** | Studio & Creative Delay | Tape/BBD/Digital decoupled from `Ping-Pong`/`Cross FB`, visual `Multi-Tap` patterns, `Pitch FB` (`±12/+7/Detune`), `M/S` matrix, clean `Freeze`, `Diffusion`, `TAP` | [Plugin.png](./nDelay/docs/Plugin.png) |
+| **[nConv](./nConv/)** | Convolution IR Processor | Off-thread IR builder, 4-ch `True Stereo`, Dual Custom IR A+B + `◀/▶` folder browser, `LUFS Auto-Norm`, 5-band interactive OLED Tail EQ, `Start/End Trim` & `Attack` | [Plugin.png](./nConv/docs/Plugin.png) |
+| **[nMod](./nMod/)** | Multi-Modulator | BBD Compander Chorus, phase-aligned `TZF` Flanger, `Barberpole` Phaser, Dimension, `Harmonic Tremolo`, `SINE/TRI/DRIFT` + PPQ Lock, `EXT SC` + `Env Duck` | [Plugin.png](./nMod/docs/Plugin.png) |
+| **[nFilter](./nFilter/)** | Creative Modulated Filter | Dual A+B, nonlinear 4-pole ZDF Ladder + self-osc + 2x OS/ADAA1, 3-band `VOWEL FORMANT`, Drive `PRE/POST/BOTH`, PPQ Lock, `Step Glide` 2–8, `EXT SC`, MIDI Vel & ADSR | [Plugin.png](./nFilter/docs/Plugin.png) |
 
 ### 5. Stereo, Phase, Metering & Synthesis
 | Plugin | Purpose | Key Features | UI |

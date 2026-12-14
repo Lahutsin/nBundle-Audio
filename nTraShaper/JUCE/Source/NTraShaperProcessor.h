@@ -5,6 +5,7 @@
 #include <cmath>
 #include <vector>
 #include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_dsp/juce_dsp.h>
 #include "Parameters.h"
 #include "NBundleDsp.h"
 
@@ -53,25 +54,61 @@ public:
                  const juce::AudioBuffer<float>* sidechainBuffer = nullptr);
 
     int getLatencySamples() const noexcept { return currentLatencySamples.load(std::memory_order_relaxed); }
-    int computeLatencySamples(bool lookaheadOn) const noexcept { return lookaheadOn ? lookaheadSamples : 0; }
+    int computeLatencySamples(bool lookaheadOn, bool softClipOn = false) const noexcept
+    {
+        return (lookaheadOn ? lookaheadSamples : 0) + (softClipOn ? clipOsLatencySamples : 0);
+    }
 
     MeterSnapshot getMeterSnapshot() const noexcept;
     void copyScopeHistory(ScopeFrame* dest, int count) const noexcept;
 
 private:
+    // 1st-order TPT spectral tilt filter (pivot ~1.2 kHz), bit-exact unity passthrough at 0 dB
+    struct TiltFilter1P
+    {
+        double g { 0.0 };
+        double s { 0.0 };
+
+        void prepare(double sampleRate, double pivotHz = 1200.0) noexcept
+        {
+            const double fs = std::max(8000.0, sampleRate);
+            const double fc = std::clamp(pivotHz, 100.0, fs * 0.45);
+            const double wd = std::tan(nbundle::dsp::kPi * fc / fs);
+            g = wd / (1.0 + wd);
+            s = 0.0;
+        }
+
+        void reset() noexcept { s = 0.0; }
+
+        inline double process(double x, double tiltDb) noexcept
+        {
+            const double v = (x - s) * g;
+            const double lp = v + s;
+            s = lp + v;
+            if (std::abs(tiltDb) < 1.0e-5)
+                return x;
+            const double hp = x - lp;
+            const double halfGain = nbundle::dsp::dbToLin(0.5 * tiltDb);
+            const double invHalfGain = 1.0 / halfGain;
+            return lp * invHalfGain + hp * halfGain;
+        }
+    };
+
     struct BandDetector
     {
         double envFast { 0.0 };
         double envMed  { 0.0 };
         double envSlow { 0.0 };
-        double smoothAttDb { 0.0 };
-        double smoothSusDb { 0.0 };
-        double lastTotalDb { 0.0 };
+        double smoothAttDb  { 0.0 };
+        double smoothSusDb  { 0.0 };
+        double smoothAttEnv { 0.0 };
+        double smoothSusEnv { 0.0 };
+        double lastTotalDb  { 0.0 };
 
         void reset() noexcept
         {
             envFast = envMed = envSlow = 0.0;
-            smoothAttDb = smoothSusDb = lastTotalDb = 0.0;
+            smoothAttDb = smoothSusDb = smoothAttEnv = smoothSusEnv = lastTotalDb = 0.0;
         }
     };
 
@@ -83,11 +120,12 @@ private:
         double susGainRel { 0.0 };
     };
 
-    EnvCoeffs computeEnvCoeffs(double attSpeed01, double susSpeed01, int bandIndex, bool multiband) const noexcept;
+    EnvCoeffs computeEnvCoeffs(double attSpeed01, double susSpeed01, int bandIndex, bool multiband, double shapeScale = 1.0) const noexcept;
     double processBandDetector(BandDetector& det, const EnvCoeffs& c,
                                double level,
                                double attackPct, double sustainPct,
-                               double& outAttDb, double& outSusDb) noexcept;
+                               double& outAttDb, double& outSusDb,
+                               double& outAttEnv, double& outSusEnv) noexcept;
 
     double sr { 48000.0 };
     double smoothGainAttCoeff { 0.0 };
@@ -117,7 +155,23 @@ private:
     std::atomic<int> currentLatencySamples { 72 };
     std::atomic<bool> meterLookaheadActive { true };
 
-    // Output stage DSP
+    // Output stage DSP (Dynamic Tilt + 2x Oversampled ADAA1 Soft Clipper)
+    static constexpr int kOsChunkSize = 512;
+    std::array<TiltFilter1P, 2> tiltFilter;
+    juce::dsp::Oversampling<double> clipOversampler {
+        2, 1, juce::dsp::Oversampling<double>::filterHalfBandPolyphaseIIR, true
+    };
+    juce::AudioBuffer<double> clipOsBuffer;
+    int clipOsLatencySamples { 0 };
+    bool clipOsActiveLastChunk { false };
+    std::array<std::array<double, kOsChunkSize>, 2> stageChunk {};
+    std::array<std::array<double, kOsChunkSize>, 2> dryChunk {};
+    std::array<double, kOsChunkSize> pwrChunk {};
+    std::array<double, kOsChunkSize> clipBlendChunk {};
+    std::array<double, kOsChunkSize> clipCeilChunk {};
+    std::array<double, kOsChunkSize> visAttChunk {};
+    std::array<double, kOsChunkSize> visSusChunk {};
+
     std::array<nbundle::dsp::AdaaTanh, 2> softClipper;
     std::array<nbundle::dsp::DcBlocker, 2> dcBlocker;
     std::array<nbundle::dsp::KWeightFilter, 2> kwIn;
@@ -146,6 +200,9 @@ private:
     std::array<juce::SmoothedValue<double>, params::kNumBands> sustainSmooth;
     std::array<juce::SmoothedValue<double>, params::kNumBands> bandGainSmooth;
     std::array<juce::SmoothedValue<double>, params::kNumBands> bandActiveSmooth;
+    std::array<juce::SmoothedValue<double>, params::kNumBands> shapeScaleSmooth;
+    juce::SmoothedValue<double> attTiltSmooth;
+    juce::SmoothedValue<double> susTiltSmooth;
     juce::SmoothedValue<double> mixSmooth;
     juce::SmoothedValue<double> outputSmooth;
     juce::SmoothedValue<double> deltaSmooth;
@@ -157,6 +214,7 @@ private:
     double lastHighXoverHz { -1.0 };
     double lastSpeedVal { -1.0 };
     double lastSusSpeedVal { -1.0 };
+    std::array<double, params::kNumBands> lastShapeScale { -1.0, -1.0, -1.0 };
     double lastScHpfHz { -1.0 };
     double lastScLpfHz { -1.0 };
     bool firstBlock { true };

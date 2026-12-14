@@ -17,14 +17,14 @@ void setParam(juce::AudioProcessorValueTreeState& state, const juce::String& id,
         p->setValueNotifyingHost(p->convertTo0to1(value));
 }
 
-int renderScreenshot(const juce::String& outPath)
+int renderScreenshot(const juce::String& outPath, int presetIndex = 0)
 {
     juce::ScopedJuceInitialiser_GUI guiInit;
 
     NModAudioProcessor proc;
     proc.prepareToPlay(48000.0, 512);
-    // Showcase default preset ("Juno 60 Lush Chorus")
-    proc.setCurrentProgram(0);
+    // Showcase requested preset (default 0 = "Juno 60 Lush Chorus")
+    proc.setCurrentProgram(juce::jlimit(0, std::max(0, proc.getNumPrograms() - 1), presetIndex));
 
     juce::AudioBuffer<float> buf(2, 512);
     juce::MidiBuffer midi;
@@ -82,7 +82,10 @@ int main(int argc, char* argv[])
     for (int i = 1; i < argc; ++i)
     {
         if (juce::String(argv[i]) == "--screenshot" && i + 1 < argc)
-            return renderScreenshot(argv[i + 1]);
+        {
+            const int presetIdx = (i + 2 < argc) ? juce::String(argv[i + 2]).getIntValue() : 0;
+            return renderScreenshot(argv[i + 1], presetIdx);
+        }
     }
 
     std::cout << "=== nMod Offline DSP Verification Suite ===\n\n";
@@ -133,7 +136,7 @@ int main(int argc, char* argv[])
                 }
             }
         }
-        check("Factory Presets Stability (15)", allClean, "maxPeak=" + std::to_string(maxPeak));
+        check("Factory Presets Stability (" + std::to_string(proc.getNumPrograms()) + ")", allClean, "maxPeak=" + std::to_string(maxPeak));
     }
 
     // 2. Dimension Mode Stereo Expansion & Mono Compatibility
@@ -528,6 +531,203 @@ int main(int argc, char* argv[])
         }
         check("Harmonic Tremolo Modulation", finiteOk && (maxLow > minLow * 2.5),
               "minLowRms=" + std::to_string(minLow) + " maxLowRms=" + std::to_string(maxLow));
+    }
+
+    // 12. Barberpole Phaser UP vs DOWN Continuous Infinite Phase Sweep
+    {
+        auto runBarberpole = [&](int bpMode, float& slopeOut, float& maxDeltaOut, bool& finiteOut)
+        {
+            NMod::Processor bpDsp;
+            bpDsp.prepare({ sr, 64, 2 });
+            auto& st = proc.getState();
+            proc.setCurrentProgram(15); // Infinite Barberpole Ascent
+            setParam(st, NMod::params::mode, static_cast<float>(NMod::params::kModePhaser));
+            setParam(st, NMod::params::barberpole, static_cast<float>(bpMode));
+            setParam(st, NMod::params::rate, 2.0f);
+            setParam(st, NMod::params::depth, 82.0f);
+            setParam(st, NMod::params::feedback, 68.0f);
+            setParam(st, NMod::params::spread, 0.0f);
+            setParam(st, NMod::params::warmth, 0.0f);
+            setParam(st, NMod::params::hpf, 20.0f);
+            setParam(st, NMod::params::mix, 100.0f);
+
+            juce::AudioBuffer<float> buf(2, 64);
+            std::vector<float> out;
+            out.reserve(64 * 1200);
+            double ph = 0.0;
+            finiteOut = true;
+            maxDeltaOut = 0.0f;
+            float prev = 0.0f;
+            float lfoA = 0.0f, lfoB = 0.0f;
+
+            // 1.6 seconds (1200 blocks of 64 samples) covers >3 full wraparound cycles at 2 Hz
+            for (int blk = 0; blk < 1200; ++blk)
+            {
+                for (int i = 0; i < 64; ++i)
+                {
+                    const double t = ph / sr;
+                    const float s = static_cast<float>(0.25 * std::sin(2.0 * juce::MathConstants<double>::pi * 220.0 * t)
+                                                     + 0.20 * std::sin(2.0 * juce::MathConstants<double>::pi * 660.0 * t)
+                                                     + 0.15 * std::sin(2.0 * juce::MathConstants<double>::pi * 1540.0 * t));
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                    ph += 1.0;
+                }
+                bpDsp.process(buf, st, 120.0);
+                if (blk == 50) lfoA = bpDsp.getMeters().lfoValL;
+                if (blk == 70) lfoB = bpDsp.getMeters().lfoValL;
+
+                for (int i = 0; i < 64; ++i)
+                {
+                    const float v = buf.getSample(0, i);
+                    if (!std::isfinite(v) || std::abs(v) > 6.0f) finiteOut = false;
+                    if (blk >= 30)
+                        maxDeltaOut = std::max(maxDeltaOut, std::abs(v - prev));
+                    prev = v;
+                    out.push_back(v);
+                }
+            }
+            slopeOut = lfoB - lfoA;
+            return out;
+        };
+
+        float slopeUp = 0.0f, slopeDn = 0.0f;
+        float maxDeltaUp = 0.0f, maxDeltaDn = 0.0f;
+        bool finUp = true, finDn = true;
+        const auto outUp = runBarberpole(NMod::params::kBarberpoleUp, slopeUp, maxDeltaUp, finUp);
+        const auto outDn = runBarberpole(NMod::params::kBarberpoleDown, slopeDn, maxDeltaDn, finDn);
+
+        double diffSq = 0.0;
+        for (size_t i = 2000; i < outUp.size(); ++i)
+        {
+            const double d = static_cast<double>(outUp[i]) - static_cast<double>(outDn[i]);
+            diffSq += d * d;
+        }
+        const double diffRms = std::sqrt(diffSq / static_cast<double>(outUp.size() - 2000));
+        check("Barberpole Phaser UP vs DOWN",
+              finUp && finDn && slopeUp > 0.05f && slopeDn < -0.05f && diffRms > 0.02 && maxDeltaUp < 0.35f && maxDeltaDn < 0.35f,
+              "slopeUp=" + std::to_string(slopeUp) + " slopeDn=" + std::to_string(slopeDn)
+              + " diffRms=" + std::to_string(diffRms) + " maxDelta=" + std::to_string(std::max(maxDeltaUp, maxDeltaDn)));
+    }
+
+    // 13. External Sidechain Bus + Envelope Ducking Inversion
+    {
+        juce::AudioProcessor::BusesLayout scLayout;
+        scLayout.inputBuses.add(juce::AudioChannelSet::stereo());
+        scLayout.inputBuses.add(juce::AudioChannelSet::stereo());
+        scLayout.outputBuses.add(juce::AudioChannelSet::stereo());
+        const bool busSupported = proc.isBusesLayoutSupported(scLayout);
+
+        auto measureTremRange = [&](bool extScOn, bool envDuckOn, float scAmp, float& dynEnvOut)
+        {
+            NMod::Processor scDsp;
+            scDsp.prepare({ sr, 64, 2 });
+            auto& st = proc.getState();
+            proc.setCurrentProgram(9); // Vintage Optical Tremolo
+            setParam(st, NMod::params::mode, static_cast<float>(NMod::params::kModeTremolo));
+            setParam(st, NMod::params::harmonicTrem, 0.0f);
+            setParam(st, NMod::params::rate, 5.0f);
+            setParam(st, NMod::params::depth, 85.0f);
+            setParam(st, NMod::params::envMod, 100.0f);
+            setParam(st, NMod::params::extSc, extScOn ? 1.0f : 0.0f);
+            setParam(st, NMod::params::envInvert, envDuckOn ? 1.0f : 0.0f);
+            setParam(st, NMod::params::spread, 0.0f);
+            setParam(st, NMod::params::warmth, 0.0f);
+            setParam(st, NMod::params::mix, 100.0f);
+
+            juce::AudioBuffer<float> mainBuf(2, 64);
+            juce::AudioBuffer<float> scBuf(2, 64);
+            double minRms = 10.0, maxRms = 0.0;
+            double ph = 0.0;
+            for (int blk = 0; blk < 300; ++blk)
+            {
+                for (int i = 0; i < 64; ++i)
+                {
+                    const double t = ph / sr;
+                    const float mainS = static_cast<float>(0.08 * std::sin(2.0 * juce::MathConstants<double>::pi * 440.0 * t));
+                    const float scS   = static_cast<float>(scAmp * std::sin(2.0 * juce::MathConstants<double>::pi * 100.0 * t));
+                    mainBuf.setSample(0, i, mainS);
+                    mainBuf.setSample(1, i, mainS);
+                    scBuf.setSample(0, i, scS);
+                    scBuf.setSample(1, i, scS);
+                    ph += 1.0;
+                }
+                scDsp.process(mainBuf, st, 120.0, false, false, 0.0, &scBuf);
+                if (blk >= 60)
+                {
+                    double sq = 0.0;
+                    for (int i = 0; i < 64; ++i)
+                    {
+                        const double v = mainBuf.getSample(0, i);
+                        sq += v * v;
+                    }
+                    const double rms = std::sqrt(sq / 64.0);
+                    minRms = std::min(minRms, rms);
+                    maxRms = std::max(maxRms, rms);
+                }
+            }
+            dynEnvOut = scDsp.getMeters().dynEnv;
+            return maxRms - minRms;
+        };
+
+        float envBoost = 0.0f, envDuck = 0.0f, envSilentSc = 0.0f;
+        const double rangeBoost    = measureTremRange(true, false, 0.8f, envBoost);
+        const double rangeDuck     = measureTremRange(true, true,  0.8f, envDuck);
+        (void) measureTremRange(true, false, 0.0f, envSilentSc);
+
+        check("Ext Sidechain + Env Ducking",
+              busSupported && envBoost > 0.5f && envDuck > 0.5f && envSilentSc < 0.02f && rangeDuck < rangeBoost * 0.45,
+              "busOk=" + std::to_string(busSupported ? 1 : 0) + " envSc=" + std::to_string(envDuck)
+              + " envZero=" + std::to_string(envSilentSc) + " boostRng=" + std::to_string(rangeBoost)
+              + " duckRng=" + std::to_string(rangeDuck));
+    }
+
+    // 14. BBD Compander Warmth (Chorus / Dimension / Flanger) Clean & Musical HF Glue
+    {
+        auto measureChorusWarmth = [&](float warmthVal, bool& finiteOut, float& peakOut)
+        {
+            NMod::Processor wDsp;
+            wDsp.prepare({ sr, static_cast<juce::uint32>(blockSize), 2 });
+            auto& st = proc.getState();
+            proc.setCurrentProgram(0); // Juno 60 Lush Chorus
+            setParam(st, NMod::params::warmth, warmthVal);
+            setParam(st, NMod::params::mix, 100.0f);
+            setParam(st, NMod::params::hpf, 20.0f);
+
+            juce::AudioBuffer<float> buf(2, blockSize);
+            double ph = 0.0, sq = 0.0;
+            finiteOut = true;
+            peakOut = 0.0f;
+            for (int blk = 0; blk < 40; ++blk)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const double t = ph / sr;
+                    // 7 kHz tone to test BBD compander de-emphasis + LPF smoothness
+                    const float s = static_cast<float>(0.65 * std::sin(2.0 * juce::MathConstants<double>::pi * 7000.0 * t));
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                    ph += 1.0;
+                }
+                wDsp.process(buf, st, 120.0);
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float v = buf.getSample(0, i);
+                    if (!std::isfinite(v) || std::abs(v) > 4.0f) finiteOut = false;
+                    peakOut = std::max(peakOut, std::abs(v));
+                    if (blk >= 15) sq += static_cast<double>(v) * v;
+                }
+            }
+            return std::sqrt(sq / (25.0 * blockSize));
+        };
+
+        bool fin0 = true, fin100 = true;
+        float pk0 = 0.0f, pk100 = 0.0f;
+        const double rms0   = measureChorusWarmth(0.0f,   fin0,   pk0);
+        const double rms100 = measureChorusWarmth(100.0f, fin100, pk100);
+        check("BBD Compander Warmth Glue",
+              fin0 && fin100 && rms100 < rms0 * 0.55 && pk100 < 2.0f,
+              "rms0=" + std::to_string(rms0) + " rms100=" + std::to_string(rms100) + " peak100=" + std::to_string(pk100));
     }
 
     std::cout << "\nResult: " << (failures == 0 ? "ALL CHECKS PASSED" : (std::to_string(failures) + " FAILED")) << "\n";

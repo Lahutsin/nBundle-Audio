@@ -11,7 +11,7 @@ struct FactoryPreset
     const char* xml;
 };
 
-inline constexpr std::array<FactoryPreset, 14> kFactoryPresets {{
+inline constexpr std::array<FactoryPreset, 16> kFactoryPresets {{
     {
         "Init Sub Enhancer",
         "808 & Trap",
@@ -313,6 +313,58 @@ inline constexpr std::array<FactoryPreset, 14> kFactoryPresets {{
           <PARAM id="sub_mono" value="1.0"/>
           <PARAM id="hpf_on" value="1.0"/>
           <PARAM id="hpf_freq" value="32.0"/>
+          <PARAM id="solo_low" value="0.0"/>
+          <PARAM id="auto_gain" value="1.0"/>
+          <PARAM id="delta" value="0.0"/>
+          <PARAM id="mix" value="100.0"/>
+          <PARAM id="output" value="0.0"/>
+        </nsub_params>)"
+    },
+    {
+        "PLL 808 Sub Lock",
+        "808 & Trap",
+        R"(<nsub_params>
+          <PARAM id="bypass" value="0.0"/>
+          <PARAM id="xover_freq" value="88.0"/>
+          <PARAM id="sub_level" value="62.0"/>
+          <PARAM id="sub_lp" value="68.0"/>
+          <PARAM id="sub_mode" value="1.0"/>
+          <PARAM id="harmonics" value="54.0"/>
+          <PARAM id="odd_even" value="25.0"/>
+          <PARAM id="harm_shape" value="25.0"/>
+          <PARAM id="harm_cutoff" value="300.0"/>
+          <PARAM id="punch" value="44.0"/>
+          <PARAM id="sub_tight" value="22.0"/>
+          <PARAM id="sub_limit" value="-3.0"/>
+          <PARAM id="sub_mono" value="1.0"/>
+          <PARAM id="hpf_on" value="1.0"/>
+          <PARAM id="hpf_freq" value="25.0"/>
+          <PARAM id="solo_low" value="0.0"/>
+          <PARAM id="auto_gain" value="1.0"/>
+          <PARAM id="delta" value="0.0"/>
+          <PARAM id="mix" value="100.0"/>
+          <PARAM id="output" value="0.0"/>
+        </nsub_params>)"
+    },
+    {
+        "Phone & Club Cut-Through",
+        "Small Speaker Translation",
+        R"(<nsub_params>
+          <PARAM id="bypass" value="0.0"/>
+          <PARAM id="xover_freq" value="96.0"/>
+          <PARAM id="sub_level" value="34.0"/>
+          <PARAM id="sub_lp" value="72.0"/>
+          <PARAM id="sub_mode" value="1.0"/>
+          <PARAM id="harmonics" value="72.0"/>
+          <PARAM id="odd_even" value="15.0"/>
+          <PARAM id="harm_shape" value="65.0"/>
+          <PARAM id="harm_cutoff" value="380.0"/>
+          <PARAM id="punch" value="36.0"/>
+          <PARAM id="sub_tight" value="18.0"/>
+          <PARAM id="sub_limit" value="-2.0"/>
+          <PARAM id="sub_mono" value="1.0"/>
+          <PARAM id="hpf_on" value="1.0"/>
+          <PARAM id="hpf_freq" value="30.0"/>
           <PARAM id="solo_low" value="0.0"/>
           <PARAM id="auto_gain" value="1.0"/>
           <PARAM id="delta" value="0.0"/>

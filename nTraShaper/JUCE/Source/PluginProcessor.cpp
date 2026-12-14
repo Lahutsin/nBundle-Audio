@@ -21,7 +21,8 @@ void NTraShaperAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBl
     dsp.prepare(sampleRate, samplesPerBlock);
     safetyGuard.prepare(sampleRate);
     const bool lookaheadOn = nbundle::dsp::loadBool(apvts, NTraShaper::params::lookahead, true);
-    latencyReporter.reportImmediate(dsp.computeLatencySamples(lookaheadOn));
+    const bool softClipOn  = nbundle::dsp::loadBool(apvts, NTraShaper::params::softClip, true);
+    latencyReporter.reportImmediate(dsp.computeLatencySamples(lookaheadOn, softClipOn));
 }
 
 void NTraShaperAudioProcessor::releaseResources()

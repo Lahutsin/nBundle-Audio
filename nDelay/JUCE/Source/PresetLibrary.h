@@ -14,7 +14,7 @@ struct FactoryPreset
 // Mode enum: 0=TAPE, 1=BBD, 2=DIGITAL, 3=PING-PONG, 4=DUAL
 // Div enum (nbundle::dsp::kSyncDivNames):
 //   0=1/32, 1=1/16T, 2=1/16, 3=1/16D, 4=1/8T, 5=1/8, 6=1/8D, 7=1/4T, 8=1/4, 9=1/4D, 10=1/2, 11=1/1
-inline constexpr std::array<FactoryPreset, 16> kFactoryPresets {{
+inline constexpr std::array<FactoryPreset, 18> kFactoryPresets {{
     // 01 Vocals
     {
         "01 Vocals",
@@ -467,6 +467,78 @@ inline constexpr std::array<FactoryPreset, 16> kFactoryPresets {{
   <PARAM id="duckRel" value="180.0"/>
   <PARAM id="width" value="100.0"/>
   <PARAM id="mix" value="30.0"/>
+  <PARAM id="output" value="0.0"/>
+</ndelay_params>)"
+    },
+    {
+        "04 Ambient & Dub",
+        "Crystal Pitch Shimmer",
+        R"(<?xml version="1.0" encoding="UTF-8"?>
+<ndelay_params>
+  <PARAM id="power" value="1.0"/>
+  <PARAM id="mode" value="2.0"/>
+  <PARAM id="pingPong" value="0.0"/>
+  <PARAM id="sync" value="1.0"/>
+  <PARAM id="link" value="0.0"/>
+  <PARAM id="freeze" value="0.0"/>
+  <PARAM id="timeMode" value="1.0"/>
+  <PARAM id="tapPattern" value="1.0"/>
+  <PARAM id="pitchFb" value="1.0"/>
+  <PARAM id="msMode" value="0.0"/>
+  <PARAM id="timeL" value="375.0"/>
+  <PARAM id="timeR" value="500.0"/>
+  <PARAM id="divL" value="6.0"/>
+  <PARAM id="divR" value="8.0"/>
+  <PARAM id="offset" value="2.0"/>
+  <PARAM id="feedback" value="58.0"/>
+  <PARAM id="crossFb" value="18.0"/>
+  <PARAM id="drive" value="12.0"/>
+  <PARAM id="hpf" value="260.0"/>
+  <PARAM id="lpf" value="9500.0"/>
+  <PARAM id="diffusion" value="55.0"/>
+  <PARAM id="modRate" value="0.55"/>
+  <PARAM id="modDepth" value="26.0"/>
+  <PARAM id="duck" value="35.0"/>
+  <PARAM id="duckThr" value="-24.0"/>
+  <PARAM id="duckRel" value="260.0"/>
+  <PARAM id="width" value="145.0"/>
+  <PARAM id="mix" value="44.0"/>
+  <PARAM id="output" value="0.0"/>
+</ndelay_params>)"
+    },
+    {
+        "03 Rhythmic",
+        "Golden Multi-Tap M/S",
+        R"(<?xml version="1.0" encoding="UTF-8"?>
+<ndelay_params>
+  <PARAM id="power" value="1.0"/>
+  <PARAM id="mode" value="4.0"/>
+  <PARAM id="pingPong" value="0.0"/>
+  <PARAM id="sync" value="0.0"/>
+  <PARAM id="link" value="0.0"/>
+  <PARAM id="freeze" value="0.0"/>
+  <PARAM id="timeMode" value="1.0"/>
+  <PARAM id="tapPattern" value="3.0"/>
+  <PARAM id="pitchFb" value="4.0"/>
+  <PARAM id="msMode" value="1.0"/>
+  <PARAM id="timeL" value="115.0"/>
+  <PARAM id="timeR" value="460.0"/>
+  <PARAM id="divL" value="2.0"/>
+  <PARAM id="divR" value="8.0"/>
+  <PARAM id="offset" value="0.0"/>
+  <PARAM id="feedback" value="52.0"/>
+  <PARAM id="crossFb" value="0.0"/>
+  <PARAM id="drive" value="16.0"/>
+  <PARAM id="hpf" value="180.0"/>
+  <PARAM id="lpf" value="8800.0"/>
+  <PARAM id="diffusion" value="35.0"/>
+  <PARAM id="modRate" value="0.70"/>
+  <PARAM id="modDepth" value="20.0"/>
+  <PARAM id="duck" value="28.0"/>
+  <PARAM id="duckThr" value="-24.0"/>
+  <PARAM id="duckRel" value="200.0"/>
+  <PARAM id="width" value="135.0"/>
+  <PARAM id="mix" value="42.0"/>
   <PARAM id="output" value="0.0"/>
 </ndelay_params>)"
     }

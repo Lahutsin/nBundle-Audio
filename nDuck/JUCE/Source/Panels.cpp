@@ -7,12 +7,51 @@ namespace P = NDuck::params;
 
 PhasePanel::PhasePanel(NDuckAudioProcessor& p)
     : processor(p)
+    , channelButtons(p.getState(), P::channelMode, { "STEREO", "MID", "SIDE" }, 3)
+    , deltaButton(p.getState(), P::delta, "DELTA")
     , monoButton(p.getState(), P::bassMono, "BASS MONO")
-    , monoFreqSlider(p.getState(), P::bassMonoFreq, "Below", 50, 60)
+    , monoFreqSlider(p.getState(), P::bassMonoFreq, "Below", 42, 52)
+    , splitButtons(p.getState(), P::splitMode, { "FULL", "SPLIT" }, 3)
+    , splitFreqSlider(p.getState(), P::splitFreq, "Freq", 36, 52)
+    , highDepthSlider(p.getState(), P::highDepth, "Hi Depth", 56, 48)
+    , thresholdSlider(p.getState(), P::threshold, "Thresh", 46, 52)
+    , holdSlider(p.getState(), P::hold, "Hold", 34, 48)
+    , lookaheadSlider(p.getState(), P::lookahead, "Look", 36, 48)
+    , scFreqSlider(p.getState(), P::scFreq, "SC Hz", 42, 52)
+    , scQSlider(p.getState(), P::scQ, "Q", 16, 36)
+    , scListenButton(p.getState(), P::scListen, "SC LISTEN")
 {
+    channelButtons.getButton(0).setTooltip("Duck both Left and Right equally (Stereo)");
+    channelButtons.getButton(1).setTooltip("Duck Mid (center) only - keeps wide stereo pads & ambience untouched");
+    channelButtons.getButton(2).setTooltip("Duck Side (stereo width) only - keeps center mono punch untouched");
+    deltaButton.setTooltip("Delta audition: listen to the exact audio carved out by the ducking curve (latency-aligned)");
     monoButton.setTooltip("Make everything below the frequency mono - keeps the low end tight and centred");
-    addAndMakeVisible(monoButton);
-    addAndMakeVisible(monoFreqSlider);
+    splitButtons.getButton(0).setTooltip("Full-band ducking");
+    splitButtons.getButton(1).setTooltip("2-Band Split ducking (LR4 crossover): Low band ducks by Depth, High band ducks by Hi Depth");
+    splitFreqSlider.getSlider().setTooltip("2-Band Split crossover frequency (40 - 2000 Hz)");
+    highDepthSlider.getSlider().setTooltip("High-band ducking depth in Split mode (0% keeps highs continuous)");
+
+    thresholdSlider.getSlider().setTooltip("Audio trigger threshold (dB)");
+    holdSlider.getSlider().setTooltip("Minimum hold time before Audio trigger can re-fire (ms)");
+    lookaheadSlider.getSlider().setTooltip("Audio trigger lookahead (0 - 15 ms, PDC compensated) so ducking starts before the transient hits");
+    scFilterBox.addItemList({ "SC Off", "SC LP", "SC BP", "SC HP" }, 1);
+    scFilterBox.setTooltip("Sidechain detector filter type");
+    scFilterAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(p.getState(), P::scFilter, scFilterBox);
+    scFreqSlider.getSlider().setTooltip("Sidechain detector filter frequency");
+    scQSlider.getSlider().setTooltip("Sidechain detector filter resonance (Q)");
+    scListenButton.setTooltip("Audition the filtered sidechain trigger signal");
+
+    for (auto* c : std::initializer_list<juce::Component*> {
+            &channelButtons, &deltaButton, &monoButton, &monoFreqSlider,
+            &splitButtons, &splitFreqSlider, &highDepthSlider })
+        addAndMakeVisible(*c);
+
+    for (auto* c : std::initializer_list<juce::Component*> {
+            &thresholdSlider, &holdSlider, &lookaheadSlider,
+            &scFilterBox, &scFreqSlider, &scQSlider, &scListenButton })
+        addChildComponent(*c);
+
+    updateContextualVisibility();
 }
 
 void PhasePanel::resized()
@@ -20,19 +59,77 @@ void PhasePanel::resized()
     const int half = getWidth() / 2;
     clashArea = { 0, 0, half - 16, 56 };
     corrArea = { 0, 70, half - 16, 56 };
+    footerLeftArea = { 0, 132, half - 16, 18 };
 
     const int x = half + 8;
     const int w = getWidth() - x;
-    monoButton.setBounds(x, 0, 110, 26);
-    monoFreqSlider.setBounds(x + 122, 1, w - 122, 24);
-    messageArea = { x, 40, w, 36 };
+
+    // Row 0: STEREO|MID|SIDE, DELTA, BASS MONO, Below freq
+    channelButtons.setBounds(x, 0, 166, 24);
+    deltaButton.setBounds(x + 174, 0, 58, 24);
+    monoButton.setBounds(x + 242, 0, 96, 24);
+    monoFreqSlider.setBounds(x + 346, 0, w - 346, 24);
+
+    // Row 1: FULL|SPLIT, Split Freq, High Depth
+    splitButtons.setBounds(x, 34, 114, 24);
+    splitFreqSlider.setBounds(x + 124, 34, 216, 24);
+    highDepthSlider.setBounds(x + 348, 34, w - 348, 24);
+
+    // Row 2-3 (AUDIO mode only): Threshold, Hold, Lookahead / SC Filter, SC Freq, SC Q, SC Listen
+    thresholdSlider.setBounds(x, 68, 186, 24);
+    holdSlider.setBounds(x + 194, 68, 180, 24);
+    lookaheadSlider.setBounds(x + 382, 68, w - 382, 24);
+
+    scFilterBox.setBounds(x, 100, 96, 24);
+    scFreqSlider.setBounds(x + 104, 100, 204, 24);
+    scQSlider.setBounds(x + 316, 100, 165, 24);
+    scListenButton.setBounds(x + 489, 100, w - 489, 24);
+
+    messageArea = { x, 72, w, 38 };
+    footnoteArea = { x, 132, w, 18 };
+}
+
+void PhasePanel::updateContextualVisibility()
+{
+    const int triggerMode = juce::roundToInt(processor.getParam(P::mode));
+    const bool audioMode = triggerMode == static_cast<int>(P::TriggerMode::audio);
+    const bool splitOn = processor.getParam(P::splitMode) > 0.5f;
+    const int scFilt = juce::roundToInt(processor.getParam(P::scFilter));
+
+    if (triggerMode != lastTriggerMode)
+    {
+        lastTriggerMode = triggerMode;
+        for (auto* c : std::initializer_list<juce::Component*> {
+                &thresholdSlider, &holdSlider, &lookaheadSlider,
+                &scFilterBox, &scFreqSlider, &scQSlider, &scListenButton })
+            c->setVisible(audioMode);
+        repaint();
+    }
+
+    if (splitOn != lastSplitOn || lastSplitOn == false)
+    {
+        lastSplitOn = splitOn;
+        splitFreqSlider.setEnabled(splitOn);
+        highDepthSlider.setEnabled(splitOn);
+    }
+
+    if (scFilt != lastScFilter)
+    {
+        lastScFilter = scFilt;
+        const bool filterOn = scFilt != static_cast<int>(P::ScFilterType::off);
+        scFreqSlider.setEnabled(filterOn);
+        scQSlider.setEnabled(filterOn);
+    }
 }
 
 void PhasePanel::refresh()
 {
+    updateContextualVisibility();
     stats = processor.getAnalysis().getPhaseStats();
     repaint(clashArea);
     repaint(corrArea.expanded(2));
+    repaint(footerLeftArea);
+    repaint(footnoteArea);
 }
 
 void PhasePanel::paint(juce::Graphics& g)
@@ -118,13 +215,34 @@ void PhasePanel::paint(juce::Graphics& g)
     g.setColour(stats.sidechainPresent ? good : textDim);
     g.drawText(stats.sidechainPresent ? juce::String(juce::roundToInt(stats.trackVsScDb)) + " dB" : "--", levelArea.withTrimmedTop(14.0f), juce::Justification::centredRight);
 
-    // Phase Match message -------------------------------------------------------------------
-    g.setFont(font(11.5f));
-    g.setColour(text.withAlpha(0.85f));
-    g.drawFittedText(message, messageArea, juce::Justification::topLeft, 2);
+    // Footer left: latency / PDC status
+    const int pdcSamples = processor.getLatencySamples();
+    const juce::String pdcText = pdcSamples > 0
+        ? "PDC: " + juce::String(processor.getParam(P::lookahead), 1) + " ms (" + juce::String(pdcSamples) + " spls)"
+        : "Latency-free (0 spls)  |  LR4 Split & Allpass Phase";
+    g.setFont(font(10.0f));
+    g.setColour(pdcSamples > 0 ? accent : textDim);
+    g.drawText(pdcText, footerLeftArea, juce::Justification::centredLeft);
 
-    g.setFont(font(10.5f));
-    g.setColour(textDim);
-    g.drawText("Latency-free: rotation is an allpass, Bass Mono a Linkwitz-Riley split. MATCH includes the Bass Mono phase shift.",
-               juce::Rectangle<int>(getWidth() / 2 + 8, 104, getWidth() / 2 - 8, 16), juce::Justification::centredLeft);
+    // Right side status / Phase Match message (when not in AUDIO mode) ----------------------
+    const bool audioMode = lastTriggerMode == static_cast<int>(P::TriggerMode::audio);
+    if (!audioMode)
+    {
+        g.setFont(font(11.5f));
+        g.setColour(text.withAlpha(0.85f));
+        g.drawFittedText(message, messageArea, juce::Justification::topLeft, 2);
+
+        const juce::String modeHint = lastTriggerMode == static_cast<int>(P::TriggerMode::midi)
+            ? "MIDI trigger: curve fires sample-accurately on incoming Note-On events."
+            : "SYNC trigger: locked to host grid. Use OFFSET to shift cycle phase, SPLIT for 2-band ducking.";
+        g.setFont(font(10.0f));
+        g.setColour(textDim);
+        g.drawText(modeHint, footnoteArea, juce::Justification::centredLeft);
+    }
+    else
+    {
+        g.setFont(font(10.0f));
+        g.setColour(textDim);
+        g.drawFittedText(message, footnoteArea, juce::Justification::centredLeft, 1);
+    }
 }

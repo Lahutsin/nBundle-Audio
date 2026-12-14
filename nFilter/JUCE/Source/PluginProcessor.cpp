@@ -165,9 +165,13 @@ void NFilterAudioProcessor::initPreset()
     customPresetName = "Init";
     nbundle::dsp::setParamPlain(apvts, NFilter::params::kPower, 1.0f);
     nbundle::dsp::setParamPlain(apvts, NFilter::params::kFilterMode, 0.0f);
+    nbundle::dsp::setParamPlain(apvts, NFilter::params::kFilterRouting, 0.0f);
+    nbundle::dsp::setParamPlain(apvts, NFilter::params::kFilterBMode, 2.0f);
+    nbundle::dsp::setParamPlain(apvts, NFilter::params::kFilterBMorph, 0.0f);
     nbundle::dsp::setParamPlain(apvts, NFilter::params::kCutoff, 1200.0f);
     nbundle::dsp::setParamPlain(apvts, NFilter::params::kResonance, 25.0f);
     nbundle::dsp::setParamPlain(apvts, NFilter::params::kDrive, 12.0f);
+    nbundle::dsp::setParamPlain(apvts, NFilter::params::kDrivePos, 0.0f);
     nbundle::dsp::setParamPlain(apvts, NFilter::params::kSpread, 0.0f);
     if (!nbundle::dsp::loadBool(apvts, NFilter::params::kMixLock, false))
         nbundle::dsp::setParamPlain(apvts, NFilter::params::kMix, 100.0f);
@@ -179,7 +183,9 @@ void NFilterAudioProcessor::initPreset()
     nbundle::dsp::setParamPlain(apvts, NFilter::params::kStepLength, 8.0f);
     nbundle::dsp::setParamPlain(apvts, NFilter::params::kExtSc, 0.0f);
     nbundle::dsp::setParamPlain(apvts, NFilter::params::kMidiTrack, 0.0f);
+    nbundle::dsp::setParamPlain(apvts, NFilter::params::kMidiVel, 0.0f);
     nbundle::dsp::setParamPlain(apvts, NFilter::params::kMidiRetrig, 0.0f);
+    nbundle::dsp::setParamPlain(apvts, NFilter::params::kMidiEnv, 0.0f);
 }
 
 void NFilterAudioProcessor::selectSlot(bool slotB)

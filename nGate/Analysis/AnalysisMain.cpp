@@ -692,5 +692,159 @@ int main(int argc, char* argv[])
              + ", noteOn=" + std::to_string(emittedNoteOn) + ", noteOff=" + std::to_string(emittedNoteOff));
     }
 
+    // Gate 15: TRANSIENT trigger opens on -18 dBFS snare transient sitting on -12 dBFS steady bleed while ignoring steady bleed
+    {
+        NGateAudioProcessor proc;
+        proc.prepareToPlay(48000.0, 512);
+        auto& st = proc.getState();
+        setParam(st, NGate::params::kMode, 0.0f);       // GATE
+        setParam(st, NGate::params::kTrigMode, 1.0f);   // TRANSIENT
+        setParam(st, NGate::params::kThreshold, -38.0f);
+        setParam(st, NGate::params::kHysteresis, 4.0f);
+        setParam(st, NGate::params::kRange, -48.0f);
+        setParam(st, NGate::params::kAttack, 0.1f);
+        setParam(st, NGate::params::kHold, 40.0f);
+        setParam(st, NGate::params::kRelease, 40.0f);
+        setParam(st, NGate::params::kLookahead, 2.0f);
+        setParam(st, NGate::params::kScHpf, 20.0f);
+        setParam(st, NGate::params::kScLpf, 20000.0f);
+
+        juce::AudioBuffer<float> buf(2, 512);
+        juce::MidiBuffer midi;
+        double ph = 0.0;
+
+        // Steady -12 dBFS RMS cymbal/hi-hat bleed (amp = 10^(-12/20) * sqrt(2) = 0.3552 peak)
+        const double bleedPeak = std::pow(10.0, -12.0 / 20.0) * std::sqrt(2.0);
+        // Quiet -18 dBFS RMS snare ghost-note transient (amp = 10^(-18/20) * sqrt(2) = 0.1780 peak)
+        const double snarePeak = std::pow(10.0, -18.0 / 20.0) * std::sqrt(2.0);
+
+        auto fillSteadyBleed = [&](bool addSnareGhost, int snareSampleOffset)
+        {
+            for (int i = 0; i < 512; ++i)
+            {
+                const double t = ph / 48000.0;
+                const double bleed = bleedPeak * std::sin(2.0 * juce::MathConstants<double>::pi * 3800.0 * t);
+                double snare = 0.0;
+                if (addSnareGhost && i >= snareSampleOffset)
+                {
+                    const double dt = static_cast<double>(i - snareSampleOffset) / 48000.0;
+                    const double env = std::exp(-dt / 0.015);
+                    snare = snarePeak * env * std::sin(2.0 * juce::MathConstants<double>::pi * 240.0 * dt);
+                }
+                const float s = static_cast<float>(bleed + snare);
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+                ph += 1.0;
+            }
+        };
+
+        // Run 30 blocks (~320 ms) of steady -12 dBFS bleed -> gate must stay closed
+        double steadyBleedOutRms = 0.0;
+        for (int b = 0; b < 30; ++b)
+        {
+            fillSteadyBleed(false, 0);
+            proc.processBlock(buf, midi);
+            steadyBleedOutRms = bufferRms(buf);
+        }
+
+        // Inject a -18 dBFS snare ghost-note transient on top of the -12 dBFS steady bleed
+        double ghostOpenOutRms = 0.0;
+        for (int b = 0; b < 3; ++b)
+        {
+            fillSteadyBleed(b == 0, 64);
+            proc.processBlock(buf, midi);
+            ghostOpenOutRms = std::max(ghostOpenOutRms, bufferRms(buf));
+        }
+
+        // Return to steady -12 dBFS bleed for 30 blocks -> gate must close again
+        double afterGhostBleedRms = 0.0;
+        for (int b = 0; b < 30; ++b)
+        {
+            fillSteadyBleed(false, 0);
+            proc.processBlock(buf, midi);
+            afterGhostBleedRms = bufferRms(buf);
+        }
+
+        const double bleedInputRms = bleedPeak / std::sqrt(2.0); // ~0.2512 (-12 dBFS)
+        gate("TRANSIENT Trigger Opens on -18 dBFS Ghost Note Over -12 dBFS Bleed",
+             steadyBleedOutRms < bleedInputRms * 0.05
+                 && ghostOpenOutRms > bleedInputRms * 0.75
+                 && afterGhostBleedRms < bleedInputRms * 0.05
+                 && checkFinite(buf),
+             "steadyOut=" + std::to_string(steadyBleedOutRms)
+             + ", ghostOpenOut=" + std::to_string(ghostOpenOutRms)
+             + ", afterCloseOut=" + std::to_string(afterGhostBleedRms));
+    }
+
+    // Gate 16: Split-Band Gate closes HF bleed faster (0.35x) than LF tom resonance (1.0x) with flat LR4 open sum
+    {
+        auto measureSplitRelease = [&](double freqHz, double& openRmsOut)
+        {
+            NGateAudioProcessor proc;
+            proc.prepareToPlay(48000.0, 512);
+            auto& st = proc.getState();
+            setParam(st, NGate::params::kMode, 0.0f);       // GATE
+            setParam(st, NGate::params::kTrigMode, 0.0f);   // LEVEL
+            setParam(st, NGate::params::kSplitGate, 1.0f);  // ON
+            setParam(st, NGate::params::kSplitFreq, 800.0f);
+            setParam(st, NGate::params::kThreshold, -18.0f);
+            setParam(st, NGate::params::kHysteresis, 2.0f);
+            setParam(st, NGate::params::kRange, -48.0f);
+            setParam(st, NGate::params::kAttack, 0.2f);
+            setParam(st, NGate::params::kHold, 0.0f);
+            setParam(st, NGate::params::kRelease, 260.0f);
+            setParam(st, NGate::params::kLookahead, 0.0f);
+            setParam(st, NGate::params::kDynClose, 0.0f);
+            setParam(st, NGate::params::kScHpf, 20.0f);
+            setParam(st, NGate::params::kScLpf, 20000.0f);
+
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            double ph = 0.0;
+            auto fill = [&](float amp)
+            {
+                for (int i = 0; i < 512; ++i)
+                {
+                    const float s = amp * std::sin(2.0f * juce::MathConstants<float>::pi * static_cast<float>(freqHz * ph / 48000.0));
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                    ph += 1.0;
+                }
+            };
+
+            // Open gate cleanly
+            for (int b = 0; b < 10; ++b)
+            {
+                fill(0.5f);
+                proc.processBlock(buf, midi);
+                openRmsOut = bufferRms(buf);
+            }
+
+            // Drop below threshold and measure ~130 ms into release (12 blocks @ 512/48k = 128 ms)
+            double relRms = 0.0;
+            for (int b = 0; b < 12; ++b)
+            {
+                fill(0.05f); // ~-26 dBFS (below -18 dB)
+                proc.processBlock(buf, midi);
+                relRms = bufferRms(buf);
+            }
+            return relRms;
+        };
+
+        double openLow = 0.0, openMid = 0.0, openHigh = 0.0;
+        const double relLow  = measureSplitRelease(150.0,  openLow);  // LF tom body (1.0x release)
+        (void) measureSplitRelease(800.0,  openMid);                  // Crossover freq (LR4 unity check)
+        const double relHigh = measureSplitRelease(4000.0, openHigh); // HF cymbal bleed (0.35x release)
+
+        const double expectedOpenRms = 0.5 / std::sqrt(2.0);
+        const double xoverErrDb = std::abs(20.0 * std::log10(std::max(1.0e-7, openMid / expectedOpenRms)));
+        const double hfExtraAttenDb = 20.0 * std::log10(std::max(1.0e-7, relLow / std::max(1.0e-7, relHigh)));
+
+        gate("Split-Band Gate Closes HF Faster Than LF & Sums Flat at Crossover",
+             hfExtraAttenDb > 12.0 && xoverErrDb < 0.25 && relLow > 0.002,
+             "relLow150Hz=" + std::to_string(relLow) + ", relHigh4kHz=" + std::to_string(relHigh)
+             + ", hfExtraAtten=" + std::to_string(hfExtraAttenDb) + " dB, xoverErr=" + std::to_string(xoverErrDb) + " dB");
+    }
+
     return failures == 0 ? 0 : 1;
 }

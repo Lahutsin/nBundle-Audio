@@ -21,6 +21,9 @@ inline constexpr const char* kLiveMode    = "liveMode";
 inline constexpr const char* kVoiceRange  = "voiceRange";
 inline constexpr const char* kMidiTarget  = "midiTarget";
 inline constexpr const char* kRefPitch    = "refPitch";
+inline constexpr const char* kAmount      = "amount";
+inline constexpr const char* kTolerance   = "tolerance";
+inline constexpr const char* kNoteTransition = "noteTransition";
 
 inline constexpr int kVoiceRangeCount = 4;
 inline constexpr std::array<const char*, kVoiceRangeCount> kVoiceRangeNames {
@@ -134,6 +137,26 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
         juce::ParameterID(kRefPitch, 1), "A4 Reference",
         juce::NormalisableRange<float>(415.0f, 466.0f, 0.1f), 440.0f,
         juce::AudioParameterFloatAttributes().withStringFromValueFunction(hzFmt)));
+
+    auto tolCtFmt = [](float v, int)
+    {
+        return juce::String(static_cast<int>(std::round(v))) + " ct";
+    };
+
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID(kAmount, 1), "Correction Amount",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.5f), 100.0f,
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction(pctFmt)));
+
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID(kTolerance, 1), "Tolerance",
+        juce::NormalisableRange<float>(0.0f, 50.0f, 0.5f), 0.0f,
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction(tolCtFmt)));
+
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID(kNoteTransition, 1), "Note Transition",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f, 0.7f), 10.0f,
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction(msFmt)));
 
     return { p.begin(), p.end() };
 }

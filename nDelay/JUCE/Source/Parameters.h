@@ -14,6 +14,9 @@ inline constexpr const char* sync      = "sync";
 inline constexpr const char* link      = "link";
 inline constexpr const char* freeze    = "freeze";
 inline constexpr const char* timeMode  = "timeMode";
+inline constexpr const char* tapPattern = "tapPattern";
+inline constexpr const char* pitchFb    = "pitchFb";
+inline constexpr const char* msMode     = "msMode";
 
 // Timing & Offset
 inline constexpr const char* timeL    = "timeL";
@@ -54,6 +57,86 @@ enum TimeMode
 
 inline constexpr std::array<const char*, kTimeModeCount> kTimeModeNames {{
     "REPITCH", "FADE"
+}};
+
+enum TapPattern
+{
+    kTapPatternSingle  = 0,
+    kTapPattern3Tap    = 1,
+    kTapPattern4Tap    = 2,
+    kTapPatternGolden  = 3,
+    kTapPatternCascade = 4,
+    kTapPatternCount   = 5
+};
+
+inline constexpr std::array<const char*, kTapPatternCount> kTapPatternNames {{
+    "SINGLE", "3-TAP", "4-TAP", "GOLDEN", "CASCADE"
+}};
+
+struct TapDef
+{
+    float ratio { 1.0f };
+    float gain  { 1.0f };
+    float pan   { 0.0f }; // -1.0 = Hard L, 0.0 = Center, +1.0 = Hard R
+};
+
+struct TapPatternSpec
+{
+    int count { 1 };
+    float normGain { 1.0f };
+    std::array<TapDef, 5> taps {};
+};
+
+inline const TapPatternSpec& getTapPatternSpec(int patternIdx) noexcept
+{
+    static constexpr std::array<TapPatternSpec, kTapPatternCount> kSpecs {{
+        // SINGLE (unused by multi-tap loop; fallback unity)
+        { 1, 1.0f, {{ { 1.0f, 1.0f, 0.0f } }} },
+        // 3-TAP: synced dotted / triplet stereo spread
+        { 3, 0.68f, {{
+            { 0.375f,  0.85f, -0.75f },
+            { 0.6667f, 0.78f,  0.75f },
+            { 1.000f,  0.92f,  0.00f }
+        }} },
+        // 4-TAP: classic EchoBoy rhythmic stereo bounce
+        { 4, 0.64f, {{
+            { 0.250f, 0.88f, -0.85f },
+            { 0.500f, 0.76f,  0.85f },
+            { 0.750f, 0.68f, -0.45f },
+            { 1.000f, 0.82f,  0.45f }
+        }} },
+        // GOLDEN: non-repeating golden-ratio diffuse cluster
+        { 5, 0.60f, {{
+            { 0.236f, 0.82f, -0.80f },
+            { 0.382f, 0.78f,  0.65f },
+            { 0.618f, 0.74f, -0.35f },
+            { 0.786f, 0.68f,  0.85f },
+            { 1.000f, 0.64f,  0.00f }
+        }} },
+        // CASCADE: accelerating stereo pan sweep
+        { 5, 0.60f, {{
+            { 0.360f, 0.92f, -0.90f },
+            { 0.620f, 0.82f, -0.45f },
+            { 0.800f, 0.74f,  0.00f },
+            { 0.920f, 0.66f,  0.45f },
+            { 1.000f, 0.58f,  0.90f }
+        }} }
+    }};
+    return kSpecs[static_cast<size_t>(juce::jlimit(0, kTapPatternCount - 1, patternIdx))];
+}
+
+enum PitchFbMode
+{
+    kPitchFbOff     = 0,
+    kPitchFbOctUp   = 1,
+    kPitchFbOctDown = 2,
+    kPitchFbFifthUp = 3,
+    kPitchFbDetune  = 4,
+    kPitchFbCount   = 5
+};
+
+inline constexpr std::array<const char*, kPitchFbCount> kPitchFbNames {{
+    "OFF", "+12 ST", "-12 ST", "+7 ST", "DETUNE"
 }};
 
 enum DelayMode
@@ -123,6 +206,14 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     for (auto* tm : kTimeModeNames)
         timeModeChoices.add(tm);
 
+    juce::StringArray tapPatternChoices;
+    for (auto* tp : kTapPatternNames)
+        tapPatternChoices.add(tp);
+
+    juce::StringArray pitchFbChoices;
+    for (auto* pf : kPitchFbNames)
+        pitchFbChoices.add(pf);
+
     p.push_back(makeBool(power, "Power", true));
     p.push_back(makeChoice(mode, "Delay Mode", modeChoices, kModeTape));
     p.push_back(makeBool(pingPong, "Ping-Pong", false));
@@ -130,6 +221,9 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     p.push_back(makeBool(link, "Link L/R", true));
     p.push_back(makeBool(freeze, "Freeze", false));
     p.push_back(makeChoice(timeMode, "Time Mode", timeModeChoices, kTimeModeRepitch));
+    p.push_back(makeChoice(tapPattern, "Tap Pattern", tapPatternChoices, kTapPatternSingle));
+    p.push_back(makeChoice(pitchFb, "Pitch Feedback", pitchFbChoices, kPitchFbOff));
+    p.push_back(makeBool(msMode, "Mid / Side", false));
 
     p.push_back(makeFloat(timeL,  "Time L",        1.0f, 2000.0f, 0.1f, 0.45f, 375.0f, "ms"));
     p.push_back(makeFloat(timeR,  "Time R",        1.0f, 2000.0f, 0.1f, 0.45f, 375.0f, "ms"));

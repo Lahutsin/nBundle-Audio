@@ -19,6 +19,7 @@ inline constexpr const char* kFilterBMorph  = "filter_b_morph";
 inline constexpr const char* kCutoff        = "cutoff";
 inline constexpr const char* kResonance     = "resonance";
 inline constexpr const char* kDrive         = "drive";
+inline constexpr const char* kDrivePos      = "drive_pos";
 inline constexpr const char* kSpread        = "spread";
 inline constexpr const char* kMix           = "mix";
 inline constexpr const char* kOutput        = "output";
@@ -49,21 +50,28 @@ inline constexpr const char* kTrigThresh  = "trig_thresh";
 // Sidechain & MIDI
 inline constexpr const char* kExtSc       = "ext_sc";
 inline constexpr const char* kMidiTrack   = "midi_track";
+inline constexpr const char* kMidiVel     = "midi_vel";
 inline constexpr const char* kMidiRetrig  = "midi_retrig";
+inline constexpr const char* kMidiEnv     = "midi_env";
 
 inline constexpr std::array<const char*, 8> kStepIds {{
     "step_0", "step_1", "step_2", "step_3", "step_4", "step_5", "step_6", "step_7"
 }};
 
-inline constexpr int kFilterModeCount = 6;
+inline constexpr int kFilterModeCount = 7;
 inline constexpr std::array<const char*, kFilterModeCount> kFilterModeNames {{
-    "LP 24dB", "LP 12dB", "HP 24dB", "BP 12dB", "NOTCH", "COMB / FORMANT"
+    "LP 24dB", "LP 12dB", "HP 24dB", "BP 12dB", "NOTCH", "COMB", "FORMANT"
 }};
 inline constexpr std::array<const char*, kFilterModeCount> kFilterModeShortNames {{
-    "LP 24", "LP 12", "HP 24", "BP 12", "NOTCH", "COMB"
+    "LP 24", "LP 12", "HP 24", "BP 12", "NOTCH", "COMB", "FORMANT"
 }};
 inline constexpr std::array<const char*, kFilterModeCount> kFilterBModeNames {{
-    "LP 24dB", "LP 12dB", "HP 24dB", "BP 12dB", "NOTCH", "COMB"
+    "LP 24dB", "LP 12dB", "HP 24dB", "BP 12dB", "NOTCH", "COMB", "FORMANT"
+}};
+
+inline constexpr int kDrivePosCount = 3;
+inline constexpr std::array<const char*, kDrivePosCount> kDrivePosNames {{
+    "PRE", "POST", "BOTH"
 }};
 
 inline constexpr int kFilterRoutingCount = 3;
@@ -106,6 +114,7 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
     p.push_back(std::make_unique<juce::AudioParameterFloat>(kCutoff, "Cutoff", normRange(20.0f, 20000.0f, 0.1f, 0.28f), 1200.0f));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(kResonance, "Resonance", normRange(0.0f, 100.0f, 0.1f), 25.0f));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(kDrive, "Drive", normRange(0.0f, 100.0f, 0.1f), 12.0f));
+    p.push_back(std::make_unique<juce::AudioParameterChoice>(kDrivePos, "Drive Routing", makeChoices(kDrivePosNames), 0));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(kSpread, "Spread", normRange(-100.0f, 100.0f, 0.1f), 0.0f));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(kMix, "Mix", normRange(0.0f, 100.0f, 0.1f), 100.0f));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(kOutput, "Output", normRange(-12.0f, 12.0f, 0.1f), 0.0f));
@@ -136,7 +145,9 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
     // Sidechain & MIDI
     p.push_back(std::make_unique<juce::AudioParameterBool>(kExtSc, "Ext Sidechain", false));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(kMidiTrack, "MIDI Track", normRange(0.0f, 100.0f, 0.1f), 0.0f));
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(kMidiVel, "MIDI Velocity", normRange(0.0f, 100.0f, 0.1f), 0.0f));
     p.push_back(std::make_unique<juce::AudioParameterBool>(kMidiRetrig, "MIDI Retrig", false));
+    p.push_back(std::make_unique<juce::AudioParameterBool>(kMidiEnv, "MIDI Env", false));
 
     constexpr std::array<float, 8> kDefaultSteps {{ 0.85f, 0.35f, 0.65f, 0.20f, 0.95f, 0.45f, 0.70f, 0.30f }};
     for (int i = 0; i < 8; ++i)

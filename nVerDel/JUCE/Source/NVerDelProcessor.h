@@ -138,6 +138,7 @@ private:
 
     void processEchoSample(double inL, double inR,
                            int echoMode, int colorMode, int echoTimeMode,
+                           int echoPitch, int echoPattern,
                            double delayMs, double delayMsR, double feedback01,
                            double spread01, double driveDetune01,
                            double echoHpfHz, double echoLpfHz,
@@ -148,6 +149,7 @@ private:
     void updateEchoFilters(int colorMode) noexcept;
     void updateEchoToneFilters(int echoMode, double driveDetune01) noexcept;
     void updateEchoFeedbackFilters(double hpfHz, double lpfHz) noexcept;
+    void updateDuckSidechainFilters(double hpfHz, double lpfHz) noexcept;
     static double hannWindow(double p) noexcept;
 
     double sr { 48000.0 };
@@ -178,6 +180,8 @@ private:
 
     // Echo state
     std::array<DelayLine, kEchoVoices> echoLines;
+    std::array<DelayLine, kEchoVoices> echoPitchBuf;
+    std::array<PitchGrainHead, kEchoVoices> echoPitchHead;
     std::array<double, kEchoVoices> echoFeedbackState {};
     std::array<double, kEchoVoices> echoLfoPhase {};
     std::array<AllpassLine, 4> echoSpreadAp;
@@ -212,6 +216,7 @@ private:
 
     // Global ducking & sample-rate-independent smoothing
     double duckEnv { 0.0 };
+    nbundle::dsp::Biquad64 duckScHpfL, duckScHpfR, duckScLpfL, duckScLpfR;
     double smoothMix { 0.42 };
     double smoothWidth { 1.0 };
     double smoothOutGain { 1.0 };
@@ -232,6 +237,8 @@ private:
     double lastToneDriveDetune { -1.0 };
     double lastEchoHpf { -1.0 }, lastEchoLpf { -1.0 };
     bool echoFbHpfActive { false }, echoFbLpfActive { false };
+    double lastDuckHpf { -1.0 }, lastDuckLpf { -1.0 };
+    bool duckScHpfActive { false }, duckScLpfActive { false };
 
     // Metering & history
     std::atomic<float> meterInL { -72.0f }, meterInR { -72.0f };

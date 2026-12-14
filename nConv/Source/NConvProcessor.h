@@ -49,6 +49,9 @@ public:
     bool loadCustomIrFromFile(const juce::File& file, juce::String& errorOut, bool slotB = false);
     bool loadCustomIrBuffer(const juce::AudioBuffer<float>& irBuffer, double irSampleRate,
                             const juce::String& displayName, bool slotB = false);
+    bool stepCustomIrFolder(int delta, juce::String& errorOut, bool slotB = false);
+    int getCustomIrFolderCount(bool slotB = false) const;
+    int getCustomIrFolderIndex(bool slotB = false) const;
     void clearCustomIr(bool slotB = false);
 
     bool isCustomIrActive(bool slotB = false) const noexcept
@@ -69,7 +72,8 @@ public:
 
     MeterSnapshot getMeterSnapshot() const noexcept;
     std::array<float, kWaveformPoints> getIrWaveform() const noexcept;
-    double getColorEqMagnitude(double freqHz, float hpfHz, float lpfHz) const noexcept;
+    double getColorEqMagnitude(double freqHz, float hpfHz, float lpfHz,
+                               float eqLowDb = 0.0f, float eqMidDb = 0.0f, float eqHighDb = 0.0f) const noexcept;
     double getSampleRate() const noexcept { return sr; }
 
 private:
@@ -89,6 +93,8 @@ private:
         double sampleRate { 48000.0 };
         juce::String path;
         juce::String displayName;
+        std::vector<juce::File> folderFiles;
+        int folderIndex { -1 };
     };
 
     void rebuildAndLoadIr(int irBank, int irBankB, float irBlendPct,
@@ -128,8 +134,11 @@ private:
     double duckAttCoeff { 0.0 };
     double duckRelCoeff { 0.0 };
 
-    // Wet tone filters (stereo)
+    // Wet tone filters (stereo: HPF, 3-band Tail EQ, LPF, DC blocker)
     std::array<nbundle::dsp::Biquad64, 2> hpfFilter;
+    std::array<nbundle::dsp::Biquad64, 2> eqLowFilter;
+    std::array<nbundle::dsp::Biquad64, 2> eqMidFilter;
+    std::array<nbundle::dsp::Biquad64, 2> eqHighFilter;
     std::array<nbundle::dsp::Biquad64, 2> lpfFilter;
     std::array<nbundle::dsp::DcBlocker, 2> dcBlocker;
 
@@ -186,6 +195,8 @@ private:
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothPreDelaySamp { 0.0f };
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothTailMod { 0.0f };
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothDuck { 0.0f };
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothAutoNormGain { 1.0f };
+    std::atomic<float> irAutoNormGain { 1.0f };
 
     // Metering & OLED waveform
     std::atomic<float> meterInL  { -60.0f };

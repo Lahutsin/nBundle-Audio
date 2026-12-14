@@ -17,12 +17,45 @@ float Processor::binIndexToFreq(int idx) noexcept
     return static_cast<float>(kMinSpecFreq * std::pow(kMaxSpecFreq / kMinSpecFreq, t));
 }
 
+double Processor::evalSensitivityDb(double freqHz, double sensLowDb, double sensMidDb, double sensHighDb) noexcept
+{
+    if (std::abs(sensLowDb) < 1.0e-5 && std::abs(sensMidDb) < 1.0e-5 && std::abs(sensHighDb) < 1.0e-5)
+        return 0.0;
+
+    static const double kLogLow  = std::log2(params::kSensFreqLowHz);
+    static const double kLogMid  = std::log2(params::kSensFreqMidHz);
+    static const double kLogHigh = std::log2(params::kSensFreqHighHz);
+
+    const double lf = std::log2(std::max(20.0, freqHz));
+    if (lf <= kLogLow)
+        return sensLowDb;
+    if (lf >= kLogHigh)
+        return sensHighDb;
+
+    if (lf <= kLogMid)
+    {
+        const double t = (lf - kLogLow) / (kLogMid - kLogLow);
+        const double s = t * t * (3.0 - 2.0 * t);
+        return sensLowDb + s * (sensMidDb - sensLowDb);
+    }
+
+    const double t = (lf - kLogMid) / (kLogHigh - kLogMid);
+    const double s = t * t * (3.0 - 2.0 * t);
+    return sensMidDb + s * (sensHighDb - sensMidDb);
+}
+
 Processor::Processor()
 {
     for (int i = 0; i < kFftSize; ++i)
     {
         hannWindow[static_cast<size_t>(i)] = static_cast<float>(
             0.5 * (1.0 - std::cos(nbundle::dsp::kTwoPi * static_cast<double>(i) / static_cast<double>(kFftSize - 1))));
+    }
+    for (int i = 0; i < kSpecFftSize; ++i)
+    {
+        // Periodic Hann window guarantees exact COLA = 1.5 at 75% overlap (hop = N/4)
+        specHann[static_cast<size_t>(i)] = static_cast<float>(
+            0.5 * (1.0 - std::cos(nbundle::dsp::kTwoPi * static_cast<double>(i) / static_cast<double>(kSpecFftSize))));
     }
     smoothPreDb.fill(-72.0f);
     smoothPostDb.fill(-72.0f);
@@ -44,7 +77,7 @@ Processor::Processor()
     }
 }
 
-void Processor::prepare(const juce::dsp::ProcessSpec& spec, double initialLookaheadMs)
+void Processor::prepare(const juce::dsp::ProcessSpec& spec, double initialLookaheadMs, int initialMode)
 {
     sampleRate = std::max(8000.0, spec.sampleRate);
     maxBlockSize = std::max(64, static_cast<int>(spec.maximumBlockSize));
@@ -65,7 +98,8 @@ void Processor::prepare(const juce::dsp::ProcessSpec& spec, double initialLookah
 
     const int initLookSamples = std::clamp(static_cast<int>(std::lround(initialLookaheadMs * 0.001 * sampleRate)),
                                            0, delayBufSize - 4);
-    currentLatencySamples.store(initLookSamples, std::memory_order_relaxed);
+    currentLatencySamples.store(initialMode == params::kSpectral ? kSpecFftSize : initLookSamples,
+                                std::memory_order_relaxed);
 
     reset();
 }
@@ -115,6 +149,19 @@ void Processor::reset()
         resEffGrDbL[bi] = 0.0;
         resEffGrDbR[bi] = 0.0;
     }
+
+    for (size_t ch = 0; ch < 2; ++ch)
+    {
+        specInRing[ch].fill(0.0f);
+        specDetRing[ch].fill(0.0f);
+        specOutRing[ch].fill(0.0f);
+        specGrDb[ch].fill(0.0);
+    }
+    specVisGrDb.fill(0.0f);
+    specPos = 0;
+    specHopCounter = 0;
+    specLastMaxGrDb = 0.0;
+    specLastDetDb = -72.0;
 
     dcL.reset();
     dcR.reset();
@@ -491,6 +538,18 @@ void Processor::updateSpectrumOnUiThread(SpectrumSnapshot& dst) noexcept
                 const double g = nbundle::dsp::dbToLin(-cp.singleGrDb);
                 wetMag = lpWeight + g * hpWeight;
             }
+            else if (cp.mode == params::kSpectral)
+            {
+                const double specBinHz = sr / static_cast<double>(kSpecFftSize);
+                const float fLow  = (b == 0) ? 18.0f : 0.5f * (binIndexToFreq(b - 1) + binIndexToFreq(b));
+                const float fHigh = (b == kSpectrumBins - 1) ? 20500.0f : 0.5f * (binIndexToFreq(b) + binIndexToFreq(b + 1));
+                const int k0 = std::clamp(static_cast<int>(std::floor(fLow / specBinHz)), 0, kSpecBins - 1);
+                const int k1 = std::clamp(static_cast<int>(std::ceil(fHigh / specBinHz)), k0, kSpecBins - 1);
+                float maxGrDb = 0.0f;
+                for (int k = k0; k <= k1; ++k)
+                    maxGrDb = std::max(maxGrDb, cp.specGrDb[static_cast<size_t>(k)]);
+                wetMag = nbundle::dsp::dbToLin(-static_cast<double>(maxGrDb));
+            }
         }
 
         const double totalMag = (1.0 - cp.mix01) + cp.mix01 * wetMag;
@@ -511,6 +570,285 @@ void Processor::updateSpectrumOnUiThread(SpectrumSnapshot& dst) noexcept
 
     const juce::SpinLock::ScopedLockType sl(spectrumLock);
     spectrumSnap = dst;
+}
+
+void Processor::processSpectralFrame(int chMode, bool useExtSc, bool scListenOn,
+                                     double freqHz, double widthQ, double threshDb,
+                                     double maxRange, double sharp01, double kneeDb, double ratio,
+                                     double hopAtt, double hopRel, bool relativeOn,
+                                     double bbDbL, double bbDbR,
+                                     double sensLowDb, double sensMidDb, double sensHighDb) noexcept
+{
+    // 1. Copy windowed audio frames from circular ring buffer into FFT buffers (zero allocation)
+    specFftL.fill(0.0f);
+    specFftR.fill(0.0f);
+    for (int i = 0; i < kSpecFftSize; ++i)
+    {
+        const size_t idx = static_cast<size_t>((specPos + i) & kSpecFftMask);
+        const float w = specHann[static_cast<size_t>(i)];
+        specFftL[static_cast<size_t>(i)] = specInRing[0][idx] * w;
+        specFftR[static_cast<size_t>(i)] = specInRing[1][idx] * w;
+    }
+
+    specFft.performRealOnlyForwardTransform(specFftL.data(), false);
+    specFft.performRealOnlyForwardTransform(specFftR.data(), false);
+
+    const float* detPtrL = specFftL.data();
+    const float* detPtrR = specFftR.data();
+    if (useExtSc)
+    {
+        specDetFftL.fill(0.0f);
+        specDetFftR.fill(0.0f);
+        for (int i = 0; i < kSpecFftSize; ++i)
+        {
+            const size_t idx = static_cast<size_t>((specPos + i) & kSpecFftMask);
+            const float w = specHann[static_cast<size_t>(i)];
+            specDetFftL[static_cast<size_t>(i)] = specDetRing[0][idx] * w;
+            specDetFftR[static_cast<size_t>(i)] = specDetRing[1][idx] * w;
+        }
+        specFft.performRealOnlyForwardTransform(specDetFftL.data(), false);
+        specFft.performRealOnlyForwardTransform(specDetFftR.data(), false);
+        detPtrL = specDetFftL.data();
+        detPtrR = specDetFftR.data();
+    }
+
+    const double binHz   = sampleRate / static_cast<double>(kSpecFftSize);
+    const double normMag = 4.0 / static_cast<double>(kSpecFftSize);
+    const double halfOct = std::clamp(1.15 / std::sqrt(std::max(0.4, widthQ)), 0.28, 1.55);
+    const double invHalfOct = 1.0 / halfOct;
+    const double promWeight = 0.25 + 0.75 * sharp01;
+    const double sideW   = 0.24 * (1.0 - 0.78 * sharp01);
+    const double centerW = 1.0 - 2.0 * sideW;
+
+    double frameDetPeak = -72.0;
+
+    auto computeChannelGains = [&](const float* dA, const float* dB, int detMode, double bbDb, int grCh)
+    {
+        // detMode: 0=StereoLinked, 1=Mid, 2=Side, 3=Single(dA)
+        specPrefixDb[0] = 0.0;
+        for (int k = 0; k < kSpecBins; ++k)
+        {
+            const size_t k2 = static_cast<size_t>(k * 2);
+            double mag = 0.0;
+            if (detMode == 0)
+            {
+                const double mL = std::hypot(static_cast<double>(dA[k2]), static_cast<double>(dA[k2 + 1]));
+                const double mR = std::hypot(static_cast<double>(dB[k2]), static_cast<double>(dB[k2 + 1]));
+                mag = std::max(mL, mR);
+            }
+            else if (detMode == 1)
+            {
+                const double re = 0.5 * (static_cast<double>(dA[k2])     + static_cast<double>(dB[k2]));
+                const double im = 0.5 * (static_cast<double>(dA[k2 + 1]) + static_cast<double>(dB[k2 + 1]));
+                mag = std::hypot(re, im);
+            }
+            else if (detMode == 2)
+            {
+                const double re = 0.5 * (static_cast<double>(dA[k2])     - static_cast<double>(dB[k2]));
+                const double im = 0.5 * (static_cast<double>(dA[k2 + 1]) - static_cast<double>(dB[k2 + 1]));
+                mag = std::hypot(re, im);
+            }
+            else
+            {
+                mag = std::hypot(static_cast<double>(dA[k2]), static_cast<double>(dA[k2 + 1]));
+            }
+
+            const double db = std::max(-84.0, nbundle::dsp::linToDb(mag * normMag));
+            specBinDb[static_cast<size_t>(k)] = db;
+            specPrefixDb[static_cast<size_t>(k + 1)] = specPrefixDb[static_cast<size_t>(k)] + db;
+        }
+
+        specTargetGr[0] = 0.0;
+        specTargetGr[static_cast<size_t>(kSpecBins - 1)] = 0.0;
+
+        for (int k = 1; k < kSpecBins - 1; ++k)
+        {
+            const size_t ku = static_cast<size_t>(k);
+            const double fk = static_cast<double>(k) * binHz;
+            if (specBinDb[ku] <= -72.0 || fk < 120.0)
+            {
+                specTargetGr[ku] = 0.0;
+                continue;
+            }
+
+            // O(1) constant-Q local smoothed spectral envelope excluding Hann main lobe [k-2..k+2]
+            const int halfWin = std::clamp(static_cast<int>(std::lround(static_cast<double>(k) * (0.24 - 0.10 * sharp01))), 4, 36);
+            const int lo = std::max(1, k - halfWin);
+            const int hi = std::min(kSpecBins - 2, k + halfWin);
+            const int exLo = std::max(lo, k - 2);
+            const int exHi = std::min(hi, k + 2);
+
+            const double totalSum = (specPrefixDb[static_cast<size_t>(hi + 1)] - specPrefixDb[static_cast<size_t>(lo)])
+                                  - (specPrefixDb[static_cast<size_t>(exHi + 1)] - specPrefixDb[static_cast<size_t>(exLo)]);
+            const int totalCnt = (hi - lo + 1) - (exHi - exLo + 1);
+            const double localEnvDb = (totalCnt > 0) ? (totalSum / static_cast<double>(totalCnt)) : specBinDb[ku];
+            const double prominence = std::clamp(specBinDb[ku] - localEnvDb, 0.0, 20.0);
+
+            // Smooth log-frequency focus weighting around freqHz
+            const double octDist = std::log2(fk / std::max(100.0, freqHz)) * invHalfOct;
+            double focusBiasDb = std::max(-36.0, -7.5 * octDist * octDist);
+            if (fk < 220.0)
+                focusBiasDb -= 12.0 * (1.0 - (fk - 120.0) / 100.0);
+
+            // 3-node interactive sensitivity weighting (0.0 dB when all nodes are at default)
+            const double sensBiasDb = evalSensitivityDb(fk, sensLowDb, sensMidDb, sensHighDb);
+
+            const double baseLevel = relativeOn ? (specBinDb[ku] - bbDb - 4.0) : specBinDb[ku];
+            const double effDb = baseLevel + promWeight * (prominence - 6.0) + focusBiasDb + sensBiasDb;
+            frameDetPeak = std::max(frameDetPeak, effDb);
+
+            specTargetGr[ku] = computeSoftKneeGr(effDb - threshDb, kneeDb, ratio, maxRange);
+        }
+
+        // Frequency-axis gain smoothing (controlled by Sharpness)
+        specSmoothGr[0] = 0.0;
+        specSmoothGr[static_cast<size_t>(kSpecBins - 1)] = 0.0;
+        for (int k = 1; k < kSpecBins - 1; ++k)
+        {
+            const size_t ku = static_cast<size_t>(k);
+            specSmoothGr[ku] = sideW * specTargetGr[ku - 1]
+                             + centerW * specTargetGr[ku]
+                             + sideW * specTargetGr[ku + 1];
+        }
+
+        // Per-bin Attack / Release temporal ballistics
+        auto& grArr = specGrDb[static_cast<size_t>(grCh)];
+        for (int k = 0; k < kSpecBins; ++k)
+        {
+            const size_t ku = static_cast<size_t>(k);
+            const double t = specSmoothGr[ku];
+            const double c = (t > grArr[ku]) ? hopAtt : hopRel;
+            grArr[ku] += c * (t - grArr[ku]);
+        }
+    };
+
+    if (chMode == params::kChStereo)
+    {
+        computeChannelGains(detPtrL, detPtrR, 0, bbDbL, 0);
+        specGrDb[1] = specGrDb[0];
+    }
+    else if (chMode == params::kChMid)
+    {
+        computeChannelGains(detPtrL, detPtrR, 1, bbDbL, 0);
+        for (int k = 0; k < kSpecBins; ++k)
+            specGrDb[1][static_cast<size_t>(k)] *= 0.85;
+    }
+    else if (chMode == params::kChSide)
+    {
+        computeChannelGains(detPtrL, detPtrR, 2, bbDbR, 1);
+        for (int k = 0; k < kSpecBins; ++k)
+            specGrDb[0][static_cast<size_t>(k)] *= 0.85;
+    }
+    else // kChDualMono
+    {
+        computeChannelGains(detPtrL, detPtrL, 3, bbDbL, 0);
+        computeChannelGains(detPtrR, detPtrR, 3, bbDbR, 1);
+    }
+
+    // Apply per-bin real (linear-phase) attenuation gains or SC Listen focus mask
+    double frameMaxGr = 0.0;
+    for (int k = 0; k < kSpecBins; ++k)
+    {
+        const size_t ku = static_cast<size_t>(k);
+        const size_t k2 = static_cast<size_t>(k * 2);
+
+        const float grVis = static_cast<float>((chMode == params::kChMid) ? specGrDb[0][ku]
+                                             : (chMode == params::kChSide) ? specGrDb[1][ku]
+                                             : std::max(specGrDb[0][ku], specGrDb[1][ku]));
+        specVisGrDb[ku] = grVis;
+        frameMaxGr = std::max(frameMaxGr, static_cast<double>(grVis));
+
+        if (scListenOn)
+        {
+            const double fk = static_cast<double>(k) * binHz;
+            double w = 0.0;
+            if (fk >= 120.0)
+            {
+                const double octDist = std::log2(fk / std::max(100.0, freqHz)) * invHalfOct;
+                const double focusBiasDb = std::max(-36.0, -7.5 * octDist * octDist);
+                const double sensBiasDb  = evalSensitivityDb(fk, sensLowDb, sensMidDb, sensHighDb);
+                w = std::min(2.0, nbundle::dsp::dbToLin(focusBiasDb + 0.5 * sensBiasDb));
+            }
+            const float wf = static_cast<float>(w);
+            if (chMode == params::kChMid)
+            {
+                const float mRe = 0.5f * (detPtrL[k2]     + detPtrR[k2])     * wf;
+                const float mIm = 0.5f * (detPtrL[k2 + 1] + detPtrR[k2 + 1]) * wf;
+                specFftL[k2] = mRe; specFftL[k2 + 1] = mIm;
+                specFftR[k2] = mRe; specFftR[k2 + 1] = mIm;
+            }
+            else if (chMode == params::kChSide)
+            {
+                const float sRe = 0.5f * (detPtrL[k2]     - detPtrR[k2])     * wf;
+                const float sIm = 0.5f * (detPtrL[k2 + 1] - detPtrR[k2 + 1]) * wf;
+                specFftL[k2] =  sRe; specFftL[k2 + 1] =  sIm;
+                specFftR[k2] = -sRe; specFftR[k2 + 1] = -sIm;
+            }
+            else
+            {
+                specFftL[k2] = detPtrL[k2] * wf; specFftL[k2 + 1] = detPtrL[k2 + 1] * wf;
+                specFftR[k2] = detPtrR[k2] * wf; specFftR[k2 + 1] = detPtrR[k2 + 1] * wf;
+            }
+        }
+        else if (chMode == params::kChMid)
+        {
+            const float gM = static_cast<float>(nbundle::dsp::dbToLin(-specGrDb[0][ku]));
+            const float mRe = 0.5f * (specFftL[k2]     + specFftR[k2]);
+            const float mIm = 0.5f * (specFftL[k2 + 1] + specFftR[k2 + 1]);
+            const float sRe = 0.5f * (specFftL[k2]     - specFftR[k2]);
+            const float sIm = 0.5f * (specFftL[k2 + 1] - specFftR[k2 + 1]);
+            specFftL[k2] = gM * mRe + sRe; specFftL[k2 + 1] = gM * mIm + sIm;
+            specFftR[k2] = gM * mRe - sRe; specFftR[k2 + 1] = gM * mIm - sIm;
+        }
+        else if (chMode == params::kChSide)
+        {
+            const float gS = static_cast<float>(nbundle::dsp::dbToLin(-specGrDb[1][ku]));
+            const float mRe = 0.5f * (specFftL[k2]     + specFftR[k2]);
+            const float mIm = 0.5f * (specFftL[k2 + 1] + specFftR[k2 + 1]);
+            const float sRe = 0.5f * (specFftL[k2]     - specFftR[k2]);
+            const float sIm = 0.5f * (specFftL[k2 + 1] - specFftR[k2 + 1]);
+            specFftL[k2] = mRe + gS * sRe; specFftL[k2 + 1] = mIm + gS * sIm;
+            specFftR[k2] = mRe - gS * sRe; specFftR[k2 + 1] = mIm - gS * sIm;
+        }
+        else
+        {
+            const float gL = static_cast<float>(nbundle::dsp::dbToLin(-specGrDb[0][ku]));
+            const float gR = static_cast<float>(nbundle::dsp::dbToLin(-specGrDb[1][ku]));
+            specFftL[k2] *= gL; specFftL[k2 + 1] *= gL;
+            specFftR[k2] *= gR; specFftR[k2 + 1] *= gR;
+        }
+    }
+
+    // Ensure exact conjugate symmetry for all JUCE FFT backends (Accelerate / FFTW / Fallback)
+    specFftL[1] = 0.0f;
+    specFftR[1] = 0.0f;
+    specFftL[static_cast<size_t>(kSpecFftSize + 1)] = 0.0f;
+    specFftR[static_cast<size_t>(kSpecFftSize + 1)] = 0.0f;
+    for (int k = 1; k < kSpecFftSize / 2; ++k)
+    {
+        const size_t pos = static_cast<size_t>(k * 2);
+        const size_t neg = static_cast<size_t>((kSpecFftSize - k) * 2);
+        specFftL[neg]     =  specFftL[pos];
+        specFftL[neg + 1] = -specFftL[pos + 1];
+        specFftR[neg]     =  specFftR[pos];
+        specFftR[neg + 1] = -specFftR[pos + 1];
+    }
+
+    specFft.performRealOnlyInverseTransform(specFftL.data());
+    specFft.performRealOnlyInverseTransform(specFftR.data());
+
+    // Synthesis Hann window + exact 75% OLA normalization (2/3)
+    constexpr float kOlaScale = 2.0f / 3.0f;
+    for (int i = 0; i < kSpecFftSize; ++i)
+    {
+        const size_t idx = static_cast<size_t>((specPos + i) & kSpecFftMask);
+        const float w = specHann[static_cast<size_t>(i)] * kOlaScale;
+        specOutRing[0][idx] += specFftL[static_cast<size_t>(i)] * w;
+        specOutRing[1][idx] += specFftR[static_cast<size_t>(i)] * w;
+    }
+
+    specLastMaxGrDb = frameMaxGr;
+    specLastDetDb   = frameDetPeak;
 }
 
 void Processor::process(juce::AudioBuffer<float>& buffer,
@@ -540,10 +878,15 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     const bool extScOn     = nbundle::dsp::loadBool(state, params::extSc, false);
     const double mixTarget = static_cast<double>(nbundle::dsp::loadFloat(state, params::mix, 100.0f)) * 0.01;
     const double outTarget = nbundle::dsp::dbToLin(static_cast<double>(nbundle::dsp::loadFloat(state, params::output, 0.0f)));
+    const double sensLowDb  = static_cast<double>(nbundle::dsp::loadFloat(state, params::sensLow,  0.0f));
+    const double sensMidDb  = static_cast<double>(nbundle::dsp::loadFloat(state, params::sensMid,  0.0f));
+    const double sensHighDb = static_cast<double>(nbundle::dsp::loadFloat(state, params::sensHigh, 0.0f));
 
-    // Keep lookahead latency CONSTANT on bypass to eliminate PDC jumps and clicks
+    // Keep latency CONSTANT on bypass to eliminate PDC jumps and clicks.
+    // SPECTRAL mode reports fixed 1024-sample STFT OLA latency; all other modes report lookahead latency.
     const int targetLookSamples = std::clamp(static_cast<int>(std::lround(lookMs * 0.001 * sampleRate)), 0, delayBufSize - 4);
-    currentLatencySamples.store(targetLookSamples, std::memory_order_relaxed);
+    currentLatencySamples.store(mode == params::kSpectral ? kSpecFftSize : targetLookSamples,
+                                std::memory_order_relaxed);
 
     if (!delayInitialized)
     {
@@ -561,6 +904,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     const double envRel = 1.0 - std::exp(-1.0 / std::max(1.0, 0.001 * std::max(8.0, releaseMs * 0.6) * sampleRate));
     const double grAtt  = 1.0 - std::exp(-1.0 / std::max(1.0, 0.001 * std::max(0.1, attackMs) * sampleRate));
     const double grRel  = 1.0 - std::exp(-1.0 / std::max(1.0, 0.001 * std::max(10.0, releaseMs) * sampleRate));
+    const double hopAtt = 1.0 - std::exp(-static_cast<double>(kSpecHopSize) / std::max(1.0, 0.001 * std::max(0.5, attackMs) * sampleRate));
+    const double hopRel = 1.0 - std::exp(-static_cast<double>(kSpecHopSize) / std::max(1.0, 0.001 * std::max(10.0, releaseMs) * sampleRate));
     const double bbAtt  = 1.0 - std::exp(-1.0 / std::max(1.0, 0.008 * sampleRate));
     const double bbRel  = 1.0 - std::exp(-1.0 / std::max(1.0, 0.065 * sampleRate));
     const double paramSmooth = 1.0 - std::exp(-1.0 / std::max(1.0, 0.005 * sampleRate));
@@ -662,6 +1007,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                 double effDb = bandDb[bi] + sharpBoost;
                 if (relativeOn)
                     effDb = (bandDb[bi] + sharpBoost) - bbDb - 8.0;
+                effDb += evalSensitivityDb(resFreqs[bi], sensLowDb, sensMidDb, sensHighDb);
 
                 detPeakDbOut = std::max(detPeakDbOut, effDb);
                 const double overDb = effDb - threshDb;
@@ -784,6 +1130,100 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         double outR = dryR;
         double instGrDb = 0.0;
 
+        if (mode == params::kSpectral)
+        {
+            // STFT 1024-pt 75% Overlap-Add path:
+            // specInRing[ch][specPos] before overwrite holds exact 1024-sample latency-aligned dry signal!
+            const double specDryL = static_cast<double>(specInRing[0][static_cast<size_t>(specPos)]);
+            const double specDryR = static_cast<double>(specInRing[1][static_cast<size_t>(specPos)]);
+            const double specWetL = static_cast<double>(specOutRing[0][static_cast<size_t>(specPos)]);
+            const double specWetR = static_cast<double>(specOutRing[1][static_cast<size_t>(specPos)]);
+            specOutRing[0][static_cast<size_t>(specPos)] = 0.0f;
+            specOutRing[1][static_cast<size_t>(specPos)] = 0.0f;
+
+            specInRing[0][static_cast<size_t>(specPos)]  = static_cast<float>(inL);
+            specInRing[1][static_cast<size_t>(specPos)]  = static_cast<float>(inR);
+            specDetRing[0][static_cast<size_t>(specPos)] = static_cast<float>(rawDetL);
+            specDetRing[1][static_cast<size_t>(specPos)] = static_cast<float>(rawDetR);
+
+            specPos = (specPos + 1) & kSpecFftMask;
+            if (++specHopCounter >= kSpecHopSize)
+            {
+                specHopCounter = 0;
+                if (activeFade > 1.0e-5)
+                {
+                    processSpectralFrame(chMode, useExtSc, scListenOn,
+                                         freqHz, widthQ, threshDb, maxRange, sharp01, kneeDb, ratio,
+                                         hopAtt, hopRel, relativeOn, bbDbL, bbDbR,
+                                         sensLowDb, sensMidDb, sensHighDb);
+                }
+                else
+                {
+                    // Bypassed: keep OLA ring warm with unity Hann^2*(2/3) so un-bypassing is 100% click/dip-free
+                    constexpr float kOlaScale = 2.0f / 3.0f;
+                    for (int k = 0; k < kSpecFftSize; ++k)
+                    {
+                        const size_t idx = static_cast<size_t>((specPos + k) & kSpecFftMask);
+                        const float w2 = specHann[static_cast<size_t>(k)] * specHann[static_cast<size_t>(k)] * kOlaScale;
+                        specOutRing[0][idx] += specInRing[0][idx] * w2;
+                        specOutRing[1][idx] += specInRing[1][idx] * w2;
+                    }
+                    for (int k = 0; k < kSpecBins; ++k)
+                    {
+                        const size_t ku = static_cast<size_t>(k);
+                        specGrDb[0][ku] *= 0.85;
+                        specGrDb[1][ku] *= 0.85;
+                        specVisGrDb[ku] *= 0.85f;
+                    }
+                    specLastMaxGrDb *= 0.85;
+                }
+            }
+
+            outL = specDryL;
+            outR = specDryR;
+            if (activeFade > 1.0e-5)
+            {
+                double procL = specDryL;
+                double procR = specDryR;
+                if (scListenOn)
+                {
+                    procL = specWetL * smoothOutGain;
+                    procR = specWetR * smoothOutGain;
+                }
+                else if (deltaOn)
+                {
+                    procL = (specDryL - specWetL) * smoothOutGain;
+                    procR = (specDryR - specWetR) * smoothOutGain;
+                }
+                else
+                {
+                    procL = (specDryL * (1.0 - smoothMix) + specWetL * smoothMix) * smoothOutGain;
+                    procR = (specDryR * (1.0 - smoothMix) + specWetR * smoothMix) * smoothOutGain;
+                }
+
+                procL = dcL.process(procL);
+                procR = dcR.process(procR);
+                outL = specDryL + activeFade * (procL - specDryL);
+                outR = specDryR + activeFade * (procR - specDryR);
+                instGrDb = specLastMaxGrDb;
+                blockDetDb = std::max(blockDetDb, specLastDetDb);
+            }
+
+            blockMaxGr = std::max(blockMaxGr, instGrDb * activeFade);
+            blockOutPeakL = std::max(blockOutPeakL, std::abs(outL));
+            blockOutPeakR = std::max(blockOutPeakR, std::abs(outR));
+
+            chL[i] = static_cast<float>(outL);
+            if (chR)
+                chR[i] = static_cast<float>(outR);
+
+            const size_t rIdx = static_cast<size_t>(ringW & kAnalyzerRingMask);
+            preRing[rIdx]  = static_cast<float>(0.5 * (specDryL + specDryR));
+            postRing[rIdx] = static_cast<float>(0.5 * (outL + outR));
+            ++ringW;
+            continue;
+        }
+
         if (activeFade > 1.0e-5)
         {
             double wetL = dryL;
@@ -842,6 +1282,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                             double effDb = bandDb[bi] + sharpBoost;
                             if (relativeOn)
                                 effDb = (bandDb[bi] + sharpBoost) - bbDbL - 8.0;
+                            effDb += evalSensitivityDb(resFreqs[bi], sensLowDb, sensMidDb, sensHighDb);
 
                             maxBandDet = std::max(maxBandDet, effDb);
                             targetGr = computeSoftKneeGr(effDb - threshDb, kneeDb, ratio, maxRange);
@@ -1190,6 +1631,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                                        : (chMode == params::kChSide) ? resEffGrDbR[bi]
                                        : std::max(resEffGrDbL[bi], resEffGrDbR[bi]);
         }
+        curveParams.specGrDb = specVisGrDb;
         curveLock.exit();
     }
 

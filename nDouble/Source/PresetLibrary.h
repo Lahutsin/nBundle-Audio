@@ -22,9 +22,14 @@ struct PresetSpec
     float mix;            // 0..100 %
     bool killDry;
     float output;         // -12..+12 dB
+    int harmonyMode { 0 };
+    int harmKey { 0 };
+    int harmScale { 0 };
+    bool formantLock { false };
+    float lowMonoFreq { 20.0f };
 };
 
-inline constexpr std::array<PresetSpec, 14> kFactoryPresets {{
+inline constexpr std::array<PresetSpec, 16> kFactoryPresets {{
     // name, category, voices, detune, delay, mod, formant, width, hpf, lpf, mix, killDry, output
     { "Wide Pop Chorus Vox",    "Vocals",    1, 14.0f, 16.0f, 28.0f,  25.0f, 125.0f, 130.0f, 14500.0f, 42.0f, false,  0.0f },
     { "Tight 80s MicroShift",   "Vocals",    0,  9.5f, 11.0f, 12.0f,   0.0f, 110.0f, 150.0f, 12000.0f, 38.0f, false,  0.0f },
@@ -39,7 +44,9 @@ inline constexpr std::array<PresetSpec, 14> kFactoryPresets {{
     { "Lush Synth Pad Stack",   "Synths",    1, 22.0f, 26.0f, 55.0f,  35.0f, 165.0f,  70.0f, 16500.0f, 52.0f, false, -0.5f },
     { "Analog Detune Wash",     "Synths",    1, 32.0f, 30.0f, 70.0f, -45.0f, 175.0f,  90.0f,  9500.0f, 58.0f, false, -0.5f },
     { "100% Wet Send Bus",      "Utility",   1, 16.0f, 18.0f, 30.0f,  25.0f, 125.0f, 160.0f, 14000.0f,100.0f, true,   0.0f },
-    { "Extreme Slap Detune",    "Creative",  1, 42.0f, 36.0f, 65.0f,  80.0f, 185.0f, 120.0f, 12500.0f, 55.0f, false, -0.5f }
+    { "Extreme Slap Detune",    "Creative",  1, 42.0f, 36.0f, 65.0f,  80.0f, 185.0f, 120.0f, 12500.0f, 55.0f, false, -0.5f },
+    { "Pop 3rd Harmony Stack",  "Vocals",    1, 10.0f, 16.0f, 22.0f,  45.0f, 130.0f, 110.0f, 14500.0f, 46.0f, false,  0.0f, 5, 0, 0, true, 130.0f },
+    { "Gospel Triad Choir",     "Vocals",    1, 12.0f, 20.0f, 28.0f,  60.0f, 145.0f, 100.0f, 13500.0f, 52.0f, false, -0.5f, 9, 0, 0, true, 150.0f }
 }};
 
 inline void applyPreset(juce::AudioProcessorValueTreeState& state, int index)
@@ -49,7 +56,9 @@ inline void applyPreset(juce::AudioProcessorValueTreeState& state, int index)
 
     nbundle::dsp::setParamPlain(state, params::kPower, 1.0f);
     nbundle::dsp::setParamPlain(state, params::kVoices, static_cast<float>(p.voices));
-    nbundle::dsp::setParamPlain(state, params::kHarmonyMode, 0.0f);
+    nbundle::dsp::setParamPlain(state, params::kHarmonyMode, static_cast<float>(p.harmonyMode));
+    nbundle::dsp::setParamPlain(state, params::kHarmKey, static_cast<float>(p.harmKey));
+    nbundle::dsp::setParamPlain(state, params::kHarmScale, static_cast<float>(p.harmScale));
     nbundle::dsp::setParamPlain(state, params::kDetune, p.detune);
     nbundle::dsp::setParamPlain(state, params::kDelaySpread, p.delaySpread);
     nbundle::dsp::setParamPlain(state, params::kPreDelay, 0.0f);
@@ -57,8 +66,9 @@ inline void applyPreset(juce::AudioProcessorValueTreeState& state, int index)
     nbundle::dsp::setParamPlain(state, params::kPreSyncDiv, 2.0f);
     nbundle::dsp::setParamPlain(state, params::kModulation, p.modulation);
     nbundle::dsp::setParamPlain(state, params::kFormantSpread, p.formantSpread);
-    nbundle::dsp::setParamPlain(state, params::kFormantLock, 0.0f);
+    nbundle::dsp::setParamPlain(state, params::kFormantLock, p.formantLock ? 1.0f : 0.0f);
     nbundle::dsp::setParamPlain(state, params::kWidth, p.width);
+    nbundle::dsp::setParamPlain(state, params::kLowMonoFreq, p.lowMonoFreq);
     nbundle::dsp::setParamPlain(state, params::kHpf, p.hpf);
     nbundle::dsp::setParamPlain(state, params::kLpf, p.lpf);
     nbundle::dsp::setParamPlain(state, params::kDuck, 0.0f);

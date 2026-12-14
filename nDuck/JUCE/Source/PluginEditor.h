@@ -57,12 +57,14 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> powerAttachment;
 
     // Left column
-    Knob depthKnob, smoothKnob, fadeKnob, mixKnob, gainKnob;
+    Knob depthKnob, smoothKnob, fadeKnob, mixKnob, offsetKnob, gainKnob;
 
     // Center
     CurveEditor curveEditor;
     ScopeView scopeView;
+    ChoiceButtons modeButtons;
     juce::TextButton undoButton { "UNDO" }, redoButton { "REDO" }, invertButton { "INV" }, flipButton { "FLIP" };
+    juce::TextButton snapButton { "SNAP" };
     juce::TextButton scopeButton { "SCOPE" };
     juce::TextButton scopeScButton { "SC" }, scopePostButton { "POST" }, scopeShapeButton { "SHAPE" };
     std::array<juce::TextButton, 4> scopeWindowButtons;

@@ -80,6 +80,7 @@ private:
     juce::ToggleButton pingPongBtn { "P-PONG" };
     juce::TextButton   tapBtn { "TAP" };
     juce::TextButton   timeModeBtn { "REPITCH" };
+    juce::TextButton   tapPatternBtn { "SINGLE" };
     juce::Slider timeLSlider;
     juce::Slider timeRSlider;
     juce::Slider divLSlider;
@@ -91,6 +92,7 @@ private:
     int tapCount { 0 };
 
     // Card 2: FEEDBACK & TONE
+    juce::TextButton pitchFbBtn { "PITCH: OFF" };
     juce::Slider feedbackSlider;
     juce::Slider crossFbSlider;
     juce::Slider driveSlider;
@@ -107,6 +109,7 @@ private:
     juce::Slider duckRelSlider;
 
     // Card 4: OUTPUT & MIX
+    juce::ToggleButton msModeBtn { "L/R" };
     juce::Slider widthSlider;
     juce::Slider outputSlider;
     juce::Slider mixSlider;
@@ -118,7 +121,7 @@ private:
     juce::String currentUserPresetPath;
 
     // APVTS attachments
-    std::unique_ptr<ButtonAttachment> powerAtt, syncAtt, linkAtt, pingPongAtt, freezeAtt, extScAtt, killDryAtt, mixLockAtt;
+    std::unique_ptr<ButtonAttachment> powerAtt, syncAtt, linkAtt, pingPongAtt, freezeAtt, extScAtt, killDryAtt, mixLockAtt, msModeAtt;
     std::unique_ptr<SliderAttachment> timeLAtt, timeRAtt, divLAtt, divRAtt, offsetAtt;
     std::unique_ptr<SliderAttachment> feedbackAtt, crossFbAtt, driveAtt, hpfAtt, lpfAtt, diffusionAtt;
     std::unique_ptr<SliderAttachment> modRateAtt, modDepthAtt, duckAtt, duckThrAtt, duckRelAtt;

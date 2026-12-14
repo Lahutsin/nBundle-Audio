@@ -26,18 +26,25 @@ inline constexpr const char* lowSustain  = "lowSustain";
 inline constexpr const char* lowGain     = "lowGain";
 inline constexpr const char* lowSolo     = "lowSolo";
 inline constexpr const char* lowMute     = "lowMute";
+inline constexpr const char* lowShape    = "lowShape";    // 0 = Tight, 1 = Norm, 2 = Loose
 
 inline constexpr const char* midAttack   = "midAttack";
 inline constexpr const char* midSustain  = "midSustain";
 inline constexpr const char* midGain     = "midGain";
 inline constexpr const char* midSolo     = "midSolo";
 inline constexpr const char* midMute     = "midMute";
+inline constexpr const char* midShape    = "midShape";
 
 inline constexpr const char* highAttack  = "highAttack";
 inline constexpr const char* highSustain = "highSustain";
 inline constexpr const char* highGain    = "highGain";
 inline constexpr const char* highSolo    = "highSolo";
 inline constexpr const char* highMute    = "highMute";
+inline constexpr const char* highShape   = "highShape";
+
+// Dynamic spectral tone tilt (pivot ~1.2 kHz)
+inline constexpr const char* attTilt     = "attTilt";     // -6 .. +6 dB
+inline constexpr const char* susTilt     = "susTilt";     // -6 .. +6 dB
 
 // Output stage
 inline constexpr const char* lookahead   = "lookahead";
@@ -51,24 +58,30 @@ inline constexpr const char* output      = "output";      // -12 .. +12 dB
 inline constexpr int kNumBands = 3;
 inline constexpr int kModeCount = 2;
 inline constexpr int kChannelModeCount = 3;
+inline constexpr int kShapeCount = 3;
 
 inline constexpr std::array<const char*, kModeCount> kModeNames { "SINGLE", "3-BAND" };
 inline constexpr std::array<const char*, kChannelModeCount> kChannelModeNames { "STEREO", "M-S", "DUAL" };
+inline constexpr std::array<const char*, kShapeCount> kShapeShortNames { "T", "N", "L" };
+inline constexpr std::array<const char*, kShapeCount> kShapeNames { "TIGHT", "NORM", "LOOSE" };
+inline constexpr std::array<double, kShapeCount> kShapeScales { 0.6, 1.0, 1.6 };
 
 inline constexpr std::array<const char*, kNumBands> kAttackIds  { lowAttack,  midAttack,  highAttack };
 inline constexpr std::array<const char*, kNumBands> kSustainIds { lowSustain, midSustain, highSustain };
 inline constexpr std::array<const char*, kNumBands> kGainIds    { lowGain,    midGain,    highGain };
 inline constexpr std::array<const char*, kNumBands> kSoloIds    { lowSolo,    midSolo,    highSolo };
 inline constexpr std::array<const char*, kNumBands> kMuteIds    { lowMute,    midMute,    highMute };
+inline constexpr std::array<const char*, kNumBands> kShapeIds   { lowShape,   midShape,   highShape };
 
 inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
 {
     std::vector<std::unique_ptr<juce::RangedAudioParameter>> p;
-    p.reserve(36);
+    p.reserve(42);
 
     auto pctRange = juce::NormalisableRange<float>(-100.0f, 100.0f, 0.1f);
     auto uniPctRange = juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f);
     auto gainRange = juce::NormalisableRange<float>(-12.0f, 12.0f, 0.05f);
+    auto tiltRange = juce::NormalisableRange<float>(-6.0f, 6.0f, 0.1f);
     auto clipCeilRange = juce::NormalisableRange<float>(-12.0f, 0.0f, 0.1f);
 
     auto lowXoverRange = juce::NormalisableRange<float>(60.0f, 600.0f, 0.5f, 0.45f);
@@ -122,7 +135,16 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
             juce::ParameterID(kSoloIds[static_cast<size_t>(b)], 1), pre + "Solo", false));
         p.push_back(std::make_unique<juce::AudioParameterBool>(
             juce::ParameterID(kMuteIds[static_cast<size_t>(b)], 1), pre + "Mute", false));
+        p.push_back(std::make_unique<juce::AudioParameterChoice>(
+            juce::ParameterID(kShapeIds[static_cast<size_t>(b)], 1), pre + "Shape",
+            juce::StringArray { "Tight", "Norm", "Loose" }, 1));
     }
+
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID(attTilt, 1), "Attack Tilt", tiltRange, 0.0f));
+
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID(susTilt, 1), "Sustain Tilt", tiltRange, 0.0f));
 
     p.push_back(std::make_unique<juce::AudioParameterBool>(
         juce::ParameterID(lookahead, 1), "Lookahead", true));

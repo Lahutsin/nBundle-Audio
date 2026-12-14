@@ -136,18 +136,27 @@ private:
         nbundle::dsp::Biquad64 tapeHeadBump;
         int cachedTapeModel { -1 };
         double cachedOsSr { 0.0 };
-        double tapeLpState { 0.0 };
-        double xfmrFluxState { 0.0 };
+        double hfEraseState { 0.0 };
+        double fluxState { 0.0 };
+        double hystState { 0.0 };
+        double fluxCoeff { 0.01 };
+        double hystCoeff { 0.05 };
         double sagEnv { 0.0 };
         double sagAtt { 0.002 };
         double sagRel { 0.0001 };
+        double fastEnv { 0.0 };
+        double slowEnv { 0.0 };
+        double fastCoeff { 0.002 };
+        double slowCoeff { 0.0002 };
 
         void prepare(double osSr) noexcept
         {
             const double safeSr = std::max(8000.0, osSr);
             dcBlock.prepare(safeSr, 5.0);
-            sagAtt = 1.0 - std::exp(-1.0 / (0.006 * safeSr));
-            sagRel = 1.0 - std::exp(-1.0 / (0.085 * safeSr));
+            sagAtt    = 1.0 - std::exp(-1.0 / (0.006 * safeSr));
+            sagRel    = 1.0 - std::exp(-1.0 / (0.085 * safeSr));
+            fastCoeff = 1.0 - std::exp(-1.0 / (0.005 * safeSr));
+            slowCoeff = 1.0 - std::exp(-1.0 / (0.065 * safeSr));
             reset();
         }
 
@@ -162,39 +171,60 @@ private:
             tapeHeadBump.reset();
             cachedTapeModel = -1;
             cachedOsSr = 0.0;
-            tapeLpState = 0.0;
-            xfmrFluxState = 0.0;
+            hfEraseState = 0.0;
+            fluxState = 0.0;
+            hystState = 0.0;
             sagEnv = 0.0;
+            fastEnv = 0.0;
+            slowEnv = 0.0;
         }
 
         void updateTapeFilters(int modelIdx, double osSr) noexcept
         {
             if (cachedTapeModel == modelIdx && cachedOsSr == osSr)
                 return;
+            const double safeSr = std::max(8000.0, osSr);
             cachedTapeModel = modelIdx;
-            cachedOsSr = osSr;
-            if (modelIdx == 0) // TAPE 15: NAB pre/de-emphasis + 60 Hz head bump
+            cachedOsSr = safeSr;
+            hfEraseState = 0.0;
+            fluxState = 0.0;
+            hystState = 0.0;
+            if (modelIdx == 0) // TAPE 15: NAB pre/de-emphasis + 60 Hz head bump + 2" magnetic hysteresis
             {
-                tapePreEmph.setShelf(osSr, 2400.0, 0.65, 4.5, true);
-                tapeDeEmph.setShelf(osSr, 2400.0, 0.65, -4.5, true);
-                tapeHeadBump.setPeak(osSr, 60.0, 1.10, 1.5);
+                tapePreEmph.setShelf(safeSr, 2400.0, 0.65, 4.5, true);
+                tapeDeEmph.setShelf(safeSr, 2400.0, 0.65, -4.5, true);
+                tapeHeadBump.setPeak(safeSr, 60.0, 1.10, 1.5);
+                fluxCoeff = 1.0 - std::exp(-nbundle::dsp::kTwoPi * 220.0 / safeSr);
+                hystCoeff = 1.0 - std::exp(-nbundle::dsp::kTwoPi * 950.0 / safeSr);
             }
-            else if (modelIdx == 1) // TAPE 30: CCIR/AES pre/de-emphasis + 72 Hz head bump
+            else if (modelIdx == 1) // TAPE 30: CCIR/AES pre/de-emphasis + 72 Hz head bump + mastering hysteresis
             {
-                tapePreEmph.setShelf(osSr, 3600.0, 0.65, 3.2, true);
-                tapeDeEmph.setShelf(osSr, 3600.0, 0.65, -3.2, true);
-                tapeHeadBump.setPeak(osSr, 72.0, 1.25, 0.9);
+                tapePreEmph.setShelf(safeSr, 3600.0, 0.65, 3.2, true);
+                tapeDeEmph.setShelf(safeSr, 3600.0, 0.65, -3.2, true);
+                tapeHeadBump.setPeak(safeSr, 72.0, 1.25, 0.9);
+                fluxCoeff = 1.0 - std::exp(-nbundle::dsp::kTwoPi * 260.0 / safeSr);
+                hystCoeff = 1.0 - std::exp(-nbundle::dsp::kTwoPi * 1400.0 / safeSr);
+            }
+            else if (modelIdx == 4) // XFMR: iron-core transformer flux & lamination hysteresis
+            {
+                tapePreEmph.setUnity();
+                tapeDeEmph.setUnity();
+                tapeHeadBump.setUnity();
+                fluxCoeff = 1.0 - std::exp(-nbundle::dsp::kTwoPi * 140.0 / safeSr);
+                hystCoeff = 1.0 - std::exp(-nbundle::dsp::kTwoPi * 480.0 / safeSr);
             }
             else
             {
                 tapePreEmph.setUnity();
                 tapeDeEmph.setUnity();
                 tapeHeadBump.setUnity();
+                fluxCoeff = 1.0 - std::exp(-nbundle::dsp::kTwoPi * 180.0 / safeSr);
+                hystCoeff = 1.0 - std::exp(-nbundle::dsp::kTwoPi * 800.0 / safeSr);
             }
         }
     };
 
-    double processShaper(BandShaper& sh, int modelIdx, double x, double drive01, double biasNorm, double sag01, double osSr) noexcept;
+    double processShaper(BandShaper& sh, int modelIdx, double x, double drive01, double biasNorm, double sag01, double envDriveNorm, double osSr) noexcept;
     void updateOversampledState(int osIdx);
 
     double baseSampleRate { 48000.0 };
@@ -258,6 +288,7 @@ private:
     double smoothedMsBal { 0.0 };
     double smoothedBias { 0.0 };
     double smoothedSag { 0.0 };
+    double smoothedEnvDrive { 0.0 };
     std::array<double, 3> smoothedDrive { 0.32, 0.38, 0.25 };
     std::array<double, 3> smoothedBandGain { 1.0, 1.0, 1.0 };
 

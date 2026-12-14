@@ -45,6 +45,7 @@ public:
 
     // Custom IR (Slot A & Slot B)
     bool loadCustomIr(const juce::File& file, juce::String& errorOut, bool slotB = false);
+    bool stepCustomIr(int delta, juce::String& errorOut, bool slotB = false);
     void selectBuiltInIr(int irBankIndex, bool slotB = false);
 
     // Presets

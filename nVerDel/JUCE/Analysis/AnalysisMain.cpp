@@ -681,5 +681,171 @@ int main(int argc, char* argv[])
              "lateFrozenRms=" + std::to_string(lateRms));
     }
 
+    // Gate 19: Echo Feedback Pitch-Shift (+12 ST octave-up repeat energy)
+    {
+        auto goertzelMag = [](const std::vector<float>& x, double targetHz, double sr)
+        {
+            const double w = 2.0 * juce::MathConstants<double>::pi * targetHz / sr;
+            const double coeff = 2.0 * std::cos(w);
+            double s0 = 0.0, s1 = 0.0, s2 = 0.0;
+            for (float v : x)
+            {
+                s0 = static_cast<double>(v) + coeff * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+            const double re = s1 - s2 * std::cos(w);
+            const double im = s2 * std::sin(w);
+            return std::sqrt(re * re + im * im) / std::max<size_t>(1, x.size());
+        };
+
+        auto runEchoPitch = [&](int pitchIdx)
+        {
+            NVerDelAudioProcessor proc;
+            proc.prepareToPlay(48000.0, 512);
+            auto& st = proc.getState();
+            setParam(st, NVerDel::params::kRouting, 2.0f);
+            setParam(st, NVerDel::params::kKillDry, 1.0f);
+            setParam(st, NVerDel::params::kRevLevel, 0.0f);
+            setParam(st, NVerDel::params::kEchoLevel, 100.0f);
+            setParam(st, NVerDel::params::kEchoMode, 0.0f); // MODERN
+            setParam(st, NVerDel::params::kEchoDelay, 50.0f);
+            setParam(st, NVerDel::params::kEchoFeedback, 65.0f);
+            setParam(st, NVerDel::params::kEchoSpread, 0.0f);
+            setParam(st, NVerDel::params::kEchoPitch, static_cast<float>(pitchIdx));
+
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            std::vector<float> tail;
+            for (int b = 0; b < 32; ++b)
+            {
+                buf.clear();
+                if (b < 4)
+                {
+                    for (int i = 0; i < 512; ++i)
+                    {
+                        const double t = static_cast<double>(b * 512 + i) / 48000.0;
+                        const float s = 0.5f * static_cast<float>(std::sin(2.0 * juce::MathConstants<double>::pi * 440.0 * t));
+                        buf.setSample(0, i, s);
+                        buf.setSample(1, i, s);
+                    }
+                }
+                proc.processBlock(buf, midi);
+                if (!checkFinite(buf)) return std::vector<float>{};
+                if (b >= 6 && b < 22)
+                    for (int i = 0; i < 512; ++i)
+                        tail.push_back(buf.getSample(0, i));
+            }
+            return tail;
+        };
+
+        const auto tailOff = runEchoPitch(0);
+        const auto tailUp  = runEchoPitch(1); // +12 ST
+        const double mag880Off = goertzelMag(tailOff, 880.0, 48000.0);
+        const double mag880Up  = goertzelMag(tailUp,  880.0, 48000.0);
+        gate("Echo Feedback Pitch-Shift (+12 ST)",
+             !tailOff.empty() && !tailUp.empty() && mag880Up > 0.015 && mag880Up > mag880Off * 5.0,
+             "880Hz mag OFF=" + std::to_string(mag880Off) + ", +12ST=" + std::to_string(mag880Up));
+    }
+
+    // Gate 20: Ducking Sidechain Filter (HPF 400 Hz ignores 60 Hz sub-bass, still ducks 1 kHz vocal)
+    {
+        auto runDuckFreq = [](double freqHz, float duckHpfHz)
+        {
+            NVerDelAudioProcessor proc;
+            proc.prepareToPlay(48000.0, 512);
+            auto& st = proc.getState();
+            setParam(st, NVerDel::params::kRouting, 2.0f);
+            setParam(st, NVerDel::params::kMix, 100.0f);
+            setParam(st, NVerDel::params::kRevLevel, 100.0f);
+            setParam(st, NVerDel::params::kEchoLevel, 0.0f);
+            setParam(st, NVerDel::params::kDuck, 100.0f);
+            setParam(st, NVerDel::params::kDuckHpf, duckHpfHz);
+            setParam(st, NVerDel::params::kDuckLpf, 20000.0f);
+            setParam(st, NVerDel::params::kDuckRelease, 40.0f);
+
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            float lastGr = 0.0f;
+            for (int b = 0; b < 32; ++b)
+            {
+                for (int i = 0; i < 512; ++i)
+                {
+                    const double t = static_cast<double>(b * 512 + i) / 48000.0;
+                    const float s = 0.45f * static_cast<float>(std::sin(2.0 * juce::MathConstants<double>::pi * freqHz * t));
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                }
+                proc.processBlock(buf, midi);
+                if (!checkFinite(buf)) return -1.0f;
+                lastGr = proc.getDsp().getMeterSnapshot().duckGrDb;
+            }
+            return lastGr;
+        };
+
+        const float grSub60 = runDuckFreq(60.0, 400.0f);
+        const float grVox1k = runDuckFreq(1000.0, 400.0f);
+        gate("Ducking Sidechain HPF 400Hz (60Hz vs 1kHz)",
+             grSub60 >= 0.0f && grSub60 < 1.5f && grVox1k > 6.0f,
+             "gr60Hz=" + std::to_string(grSub60) + " dB, gr1kHz=" + std::to_string(grVox1k) + " dB");
+    }
+
+    // Gate 21: Echo Multi-Tap Rhythm Patterns (STRAIGHT vs GOLDEN vs CASCADE)
+    {
+        auto runPattern = [](int patIdx)
+        {
+            NVerDelAudioProcessor proc;
+            proc.prepareToPlay(48000.0, 512);
+            auto& st = proc.getState();
+            setParam(st, NVerDel::params::kRouting, 2.0f);
+            setParam(st, NVerDel::params::kKillDry, 1.0f);
+            setParam(st, NVerDel::params::kRevLevel, 0.0f);
+            setParam(st, NVerDel::params::kEchoLevel, 100.0f);
+            setParam(st, NVerDel::params::kEchoMode, 0.0f);
+            setParam(st, NVerDel::params::kEchoDelay, 80.0f);
+            setParam(st, NVerDel::params::kEchoFeedback, 50.0f);
+            setParam(st, NVerDel::params::kEchoSpread, 0.0f);
+            setParam(st, NVerDel::params::kEchoPattern, static_cast<float>(patIdx));
+
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            std::vector<float> out;
+            for (int b = 0; b < 32; ++b)
+            {
+                buf.clear();
+                if (b == 0)
+                {
+                    for (int i = 0; i < 64; ++i)
+                    {
+                        const float s = 0.6f * std::sin(2.0f * juce::MathConstants<float>::pi * 440.0f * static_cast<float>(i) / 48000.0f);
+                        buf.setSample(0, i, s);
+                        buf.setSample(1, i, s);
+                    }
+                }
+                proc.processBlock(buf, midi);
+                if (!checkFinite(buf)) return std::vector<float>{};
+                for (int i = 0; i < 512; ++i)
+                    out.push_back(buf.getSample(0, i));
+            }
+            return out;
+        };
+
+        const auto pStraight = runPattern(0);
+        const auto pGolden   = runPattern(1);
+        const auto pCascade  = runPattern(3);
+        double diffGolden = 0.0, diffCascade = 0.0;
+        if (!pStraight.empty() && pStraight.size() == pGolden.size() && pStraight.size() == pCascade.size())
+        {
+            for (size_t i = 0; i < pStraight.size(); ++i)
+            {
+                diffGolden  += std::abs(pStraight[i] - pGolden[i]);
+                diffCascade += std::abs(pStraight[i] - pCascade[i]);
+            }
+        }
+        gate("Echo Multi-Tap Patterns (GOLDEN & CASCADE)",
+             !pStraight.empty() && !pGolden.empty() && !pCascade.empty() && diffGolden > 2.0 && diffCascade > 2.0,
+             "diffGolden=" + std::to_string(diffGolden) + ", diffCascade=" + std::to_string(diffCascade));
+    }
+
     return failures == 0 ? 0 : 1;
 }

@@ -334,11 +334,13 @@ private:
             synthCountdown = 0.0;
         }
 
-        inline double process(double x, double cents, double detectedHz, bool isVoiced, double sampleRate) noexcept
+        inline double process(double x, double cents, double formantSemitones,
+                              double detectedHz, bool isVoiced, double sampleRate) noexcept
         {
             inRing[static_cast<size_t>(ringWritePos)] = static_cast<float>(x);
 
             const double ratio = std::pow(2.0, std::clamp(cents, -1400.0, 1400.0) / 1200.0);
+            const double formantRatio = std::pow(2.0, std::clamp(formantSemitones, -6.0, 6.0) / 12.0);
 
             synthCountdown -= 1.0;
             while (synthCountdown <= 0.0)
@@ -347,7 +349,9 @@ private:
                     ? std::clamp(sampleRate / std::max(65.0, detectedHz), sampleRate / 1000.0, sampleRate / 65.0)
                     : (sampleRate / 150.0);
                 const double pOut = std::clamp(pIn / std::clamp(ratio, 0.45, 2.25), 16.0, static_cast<double>(outLookback - 16));
-                const double halfW = std::clamp(std::max(pIn, pOut), 32.0, static_cast<double>(outLookback - 16));
+                const double maxHalfWByIn = static_cast<double>(inLookback - 32) / std::max(1.0, formantRatio);
+                const double maxHalfW = std::min(static_cast<double>(outLookback - 16), maxHalfWByIn);
+                const double halfW = std::clamp(std::max(pIn / formantRatio, pOut), 32.0, std::max(32.0, maxHalfW));
                 const int halfWi = static_cast<int>(std::floor(halfW));
 
                 const double nominalSample = totalSamples - static_cast<double>(inLookback);
@@ -370,7 +374,9 @@ private:
                 double cPrev2 = std::cos(static_cast<double>(-halfWi - 2) * dTheta);
                 double cPrev1 = std::cos(static_cast<double>(-halfWi - 1) * dTheta);
 
-                // Formant-preserving 1:1 grain extraction, re-spaced at synthesis pitch period pOut
+                // True PSOLA grain-playback formant scaling:
+                // formantRatio = 1.0 preserves formants 1:1; >1 shifts formants up; <1 shifts formants down,
+                // completely independent of pitch synthesis spacing pOut.
                 for (int k = -halfWi; k <= halfWi; ++k)
                 {
                     const double cCurr = twoCosD * cPrev1 - cPrev2;
@@ -378,7 +384,7 @@ private:
                     cPrev1 = cCurr;
 
                     const float w = 0.5f * (1.0f + static_cast<float>(cCurr));
-                    const double readPos = analysisCenter + static_cast<double>(k);
+                    const double readPos = analysisCenter + static_cast<double>(k) * formantRatio;
                     const int outIdx = (outCenter + k) & kRingMask;
 
                     winRing[static_cast<size_t>(outIdx)] += w;
@@ -415,11 +421,14 @@ private:
         double smoothedCents { 0.0 };
         double smoothedPan { 0.0 };
         double smoothedTrimLin { 1.0 };
+        double smoothedFormantSt { 0.0 };
         double psolaBlend { 0.0 };
         double env { 0.0 };
     };
 
     void runYinDetection() noexcept;
+    static void computeDiatonicCents(int harmonyMode, int harmKey, int harmScale,
+                                     double detectedHz, double& outL, double& outR) noexcept;
 
     double sr { 48000.0 };
     DelayLine preDelayLineL, preDelayLineR;
@@ -445,6 +454,9 @@ private:
     int yinDecimPhase { 0 };
     double detectedHz { 180.0 };
     bool isVoiced { false };
+    double lastDiatonicCentsL { 400.0 };
+    double lastDiatonicCentsR { 400.0 };
+    int lastHarmonyMode { 0 };
 
     // Wet Sibilance Guard (5-10 kHz HF + ZCR consonant detector)
     nbundle::dsp::Biquad64 sibBandpass;
@@ -459,9 +471,13 @@ private:
 
     nbundle::dsp::Biquad64 wetHpfL, wetHpfR;
     nbundle::dsp::Biquad64 wetLpfL, wetLpfR;
+    nbundle::dsp::Biquad64 lowMonoLp1L, lowMonoLp2L, lowMonoHp1L, lowMonoHp2L;
+    nbundle::dsp::Biquad64 lowMonoLp1R, lowMonoLp2R, lowMonoHp1R, lowMonoHp2R;
     double cachedHpf { -1.0 };
     double cachedLpf { -1.0 };
+    double cachedLowMonoFreq { -1.0 };
     double cachedFormant { -999.0 };
+    double smoothedLowMonoBlend { 0.0 };
 
     double bypassMix { 1.0 };
     double smoothedFourVoiceBlend { 1.0 };

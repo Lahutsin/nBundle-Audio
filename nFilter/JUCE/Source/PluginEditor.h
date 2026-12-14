@@ -92,6 +92,7 @@ private:
     // Card 1: Filter Core
     std::array<juce::TextButton, NFilter::params::kFilterModeCount> filterModeBtns;
     std::array<juce::TextButton, NFilter::params::kFilterRoutingCount> filterRoutingBtns;
+    std::array<juce::TextButton, NFilter::params::kDrivePosCount> drivePosBtns;
     juce::ComboBox filterBModeBox;
     juce::Slider filterBMorphSlider;
     juce::Slider cutoffSlider;
@@ -101,6 +102,7 @@ private:
     juce::Slider mixSlider;
     juce::Slider outputSlider;
     juce::Slider midiTrackSlider;
+    juce::Slider midiVelSlider;
 
     // Card 2: Modulation Matrix
     std::array<juce::TextButton, NFilter::params::kLfoShapeCount> lfoShapeBtns;
@@ -125,6 +127,7 @@ private:
     juce::Slider trigThreshSlider;
     juce::ToggleButton extScBtn { "EXT SC" };
     juce::ToggleButton midiRetrigBtn { "MIDI" };
+    juce::ToggleButton midiEnvBtn { "MIDI ENV" };
 
     // Attachments
     std::unique_ptr<ButtonAttachment> powerAtt;
@@ -139,6 +142,7 @@ private:
     std::unique_ptr<SliderAttachment> mixAtt;
     std::unique_ptr<SliderAttachment> outputAtt;
     std::unique_ptr<SliderAttachment> midiTrackAtt;
+    std::unique_ptr<SliderAttachment> midiVelAtt;
 
     std::unique_ptr<ButtonAttachment> lfoSyncAtt;
     std::unique_ptr<ComboAttachment>  lfoSyncDivAtt;
@@ -160,6 +164,7 @@ private:
     std::unique_ptr<SliderAttachment> trigThreshAtt;
     std::unique_ptr<ButtonAttachment> extScAtt;
     std::unique_ptr<ButtonAttachment> midiRetrigAtt;
+    std::unique_ptr<ButtonAttachment> midiEnvAtt;
 
     static constexpr int kBaseW = 1140;
     static constexpr int kBaseH = 600;

@@ -29,9 +29,13 @@ inline constexpr const char* kStereoMode = "stereoMode";
 inline constexpr const char* kMidiTrigger = "midiTrigger";
 inline constexpr const char* kMidiOut    = "midiOut";
 inline constexpr const char* kMidiNote   = "midiNote";
+inline constexpr const char* kTrigMode   = "trigMode";
+inline constexpr const char* kSplitGate  = "splitGate";
+inline constexpr const char* kSplitFreq  = "splitFreq";
 
 inline constexpr int kModeCount = 4;
 inline constexpr int kStereoModeCount = 3;
+inline constexpr int kTrigModeCount = 2;
 
 enum Mode
 {
@@ -48,12 +52,22 @@ enum StereoMode
     kMidSide = 2
 };
 
+enum TrigMode
+{
+    kTrigLevel = 0,
+    kTrigTransient = 1
+};
+
 inline const std::array<const char*, kModeCount> kModeNames {
     "GATE", "EXPANDER", "UPWARD EXP", "DUCK GATE"
 };
 
 inline const std::array<const char*, kStereoModeCount> kStereoModeNames {
     "LINKED", "DUAL-MONO", "M-S"
+};
+
+inline const std::array<const char*, kTrigModeCount> kTrigModeNames {
+    "LEVEL", "TRANSIENT"
 };
 
 inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
@@ -116,6 +130,15 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
     addBool(kMidiOut,     "MIDI Out",     false);
     layout.push_back(std::make_unique<juce::AudioParameterInt>(
         juce::ParameterID { kMidiNote, 1 }, "MIDI Note", 0, 127, 36));
+
+    {
+        juce::StringArray trigChoices;
+        for (auto* s : kTrigModeNames)
+            trigChoices.add(s);
+        addChoice(kTrigMode, "Trigger Mode", trigChoices, kTrigLevel);
+    }
+    addBool(kSplitGate,   "Split-Band Gate", false);
+    addFloat(kSplitFreq,  "Split Freq",  150.0f, 4000.0f, 1.0f, 0.40f, 800.0f);
 
     return { layout.begin(), layout.end() };
 }

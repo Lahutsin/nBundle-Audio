@@ -23,7 +23,8 @@ void NDeEssAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
         2
     };
     const double initLookMs = static_cast<double>(nbundle::dsp::loadFloat(apvts, NDeEss::params::lookahead, 1.5f));
-    dsp.prepare(spec, initLookMs);
+    const int initMode = std::clamp(nbundle::dsp::loadInt(apvts, NDeEss::params::mode, 0), 0, NDeEss::params::kModeCount - 1);
+    dsp.prepare(spec, initLookMs, initMode);
     safetyGuard.prepare(sampleRate);
     latencyReporter.reportImmediate(dsp.getLatencySamples());
 }

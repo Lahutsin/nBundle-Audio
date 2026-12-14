@@ -50,8 +50,75 @@ float DeEssOledDisplay::xToFreq(float x, const juce::Rectangle<float>& plot) con
     return kMinPlotHz * std::pow(kMaxPlotHz / kMinPlotHz, norm);
 }
 
+float DeEssOledDisplay::sensDbToY(float db, const juce::Rectangle<float>& plot) const noexcept
+{
+    const float clamped = std::clamp(db, -12.0f, 12.0f);
+    const float usableHalf = std::max(10.0f, plot.getHeight() * 0.5f - 18.0f);
+    return plot.getCentreY() - (clamped / 12.0f) * usableHalf;
+}
+
+float DeEssOledDisplay::yToSensDb(float y, const juce::Rectangle<float>& plot) const noexcept
+{
+    const float usableHalf = std::max(10.0f, plot.getHeight() * 0.5f - 18.0f);
+    return std::clamp(((plot.getCentreY() - y) / usableHalf) * 12.0f, -12.0f, 12.0f);
+}
+
+int DeEssOledDisplay::hitTestSensNode(juce::Point<float> pos, const juce::Rectangle<float>& plot) const noexcept
+{
+    auto& state = processor.getState();
+    const int mode = std::clamp(nbundle::dsp::loadInt(state, NDeEss::params::mode, 0), 0, NDeEss::params::kModeCount - 1);
+    if (mode != NDeEss::params::kResonance && mode != NDeEss::params::kSpectral)
+        return -1;
+
+    constexpr std::array<float, 3> kNodeFreqs {
+        static_cast<float>(NDeEss::params::kSensFreqLowHz),
+        static_cast<float>(NDeEss::params::kSensFreqMidHz),
+        static_cast<float>(NDeEss::params::kSensFreqHighHz)
+    };
+    const std::array<float, 3> vals {
+        nbundle::dsp::loadFloat(state, NDeEss::params::sensLow,  0.0f),
+        nbundle::dsp::loadFloat(state, NDeEss::params::sensMid,  0.0f),
+        nbundle::dsp::loadFloat(state, NDeEss::params::sensHigh, 0.0f)
+    };
+
+    int best = -1;
+    float bestDist = 14.0f;
+    for (int i = 0; i < 3; ++i)
+    {
+        const float nx = freqToX(kNodeFreqs[static_cast<size_t>(i)], plot);
+        const float ny = sensDbToY(vals[static_cast<size_t>(i)], plot);
+        const float d = pos.getDistanceFrom(juce::Point<float>(nx, ny));
+        if (d < bestDist)
+        {
+            bestDist = d;
+            best = i;
+        }
+    }
+    return best;
+}
+
+void DeEssOledDisplay::mouseMove(const juce::MouseEvent& e)
+{
+    const int hit = hitTestSensNode(e.position, getPlotArea());
+    if (hit != hoveredSensNode)
+    {
+        hoveredSensNode = hit;
+        setMouseCursor(hit >= 0 ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::CrosshairCursor);
+        repaint();
+    }
+}
+
 void DeEssOledDisplay::mouseDown(const juce::MouseEvent& e)
 {
+    const auto plot = getPlotArea();
+    activeDragSensNode = hitTestSensNode(e.position, plot);
+    if (activeDragSensNode >= 0)
+    {
+        hoveredSensNode = activeDragSensNode;
+        repaint();
+        return;
+    }
+
     dragStartThresh = nbundle::dsp::loadFloat(processor.getState(), NDeEss::params::threshold, -20.0f);
     dragStartY = e.position.y;
     mouseDrag(e);
@@ -60,6 +127,17 @@ void DeEssOledDisplay::mouseDown(const juce::MouseEvent& e)
 void DeEssOledDisplay::mouseDrag(const juce::MouseEvent& e)
 {
     const auto plot = getPlotArea();
+    if (activeDragSensNode >= 0)
+    {
+        static constexpr std::array<const char*, 3> kSensIds {
+            NDeEss::params::sensLow, NDeEss::params::sensMid, NDeEss::params::sensHigh
+        };
+        const float newDb = std::round(yToSensDb(e.position.y, plot) * 10.0f) * 0.1f;
+        nbundle::dsp::setParamPlain(processor.getState(), kSensIds[static_cast<size_t>(activeDragSensNode)], newDb);
+        repaint();
+        return;
+    }
+
     if (!plot.contains(e.position.x, plot.getCentreY()) && !e.mouseWasDraggedSinceMouseDown())
         return;
 
@@ -71,6 +149,28 @@ void DeEssOledDisplay::mouseDrag(const juce::MouseEvent& e)
         const float dy = (e.position.y - dragStartY) * 0.16f;
         const float newThresh = std::clamp(dragStartThresh - dy, -48.0f, 0.0f);
         nbundle::dsp::setParamPlain(processor.getState(), NDeEss::params::threshold, newThresh);
+    }
+}
+
+void DeEssOledDisplay::mouseUp(const juce::MouseEvent&)
+{
+    if (activeDragSensNode >= 0)
+    {
+        activeDragSensNode = -1;
+        repaint();
+    }
+}
+
+void DeEssOledDisplay::mouseDoubleClick(const juce::MouseEvent& e)
+{
+    const int hit = hitTestSensNode(e.position, getPlotArea());
+    if (hit >= 0)
+    {
+        static constexpr std::array<const char*, 3> kSensIds {
+            NDeEss::params::sensLow, NDeEss::params::sensMid, NDeEss::params::sensHigh
+        };
+        nbundle::dsp::setParamPlain(processor.getState(), kSensIds[static_cast<size_t>(hit)], 0.0f);
+        repaint();
     }
 }
 
@@ -118,10 +218,12 @@ void DeEssOledDisplay::paint(juce::Graphics& g)
     };
 
     float pillX = 12.0f;
-    const juce::String modeLabel = (mode == NDeEss::params::kResonance)
-        ? "RESONANCE 16-BAND"
-        : juce::String(NDeEss::params::kModeNames[static_cast<size_t>(mode)]);
-    pillX = drawPill(pillX, 9.0f, modeLabel, bypassed ? kTextDim : kGold);
+    const juce::String modeLabel = (mode == NDeEss::params::kSpectral)
+        ? "SPECTRAL 513-BIN"
+        : (mode == NDeEss::params::kResonance)
+            ? "RESONANCE 16-BAND"
+            : juce::String(NDeEss::params::kModeNames[static_cast<size_t>(mode)]);
+    pillX = drawPill(pillX, 9.0f, modeLabel, bypassed ? kTextDim : (mode == NDeEss::params::kSpectral ? kSky : kGold));
 
     if (chMode != NDeEss::params::kChStereo)
         pillX = drawPill(pillX, 9.0f, NDeEss::params::kChannelModeNames[static_cast<size_t>(chMode)], kGoldBright);
@@ -165,7 +267,7 @@ void DeEssOledDisplay::paint(juce::Graphics& g)
             x1 = freqToX(freqHz, plot);
             x2 = plot.getRight();
         }
-        else if (mode == NDeEss::params::kResonance)
+        else if (mode == NDeEss::params::kResonance || mode == NDeEss::params::kSpectral)
         {
             const float halfOct = std::clamp(1.22f / std::sqrt(std::max(0.4f, widthQ)), 0.30f, 1.55f);
             x1 = freqToX(freqHz * std::pow(2.0f, -halfOct), plot);
@@ -178,7 +280,8 @@ void DeEssOledDisplay::paint(juce::Graphics& g)
             x2 = freqToX(freqHz * std::pow(2.0f,  0.5f * bwOct), plot);
         }
 
-        const juce::Colour bandCol = bypassed ? kTextDim : (mode == NDeEss::params::kResonance ? kSky : kGold);
+        const juce::Colour bandCol = bypassed ? kTextDim
+            : ((mode == NDeEss::params::kResonance || mode == NDeEss::params::kSpectral) ? kSky : kGold);
         g.setGradientFill(juce::ColourGradient(bandCol.withAlpha(0.11f), x1, plot.getY(),
                                                bandCol.withAlpha(0.03f), x1, plot.getBottom(), false));
         g.fillRect(x1, plot.getY(), std::max(4.0f, x2 - x1), plot.getHeight());
@@ -331,20 +434,119 @@ void DeEssOledDisplay::paint(juce::Graphics& g)
                 g.fillEllipse(rx - dotR, ry - dotR, dotR * 2.0f, dotR * 2.0f);
             }
         }
+
+        // 5. Interactive 3-Node Sensitivity Weighting Curve (visible in RESONANCE & SPECTRAL modes)
+        if (mode == NDeEss::params::kResonance || mode == NDeEss::params::kSpectral)
+        {
+            const float sLow  = nbundle::dsp::loadFloat(state, NDeEss::params::sensLow,  0.0f);
+            const float sMid  = nbundle::dsp::loadFloat(state, NDeEss::params::sensMid,  0.0f);
+            const float sHigh = nbundle::dsp::loadFloat(state, NDeEss::params::sensHigh, 0.0f);
+            const bool anyTilted = (std::abs(sLow) > 0.05f || std::abs(sMid) > 0.05f || std::abs(sHigh) > 0.05f);
+            const float zeroY = sensDbToY(0.0f, plot);
+
+            // Subtle 0 dB center reference line
+            g.setColour((anyTilted || hoveredSensNode >= 0) ? kSky.withAlpha(0.24f) : kTextDim.withAlpha(0.16f));
+            const float sDash[2] = { 2.0f, 4.0f };
+            g.drawDashedLine(juce::Line<float>(plot.getX(), zeroY, plot.getRight(), zeroY), sDash, 2, 0.9f);
+
+            // Sensitivity curve stroke & soft fill
+            juce::Path sensStroke, sensFill;
+            constexpr int kSensSteps = 96;
+            for (int i = 0; i <= kSensSteps; ++i)
+            {
+                const float norm = static_cast<float>(i) / static_cast<float>(kSensSteps);
+                const float x = plot.getX() + norm * plot.getWidth();
+                const float hz = xToFreq(x, plot);
+                const float db = static_cast<float>(NDeEss::Processor::evalSensitivityDb(hz, sLow, sMid, sHigh));
+                const float y = sensDbToY(db, plot);
+                if (i == 0)
+                {
+                    sensStroke.startNewSubPath(x, y);
+                    sensFill.startNewSubPath(x, zeroY);
+                    sensFill.lineTo(x, y);
+                }
+                else
+                {
+                    sensStroke.lineTo(x, y);
+                    sensFill.lineTo(x, y);
+                }
+            }
+            sensFill.lineTo(plot.getRight(), zeroY);
+            sensFill.closeSubPath();
+
+            const juce::Colour sensCol = bypassed ? kTextDim : (mode == NDeEss::params::kSpectral ? kSky : kGold);
+            if (anyTilted)
+            {
+                g.setColour(sensCol.withAlpha(0.11f));
+                g.fillPath(sensFill);
+            }
+            g.setColour(sensCol.withAlpha(anyTilted ? 0.80f : 0.42f));
+            g.strokePath(sensStroke, juce::PathStrokeType(1.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+            // 3 Draggable Nodes (Low-Mid 1.5k, Presence 5k, Air 11k)
+            constexpr std::array<float, 3> kNodeFreqs {
+                static_cast<float>(NDeEss::params::kSensFreqLowHz),
+                static_cast<float>(NDeEss::params::kSensFreqMidHz),
+                static_cast<float>(NDeEss::params::kSensFreqHighHz)
+            };
+            constexpr std::array<const char*, 3> kNodeNames { "LOW", "PRES", "AIR" };
+            const std::array<float, 3> nodeVals { sLow, sMid, sHigh };
+
+            g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
+            for (int n = 0; n < 3; ++n)
+            {
+                const float nx = freqToX(kNodeFreqs[static_cast<size_t>(n)], plot);
+                const float ny = sensDbToY(nodeVals[static_cast<size_t>(n)], plot);
+                const bool isHot = (activeDragSensNode == n || hoveredSensNode == n);
+                const bool isNonZero = std::abs(nodeVals[static_cast<size_t>(n)]) > 0.05f;
+                const juce::Colour nodeCol = bypassed ? kTextDim : (n == 1 ? kGoldBright : kSky);
+
+                const float r = isHot ? 6.5f : 5.2f;
+                if (isHot || isNonZero)
+                {
+                    g.setColour(nodeCol.withAlpha(isHot ? 0.30f : 0.16f));
+                    g.fillEllipse(nx - r - 3.5f, ny - r - 3.5f, (r + 3.5f) * 2.0f, (r + 3.5f) * 2.0f);
+                }
+
+                g.setColour(juce::Colour(0xff0b0e14));
+                g.fillEllipse(nx - r, ny - r, r * 2.0f, r * 2.0f);
+                g.setColour(nodeCol.withAlpha(isHot ? 1.0f : (isNonZero ? 0.92f : 0.72f)));
+                g.drawEllipse(nx - r, ny - r, r * 2.0f, r * 2.0f, isHot ? 2.0f : 1.5f);
+
+                g.setColour(nodeCol.brighter(0.25f));
+                g.fillEllipse(nx - 1.8f, ny - 1.8f, 3.6f, 3.6f);
+
+                juce::String tag(kNodeNames[static_cast<size_t>(n)]);
+                if (isHot || isNonZero)
+                {
+                    const float v = nodeVals[static_cast<size_t>(n)];
+                    tag += (v >= 0.0f ? " +" : " ") + juce::String(v, 1);
+                }
+                const float labelY = (ny < plot.getY() + 24.0f) ? (ny + r + 2.0f) : (ny - r - 13.0f);
+                g.setColour(isHot ? kTextMain : nodeCol.withAlpha(0.85f));
+                g.drawText(tag, juce::roundToInt(nx - 30.0f), juce::roundToInt(labelY), 60, 11,
+                           juce::Justification::centred);
+            }
+        }
     }
 
     // Subtle plot border
     g.setColour(kCardBorder.withAlpha(0.85f));
     g.drawRoundedRectangle(plot, 4.0f, 1.0f);
 
-    // Bottom-left legend
-    g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
+    // Bottom-left legend (fits cleanly left of 50 Hz tick at x ~ 125)
+    g.setFont(juce::Font(juce::FontOptions(8.0f, juce::Font::bold)));
     g.setColour(kSky.withAlpha(0.75f));
-    g.drawText("PRE", 16, juce::roundToInt(b.getBottom()) - 18, 28, 12, juce::Justification::centredLeft);
+    g.drawText("PRE", 14, juce::roundToInt(b.getBottom()) - 18, 22, 12, juce::Justification::centredLeft);
     g.setColour(kTextMain.withAlpha(0.80f));
-    g.drawText("POST", 46, juce::roundToInt(b.getBottom()) - 18, 32, 12, juce::Justification::centredLeft);
+    g.drawText("POST", 38, juce::roundToInt(b.getBottom()) - 18, 26, 12, juce::Justification::centredLeft);
     g.setColour(kGoldBright);
-    g.drawText("ATTEN", 82, juce::roundToInt(b.getBottom()) - 18, 40, 12, juce::Justification::centredLeft);
+    g.drawText("ATTEN", 66, juce::roundToInt(b.getBottom()) - 18, 30, 12, juce::Justification::centredLeft);
+    if (mode == NDeEss::params::kResonance || mode == NDeEss::params::kSpectral)
+    {
+        g.setColour(kSky);
+        g.drawText("SENS", 98, juce::roundToInt(b.getBottom()) - 18, 26, 12, juce::Justification::centredLeft);
+    }
 }
 
 // ============================================================================
@@ -462,7 +664,7 @@ NDeEssAudioProcessorEditor::NDeEssAudioProcessorEditor(NDeEssAudioProcessor& p)
     {
         auto& btn = modeBtns[static_cast<size_t>(m)];
         btn.setButtonText(NDeEss::params::kModeShortNames[static_cast<size_t>(m)]);
-        btn.getProperties().set("accent", m == NDeEss::params::kResonance ? "4ea8e8" : "eab354");
+        btn.getProperties().set("accent", (m == NDeEss::params::kResonance || m == NDeEss::params::kSpectral) ? "4ea8e8" : "eab354");
         btn.getProperties().set("solidOn", true);
         btn.onClick = [this, m]
         {
@@ -736,9 +938,9 @@ void NDeEssAudioProcessorEditor::resized()
 
     // Card 1: MODE & FOCUS
     {
-        const int bx0 = focusCardRect.getX() + 10;
-        const int bw = 55;
-        const int bgap = 4;
+        const int bx0 = focusCardRect.getX() + 9;
+        const int bw = 46;
+        const int bgap = 3;
         for (int m = 0; m < NDeEss::params::kModeCount; ++m)
             modeBtns[static_cast<size_t>(m)].setBounds(bx0 + m * (bw + bgap), focusCardRect.getY() + 28, bw, 22);
 
@@ -747,10 +949,11 @@ void NDeEssAudioProcessorEditor::resized()
         freqSlider.setBounds(focusCardRect.getX() + 58, ky, ks, ks);
         widthSlider.setBounds(focusCardRect.getX() + 196, ky, ks, ks);
 
+        const int cbx0 = focusCardRect.getX() + 10;
         const int cbw = 69;
         const int cbgap = 5;
         for (int c = 0; c < NDeEss::params::kChCount; ++c)
-            chModeBtns[static_cast<size_t>(c)].setBounds(bx0 + c * (cbw + cbgap), focusCardRect.getBottom() - 30, cbw, 22);
+            chModeBtns[static_cast<size_t>(c)].setBounds(cbx0 + c * (cbw + cbgap), focusCardRect.getBottom() - 30, cbw, 22);
     }
 
     // Card 2: DETECTION (3 knobs)
@@ -854,18 +1057,21 @@ void NDeEssAudioProcessorEditor::paint(juce::Graphics& g)
         g.drawText(text, strip, juce::Justification::centred);
     };
 
-    const juce::String detFoot = (mode == NDeEss::params::kResonance)
-        ? ("16-BAND NORM Q " + juce::String(2.4f + 6.6f * sharpPct * 0.01f, 1) + (relOn ? "  |  AUTO" : "  |  ABS"))
-        : (mode == NDeEss::params::kVocal && relOn)
-            ? "VOICED / SIBILANCE FORMANT GUARD"
-            : (relOn ? "RELATIVE RMS TRACKING" : "ABSOLUTE LEVEL TRACKING");
+    const juce::String detFoot = (mode == NDeEss::params::kSpectral)
+        ? (juce::String("STFT 1024-PT 75% OLA") + (relOn ? "  |  AUTO" : "  |  ABS"))
+        : (mode == NDeEss::params::kResonance)
+            ? ("16-BAND NORM Q " + juce::String(2.4f + 6.6f * sharpPct * 0.01f, 1) + (relOn ? "  |  AUTO" : "  |  ABS"))
+            : (mode == NDeEss::params::kVocal && relOn)
+                ? "VOICED / SIBILANCE FORMANT GUARD"
+                : (relOn ? "RELATIVE RMS TRACKING" : "ABSOLUTE LEVEL TRACKING");
     drawCardFoot(detectionCardRect, detFoot,
-                 (mode == NDeEss::params::kResonance || (mode == NDeEss::params::kVocal && relOn)) ? kSky : kTextMuted);
+                 (mode == NDeEss::params::kSpectral || mode == NDeEss::params::kResonance || (mode == NDeEss::params::kVocal && relOn)) ? kSky : kTextMuted);
 
     const int latSmp = processor.getDsp().getLatencySamples();
+    const double latMs = (static_cast<double>(latSmp) * 1000.0) / std::max(8000.0, processor.getActiveSampleRate());
     drawCardFoot(dynamicsCardRect,
-                 "LATENCY: " + juce::String(lookMs, 2) + " ms (" + juce::String(latSmp) + " smp)",
-                 kTextMuted);
+                 "LATENCY: " + juce::String(latMs, 2) + " ms (" + juce::String(latSmp) + " smp)",
+                 mode == NDeEss::params::kSpectral ? kSky : kTextMuted);
 
     drawCardFoot(outputCardRect,
                  "PEAK GR -" + juce::String(currentMeters.peakGrDb, 1) + " dB",

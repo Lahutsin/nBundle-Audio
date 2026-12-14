@@ -23,6 +23,7 @@ public:
     void mouseDown(const juce::MouseEvent& e) override;
     void mouseDrag(const juce::MouseEvent& e) override;
     void mouseUp(const juce::MouseEvent&) override;
+    void mouseDoubleClick(const juce::MouseEvent& e) override;
 
     // FileDragAndDropTarget
     bool isInterestedInFileDrag(const juce::StringArray& files) override;
@@ -39,9 +40,14 @@ private:
     float freqToX(float freqHz, juce::Rectangle<float> plot) const noexcept;
     float xToFreq(float x, juce::Rectangle<float> plot) const noexcept;
     float dbToY(float db, juce::Rectangle<float> plot, float minDb, float maxDb) const noexcept;
+    float yToDb(float y, juce::Rectangle<float> plot, float minDb, float maxDb) const noexcept;
+    int hitTestEqHandle(juce::Point<float> pos, bool requireProximity) const noexcept;
     static bool isSupportedAudioFile(const juce::String& path);
 
-    int activeHandle { 0 }; // 0=none, 1=HPF, 2=LPF, 3=IR Start, 4=IR End Trim
+    static constexpr float kEqMinDb = -18.0f;
+    static constexpr float kEqMaxDb = 15.0f;
+
+    int activeHandle { 0 }; // 0=none, 1=HPF, 2=LPF, 3=IR Start, 4=IR End Trim, 5=EQ Low, 6=EQ Mid, 7=EQ High
     int hoverHandle  { 0 };
     bool isFileDragOver { false };
 
@@ -96,7 +102,9 @@ private:
     juce::TextButton redoBtn { "REDO" };
     juce::ToggleButton mixLockBtn { "LOCK" };
     juce::ToggleButton killDryBtn { "KILL DRY" };
+    juce::TextButton prevIrBtn { juce::String::fromUTF8("\xe2\x97\x80") };
     juce::TextButton loadIrBtn { "LOAD A" };
+    juce::TextButton nextIrBtn { juce::String::fromUTF8("\xe2\x96\xb6") };
     juce::TextButton loadIrBBtn { "LOAD B" };
     juce::TextButton scaleBtn { "100%" };
 
@@ -106,6 +114,7 @@ private:
 
     // Card 1: IR Engine
     std::array<juce::TextButton, NConv::params::kIrBankCount> irBankBtns;
+    juce::ToggleButton autoNormBtn { "AUTO NORM" };
     juce::ComboBox irBankBBox;
     juce::ToggleButton preDelaySyncBtn { "SYNC" };
     juce::ComboBox preDelayDivBox;
@@ -121,6 +130,9 @@ private:
     // Card 2: Tone & Master
     juce::ToggleButton extScBtn { "EXT SC" };
     juce::Slider hpfSlider;
+    juce::Slider eqLowSlider;
+    juce::Slider eqMidSlider;
+    juce::Slider eqHighSlider;
     juce::Slider lpfSlider;
     juce::Slider widthSlider;
     juce::Slider tailModSlider;
@@ -132,12 +144,13 @@ private:
     std::unique_ptr<ButtonAttachment> powerAtt;
     std::unique_ptr<ButtonAttachment> mixLockAtt;
     std::unique_ptr<ButtonAttachment> killDryAtt;
+    std::unique_ptr<ButtonAttachment> autoNormAtt;
     std::unique_ptr<ButtonAttachment> preDelaySyncAtt;
     std::unique_ptr<ComboBoxAttachment> preDelayDivAtt;
     std::unique_ptr<ButtonAttachment> reverseAtt;
     std::unique_ptr<ButtonAttachment> extScAtt;
     std::unique_ptr<SliderAttachment> preDelayAtt, irStartAtt, irTrimAtt, irAttackAtt, irStretchAtt, decayAtt, irBlendAtt;
-    std::unique_ptr<SliderAttachment> hpfAtt, lpfAtt, widthAtt, tailModAtt, duckAtt, mixAtt, outputAtt;
+    std::unique_ptr<SliderAttachment> hpfAtt, eqLowAtt, eqMidAtt, eqHighAtt, lpfAtt, widthAtt, tailModAtt, duckAtt, mixAtt, outputAtt;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NConvAudioProcessorEditor)
 };

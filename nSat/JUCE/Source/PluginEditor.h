@@ -83,6 +83,7 @@ private:
     juce::ToggleButton multibandBtn { "3-BAND" };
     juce::Slider biasSlider;
     juce::Slider sagSlider;
+    juce::Slider envDriveSlider;
     juce::Slider wowSlider;
     juce::Slider toneSlider;
     juce::Slider msSlider;

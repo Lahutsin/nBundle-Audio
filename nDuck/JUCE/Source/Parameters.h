@@ -20,11 +20,19 @@ static constexpr auto output = "output";
 // Sidechain / trigger
 static constexpr auto threshold = "threshold";
 static constexpr auto hold = "hold";
+static constexpr auto lookahead = "lookahead";
 static constexpr auto scGain = "scGain";
 static constexpr auto scFilter = "scFilter";
 static constexpr auto scFreq = "scFreq";
 static constexpr auto scQ = "scQ";
 static constexpr auto scListen = "scListen";
+
+// 2-Band Split & Channel Target / Audition
+static constexpr auto splitMode = "splitMode";
+static constexpr auto splitFreq = "splitFreq";
+static constexpr auto highDepth = "highDepth";
+static constexpr auto channelMode = "channelMode";
+static constexpr auto delta = "delta";
 
 // Phase
 static constexpr auto rotateOn = "rotateOn";
@@ -33,14 +41,16 @@ static constexpr auto bassMono = "bassMono";
 static constexpr auto bassMonoFreq = "bassMonoFreq";
 static constexpr auto matchFreq = "matchFreq";
 
-inline constexpr std::array<const char*, 21> kAllParamIds {
+inline constexpr std::array<const char*, 27> kAllParamIds {
     power, mode, rate, depth, offset, smooth, fade, mix, output,
-    threshold, hold, scGain, scFilter, scFreq, scQ, scListen,
+    threshold, hold, lookahead, scGain, scFilter, scFreq, scQ, scListen,
+    splitMode, splitFreq, highDepth, channelMode, delta,
     rotateOn, rotateAngle, bassMono, bassMonoFreq, matchFreq,
 };
 
 enum class TriggerMode { sync = 0, midi = 1, audio = 2 };
 enum class ScFilterType { off = 0, lowPass = 1, bandPass = 2, highPass = 3 };
+enum class ChannelMode { stereo = 0, mid = 1, side = 2 };
 
 inline constexpr std::array<const char*, 3> kModeNames { "Sync", "MIDI", "Audio" };
 
@@ -110,11 +120,18 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
 
     addFloat(threshold, "SC Threshold", { -60.0f, 0.0f, 0.1f }, -18.0f, label("dB"));
     addFloat(hold, "SC Hold", { 5.0f, 500.0f, 1.0f, 0.5f }, 60.0f, label("ms"));
+    addFloat(lookahead, "SC Lookahead", { 0.0f, 15.0f, 0.1f }, 0.0f, label("ms"));
     addFloat(scGain, "SC Gain", { -24.0f, 24.0f, 0.01f }, 0.0f, label("dB"));
     addChoice(scFilter, "SC Filter", { "Off", "Low Pass", "Band Pass", "High Pass" }, 0);
     addFloat(scFreq, "SC Freq", frequencyRange(20.0f, 20000.0f), 150.0f, label("Hz"));
     addFloat(scQ, "SC Q", { 0.3f, 10.0f, 0.01f, 0.5f }, 0.71f, AudioParameterFloatAttributes{});
     addChoice(scListen, "SC Listen", offOn, 0);
+
+    addChoice(splitMode, "Band Mode", { "Full", "Split" }, 0);
+    addFloat(splitFreq, "Split Freq", frequencyRange(40.0f, 2000.0f), 180.0f, label("Hz"));
+    addFloat(highDepth, "High Depth", { 0.0f, 100.0f, 0.1f }, 0.0f, label("%"));
+    addChoice(channelMode, "Channel Target", { "Stereo", "Mid", "Side" }, 0);
+    addChoice(delta, "Delta", offOn, 0);
 
     addChoice(rotateOn, "Phase Rotate", offOn, 0);
     addFloat(rotateAngle, "Rotate Angle", { 0.0f, 360.0f, 1.0f }, 0.0f, label(juce::CharPointer_UTF8("\xc2\xb0")));

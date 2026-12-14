@@ -114,10 +114,12 @@ double Processor::evalTransferCurve(int modelIdx, double x, double drive01, doub
     }
 }
 
-double Processor::processShaper(BandShaper& sh, int modelIdx, double x, double drive01, double biasNorm, double sag01, double osSr) noexcept
+double Processor::processShaper(BandShaper& sh, int modelIdx, double x, double drive01, double biasNorm, double sag01, double envDriveNorm, double osSr) noexcept
 {
     const double absX = std::abs(x);
-    sh.sagEnv += ((absX > sh.sagEnv) ? sh.sagAtt : sh.sagRel) * (absX - sh.sagEnv);
+    sh.sagEnv  += ((absX > sh.sagEnv) ? sh.sagAtt : sh.sagRel) * (absX - sh.sagEnv);
+    sh.fastEnv += sh.fastCoeff * (absX - sh.fastEnv);
+    sh.slowEnv += sh.slowCoeff * (absX - sh.slowEnv);
 
     const double d = std::clamp(drive01, 0.0, 1.0);
     const double b = std::clamp(biasNorm, -1.0, 1.0);
@@ -136,34 +138,87 @@ double Processor::processShaper(BandShaper& sh, int modelIdx, double x, double d
         effDrive = std::clamp(d + s * std::min(env, 1.2) * 0.12 * (1.0 - d), 0.0, 1.0);
     }
 
+    // Bipolar Dynamic Drive (fast/slow differential transient vs sustain detector)
+    // Positive: pushes extra saturation on transients; Negative: ducks transients & warms sustain/tails
+    const double ed = std::clamp(envDriveNorm, -1.0, 1.0);
+    if (std::abs(ed) > 1.0e-5)
+    {
+        const double diff = sh.fastEnv - sh.slowEnv;
+        const double transAmt = std::clamp(diff / (sh.slowEnv + 0.05), 0.0, 1.5);
+        const double sigGate = std::clamp(sh.fastEnv * 4.0, 0.0, 1.0);
+        const double transSig = std::min(1.0, transAmt * sigGate);
+        const double sustSig = std::clamp(sh.slowEnv * 3.0, 0.0, 1.0) * (1.0 - std::min(1.0, transSig * 1.2));
+
+        if (ed > 0.0)
+        {
+            effDrive = std::clamp(effDrive + ed * (0.55 * transSig), 0.0, 1.0);
+        }
+        else
+        {
+            const double negEd = -ed;
+            effDrive = std::clamp(effDrive * (1.0 - 0.72 * negEd * transSig) + negEd * (0.42 * sustSig), 0.0, 1.0);
+        }
+    }
+
+    const double safeSr = std::max(8000.0, osSr);
     double y = x;
     switch (modelIdx)
     {
-        case 0: // TAPE 15: NAB pre/de-emphasis + ADAA1 tanh + HF self-erasure + 60 Hz head bump
+        case 0: // TAPE 15: NAB pre/de-emphasis + 64-bit magnetic hysteresis + flux-coupled HF self-erasure + 60 Hz head bump
         {
-            sh.updateTapeFilters(0, osSr);
+            sh.updateTapeFilters(0, safeSr);
             const double pre = 1.0 + effDrive * 4.5;
             const double biasOff = effBias * 0.42 * effDrive;
             const double xEmph = sh.tapePreEmph.process(x);
-            const double satRaw = sh.tanhShaper.process(xEmph * pre, biasOff) / std::max(0.35, std::tanh(pre));
+
+            // Unconditionally stable 64-bit magnetic flux & hysteresis remanence loop
+            const double xClamped = std::clamp(x, -4.0, 4.0);
+            sh.fluxState += sh.fluxCoeff * (xClamped - sh.fluxState);
+            const double hystField = xEmph * pre + (0.24 * effDrive) * sh.hystState + (0.14 * effDrive * pre) * sh.fluxState;
+            const double hystTarget = std::tanh(std::clamp(hystField, -12.0, 12.0));
+            sh.hystState += sh.hystCoeff * (hystTarget - sh.hystState);
+
+            const double coreIn = xEmph * pre + (0.22 * effDrive) * sh.hystState + (0.12 * effDrive * pre) * sh.fluxState;
+            const double satRaw = sh.tanhShaper.process(coreIn, biasOff) / std::max(0.35, std::tanh(pre));
             const double satDeEmph = sh.tapeDeEmph.process(satRaw);
-            // Subtle tape HF rolloff proportional to drive
-            const double fc = 18000.0 - effDrive * 6500.0;
-            const double g = 1.0 - std::exp(-nbundle::dsp::kTwoPi * std::clamp(fc, 4000.0, osSr * 0.45) / osSr);
-            sh.tapeLpState += g * (satDeEmph - sh.tapeLpState);
-            const double tapeWet = sh.tapeHeadBump.process(0.65 * sh.tapeLpState + 0.35 * satDeEmph);
+
+            // Level-dependent HF self-erasure: loud low-mid flux dynamically kisses high frequencies
+            const double fluxMag = std::min(1.5, std::abs(sh.fluxState));
+            const double fc = std::clamp(18500.0 - effDrive * (5500.0 + 5200.0 * fluxMag), 3200.0, safeSr * 0.45);
+            const double w = nbundle::dsp::kTwoPi * fc / safeSr;
+            const double g = std::clamp(w / (1.0 + w), 0.01, 0.99);
+            sh.hfEraseState += g * (satDeEmph - sh.hfEraseState);
+
+            const double eraseBlend = std::clamp(0.45 + 0.40 * effDrive * std::min(1.0, fluxMag + 0.35), 0.0, 0.88);
+            const double tapeWet = sh.tapeHeadBump.process(eraseBlend * sh.hfEraseState + (1.0 - eraseBlend) * satDeEmph);
             y = sh.dcBlock.process(x * (1.0 - effDrive) + (tapeWet * sagGain) * effDrive);
             break;
         }
-        case 1: // TAPE 30: CCIR/AES pre/de-emphasis + ADAA1 tanh + 72 Hz head bump
+        case 1: // TAPE 30: CCIR/AES pre/de-emphasis + mastering magnetic hysteresis + gentle HF self-erasure + 72 Hz head bump
         {
-            sh.updateTapeFilters(1, osSr);
+            sh.updateTapeFilters(1, safeSr);
             const double pre = 1.0 + effDrive * 3.0;
             const double biasOff = effBias * 0.25 * effDrive;
             const double xEmph = sh.tapePreEmph.process(x);
-            const double satRaw = sh.tanhShaper.process(xEmph * pre, biasOff) / std::max(0.45, std::tanh(pre));
+
+            const double xClamped = std::clamp(x, -4.0, 4.0);
+            sh.fluxState += sh.fluxCoeff * (xClamped - sh.fluxState);
+            const double hystField = xEmph * pre + (0.15 * effDrive) * sh.hystState + (0.08 * effDrive * pre) * sh.fluxState;
+            const double hystTarget = std::tanh(std::clamp(hystField, -12.0, 12.0));
+            sh.hystState += sh.hystCoeff * (hystTarget - sh.hystState);
+
+            const double coreIn = xEmph * pre + (0.14 * effDrive) * sh.hystState + (0.07 * effDrive * pre) * sh.fluxState;
+            const double satRaw = sh.tanhShaper.process(coreIn, biasOff) / std::max(0.45, std::tanh(pre));
             const double satDeEmph = sh.tapeDeEmph.process(satRaw);
-            const double tapeWet = sh.tapeHeadBump.process(satDeEmph);
+
+            const double fluxMag = std::min(1.5, std::abs(sh.fluxState));
+            const double fc = std::clamp(20000.0 - effDrive * (2400.0 + 3600.0 * fluxMag), 5800.0, safeSr * 0.45);
+            const double w = nbundle::dsp::kTwoPi * fc / safeSr;
+            const double g = std::clamp(w / (1.0 + w), 0.01, 0.99);
+            sh.hfEraseState += g * (satDeEmph - sh.hfEraseState);
+
+            const double eraseBlend = std::clamp(0.25 + 0.40 * effDrive * std::min(1.0, fluxMag + 0.20), 0.0, 0.70);
+            const double tapeWet = sh.tapeHeadBump.process(eraseBlend * sh.hfEraseState + (1.0 - eraseBlend) * satDeEmph);
             y = sh.dcBlock.process(x * (1.0 - effDrive) + (tapeWet * sagGain) * effDrive);
             break;
         }
@@ -187,17 +242,31 @@ double Processor::processShaper(BandShaper& sh, int modelIdx, double x, double d
             y = sh.dcBlock.process(x * (1.0 - effDrive) + ((0.60 * sat + 0.40 * bite) * sagGain) * effDrive);
             break;
         }
-        case 4: // XFMR: iron-core transformer with LF core flux emphasis
+        case 4: // XFMR: iron-core transformer with magnetic hysteresis + LF core flux + eddy-current HF self-erasure
         {
-            const double fluxG = 1.0 - std::exp(-nbundle::dsp::kTwoPi * 140.0 / std::max(8000.0, osSr));
-            sh.xfmrFluxState += fluxG * (x - sh.xfmrFluxState);
+            sh.updateTapeFilters(4, safeSr);
+            const double xClamped = std::clamp(x, -4.0, 4.0);
+            sh.fluxState += sh.fluxCoeff * (xClamped - sh.fluxState);
             const double pre = 1.0 + effDrive * 5.8;
-            const double fluxDriven = (x + 0.35 * effDrive * sh.xfmrFluxState) * pre;
+            const double hystField = (x + 0.35 * effDrive * sh.fluxState) * pre + (0.28 * effDrive) * sh.hystState;
+            const double hystTarget = std::tanh(std::clamp(hystField, -12.0, 12.0));
+            sh.hystState += sh.hystCoeff * (hystTarget - sh.hystState);
+
+            const double fluxDriven = (x + 0.35 * effDrive * sh.fluxState) * pre + (0.26 * effDrive) * sh.hystState;
             const double biasOff = effBias * 0.32 * effDrive;
             constexpr double invHalfPi = 2.0 / nbundle::dsp::kPi;
             const double norm = std::max(0.35, std::atan(pre) * invHalfPi);
             const double sat = sh.atanShaper.process(fluxDriven, biasOff) / norm;
-            y = sh.dcBlock.process(x * (1.0 - effDrive) + (sat * sagGain) * effDrive);
+
+            const double fluxMag = std::min(1.5, std::abs(sh.fluxState));
+            const double fc = std::clamp(19500.0 - effDrive * (3000.0 + 5000.0 * fluxMag), 4000.0, safeSr * 0.45);
+            const double w = nbundle::dsp::kTwoPi * fc / safeSr;
+            const double g = std::clamp(w / (1.0 + w), 0.01, 0.99);
+            sh.hfEraseState += g * (sat - sh.hfEraseState);
+
+            const double eraseBlend = std::clamp(0.30 + 0.45 * effDrive * std::min(1.0, fluxMag + 0.20), 0.0, 0.80);
+            const double xfmrWet = eraseBlend * sh.hfEraseState + (1.0 - eraseBlend) * sat;
+            y = sh.dcBlock.process(x * (1.0 - effDrive) + (xfmrWet * sagGain) * effDrive);
             break;
         }
         case 5: // SOFT CLIP: ADAA1 atan soft clipper
@@ -309,6 +378,7 @@ void Processor::reset()
     cachedPreHpfHz = -1.0;
     cachedPostLpfHz = -1.0;
     smoothedSag = 0.0;
+    smoothedEnvDrive = 0.0;
     autoInEnergy = 1.0e-6;
     autoWetEnergy = 1.0e-6;
     smoothedAutoGain = 1.0;
@@ -373,8 +443,9 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
     };
     const bool anySolo = mbOn && (bandSolo[0] || bandSolo[1] || bandSolo[2]);
 
-    const double targetBias = static_cast<double>(loadFloat(state, params::bias, 12.0f)) * 0.01;
-    const double targetSag  = static_cast<double>(loadFloat(state, params::sag, 0.0f)) * 0.01;
+    const double targetBias     = static_cast<double>(loadFloat(state, params::bias, 12.0f)) * 0.01;
+    const double targetSag      = static_cast<double>(loadFloat(state, params::sag, 0.0f)) * 0.01;
+    const double targetEnvDrive = static_cast<double>(loadFloat(state, params::envDrive, 0.0f)) * 0.01;
     const double wowPct     = static_cast<double>(loadFloat(state, params::wowFlutter, 8.0f)) * 0.01;
     const double toneDb     = static_cast<double>(loadFloat(state, params::tone, 0.0f));
     const double targetMs   = static_cast<double>(loadFloat(state, params::msBalance, 0.0f)) * 0.01;
@@ -543,8 +614,9 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
 
         for (int i = 0; i < osSamples; ++i)
         {
-            smoothedBias += osSmooth * (targetBias - smoothedBias);
-            smoothedSag  += osSmooth * (targetSag  - smoothedSag);
+            smoothedBias     += osSmooth * (targetBias     - smoothedBias);
+            smoothedSag      += osSmooth * (targetSag      - smoothedSag);
+            smoothedEnvDrive += osSmooth * (targetEnvDrive - smoothedEnvDrive);
             for (int b = 0; b < 3; ++b)
             {
                 smoothedDrive[static_cast<size_t>(b)]    += osSmooth * (targetDrive[static_cast<size_t>(b)] - smoothedDrive[static_cast<size_t>(b)]);
@@ -588,7 +660,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
                             by = processShaper(shapers[static_cast<size_t>(ch)][static_cast<size_t>(b)],
                                                bandModelIdx[static_cast<size_t>(b)], bx,
                                                smoothedDrive[static_cast<size_t>(b)],
-                                               smoothedBias, smoothedSag, activeOsSampleRate);
+                                               smoothedBias, smoothedSag, smoothedEnvDrive, activeOsSampleRate);
                             const double diff = by - bx;
                             bandDiffSq[static_cast<size_t>(b)] += diff * diff;
                             by *= smoothedBandGain[static_cast<size_t>(b)];
@@ -608,7 +680,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
                         by = processShaper(shapers[static_cast<size_t>(ch)][1],
                                            bandModelIdx[1], x,
                                            smoothedDrive[1],
-                                           smoothedBias, smoothedSag, activeOsSampleRate);
+                                           smoothedBias, smoothedSag, smoothedEnvDrive, activeOsSampleRate);
                         const double diff = by - x;
                         bandDiffSq[1] += diff * diff;
                         by *= smoothedBandGain[1];

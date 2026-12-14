@@ -530,9 +530,175 @@ int main(int argc, char* argv[])
               "1kHz delta=" + std::to_string(hiDelta).substr(0, 4) + " dB, 55Hz trim=" + std::to_string(loOutDb - loInDb).substr(0, 5) + " dB");
     }
 
-    // 10. CPU Headroom Benchmark
+    // 10. YIN-Tracked PLL SYNTH on Distorted / Harmonic-Rich 80 Hz Bass -> Locked 40 Hz Sub (Zero Flutter)
+    {
+        proc.setCurrentProgram(0);
+        setParam(state, NSub::params::xoverFreq, 130.0f);
+        setParam(state, NSub::params::subMode, 1.0f); // PLL SYNTH (YIN)
+        setParam(state, NSub::params::subLevel, 80.0f);
+        setParam(state, NSub::params::subLp, 72.0f);
+        setParam(state, NSub::params::harmonics, 0.0f);
+        setParam(state, NSub::params::hpfOn, 0.0f);
+        setParam(state, NSub::params::soloLow, 1.0f);
+        setParam(state, NSub::params::autoGain, 0.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        std::vector<double> captured;
+        captured.reserve(45 * blockSize);
+        double ph = 0.0;
+        bool allFinite = true;
+
+        for (int blk = 0; blk < 70; ++blk)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                // Distorted 80 Hz 808/slap bass: strong 2nd (160 Hz) & 3rd (240 Hz) + asymmetric saturation
+                const double raw = 0.45 * std::sin(ph)
+                                 + 0.42 * std::sin(2.0 * ph + 0.4)
+                                 + 0.25 * std::sin(3.0 * ph + 0.9);
+                const float x = static_cast<float>(0.55 * std::tanh(raw * 2.2 + 0.25));
+                buf.setSample(0, i, x);
+                buf.setSample(1, i, x);
+                ph += nbundle::dsp::kTwoPi * 80.0 / sr;
+            }
+            dsp.process(buf, state);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float y = buf.getSample(0, i);
+                if (!std::isfinite(y)) allFinite = false;
+                if (blk >= 25) captured.push_back(static_cast<double>(y));
+            }
+        }
+        const double sub40Db = measureTonePower(captured, sr, 40.0);
+        const double sub80Db = measureTonePower(captured, sr, 80.0);
+        const double sub20Db = measureTonePower(captured, sr, 20.0);
+        const bool lockedCleanly = allFinite && sub40Db > -18.0 && (sub40Db - sub80Db) > 15.0 && (sub40Db - sub20Db) > 15.0;
+        check("YIN PLL Lock (Distorted 80Hz -> 40Hz)", lockedCleanly,
+              "40Hz=" + std::to_string(sub40Db).substr(0, 6) + " dB, 80Hz=" + std::to_string(sub80Db).substr(0, 6)
+              + " dB, 20Hz=" + std::to_string(sub20Db).substr(0, 6) + " dB");
+    }
+
+    // 11. Harmonic Order Tilt (WARM -100% vs CUT +100%: H4/H3 upper-bass tilt)
+    {
+        auto measureHarmTilt = [&](float shapeVal) -> std::tuple<double, double, double>
+        {
+            proc.setCurrentProgram(0);
+            setParam(state, NSub::params::xoverFreq, 80.0f);
+            setParam(state, NSub::params::subLevel, 0.0f);
+            setParam(state, NSub::params::harmonics, 85.0f);
+            setParam(state, NSub::params::oddEven, 0.0f);
+            setParam(state, NSub::params::harmShape, shapeVal);
+            setParam(state, NSub::params::harmCutoff, 380.0f);
+            setParam(state, NSub::params::soloLow, 1.0f);
+            setParam(state, NSub::params::autoGain, 0.0f);
+
+            juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+            dsp.prepare(spec);
+            juce::AudioBuffer<float> buf(2, blockSize);
+            std::vector<double> captured;
+            captured.reserve(40 * blockSize);
+            double ph = 0.0;
+            for (int blk = 0; blk < 60; ++blk)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float x = static_cast<float>(0.45 * std::sin(ph));
+                    buf.setSample(0, i, x);
+                    buf.setSample(1, i, x);
+                    ph += nbundle::dsp::kTwoPi * 60.0 / sr;
+                }
+                dsp.process(buf, state);
+                if (blk >= 20)
+                    for (int i = 0; i < blockSize; ++i)
+                        captured.push_back(static_cast<double>(buf.getSample(0, i)));
+            }
+            return {
+                measureTonePower(captured, sr, 120.0),
+                measureTonePower(captured, sr, 180.0),
+                measureTonePower(captured, sr, 240.0)
+            };
+        };
+
+        const auto [wH2, wH3, wH4] = measureHarmTilt(-100.0f);
+        const auto [cH2, cH3, cH4] = measureHarmTilt(100.0f);
+        const double warmTilt = wH4 - wH2;
+        const double cutTilt  = cH4 - cH2;
+        const double tiltShiftDb = cutTilt - warmTilt;
+        check("Harmonic Order Tilt (WARM vs CUT H4/H2)", tiltShiftDb > 8.0 && cH4 > wH4 + 6.0 && wH2 > cH2 + 2.0,
+              "WARM H2/H4=" + std::to_string(wH2).substr(0, 5) + "/" + std::to_string(wH4).substr(0, 5)
+              + " dB, CUT H2/H4=" + std::to_string(cH2).substr(0, 5) + "/" + std::to_string(cH4).substr(0, 5) + " dB");
+    }
+
+    // 12. Zero-Latency Soft-Knee Sub Limiter (Ceiling Control, Mids/Highs Untouched)
+    {
+        auto runSubLim = [&](float ceilDb) -> std::tuple<bool, double, double, float>
+        {
+            proc.setCurrentProgram(0);
+            setParam(state, NSub::params::xoverFreq, 90.0f);
+            setParam(state, NSub::params::subLevel, 85.0f);
+            setParam(state, NSub::params::subMode, 0.0f);
+            setParam(state, NSub::params::harmonics, 0.0f);
+            setParam(state, NSub::params::punch, 0.0f);
+            setParam(state, NSub::params::subTight, 0.0f);
+            setParam(state, NSub::params::subLimit, ceilDb);
+            setParam(state, NSub::params::hpfOn, 0.0f);
+            setParam(state, NSub::params::soloLow, 0.0f);
+            setParam(state, NSub::params::autoGain, 0.0f);
+
+            juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+            dsp.prepare(spec);
+            juce::AudioBuffer<float> buf(2, blockSize);
+            std::vector<double> captured;
+            captured.reserve(35 * blockSize);
+            double phLo = 0.0, phHi = 0.0;
+            double maxLowBandPeak = 0.0;
+            bool allFinite = true;
+
+            for (int blk = 0; blk < 55; ++blk)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float x = static_cast<float>(0.65 * std::sin(phLo) + 0.12 * std::sin(phHi));
+                    buf.setSample(0, i, x);
+                    buf.setSample(1, i, x);
+                    phLo += nbundle::dsp::kTwoPi * 55.0 / sr;
+                    phHi += nbundle::dsp::kTwoPi * 1000.0 / sr;
+                }
+                dsp.process(buf, state);
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float y = buf.getSample(0, i);
+                    if (!std::isfinite(y)) allFinite = false;
+                    if (blk >= 20)
+                    {
+                        captured.push_back(static_cast<double>(y));
+                        maxLowBandPeak = std::max(maxLowBandPeak, static_cast<double>(std::abs(y)));
+                    }
+                }
+            }
+            const double pkDb = 20.0 * std::log10(std::max(1.0e-9, maxLowBandPeak));
+            const double hiDb = measureTonePower(captured, sr, 1000.0);
+            return { allFinite, pkDb, hiDb, dsp.getMeterSnapshot().subLimGrDb };
+        };
+
+        const auto [offFin, offPkDb, offHiDb, offGr] = runSubLim(0.0f);
+        const auto [limFin, limPkDb, limHiDb, limGr] = runSubLim(-6.0f);
+        const double hiDelta = std::abs(limHiDb - offHiDb);
+        const bool pass = offFin && limFin && offGr < 0.01f && limGr > 3.0f
+                       && limPkDb < offPkDb - 3.5 && hiDelta < 0.15;
+        check("Soft-Knee Sub Limiter (-6dB, Highs Clean)", pass,
+              "OFF pk=" + std::to_string(offPkDb).substr(0, 5) + " dB -> LIM pk=" + std::to_string(limPkDb).substr(0, 5)
+              + " dB (GR=" + std::to_string(limGr).substr(0, 4) + " dB, 1kHz delta=" + std::to_string(hiDelta).substr(0, 4) + " dB)");
+    }
+
+    // 13. CPU Headroom Benchmark
     {
         proc.setCurrentProgram(1);
+        setParam(state, NSub::params::subMode, 1.0f); // Benchmark with YIN PLL active
+        setParam(state, NSub::params::harmShape, 45.0f);
+        setParam(state, NSub::params::subLimit, -4.0f);
         juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
         dsp.prepare(spec);
         juce::AudioBuffer<float> buf(2, blockSize);

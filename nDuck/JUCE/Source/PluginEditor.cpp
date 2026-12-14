@@ -24,11 +24,12 @@ struct Layout
 
     static inline const juce::Rectangle<int> view { 191, 94, 974, 228 };
     static inline const juce::Rectangle<int> phaseStrip { 191, 328, 974, 24 };
-    static inline const juce::Rectangle<int> corrReadout { 464, 66, 104, 22 };
+    static inline const juce::Rectangle<int> corrReadout { 414, 66, 72, 22 };
+    static inline const juce::Rectangle<int> modeButtons { 492, 66, 134, 22 };
+    static inline const juce::Rectangle<int> rateLabel { 634, 66, 36, 22 };
+    static inline const juce::Rectangle<int> rateCombo { 672, 66, 74, 22 };
     static inline const juce::Rectangle<int> matchOverlay { 235, 102, 922, 24 };
     static inline const juce::Rectangle<int> bottomContent { 17, 378, 1146, 152 };
-    static inline const juce::Rectangle<int> rateLabel { 592, 66, 40, 22 };
-    static inline const juce::Rectangle<int> rateCombo { 632, 66, 86, 22 };
 };
 
 
@@ -44,8 +45,10 @@ NDuckAudioProcessorEditor::NDuckAudioProcessorEditor(NDuckAudioProcessor& p)
     , smoothKnob(p.getState(), P::smooth, "Smooth")
     , fadeKnob(p.getState(), P::fade, "Fade")
     , mixKnob(p.getState(), P::mix, "Mix")
+    , offsetKnob(p.getState(), P::offset, "Offset")
     , gainKnob(p.getState(), P::output, "Track Gain")
     , scopeView(p.getAnalysis())
+    , modeButtons(p.getState(), P::mode, { "SYNC", "MIDI", "AUDIO" }, 3)
     , phaseToggle(p.getState(), P::rotateOn, "PHASE")
     , phaseSlider(p.getState(), P::rotateAngle, "Rotate", 54, 40)
     , matchFreqSlider(p.getState(), P::matchFreq, "Below", 44, 54)
@@ -82,10 +85,12 @@ NDuckAudioProcessorEditor::NDuckAudioProcessorEditor(NDuckAudioProcessor& p)
     scaleButton.onClick = [this] { applyUiScale((scaleIndex + 1) % 4); };
 
     // Left column --------------------------------------------------------------------
+    offsetKnob.setBipolar(true);
+    offsetKnob.getSlider().setTooltip("Offset: shifts the ducking curve in time (-50% to +50% of a cycle)");
     gainKnob.setBipolar(true);
     fadeKnob.getSlider().setTooltip("Fade: smooth cosine transition into each new cycle. In SYNC it ends exactly on the beat, "
                                     "so the bass fades out before the kick instead of being cut (no chewing/clicks)");
-    for (auto* k : { &depthKnob, &smoothKnob, &fadeKnob, &mixKnob, &gainKnob })
+    for (auto* k : { &depthKnob, &smoothKnob, &fadeKnob, &mixKnob, &offsetKnob, &gainKnob })
         addAndMakeVisible(*k);
 
     // Center: curve with kick + bass behind it -----------------------------------------
@@ -102,10 +107,27 @@ NDuckAudioProcessorEditor::NDuckAudioProcessorEditor(NDuckAudioProcessor& p)
 
     addChildComponent(scopeView);
 
-    for (auto* b : { &scopeButton, &scopeScButton, &scopePostButton, &scopeShapeButton, &freezeButton })
+    for (auto* b : { &scopeButton, &snapButton, &scopeScButton, &scopePostButton, &scopeShapeButton, &freezeButton })
         addButton(*b, true);
     for (auto* b : { &undoButton, &redoButton, &invertButton, &flipButton })
         addButton(*b);
+
+    snapButton.setTooltip("Snap dragged curve points to X/Y grid (hold Shift to temporarily override)");
+    const bool initSnap = static_cast<bool>(getUiProperty("uiSnap", false));
+    snapButton.setToggleState(initSnap, juce::dontSendNotification);
+    curveEditor.setSnapEnabled(initSnap);
+    snapButton.onClick = [this]
+    {
+        const bool next = !snapButton.getToggleState();
+        snapButton.setToggleState(next, juce::dontSendNotification);
+        curveEditor.setSnapEnabled(next);
+        setUiProperty("uiSnap", next);
+    };
+
+    modeButtons.getButton(0).setTooltip("SYNC: lock ducking curve to host tempo & beat grid");
+    modeButtons.getButton(1).setTooltip("MIDI: trigger one-shot ducking curve on incoming MIDI Note-On");
+    modeButtons.getButton(2).setTooltip("AUDIO: trigger one-shot ducking curve from sidechain/input transient (with Lookahead PDC)");
+    addAndMakeVisible(modeButtons);
 
     scopeButton.setTooltip("Oscilloscope: kick, bass and curve over 1/2 beat .. 1 bar");
     scopeButton.setToggleState(static_cast<bool>(getUiProperty("uiScope", false)), juce::dontSendNotification);
@@ -328,16 +350,16 @@ void NDuckAudioProcessorEditor::paint(juce::Graphics& g)
     {
         // Legend: what is drawn behind the curve.
         const int ly = Layout::centerPanel.getY() + 17;
-        g.setFont(font(10.5f, juce::Font::bold));
+        g.setFont(font(10.0f, juce::Font::bold));
         g.setColour(scColour);
-        g.fillRect(260, ly - 1, 12, 3);
-        g.drawText("KICK (SC)", juce::Rectangle<int>(276, ly - 7, 70, 14), juce::Justification::centredLeft);
+        g.fillRect(246, ly - 1, 10, 3);
+        g.drawText("KICK (SC)", juce::Rectangle<int>(260, ly - 7, 62, 14), juce::Justification::centredLeft);
         g.setColour(postColour);
-        g.fillRect(350, ly - 1, 12, 3);
-        g.drawText("BASS (POST)", juce::Rectangle<int>(366, ly - 7, 90, 14), juce::Justification::centredLeft);
+        g.fillRect(324, ly - 1, 10, 3);
+        g.drawText("BASS (POST)", juce::Rectangle<int>(338, ly - 7, 74, 14), juce::Justification::centredLeft);
 
         const bool present = phaseStats.sidechainPresent;
-        g.setFont(font(11.0f, juce::Font::bold));
+        g.setFont(font(10.5f, juce::Font::bold));
         g.setColour(!present ? textDim : (phaseStats.correlation >= 0.3f ? good : (phaseStats.correlation >= -0.3f ? warn : bad)));
         g.drawText(present ? "CORR " + juce::String(phaseStats.correlation, 2) : "NO KICK", Layout::corrReadout, juce::Justification::centredLeft);
 
@@ -407,25 +429,28 @@ void NDuckAudioProcessorEditor::resized()
         presetBrowser->setBounds(0, 0, Layout::width, Layout::height);
 
     // Left column
-    // Two columns: Depth | Smooth, Fade | Mix, Track Gain centred.
+    // Symmetrical 2x3 grid: Depth | Smooth, Fade | Mix, Offset | Track Gain.
     const int lx = Layout::leftPanel.getX() + 6;
     const int ly0 = Layout::leftPanel.getY() + 8;
     depthKnob.setBounds(lx, ly0, 79, 94);
     smoothKnob.setBounds(lx + 79, ly0, 79, 94);
     fadeKnob.setBounds(lx, ly0 + 96, 79, 94);
     mixKnob.setBounds(lx + 79, ly0 + 96, 79, 94);
-    gainKnob.setBounds(lx + 40, ly0 + 192, 79, 94);
+    offsetKnob.setBounds(lx, ly0 + 192, 79, 94);
+    gainKnob.setBounds(lx + 79, ly0 + 192, 79, 94);
 
     // Center header
     const int hy = Layout::centerPanel.getY() + 6;
     int hx = Layout::centerPanel.getRight() - 10;
-    scopeButton.setBounds(hx - 64, hy, 64, 22);
-    hx -= 64 + 14;
+    scopeButton.setBounds(hx - 60, hy, 60, 22);
+    hx -= 60 + 10;
+    snapButton.setBounds(hx - 48, hy, 48, 22);
+    hx -= 48 + 6;
     for (auto* b : { &flipButton, &invertButton, &redoButton, &undoButton })
     {
-        const int w = (b == &flipButton || b == &invertButton) ? 44 : 52;
+        const int w = (b == &flipButton) ? 40 : ((b == &invertButton) ? 36 : 48);
         b->setBounds(hx - w, hy, w, 22);
-        hx -= w + 6;
+        hx -= w + 4;
     }
 
     int sx = 260;
@@ -454,6 +479,7 @@ void NDuckAudioProcessorEditor::resized()
     phaseMatchButton.setBounds(strip.getX() + 650, strip.getY(), 70, strip.getHeight());
     matchFreqSlider.setBounds(strip.getX() + 732, strip.getY(), strip.getWidth() - 732, strip.getHeight());
 
+    modeButtons.setBounds(Layout::modeButtons);
     rateBox.setBounds(Layout::rateCombo);
     phasePanel.setBounds(Layout::bottomContent);
 }
@@ -465,8 +491,9 @@ void NDuckAudioProcessorEditor::updateCenterView()
     curveEditor.setVisible(!scope);
     scopeView.setVisible(scope);
 
-    for (auto* b : { &undoButton, &redoButton, &invertButton, &flipButton })
+    for (auto* b : { &undoButton, &redoButton, &invertButton, &flipButton, &snapButton })
         b->setVisible(!scope);
+    modeButtons.setVisible(!scope);
     rateBox.setVisible(!scope);
     for (auto* c : std::initializer_list<juce::Component*> { &phaseToggle, &phaseSlider, &phaseMinusButton, &phasePlusButton, &phaseMatchButton, &matchFreqSlider })
         c->setVisible(!scope);

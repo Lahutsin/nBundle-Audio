@@ -22,6 +22,7 @@ struct MeterSnapshot
     float autoGainDb { 0.0f };
     float phaseCorr { 0.0f };       // -1..+1 sub-to-dry low-end correlation
     float optimalPhaseDeg { 0.0f }; // 0..360 solved optimal sub phase
+    float subLimGrDb { 0.0f };      // 0..24 dB sub limiter gain reduction
 };
 
 class Processor
@@ -40,7 +41,12 @@ public:
     int getLatencySamples() const noexcept { return 0; }
 
 private:
+    static constexpr int kYinRingSize = 1024;
+    static constexpr int kYinMaxTau   = 480;
+    static constexpr int kYinHop      = 128;
+
     void updateFilters(double xoverHz, double subLpHz, double harmCutHz, double hpfHz);
+    void updateYinPitch(double maxSubLpHz);
 
     double sampleRate { 48000.0 };
 
@@ -72,13 +78,22 @@ private:
     double cachedPhaseA { 1.0 };
     double cachedPhasePol { 1.0 };
 
-    // PLL Synth pitch-tracked sine sub-octave oscillator
+    // PLL Synth pitch-tracked sine sub-octave oscillator (4x-decimated low-band YIN)
     double pllPhase { 0.0 };
     double pllFreqHz { 35.0 };
     double pllTargetFreqHz { 35.0 };
-    int pllSamplesSinceZc { 0 };
-    std::array<double, 3> pllPeriodHist { 800.0, 800.0, 800.0 };
+    std::array<double, 3> pllFreqHist { 70.0, 70.0, 70.0 };
     int pllHistIdx { 0 };
+    std::array<float, kYinRingSize> yinRing {};
+    std::array<float, kYinRingSize> yinWork {};
+    std::array<float, kYinMaxTau + 2> yinCmndf {};
+    int yinDecim { 4 };
+    int yinDecimCount { 0 };
+    double yinDecimAccum { 0.0 };
+    int yinWritePos { 0 };
+    int yinFilled { 0 };
+    int yinHopCounter { 0 };
+    bool yinLocked { false };
 
     // Real-time sub-to-dry phase correlation & optimal phase estimator
     double corrXY { 0.0 };
@@ -91,15 +106,17 @@ private:
     // Psychoacoustic upper harmonics path (mono)
     nbundle::dsp::DcBlocker harmEvenDc;
     nbundle::dsp::DcBlocker harmOddDc;
+    nbundle::dsp::DcBlocker harmH4Dc;
     nbundle::dsp::Biquad64 harmHp1, harmHp2;
     nbundle::dsp::Biquad64 harmLp1, harmLp2;
     nbundle::dsp::AdaaTanh harmLimiter;
     double harmRmsEnv { 0.05 };
 
-    // Low-end punch / transient shaper & sub-band tightener envelopes
+    // Low-end punch / transient shaper, sub-band tightener & soft-knee sub limiter
     double fastLowEnv { 0.0 };
     double slowLowEnv { 0.0 };
     double subTightEnv { 0.0 };
+    double subLimGrDb { 0.0 };
 
     // 24 dB/oct Butterworth Sub-Sonic HPF (2 channels)
     std::array<nbundle::dsp::Biquad64, 2> subSonicHp1, subSonicHp2;
@@ -115,8 +132,10 @@ private:
     double smSubPhaseDeg { 0.0 };
     double smHarmonics { 0.45 };
     double smOddEven { -0.2 };
+    double smHarmShape { 0.0 };
     double smPunch { 0.3 };
     double smSubTight { 0.0 };
+    double smSubLimitDb { 0.0 };
     double smOrigBassGain { 1.0 };
     double smMix { 1.0 };
     double smOutGain { 1.0 };
@@ -138,5 +157,6 @@ private:
     std::atomic<float> mAutoGainDb { 0.0f };
     std::atomic<float> mPhaseCorr { 0.0f };
     std::atomic<float> mOptimalPhaseDeg { 0.0f };
+    std::atomic<float> mSubLimGrDb { 0.0f };
 };
 } // namespace NSub

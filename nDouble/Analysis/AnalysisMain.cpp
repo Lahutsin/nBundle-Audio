@@ -638,5 +638,208 @@ int main(int argc, char* argv[])
              "lE=" + std::to_string(lEnergy) + " rE=" + std::to_string(rEnergy));
     }
 
+    // Gate 13: Scale-Aware Diatonic Harmonizer (C Major: C4->E4 +4st vs D4->F4 +3st, plus 5TH/3RD)
+    {
+        auto runDiatonicNote = [](double noteHz, int harmModeIdx, int keyIdx, int scaleIdx)
+        {
+            NDoubleAudioProcessor proc;
+            proc.prepareToPlay(48000.0, 512);
+            auto& st = proc.getState();
+            setParam(st, NDouble::params::kPower, 1.0f);
+            setParam(st, NDouble::params::kVoices, 0.0f); // 2 VOICES (L1, R1 carry harmony)
+            setParam(st, NDouble::params::kHarmonyMode, static_cast<float>(harmModeIdx));
+            setParam(st, NDouble::params::kHarmKey, static_cast<float>(keyIdx));
+            setParam(st, NDouble::params::kHarmScale, static_cast<float>(scaleIdx));
+            setParam(st, NDouble::params::kDetune, 0.0f);
+            setParam(st, NDouble::params::kModulation, 0.0f);
+            setParam(st, NDouble::params::kFormantLock, 1.0f);
+            setParam(st, NDouble::params::kKillDry, 1.0f);
+            setParam(st, NDouble::params::kMix, 100.0f);
+
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            double ph = 0.0;
+            for (int b = 0; b < 32; ++b)
+            {
+                for (int i = 0; i < 512; ++i)
+                {
+                    const double t = ph++ / 48000.0;
+                    const float s = static_cast<float>(
+                        0.32 * std::sin(2.0 * juce::MathConstants<double>::pi * noteHz * t)
+                      + 0.14 * std::sin(2.0 * juce::MathConstants<double>::pi * (2.0 * noteHz) * t));
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                }
+                proc.processBlock(buf, midi);
+            }
+            return proc.getDsp().getMeterSnapshot();
+        };
+
+        const auto snapC4 = runDiatonicNote(261.6256, 5, 0, 0); // C4, 3RD UP, C Major -> +400c (E4)
+        const auto snapD4 = runDiatonicNote(293.6648, 5, 0, 0); // D4, 3RD UP, C Major -> +300c (F4)
+        const auto snapTriad = runDiatonicNote(261.6256, 9, 0, 0); // C4, 5TH/3RD, C Major -> +700c / +400c
+
+        const bool c4Ok = std::abs(snapC4.voices[0].cents - 400.0f) < 15.0f;
+        const bool d4Ok = std::abs(snapD4.voices[0].cents - 300.0f) < 15.0f;
+        const bool triadOk = std::abs(snapTriad.voices[0].cents - 700.0f) < 15.0f
+                          && std::abs(snapTriad.voices[1].cents - 400.0f) < 15.0f;
+        gate("Diatonic Harmonizer (C Major 3rd/Triad)", c4Ok && d4Ok && triadOk,
+             "C4_3rd=" + std::to_string(snapC4.voices[0].cents) + "c"
+             + " D4_3rd=" + std::to_string(snapD4.voices[0].cents) + "c"
+             + " C4_5th3rd=" + std::to_string(snapTriad.voices[0].cents) + "/" + std::to_string(snapTriad.voices[1].cents) + "c");
+    }
+
+    // Gate 14: True PSOLA Formant Spread in VOCAL LOCK Mode
+    {
+        auto measureCentroidLR = [](float formantSpreadPct, bool& lockActiveOut, double& rmsOut)
+        {
+            NDoubleAudioProcessor proc;
+            proc.prepareToPlay(48000.0, 512);
+            auto& st = proc.getState();
+            setParam(st, NDouble::params::kPower, 1.0f);
+            setParam(st, NDouble::params::kVoices, 0.0f); // 2 VOICES (L1 = +formant, R1 = -formant)
+            setParam(st, NDouble::params::kHarmonyMode, 0.0f); // UNISON
+            setParam(st, NDouble::params::kFormantLock, 1.0f); // VOCAL LOCK ON
+            setParam(st, NDouble::params::kFormantSpread, formantSpreadPct);
+            setParam(st, NDouble::params::kDetune, 0.0f);
+            setParam(st, NDouble::params::kDelaySpread, 4.0f);
+            setParam(st, NDouble::params::kModulation, 0.0f);
+            setParam(st, NDouble::params::kWidth, 100.0f);
+            setParam(st, NDouble::params::kHpf, 20.0f);
+            setParam(st, NDouble::params::kLpf, 18000.0f);
+            setParam(st, NDouble::params::kKillDry, 1.0f);
+            setParam(st, NDouble::params::kMix, 100.0f);
+
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            double ph = 0.0;
+            double numL = 0.0, denL = 0.0, numR = 0.0, denR = 0.0;
+            double prevL = 0.0, prevR = 0.0;
+            double sqSum = 0.0;
+            int count = 0;
+
+            for (int b = 0; b < 36; ++b)
+            {
+                for (int i = 0; i < 512; ++i)
+                {
+                    const double t = ph++ / 48000.0;
+                    // Vocal-like impulse-train formant around 900 Hz at F0 = 180 Hz
+                    const float s = static_cast<float>(
+                        0.22 * std::sin(2.0 * juce::MathConstants<double>::pi * 180.0 * t)
+                      + 0.25 * std::sin(2.0 * juce::MathConstants<double>::pi * 900.0 * t)
+                      + 0.18 * std::sin(2.0 * juce::MathConstants<double>::pi * 1080.0 * t));
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                }
+                proc.processBlock(buf, midi);
+                if (!checkFinite(buf))
+                    return std::pair<double, double>{ -1.0, -1.0 };
+
+                if (b >= 20)
+                {
+                    for (int i = 0; i < 512; ++i)
+                    {
+                        const double l = buf.getSample(0, i);
+                        const double r = buf.getSample(1, i);
+                        // High-frequency energy proxy via first-difference ratio (proportional to spectral centroid)
+                        const double dl = l - prevL;
+                        const double dr = r - prevR;
+                        prevL = l;
+                        prevR = r;
+                        numL += dl * dl;
+                        denL += l * l;
+                        numR += dr * dr;
+                        denR += r * r;
+                        sqSum += 0.5 * (l * l + r * r);
+                        ++count;
+                    }
+                }
+            }
+            lockActiveOut = proc.getDsp().getMeterSnapshot().vocalLockActive;
+            rmsOut = std::sqrt(sqSum / std::max(1, count));
+            const double brightL = std::sqrt(numL / std::max(1.0e-12, denL));
+            const double brightR = std::sqrt(numR / std::max(1.0e-12, denR));
+            return std::pair<double, double>{ brightL, brightR };
+        };
+
+        bool lockOn = false;
+        double rmsSpread = 0.0;
+        const auto lrSpread = measureCentroidLR(100.0f, lockOn, rmsSpread);
+        bool lockZero = false;
+        double rmsZero = 0.0;
+        const auto lrZero = measureCentroidLR(0.0f, lockZero, rmsZero);
+
+        // With +100% formantSpread in VOCAL LOCK, L (+4st formant) must be markedly brighter than R (-4st formant)
+        const bool ok = lockOn && rmsSpread > 0.05 && lrSpread.first > lrSpread.second * 1.15
+                     && std::abs(lrZero.first - lrZero.second) < 0.05;
+        gate("True PSOLA Formant Spread", ok,
+             "brightL=" + std::to_string(lrSpread.first) + " brightR=" + std::to_string(lrSpread.second)
+             + " zeroL=" + std::to_string(lrZero.first) + " zeroR=" + std::to_string(lrZero.second)
+             + " lockActive=" + std::to_string(lockOn));
+    }
+
+    // Gate 15: LR4 Low Mono Crossover (monos 90 Hz below 180 Hz, keeps 1200 Hz wide)
+    {
+        auto measureSideMidRatio = [](double freqHz, float lowMonoHz)
+        {
+            NDoubleAudioProcessor proc;
+            proc.prepareToPlay(48000.0, 512);
+            auto& st = proc.getState();
+            setParam(st, NDouble::params::kPower, 1.0f);
+            setParam(st, NDouble::params::kVoices, 0.0f);
+            setParam(st, NDouble::params::kDetune, 20.0f);
+            setParam(st, NDouble::params::kDelaySpread, 20.0f);
+            setParam(st, NDouble::params::kModulation, 0.0f);
+            setParam(st, NDouble::params::kWidth, 150.0f);
+            setParam(st, NDouble::params::kHpf, 20.0f);
+            setParam(st, NDouble::params::kLpf, 18000.0f);
+            setParam(st, NDouble::params::kLowMonoFreq, lowMonoHz);
+            setParam(st, NDouble::params::kKillDry, 1.0f);
+            setParam(st, NDouble::params::kMix, 100.0f);
+
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            double ph = 0.0;
+            double midE = 0.0, sideE = 0.0;
+
+            for (int b = 0; b < 32; ++b)
+            {
+                for (int i = 0; i < 512; ++i)
+                {
+                    const float s = 0.35f * std::sin(2.0f * juce::MathConstants<float>::pi * static_cast<float>(freqHz) * static_cast<float>(ph++) / 48000.0f);
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                }
+                proc.processBlock(buf, midi);
+                if (!checkFinite(buf))
+                    return -1.0;
+                if (b >= 16)
+                {
+                    for (int i = 0; i < 512; ++i)
+                    {
+                        const double l = buf.getSample(0, i);
+                        const double r = buf.getSample(1, i);
+                        const double m = 0.5 * (l + r);
+                        const double sd = 0.5 * (l - r);
+                        midE += m * m;
+                        sideE += sd * sd;
+                    }
+                }
+            }
+            return std::sqrt(sideE / std::max(1.0e-12, midE));
+        };
+
+        const double lowOff  = measureSideMidRatio(90.0, 20.0f);
+        const double lowOn   = measureSideMidRatio(90.0, 180.0f);
+        const double highOff = measureSideMidRatio(1200.0, 20.0f);
+        const double highOn  = measureSideMidRatio(1200.0, 180.0f);
+
+        const bool ok = (lowOff > 0.15) && (lowOn < lowOff * 0.20) && (lowOn < 0.12)
+                     && (highOff > 0.20) && (highOn > highOff * 0.75);
+        gate("LR4 Low Mono Crossover", ok,
+             "90Hz_SM(off/on)=" + std::to_string(lowOff) + "/" + std::to_string(lowOn)
+             + " 1200Hz_SM(off/on)=" + std::to_string(highOff) + "/" + std::to_string(highOn));
+    }
+
     return failures == 0 ? 0 : 1;
 }

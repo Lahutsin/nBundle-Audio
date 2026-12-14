@@ -20,10 +20,16 @@ public:
 
     void mouseDown(const juce::MouseEvent& e) override;
     void mouseDrag(const juce::MouseEvent& e) override;
+    void mouseUp(const juce::MouseEvent& e) override;
+    void mouseMove(const juce::MouseEvent& e) override;
+    void mouseDoubleClick(const juce::MouseEvent& e) override;
 
 private:
     float freqToX(float hz, const juce::Rectangle<float>& plot) const noexcept;
     float xToFreq(float x, const juce::Rectangle<float>& plot) const noexcept;
+    float sensDbToY(float db, const juce::Rectangle<float>& plot) const noexcept;
+    float yToSensDb(float y, const juce::Rectangle<float>& plot) const noexcept;
+    int   hitTestSensNode(juce::Point<float> pos, const juce::Rectangle<float>& plot) const noexcept;
     juce::Rectangle<float> getPlotArea() const noexcept;
 
     NDeEssAudioProcessor& processor;
@@ -31,6 +37,8 @@ private:
     NDeEss::SpectrumSnapshot spectrum {};
     float dragStartThresh { -20.0f };
     float dragStartY { 0.0f };
+    int   activeDragSensNode { -1 };
+    int   hoveredSensNode { -1 };
 };
 
 class NDeEssAudioProcessorEditor : public juce::AudioProcessorEditor,

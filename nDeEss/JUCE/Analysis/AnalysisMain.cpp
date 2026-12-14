@@ -321,6 +321,126 @@ int main(int argc, char* argv[])
     setParam(state, NDeEss::params::scListen, 0.0f);
     std::cout << "[SC Listen] 200 Hz: " << scLowDb << " dBFS | 6.5 kHz: " << scBandDb << " dBFS\n";
 
+    // 9. SPECTRAL Mode (1024-pt 75% OLA): Surgical 5.2 kHz attenuation vs 3.5 kHz & 7.5 kHz preservation
+    {
+        auto measureToneMagDb = [&](const std::vector<double>& sig, double targetHz) -> double
+        {
+            double re = 0.0, im = 0.0;
+            const size_t n = sig.size();
+            for (size_t i = 0; i < n; ++i)
+            {
+                const double ph = juce::MathConstants<double>::twoPi * targetHz * static_cast<double>(i) / sr;
+                const double w  = 0.5 * (1.0 - std::cos(juce::MathConstants<double>::twoPi * static_cast<double>(i) / static_cast<double>(n)));
+                re += sig[i] * w * std::cos(ph);
+                im -= sig[i] * w * std::sin(ph);
+            }
+            const double mag = (4.0 / static_cast<double>(n)) * std::hypot(re, im);
+            return 20.0 * std::log10(std::max(1.0e-9, mag));
+        };
+
+        proc.setCurrentProgram(0);
+        setParam(state, NDeEss::params::mode, static_cast<float>(NDeEss::params::kSpectral));
+        setParam(state, NDeEss::params::channelMode, static_cast<float>(NDeEss::params::kChStereo));
+        setParam(state, NDeEss::params::freq, 5200.0f);
+        setParam(state, NDeEss::params::width, 1.4f);
+        setParam(state, NDeEss::params::threshold, -11.0f);
+        setParam(state, NDeEss::params::range, 16.0f);
+        setParam(state, NDeEss::params::sharpness, 85.0f);
+        setParam(state, NDeEss::params::attack, 1.5f);
+        setParam(state, NDeEss::params::release, 60.0f);
+        setParam(state, NDeEss::params::relative, 0.0f);
+        setParam(state, NDeEss::params::sensLow, 0.0f);
+        setParam(state, NDeEss::params::sensMid, 0.0f);
+        setParam(state, NDeEss::params::sensHigh, 0.0f);
+
+        juce::AudioBuffer<float> buf(2, blockSize);
+        std::vector<double> inCap, outCap;
+        inCap.reserve(8192);
+        outCap.reserve(8192);
+        int64_t idx = 0;
+        for (int b = 0; b < 48; ++b)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const double t = static_cast<double>(idx++) / sr;
+                const double twoPi = juce::MathConstants<double>::twoPi;
+                const double s = 0.09 * std::sin(twoPi * 3500.0 * t)
+                               + 0.35 * std::sin(twoPi * 5200.0 * t)
+                               + 0.09 * std::sin(twoPi * 7500.0 * t);
+                buf.setSample(0, i, static_cast<float>(s));
+                buf.setSample(1, i, static_cast<float>(s));
+                if (b >= 32) inCap.push_back(s);
+            }
+            proc.processBlock(buf, midi);
+            if (b >= 32)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                    outCap.push_back(static_cast<double>(buf.getSample(0, i)));
+            }
+        }
+
+        const double atten3500 = measureToneMagDb(inCap, 3500.0) - measureToneMagDb(outCap, 3500.0);
+        const double atten5200 = measureToneMagDb(inCap, 5200.0) - measureToneMagDb(outCap, 5200.0);
+        const double atten7500 = measureToneMagDb(inCap, 7500.0) - measureToneMagDb(outCap, 7500.0);
+        std::cout << "[SPECTRAL Surgical] 3.5 kHz Atten: " << atten3500
+                  << " dB | 5.2 kHz Peak Atten: " << atten5200
+                  << " dB | 7.5 kHz Atten: " << atten7500 << " dB\n";
+
+        // Verify unity reconstruction when range = 0 dB
+        setParam(state, NDeEss::params::range, 0.0f);
+        const double unityOutDb = processTone(1000.0, 0.25, 24);
+        std::cout << "[SPECTRAL Unity COLA] 1 kHz Ref: " << inRefDb
+                  << " dBFS | Out: " << unityOutDb
+                  << " dBFS (Err: " << std::abs(unityOutDb - inRefDb) << " dB)\n";
+    }
+
+    // 10. SPECTRAL Mode PDC Latency Reporting (1024 smp active & bypass, reverts on VOCAL)
+    {
+        setParam(state, NDeEss::params::mode, static_cast<float>(NDeEss::params::kSpectral));
+        setParam(state, NDeEss::params::bypass, 0.0f);
+        processTone(1000.0, 0.1, 4);
+        const int specActiveLat = proc.getDsp().getLatencySamples();
+
+        setParam(state, NDeEss::params::bypass, 1.0f);
+        processTone(1000.0, 0.1, 4);
+        const int specBypassLat = proc.getDsp().getLatencySamples();
+
+        setParam(state, NDeEss::params::bypass, 0.0f);
+        setParam(state, NDeEss::params::mode, static_cast<float>(NDeEss::params::kVocal));
+        setParam(state, NDeEss::params::lookahead, 1.5f);
+        processTone(1000.0, 0.1, 4);
+        const int vocalLat = proc.getDsp().getLatencySamples();
+
+        std::cout << "[SPECTRAL PDC] Active: " << specActiveLat
+                  << " smp | Bypass: " << specBypassLat
+                  << " smp | Reverted VOCAL (1.5ms): " << vocalLat << " smp\n";
+    }
+
+    // 11. 3-Node Sensitivity Weighting Curve check in SPECTRAL & RESONANCE modes
+    {
+        setParam(state, NDeEss::params::mode, static_cast<float>(NDeEss::params::kSpectral));
+        setParam(state, NDeEss::params::freq, 5000.0f);
+        setParam(state, NDeEss::params::width, 1.2f);
+        setParam(state, NDeEss::params::threshold, -18.0f);
+        setParam(state, NDeEss::params::range, 16.0f);
+        setParam(state, NDeEss::params::sharpness, 60.0f);
+        setParam(state, NDeEss::params::relative, 0.0f);
+        setParam(state, NDeEss::params::sensLow, 0.0f);
+        setParam(state, NDeEss::params::sensHigh, 0.0f);
+
+        setParam(state, NDeEss::params::sensMid, -12.0f);
+        const double outNeg = processTone(5000.0, 0.14, 24);
+        setParam(state, NDeEss::params::sensMid, 0.0f);
+        const double outZero = processTone(5000.0, 0.14, 24);
+        setParam(state, NDeEss::params::sensMid, 12.0f);
+        const double outPos = processTone(5000.0, 0.14, 24);
+        const double ref5k = 20.0 * std::log10(0.14 / std::sqrt(2.0));
+
+        std::cout << "[3-Node Sensitivity @ 5 kHz] -12 dB GR: " << (ref5k - outNeg)
+                  << " dB | 0 dB GR: " << (ref5k - outZero)
+                  << " dB | +12 dB GR: " << (ref5k - outPos) << " dB\n";
+    }
+
     std::cout << "\nAll nDeEss DSP checks complete.\n";
     return 0;
 }

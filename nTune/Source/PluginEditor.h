@@ -103,6 +103,9 @@ private:
     juce::TextButton midiTargetBtn { "MIDI TGT" };
     juce::TextButton unvoicedBypassBtn { "CONS BYPASS" };
     juce::Slider retuneSpeedSlider;
+    juce::Slider amountSlider;
+    juce::Slider toleranceSlider;
+    juce::Slider noteTransitionSlider;
     juce::Slider humanizeSlider;
     juce::Slider vibratoSlider;
     juce::String detectKeyFeedback;
@@ -117,7 +120,7 @@ private:
 
     // Attachments
     std::unique_ptr<ButtonAttachment> powerAtt, liveModeAtt, midiTargetAtt, unvoicedBypassAtt;
-    std::unique_ptr<SliderAttachment> retuneSpeedAtt, humanizeAtt, vibratoAtt;
+    std::unique_ptr<SliderAttachment> retuneSpeedAtt, amountAtt, toleranceAtt, noteTransitionAtt, humanizeAtt, vibratoAtt;
     std::unique_ptr<SliderAttachment> formantAtt, detuneAtt, refPitchAtt, mixAtt, outputAtt;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NTuneAudioProcessorEditor)

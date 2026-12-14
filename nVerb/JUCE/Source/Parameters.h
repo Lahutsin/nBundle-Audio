@@ -32,19 +32,23 @@ inline constexpr const char* mixLock      = "mixLock";
 inline constexpr const char* outputGain   = "outputGain";
 inline constexpr const char* erLevel      = "erLevel";
 inline constexpr const char* bassMult     = "bassMult";
+inline constexpr const char* highMult     = "highMult";
 
-inline constexpr int kModeCount = 5;
+inline constexpr int kModeCount = 8;
 inline constexpr std::array<const char*, kModeCount> kModeNames {
-    "PLATE", "HALL", "ROOM", "CHAMBER", "SHIMMER"
+    "PLATE", "HALL", "ROOM", "CHAMBER", "SHIMMER", "NONLIN", "SPRING", "BLACKHOLE"
 };
 
 enum ModeIndex
 {
-    kPlate   = 0,
-    kHall    = 1,
-    kRoom    = 2,
-    kChamber = 3,
-    kShimmer = 4
+    kPlate     = 0,
+    kHall      = 1,
+    kRoom      = 2,
+    kChamber   = 3,
+    kShimmer   = 4,
+    kNonlin    = 5,
+    kSpring    = 6,
+    kBlackhole = 7
 };
 
 // Map 0..250 ms pre-delay knob onto the first 9 musical divisions of nbundle::dsp::kSyncDivNames (1/32 .. 1/4)
@@ -86,7 +90,7 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
 
     p.push_back(std::make_unique<juce::AudioParameterChoice>(
         juce::ParameterID { mode, 1 }, "Reverb Mode",
-        juce::StringArray { "PLATE", "HALL", "ROOM", "CHAMBER", "SHIMMER" }, kHall));
+        juce::StringArray { "PLATE", "HALL", "ROOM", "CHAMBER", "SHIMMER", "NONLIN", "SPRING", "BLACKHOLE" }, kHall));
 
     p.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID { decay, 1 }, "Decay",
@@ -174,6 +178,10 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     p.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID { bassMult, 1 }, "Bass Decay Mult",
         makeLog(0.5f, 2.0f, 1.0f), 1.0f));
+
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { highMult, 1 }, "High Decay Mult",
+        makeLog(0.25f, 1.5f, 1.0f), 1.0f));
 
     return { p.begin(), p.end() };
 }

@@ -21,7 +21,13 @@ constexpr std::array<std::array<float, Processor::kNumLines>, params::kModeCount
     // CHAMBER: warm, mid-sized resonant stone/wood
     { 17.9f, 22.7f, 28.3f, 35.9f, 43.1f, 52.3f, 61.1f, 73.3f },
     // SHIMMER: expansive ambient cavern for octave-up bloom
-    { 31.3f, 41.9f, 53.7f, 67.1f, 79.3f, 94.7f, 109.1f, 127.7f }
+    { 31.3f, 41.9f, 53.7f, 67.1f, 79.3f, 94.7f, 109.1f, 127.7f },
+    // NONLIN: classic 80s gated/non-linear dense drum room
+    { 8.3f, 11.9f, 15.7f, 21.1f, 26.3f, 33.7f, 41.9f, 51.1f },
+    // SPRING: dispersive helical spring tank geometry
+    { 24.1f, 27.3f, 31.7f, 35.9f, 39.1f, 43.3f, 47.9f, 52.3f },
+    // BLACKHOLE: cavernous deep modulated pitch-drift ambient space
+    { 38.7f, 51.3f, 67.9f, 83.1f, 101.3f, 119.7f, 137.9f, 157.3f }
 }};
 
 // Early reflections stereo tap times (ms) & gains for spatial depth and acoustic realism
@@ -135,16 +141,19 @@ void Processor::ShimmerShifter::clear()
     lpState = 0.0f;
 }
 
-float Processor::ShimmerShifter::processSample(float x, float lpAlpha) noexcept
+float Processor::ShimmerShifter::processSample(float x, float lpAlpha, float pitchRatio) noexcept
 {
     buf[static_cast<size_t>(writePos)] = x;
     writePos = (writePos + 1) & mask;
 
-    // For +1 octave (2x speed), delay decreases by 1 sample per output sample -> phase advances by 1/grainSamples
-    const float inc = 1.0f / static_cast<float>(grainSamples);
+    // For pitchRatio > 1 (e.g. 2.0 = +1 octave), delay decreases by (pitchRatio - 1) samples per output sample
+    // For pitchRatio < 1 (e.g. 0.99 = -17 cents), delay increases by (1 - pitchRatio) samples per output sample
+    const float inc = (pitchRatio - 1.0f) / static_cast<float>(grainSamples);
     phase += inc;
     if (phase >= 1.0f)
         phase -= 1.0f;
+    else if (phase < 0.0f)
+        phase += 1.0f;
 
     const float p1 = phase;
     const float p2 = (phase + 0.5f >= 1.0f) ? (phase - 0.5f) : (phase + 0.5f);
@@ -245,8 +254,8 @@ void Processor::prepare(const juce::dsp::ProcessSpec& spec)
         for (auto& stage : ch)
             stage.allocate(maxDiffSamp);
 
-    // FDN lines up to 260 ms (covers 127.7 ms * 1.5 size + modulation headroom)
-    const int maxFdnSamp = static_cast<int>(std::ceil(sampleRate * 0.26));
+    // FDN lines up to 300 ms (covers 157.3 ms * 1.5 size + deep Blackhole modulation headroom)
+    const int maxFdnSamp = static_cast<int>(std::ceil(sampleRate * 0.30));
     for (int i = 0; i < kNumLines; ++i)
     {
         fdnLines[static_cast<size_t>(i)].allocate(maxFdnSamp);
@@ -257,6 +266,10 @@ void Processor::prepare(const juce::dsp::ProcessSpec& spec)
 
     shimmerL.prepare(sampleRate, 0.0f);
     shimmerR.prepare(sampleRate, 0.25f);
+
+    // Resonant spring tank coil shimmer peaks (slightly offset L/R for organic stereo spring spread)
+    springTankEq[0].setPeak(sampleRate, 2150.0, 2.2, 4.0);
+    springTankEq[1].setPeak(sampleRate, 2320.0, 2.2, 4.0);
 
     historyStepSamples = std::max(128, static_cast<int>(sampleRate * 0.018)); // ~18 ms per OLED point (~2.3s window)
     lastHpfHz = -1.0f;
@@ -281,15 +294,23 @@ void Processor::reset()
     dampLpState.fill(0.0f);
     dampHpState.fill(0.0f);
     bassLpState.fill(0.0f);
+    highLpState.fill(0.0f);
     shimmerL.clear();
     shimmerR.clear();
+    for (auto& ch : springDisp)
+        for (auto& ap : ch)
+            ap.clear();
     for (int c = 0; c < 2; ++c)
     {
+        springTankEq[static_cast<size_t>(c)].reset();
         tailHpf[static_cast<size_t>(c)].reset();
         tailLpf[static_cast<size_t>(c)].reset();
         tailLowShelf[static_cast<size_t>(c)].reset();
         tailHighShelf[static_cast<size_t>(c)].reset();
     }
+
+    nonlinHoldCounter = 0;
+    nonlinGateGain = 1.0f;
 
     duckEnv = 0.0f;
     duckGainSmooth = 1.0f;
@@ -355,6 +376,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     const float pOutputGain  = std::pow(10.0f, pOutputDb * 0.05f);
     const float pErLevel     = juce::jlimit(0.0f, 1.0f, nbundle::dsp::loadFloat(apvts, params::erLevel, 50.0f) * 0.01f);
     const float pBassMult    = juce::jlimit(0.5f, 2.0f, nbundle::dsp::loadFloat(apvts, params::bassMult, 1.0f));
+    const float pHighMult    = juce::jlimit(0.25f, 1.5f, nbundle::dsp::loadFloat(apvts, params::highMult, 1.0f));
 
     const bool useExtSc = pExtSc && (sidechain != nullptr)
                        && (sidechain->getNumChannels() > 0)
@@ -402,24 +424,39 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     float modeErMix     = 0.22f;
     float modeErScale   = 1.0f;
     float shimmerMix    = 0.0f;
+    float blackholeMix  = 0.0f;
+    const bool isNonlin    = (pMode == params::kNonlin);
+    const bool isSpring    = (pMode == params::kSpring);
+    const bool isBlackhole = (pMode == params::kBlackhole);
 
     switch (pMode)
     {
-        case params::kPlate:   modeDiffBoost = 1.12f; modeModScale = 0.85f; modeLfDampHz = 85.0f; modeErMix = 0.14f; modeErScale = 0.75f; break;
-        case params::kHall:    modeDiffBoost = 1.00f; modeModScale = 1.05f; modeLfDampHz = 55.0f; modeErMix = 0.26f; modeErScale = 1.10f; break;
-        case params::kRoom:    modeDiffBoost = 0.88f; modeModScale = 0.65f; modeLfDampHz = 70.0f; modeErMix = 0.36f; modeErScale = 0.62f; break;
-        case params::kChamber: modeDiffBoost = 1.05f; modeModScale = 0.80f; modeLfDampHz = 65.0f; modeErMix = 0.30f; modeErScale = 0.88f; break;
-        case params::kShimmer: modeDiffBoost = 1.08f; modeModScale = 1.25f; modeLfDampHz = 60.0f; modeErMix = 0.16f; modeErScale = 1.15f; shimmerMix = 0.26f; break;
+        case params::kPlate:     modeDiffBoost = 1.12f; modeModScale = 0.85f; modeLfDampHz = 85.0f;  modeErMix = 0.14f; modeErScale = 0.75f; break;
+        case params::kHall:      modeDiffBoost = 1.00f; modeModScale = 1.05f; modeLfDampHz = 55.0f;  modeErMix = 0.26f; modeErScale = 1.10f; break;
+        case params::kRoom:      modeDiffBoost = 0.88f; modeModScale = 0.65f; modeLfDampHz = 70.0f;  modeErMix = 0.36f; modeErScale = 0.62f; break;
+        case params::kChamber:   modeDiffBoost = 1.05f; modeModScale = 0.80f; modeLfDampHz = 65.0f;  modeErMix = 0.30f; modeErScale = 0.88f; break;
+        case params::kShimmer:   modeDiffBoost = 1.08f; modeModScale = 1.25f; modeLfDampHz = 60.0f;  modeErMix = 0.16f; modeErScale = 1.15f; shimmerMix = 0.26f; break;
+        case params::kNonlin:    modeDiffBoost = 1.15f; modeModScale = 0.45f; modeLfDampHz = 95.0f;  modeErMix = 0.42f; modeErScale = 0.72f; break;
+        case params::kSpring:    modeDiffBoost = 0.55f; modeModScale = 0.50f; modeLfDampHz = 140.0f; modeErMix = 0.12f; modeErScale = 0.55f; break;
+        case params::kBlackhole: modeDiffBoost = 1.25f; modeModScale = 2.60f; modeLfDampHz = 42.0f;  modeErMix = 0.10f; modeErScale = 1.30f; blackholeMix = 0.24f; break;
         default: break;
     }
 
-    // Damping filter coefficients
-    const float hfAlphaBase    = 1.0f - std::exp(-kTwoPi * pDampHz / sr);
-    const float lfAlphaBase    = 1.0f - std::exp(-kTwoPi * modeLfDampHz / sr);
-    const float bassShelfAlpha = 1.0f - std::exp(-kTwoPi * 280.0f / sr);
-    const float shimmerLpAlpha = 1.0f - std::exp(-kTwoPi * 6800.0f / sr);
-    const bool  hasBassMult    = std::abs(pBassMult - 1.0f) > 1.0e-4f;
-    const float bassDecaySec   = pDecaySec * pBassMult;
+    // Damping filter coefficients + 3-band decay EQ crossovers (Low < 280 Hz, Mid, High > 3000 Hz)
+    const float hfAlphaBase      = 1.0f - std::exp(-kTwoPi * pDampHz / sr);
+    const float lfAlphaBase      = 1.0f - std::exp(-kTwoPi * modeLfDampHz / sr);
+    const float bassShelfAlpha   = 1.0f - std::exp(-kTwoPi * 280.0f / sr);
+    const float highShelfAlpha   = 1.0f - std::exp(-kTwoPi * 3000.0f / sr);
+    const float shimmerLpAlpha   = 1.0f - std::exp(-kTwoPi * 6800.0f / sr);
+    const float blackholeLpAlpha = 1.0f - std::exp(-kTwoPi * 5200.0f / sr);
+    const bool  hasBassMult      = std::abs(pBassMult - 1.0f) > 1.0e-4f;
+    const bool  hasHighMult      = std::abs(pHighMult - 1.0f) > 1.0e-4f;
+
+    // Nonlin / Gated hold duration & gate ballistics (scaled by Decay knob)
+    const float nonlinHoldSec     = juce::jlimit(0.08f, 1.80f, 0.12f + 0.18f * std::sqrt(pDecaySec));
+    const int   nonlinHoldSamples = std::max(1, static_cast<int>(nonlinHoldSec * sr));
+    const float nonlinAtkCoeff    = 1.0f - std::exp(-1.0f / (0.002f * sr));
+    const float nonlinRelCoeff    = 1.0f - std::exp(-1.0f / (0.025f * sr));
 
     // Ducking envelope coefficients
     const float duckAtkCoeff    = 1.0f - std::exp(-1.0f / (0.0025f * sr));
@@ -525,7 +562,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         erR *= erBalanceGain;
 
         // 3. Input Allpass Diffusers (4 cascaded stages per channel)
-        const float diffG = juce::jlimit(0.0f, 0.68f, smoothDiff * 0.64f * modeDiffBoost);
+        const float maxDiffG = isBlackhole ? 0.74f : 0.68f;
+        const float diffG = juce::jlimit(0.0f, maxDiffG, smoothDiff * 0.64f * modeDiffBoost);
         const float diffSizeScale = 0.65f + 0.35f * smoothSize;
         for (int s = 0; s < kNumDiff; ++s)
         {
@@ -535,12 +573,50 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             pdR = diffusers[1][static_cast<size_t>(s)].process(pdR, diffG, dR);
         }
 
+        // 3b. Spring Tank Dispersive Allpass Chain (12 cascaded 1st-order allpasses for classic spring chirp/boing)
+        if (isSpring)
+        {
+            constexpr float springDispA = 0.76f;
+            for (int s = 0; s < kSpringDispStages; ++s)
+            {
+                pdL = springDisp[0][static_cast<size_t>(s)].process(pdL, springDispA);
+                pdR = springDisp[1][static_cast<size_t>(s)].process(pdR, springDispA);
+            }
+        }
+
+        // 3c. Non-Linear / Gated Reverb Trigger & Envelope
+        float effNonlinGate = 1.0f;
+        float effMidDecaySec = pDecaySec;
+        if (isNonlin)
+        {
+            const float dryPeak = std::max(std::abs(dryL), std::abs(dryR));
+            if (dryPeak > 0.004f)
+                nonlinHoldCounter = nonlinHoldSamples;
+
+            if (nonlinHoldCounter > 0)
+            {
+                --nonlinHoldCounter;
+                nonlinGateGain += nonlinAtkCoeff * (1.0f - nonlinGateGain);
+                // Flat, dense burst envelope during the gate hold window
+                effMidDecaySec = std::max(pDecaySec * 2.5f, 4.5f);
+            }
+            else
+            {
+                nonlinGateGain += nonlinRelCoeff * (0.0f - nonlinGateGain);
+                // Steeply damp the FDN once the gate closes so tails cut off cleanly
+                effMidDecaySec = std::min(pDecaySec * 0.22f, 0.18f);
+            }
+            effNonlinGate = nonlinGateGain + smoothFreeze * (1.0f - nonlinGateGain);
+        }
+        const float effBassDecaySec = effMidDecaySec * pBassMult;
+        const float effHighDecaySec = effMidDecaySec * pHighMult;
+
         // Mute new input into the FDN when FREEZE is engaged
         const float inputInject = (1.0f - smoothFreeze) * 0.35f;
         const float inL = pdL * inputInject;
         const float inR = pdR * inputInject;
 
-        // 4. Read 8 modulated FDN delay lines + compute exact RT60 feedback gain
+        // 4. Read 8 modulated FDN delay lines + compute exact 3-band RT60 feedback gain
         const float hfAlpha = hfAlphaBase + smoothFreeze * (1.0f - hfAlphaBase); // bypass HF damping when frozen
         const float lfMix   = 1.0f - smoothFreeze;                                // bypass LF damping when frozen
 
@@ -567,23 +643,29 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             dampHpState[idx] += lfAlphaBase * (y - dampHpState[idx]);
             y = y - lfMix * 0.32f * dampHpState[idx];
 
-            // Exact RT60 decay gain: 10^(-3 * delaySec / decaySec), blended to 1.0 in FREEZE
-            // Plus 1-pole low-shelf damping (~280 Hz) for independent LF RT60 (bassMult 0.5x..2.0x)
+            // Exact 3-Band RT60 decay gain: Low (<280 Hz via bassMult), Mid (pDecaySec), High (>3000 Hz via highMult)
+            // Blended cleanly to 1.0 in FREEZE; when bassMult == 1.0 and highMult == 1.0, exact legacy Mid gain!
             const float delaySec = currentDelaySamples[idx] / sr;
-            const float decayGainMid = std::pow(10.0f, -3.0f * delaySec / pDecaySec);
+            const float decayGainMid = std::pow(10.0f, -3.0f * delaySec / effMidDecaySec);
             const float gMid = decayGainMid + smoothFreeze * (1.0f - decayGainMid);
 
             bassLpState[idx] += bassShelfAlpha * (y - bassLpState[idx]);
+            highLpState[idx] += highShelfAlpha * (y - highLpState[idx]);
+
+            float lineOut = y * gMid;
             if (hasBassMult)
             {
-                const float decayGainLow = std::pow(10.0f, -3.0f * delaySec / bassDecaySec);
+                const float decayGainLow = std::pow(10.0f, -3.0f * delaySec / effBassDecaySec);
                 const float gLow = decayGainLow + smoothFreeze * (1.0f - decayGainLow);
-                fdnRead[idx] = y * gMid + bassLpState[idx] * (gLow - gMid);
+                lineOut += bassLpState[idx] * (gLow - gMid);
             }
-            else
+            if (hasHighMult)
             {
-                fdnRead[idx] = y * gMid;
+                const float decayGainHigh = std::pow(10.0f, -3.0f * delaySec / effHighDecaySec);
+                const float gHigh = decayGainHigh + smoothFreeze * (1.0f - decayGainHigh);
+                lineOut += (y - highLpState[idx]) * (gHigh - gMid);
             }
+            fdnRead[idx] = lineOut;
             lineEnergySq += fdnRead[idx] * fdnRead[idx];
         }
 
@@ -609,15 +691,23 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         float wetL = 0.25f * (fdnRead[0] + fdnRead[2] - fdnRead[4] - fdnRead[6]);
         float wetR = 0.25f * (fdnRead[1] - fdnRead[3] + fdnRead[5] - fdnRead[7]);
 
-        // 5. Shimmer Octave-Up Feedback Path (active in SHIMMER mode)
+        // 5. Shimmer Octave-Up (+12 st) / Blackhole Detuned Pitch-Drift Feedback Path
         float shimL = 0.0f;
         float shimR = 0.0f;
         if (shimmerMix > 0.001f)
         {
             const float shimInL = wetL * (1.0f - 0.85f * smoothFreeze);
             const float shimInR = wetR * (1.0f - 0.85f * smoothFreeze);
-            shimL = shimmerL.processSample(shimInL, shimmerLpAlpha) * shimmerMix * (1.0f - smoothFreeze);
-            shimR = shimmerR.processSample(shimInR, shimmerLpAlpha) * shimmerMix * (1.0f - smoothFreeze);
+            shimL = shimmerL.processSample(shimInL, shimmerLpAlpha, 2.0f) * shimmerMix * (1.0f - smoothFreeze);
+            shimR = shimmerR.processSample(shimInR, shimmerLpAlpha, 2.0f) * shimmerMix * (1.0f - smoothFreeze);
+        }
+        else if (blackholeMix > 0.001f)
+        {
+            // Lush stereo detuned pitch-drift (-17 cents L / +17 cents R) for expansive Blackhole cloud bloom
+            const float bhInL = wetL * (1.0f - 0.85f * smoothFreeze);
+            const float bhInR = wetR * (1.0f - 0.85f * smoothFreeze);
+            shimL = shimmerL.processSample(bhInL, blackholeLpAlpha, 0.990f) * blackholeMix * (1.0f - smoothFreeze);
+            shimR = shimmerR.processSample(bhInR, blackholeLpAlpha, 1.010f) * blackholeMix * (1.0f - smoothFreeze);
         }
 
         // 6. Orthonormal 8x8 Hadamard Feedback Matrix + Input/Shimmer Injection
@@ -637,6 +727,18 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         // Blend Early Reflections into the wet reverb bus before Tail EQ
         wetL += erL;
         wetR += erR;
+
+        // Mode-specific wet bus shaping (NONLIN gate & SPRING resonant tank shimmer)
+        if (isNonlin)
+        {
+            wetL *= effNonlinGate;
+            wetR *= effNonlinGate;
+        }
+        else if (isSpring)
+        {
+            wetL = static_cast<float>(springTankEq[0].process(static_cast<double>(wetL)));
+            wetR = static_cast<float>(springTankEq[1].process(static_cast<double>(wetR)));
+        }
 
         // 7. 64-bit Tail EQ (HPF + LPF + Low Shelf + High Shelf)
         double eqL = static_cast<double>(wetL);

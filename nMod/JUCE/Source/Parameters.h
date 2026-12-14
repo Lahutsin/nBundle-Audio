@@ -14,7 +14,10 @@ inline constexpr const char* syncDiv  = "syncDiv";
 inline constexpr const char* depth    = "depth";
 inline constexpr const char* feedback = "feedback";
 inline constexpr const char* envMod       = "envMod";
+inline constexpr const char* envInvert    = "envInvert";
+inline constexpr const char* extSc        = "extSc";
 inline constexpr const char* tzf          = "tzf";
+inline constexpr const char* barberpole   = "barberpole";
 inline constexpr const char* voices       = "voices";
 inline constexpr const char* lfoShape     = "lfoShape";
 inline constexpr const char* centerFreq   = "centerFreq";
@@ -60,6 +63,19 @@ inline constexpr int kLfoShapeCount = 3;
 
 inline constexpr std::array<const char*, kLfoShapeCount> kLfoShapeNames {
     "SINE", "TRI", "DRIFT"
+};
+
+inline constexpr int kBarberpoleOff   = 0;
+inline constexpr int kBarberpoleUp    = 1;
+inline constexpr int kBarberpoleDown  = 2;
+inline constexpr int kBarberpoleCount = 3;
+
+inline constexpr std::array<const char*, kBarberpoleCount> kBarberpoleNames {
+    "OFF", "UP", "DOWN"
+};
+
+inline constexpr std::array<const char*, kBarberpoleCount> kBarberpoleShortNames {
+    "BP: OFF", "BP: UP", "BP: DN"
 };
 
 inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
@@ -158,6 +174,18 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
 
     p.push_back(std::make_unique<juce::AudioParameterBool>(
         juce::ParameterID(harmonicTrem, 1), "Harmonic Tremolo", false));
+
+    juce::StringArray barberpoleChoices;
+    for (const auto* b : kBarberpoleNames)
+        barberpoleChoices.add(b);
+    p.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID(barberpole, 1), "Barberpole Phaser", barberpoleChoices, kBarberpoleOff));
+
+    p.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID(extSc, 1), "External Sidechain", false));
+
+    p.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID(envInvert, 1), "Env Duck", false));
 
     return { p.begin(), p.end() };
 }

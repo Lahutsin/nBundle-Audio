@@ -98,6 +98,7 @@ private:
         juce::Slider gainSlider;
         juce::ToggleButton soloBtn { "S" };
         juce::ToggleButton muteBtn { "M" };
+        std::array<juce::TextButton, NTraShaper::params::kShapeCount> shapeBtns;
 
         std::unique_ptr<SliderAttachment> attackAtt;
         std::unique_ptr<SliderAttachment> sustainAtt;
@@ -107,7 +108,9 @@ private:
     };
     std::array<BandControls, NTraShaper::params::kNumBands> bands;
 
-    // Output controls
+    // Tone Tilt & Output controls
+    juce::Slider attTiltSlider;
+    juce::Slider susTiltSlider;
     juce::Slider mixSlider;
     juce::Slider clipCeilingSlider;
     juce::Slider outputSlider;
@@ -115,7 +118,7 @@ private:
     // APVTS attachments
     std::unique_ptr<ButtonAttachment> powerAtt, extScAtt, lookaheadAtt, deltaAtt, clipAtt, autoAtt;
     std::unique_ptr<SliderAttachment> lowXoverAtt, highXoverAtt, speedAtt, sustainSpeedAtt, scHpfAtt, scLpfAtt;
-    std::unique_ptr<SliderAttachment> mixAtt, clipCeilingAtt, outputAtt;
+    std::unique_ptr<SliderAttachment> attTiltAtt, susTiltAtt, mixAtt, clipCeilingAtt, outputAtt;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NTraShaperAudioProcessorEditor)
 };

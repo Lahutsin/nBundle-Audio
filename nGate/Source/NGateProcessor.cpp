@@ -20,6 +20,8 @@ void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
 
     detAttCoeff = 1.0 - std::exp(-1.0 / (sr * 0.0001)); // 0.1 ms fast peak capture
     detRelCoeff = 1.0 - std::exp(-1.0 / (sr * 0.008));  // 8 ms smooth release to prevent zero-crossing chatter
+    transFastCoeff = 1.0 - std::exp(-1.0 / (sr * 0.0004)); // 0.4 ms fast envelope tracker
+    transSlowCoeff = 1.0 - std::exp(-1.0 / (sr * 0.018));  // 18 ms slow reference tracker
     historyHopSamples = std::max(64, static_cast<int>(std::round(sr / 125.0))); // ~8 ms per history point
 
     midiOutScratch.ensureSize(1024);
@@ -27,6 +29,7 @@ void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
     lastScHpfHz = -1.0;
     lastScLpfHz = -1.0;
     lastScSlope = -1;
+    lastSplitFreqHz = -1.0;
     reset();
 }
 
@@ -40,11 +43,17 @@ void Processor::reset() noexcept
     for (auto& f : scLpfB) f.reset();
     for (auto& f : dynCloseLpf)
         f.reset();
+    for (auto& f : splitLpfA) f.reset();
+    for (auto& f : splitLpfB) f.reset();
+    for (auto& f : splitHpfA) f.reset();
+    for (auto& f : splitHpfB) f.reset();
     for (auto& ch : gateCh)
         ch.reset();
 
     wasHpfActive = false;
     wasLpfActive = false;
+    wasSplitGateActive = false;
+    smoothedSplitGate = 0.0;
 
     smoothedLookaheadSamples = 0.0;
     bypassBlend = 1.0;
@@ -103,6 +112,9 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     const bool midiTrigger = nbundle::dsp::loadBool(apvts, params::kMidiTrigger, false);
     const bool midiOut     = nbundle::dsp::loadBool(apvts, params::kMidiOut, false);
     const int midiNote     = std::clamp(nbundle::dsp::loadInt(apvts, params::kMidiNote, 36), 0, 127);
+    const int trigMode     = std::clamp(nbundle::dsp::loadInt(apvts, params::kTrigMode, 0), 0, params::kTrigModeCount - 1);
+    const bool splitGate   = nbundle::dsp::loadBool(apvts, params::kSplitGate, false);
+    const double splitFreqHz = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kSplitFreq, 800.0f)), 150.0, 4000.0);
 
     const bool sc24dB = (scSlope == 1);
     const bool hpfActive = (scHpfHz > 21.0);
@@ -157,6 +169,27 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     wasHpfActive = hpfActive;
     wasLpfActive = lpfActive;
 
+    // Update LR4 Split-Band crossover coefficients (two cascaded 2nd-order Butterworth stages -> phase-coherent unity sum)
+    if (std::abs(splitFreqHz - lastSplitFreqHz) > 0.5)
+    {
+        lastSplitFreqHz = splitFreqHz;
+        for (int c = 0; c < 2; ++c)
+        {
+            splitLpfA[static_cast<size_t>(c)].setLowpass(sr, splitFreqHz, kInvSqrt2);
+            splitLpfB[static_cast<size_t>(c)].setLowpass(sr, splitFreqHz, kInvSqrt2);
+            splitHpfA[static_cast<size_t>(c)].setHighpass(sr, splitFreqHz, kInvSqrt2);
+            splitHpfB[static_cast<size_t>(c)].setHighpass(sr, splitFreqHz, kInvSqrt2);
+        }
+    }
+    if (splitGate && !wasSplitGateActive)
+    {
+        for (auto& f : splitLpfA) f.reset();
+        for (auto& f : splitLpfB) f.reset();
+        for (auto& f : splitHpfA) f.reset();
+        for (auto& f : splitHpfB) f.reset();
+    }
+    wasSplitGateActive = splitGate;
+
     const bool hasExtSc = extScReq && (sidechainBuffer != nullptr)
                           && (sidechainBuffer->getNumChannels() > 0)
                           && (sidechainBuffer->getNumSamples() == numSamples);
@@ -164,6 +197,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     const double targetLookSamples = lookMs * 0.001 * sr;
     const double attCoeff = 1.0 - std::exp(-1.0 / (sr * attackMs * 0.001));
     const double relCoeff = 1.0 - std::exp(-1.0 / (sr * relMs * 0.001));
+    const double highRelMs = std::max(2.0, relMs * 0.35);
+    const double highRelCoeff = 1.0 - std::exp(-1.0 / (sr * highRelMs * 0.001));
     const int holdSamples = static_cast<int>(std::round(holdMs * 0.001 * sr));
     const double closeThreshDb = threshDb - hystDb;
 
@@ -175,6 +210,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     const double bypassTarget = power ? 1.0 : 0.0;
     const double scListenTarget = scListen ? 1.0 : 0.0;
     const double deltaTarget = delta ? 1.0 : 0.0;
+    const double splitGateTarget = splitGate ? 1.0 : 0.0;
     const double smoothCoeff = 1.0 - std::exp(-1.0 / (sr * 0.005)); // 5 ms click-free smoothing
     const double lookSmoothCoeff = 1.0 - std::exp(-1.0 / (sr * 0.015));
 
@@ -183,6 +219,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         bypassBlend = bypassTarget;
         smoothedScListen = scListenTarget;
         smoothedDelta = deltaTarget;
+        smoothedSplitGate = splitGateTarget;
         smoothedMix = mix;
         smoothedOutGain = outGain;
         smoothedLookaheadSamples = targetLookSamples;
@@ -205,7 +242,20 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         const double detC = (detAbs > ch.detectorEnv) ? detAttCoeff : detRelCoeff;
         ch.detectorEnv += detC * (detAbs - ch.detectorEnv);
 
-        const double keyDb = std::clamp(nbundle::dsp::linToDb(ch.detectorEnv), -96.0, 12.0);
+        // Dual-time-constant transient slope detector (0.4 ms fast vs 18 ms slow on peak-captured envelope)
+        ch.envFast += transFastCoeff * (ch.detectorEnv - ch.envFast);
+        ch.envSlow += transSlowCoeff * (ch.detectorEnv - ch.envSlow);
+
+        double keyDb = std::clamp(nbundle::dsp::linToDb(ch.detectorEnv), -96.0, 12.0);
+        if (trigMode == params::kTrigTransient)
+        {
+            const double fastDb = nbundle::dsp::linToDb(std::max(1.0e-4, ch.envFast));
+            const double slowDb = nbundle::dsp::linToDb(std::max(1.0e-4, ch.envSlow));
+            const double deltaDb = std::max(0.0, fastDb - slowDb);
+            // Map positive attack slope (envFast - envSlow) onto intuitive -72..0 dB trigger scale
+            // (+2.25 dB transient jump -> -36 dB default threshold; steady bleed ~0 dB -> -72 dB)
+            keyDb = std::clamp(-72.0 + deltaDb * 16.0, -80.0, 0.0);
+        }
         double targetGainDb = 0.0;
 
         if (midiTrigger)
@@ -333,14 +383,22 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             }
         }
 
-        // Ballistics
+        // Ballistics (Low/full-band uses 1.0x release; High split-band uses 0.35x release)
         double envCoeff = relCoeff;
+        double envCoeffHigh = highRelCoeff;
         if (mode == params::kDuckGate)
-            envCoeff = (targetGainDb < ch.currentGainDb) ? attCoeff : relCoeff;
+        {
+            envCoeff     = (targetGainDb < ch.currentGainDb) ? attCoeff : relCoeff;
+            envCoeffHigh = (targetGainDb < ch.highGainDb)    ? attCoeff : highRelCoeff;
+        }
         else
-            envCoeff = (targetGainDb > ch.currentGainDb) ? attCoeff : relCoeff;
+        {
+            envCoeff     = (targetGainDb > ch.currentGainDb) ? attCoeff : relCoeff;
+            envCoeffHigh = (targetGainDb > ch.highGainDb)    ? attCoeff : highRelCoeff;
+        }
 
-        ch.currentGainDb += envCoeff * (targetGainDb - ch.currentGainDb);
+        ch.currentGainDb += envCoeff     * (targetGainDb - ch.currentGainDb);
+        ch.highGainDb    += envCoeffHigh * (targetGainDb - ch.highGainDb);
         return keyDb;
     };
 
@@ -383,6 +441,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         bypassBlend              += smoothCoeff * (bypassTarget - bypassBlend);
         smoothedScListen         += smoothCoeff * (scListenTarget - smoothedScListen);
         smoothedDelta            += smoothCoeff * (deltaTarget - smoothedDelta);
+        smoothedSplitGate        += smoothCoeff * (splitGateTarget - smoothedSplitGate);
         smoothedMix              += smoothCoeff * (mix - smoothedMix);
         smoothedOutGain          += smoothCoeff * (outGain - smoothedOutGain);
         smoothedLookaheadSamples += lookSmoothCoeff * (targetLookSamples - smoothedLookaheadSamples);
@@ -444,6 +503,21 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             return x;
         };
 
+        auto applyGateChannel = [&](int chIdx, double x, double gainLinLow, double gainLinHigh) noexcept -> double
+        {
+            const size_t idx = static_cast<size_t>(chIdx);
+            const double filtered = applyDynClose(x, gainLinLow, dynCloseLpf[idx]);
+            const double fullOut = filtered * gainLinLow;
+            if (smoothedSplitGate > 1.0e-5)
+            {
+                const double lowBand  = splitLpfB[idx].process(splitLpfA[idx].process(filtered));
+                const double highBand = splitHpfB[idx].process(splitHpfA[idx].process(filtered));
+                const double splitOut = lowBand * gainLinLow + highBand * gainLinHigh;
+                return fullOut + smoothedSplitGate * (splitOut - fullOut);
+            }
+            return fullOut;
+        };
+
         if (isMidSide)
         {
             const double dryM = (dryL + dryR) * kInvSqrt2;
@@ -454,11 +528,13 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             const double keyDbM = updateGateChannel(gateCh[0], std::abs(keyM), midiOpen);
             const double keyDbS = updateGateChannel(gateCh[1], std::abs(keyS), midiOpen);
 
-            const double gainLinM = nbundle::dsp::dbToLin(gateCh[0].currentGainDb);
-            const double gainLinS = nbundle::dsp::dbToLin(gateCh[1].currentGainDb);
+            const double gainLinM  = nbundle::dsp::dbToLin(gateCh[0].currentGainDb);
+            const double gainLinMH = nbundle::dsp::dbToLin(gateCh[0].highGainDb);
+            const double gainLinS  = nbundle::dsp::dbToLin(gateCh[1].currentGainDb);
+            const double gainLinSH = nbundle::dsp::dbToLin(gateCh[1].highGainDb);
 
-            const double outM = applyDynClose(dryM, gainLinM, dynCloseLpf[0]) * gainLinM;
-            const double outS = applyDynClose(dryS, gainLinS, dynCloseLpf[1]) * gainLinS;
+            const double outM = applyGateChannel(0, dryM, gainLinM, gainLinMH);
+            const double outS = applyGateChannel(1, dryS, gainLinS, gainLinSH);
 
             wetL = (outM + outS) * kInvSqrt2 * smoothedOutGain;
             wetR = (outM - outS) * kInvSqrt2 * smoothedOutGain;
@@ -474,14 +550,13 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             const double keyDbL = updateGateChannel(gateCh[0], std::abs(filtKeyL), midiOpen);
             const double keyDbR = updateGateChannel(gateCh[1], std::abs(filtKeyR), midiOpen);
 
-            const double gainLinL = nbundle::dsp::dbToLin(gateCh[0].currentGainDb);
-            const double gainLinR = nbundle::dsp::dbToLin(gateCh[1].currentGainDb);
+            const double gainLinL  = nbundle::dsp::dbToLin(gateCh[0].currentGainDb);
+            const double gainLinLH = nbundle::dsp::dbToLin(gateCh[0].highGainDb);
+            const double gainLinR  = nbundle::dsp::dbToLin(gateCh[1].currentGainDb);
+            const double gainLinRH = nbundle::dsp::dbToLin(gateCh[1].highGainDb);
 
-            const double filteredL = applyDynClose(dryL, gainLinL, dynCloseLpf[0]);
-            const double filteredR = applyDynClose(dryR, gainLinR, dynCloseLpf[1]);
-
-            wetL = filteredL * gainLinL * smoothedOutGain;
-            wetR = filteredR * gainLinR * smoothedOutGain;
+            wetL = applyGateChannel(0, dryL, gainLinL, gainLinLH) * smoothedOutGain;
+            wetR = applyGateChannel(1, dryR, gainLinR, gainLinRH) * smoothedOutGain;
 
             keyDb = std::max(keyDbL, keyDbR);
             dispGainDb = 0.5 * (gateCh[0].currentGainDb + gateCh[1].currentGainDb);
@@ -495,12 +570,11 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             keyDb = updateGateChannel(gateCh[0], detAbs, midiOpen);
             gateCh[1] = gateCh[0];
 
-            const double gainLin = nbundle::dsp::dbToLin(gateCh[0].currentGainDb);
-            const double filteredL = applyDynClose(dryL, gainLin, dynCloseLpf[0]);
-            const double filteredR = isStereo ? applyDynClose(dryR, gainLin, dynCloseLpf[1]) : filteredL;
+            const double gainLin     = nbundle::dsp::dbToLin(gateCh[0].currentGainDb);
+            const double gainLinHigh = nbundle::dsp::dbToLin(gateCh[0].highGainDb);
 
-            wetL = filteredL * gainLin * smoothedOutGain;
-            wetR = filteredR * gainLin * smoothedOutGain;
+            wetL = applyGateChannel(0, dryL, gainLin, gainLinHigh) * smoothedOutGain;
+            wetR = isStereo ? (applyGateChannel(1, dryR, gainLin, gainLinHigh) * smoothedOutGain) : wetL;
 
             dispGainDb = gateCh[0].currentGainDb;
             dispState = gateCh[0].gateState;

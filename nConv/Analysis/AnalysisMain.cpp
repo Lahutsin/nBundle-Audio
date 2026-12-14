@@ -617,6 +617,201 @@ int main(int argc, char* argv[])
         allPass = allPass && ok;
     }
 
+    // Gate 13: LUFS Auto-Normalize keeps wet RMS within +/- 1.5 dB between quiet and loud IR
+    std::cout << "[Gate 13] Testing LUFS Auto-Normalize (quiet vs loud IR)...\n";
+    {
+        auto measureSineWetDb = [](float irAmp, bool autoNormOn) -> double
+        {
+            NConvAudioProcessor proc;
+            proc.prepareToPlay(48000.0, 512);
+            auto& st = proc.getState();
+            setParam(st, NConv::params::kPower, 1.0f);
+            setParam(st, NConv::params::kPreDelay, 0.0f);
+            setParam(st, NConv::params::kKillDry, 1.0f);
+            setParam(st, NConv::params::kHpf, 20.0f);
+            setParam(st, NConv::params::kLpf, 20000.0f);
+            setParam(st, NConv::params::kIrAutoNorm, autoNormOn ? 1.0f : 0.0f);
+
+            juce::AudioBuffer<float> ir(2, 1024);
+            ir.clear();
+            ir.setSample(0, 8, irAmp);
+            ir.setSample(1, 8, irAmp);
+            proc.getDsp().loadCustomIrBuffer(ir, 48000.0, "TestIR", false);
+            settleConvolution(proc);
+
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            double ph = 0.0;
+            std::vector<float> out;
+            out.reserve(8 * 512);
+            for (int b = 0; b < 14; ++b)
+            {
+                for (int i = 0; i < 512; ++i)
+                {
+                    const float s = 0.5f * std::sin(2.0f * juce::MathConstants<float>::pi * 1000.0f * static_cast<float>(ph++) / 48000.0f);
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                }
+                proc.processBlock(buf, midi);
+                if (b >= 6)
+                {
+                    for (int i = 0; i < 512; ++i)
+                        out.push_back(buf.getSample(0, i));
+                }
+            }
+            return 20.0 * std::log10(std::max(1.0e-9, bufferRms(out)));
+        };
+
+        // Quiet IR (peak 5e-5 -> sumSq = 2.5e-9 < 1e-8 so raw JUCE Normalise skips it) vs Loud IR (peak 0.85)
+        const double quietOffDb = measureSineWetDb(5.0e-5f, false);
+        const double loudOffDb  = measureSineWetDb(0.85f,   false);
+        const double quietOnDb  = measureSineWetDb(5.0e-5f, true);
+        const double loudOnDb   = measureSineWetDb(0.85f,   true);
+        const double diffOnDb   = std::abs(quietOnDb - loudOnDb);
+
+        NConvAudioProcessor defProc;
+        const bool defaultOff = !nbundle::dsp::loadBool(defProc.getState(), NConv::params::kIrAutoNorm, true);
+
+        const bool ok = defaultOff && std::abs(quietOffDb - loudOffDb) > 12.0 && diffOnDb <= 1.5;
+        std::cout << "  DefaultOff=" << (defaultOff ? "OK" : "FAIL")
+                  << ", AutoNorm OFF (quiet=" << std::fixed << std::setprecision(2) << quietOffDb
+                  << " dB, loud=" << loudOffDb << " dB)"
+                  << ", AutoNorm ON (quiet=" << quietOnDb << " dB, loud=" << loudOnDb
+                  << " dB, diff=" << diffOnDb << " dB)"
+                  << (ok ? " [PASS]" : " [FAIL]") << "\n";
+        allPass = allPass && ok;
+    }
+
+    // Gate 14: 3-Band Tail EQ (Low 220 Hz, Mid 1.2 kHz, High 4.5 kHz) accuracy
+    std::cout << "[Gate 14] Testing 3-Band Tail EQ (Low/Mid/High)...\n";
+    {
+        auto measureToneDb = [](double freqHz, float lowDb, float midDb, float highDb) -> double
+        {
+            NConvAudioProcessor proc;
+            proc.prepareToPlay(48000.0, 512);
+            auto& st = proc.getState();
+            setParam(st, NConv::params::kPower, 1.0f);
+            setParam(st, NConv::params::kPreDelay, 0.0f);
+            setParam(st, NConv::params::kKillDry, 1.0f);
+            setParam(st, NConv::params::kHpf, 20.0f);
+            setParam(st, NConv::params::kLpf, 20000.0f);
+            setParam(st, NConv::params::kEqLowGain, lowDb);
+            setParam(st, NConv::params::kEqMidGain, midDb);
+            setParam(st, NConv::params::kEqHighGain, highDb);
+
+            juce::AudioBuffer<float> ir(2, 1024);
+            ir.clear();
+            ir.setSample(0, 0, 1.0f);
+            ir.setSample(1, 0, 1.0f);
+            proc.getDsp().loadCustomIrBuffer(ir, 48000.0, "Dirac", false);
+            settleConvolution(proc);
+
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            double ph = 0.0;
+            std::vector<float> out;
+            out.reserve(8 * 512);
+            for (int b = 0; b < 16; ++b)
+            {
+                for (int i = 0; i < 512; ++i)
+                {
+                    const float s = 0.35f * static_cast<float>(std::sin(2.0 * juce::MathConstants<double>::pi * freqHz * (ph++) / 48000.0));
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                }
+                proc.processBlock(buf, midi);
+                if (b >= 8)
+                {
+                    for (int i = 0; i < 512; ++i)
+                        out.push_back(buf.getSample(0, i));
+                }
+            }
+            return 20.0 * std::log10(std::max(1.0e-9, bufferRms(out)));
+        };
+
+        const double lowRef   = measureToneDb(80.0,    0.0f,  0.0f,  0.0f);
+        const double lowBoost = measureToneDb(80.0,    6.0f,  0.0f,  0.0f) - lowRef;
+        const double lowCut   = measureToneDb(80.0,   -6.0f,  0.0f,  0.0f) - lowRef;
+
+        const double midRef   = measureToneDb(1200.0,  0.0f,  0.0f,  0.0f);
+        const double midBoost = measureToneDb(1200.0,  0.0f,  6.0f,  0.0f) - midRef;
+        const double midCut   = measureToneDb(1200.0,  0.0f, -6.0f,  0.0f) - midRef;
+
+        const double hiRef    = measureToneDb(10000.0, 0.0f,  0.0f,  0.0f);
+        const double hiBoost  = measureToneDb(10000.0, 0.0f,  0.0f,  6.0f) - hiRef;
+        const double hiCut    = measureToneDb(10000.0, 0.0f,  0.0f, -6.0f) - hiRef;
+
+        const bool lowOk = (lowBoost > 4.5 && lowBoost < 6.8) && (lowCut < -4.5 && lowCut > -6.8);
+        const bool midOk = (midBoost > 5.2 && midBoost < 6.8) && (midCut < -5.2 && midCut > -6.8);
+        const bool hiOk  = (hiBoost  > 4.5 && hiBoost  < 6.8) && (hiCut  < -4.5 && hiCut  > -6.8);
+        const bool ok = lowOk && midOk && hiOk;
+        std::cout << "  Low@80Hz (+" << lowBoost << "/" << lowCut << " dB), "
+                  << "Mid@1.2kHz (+" << midBoost << "/" << midCut << " dB), "
+                  << "High@10kHz (+" << hiBoost << "/" << hiCut << " dB)"
+                  << (ok ? " [PASS]" : " [FAIL]") << "\n";
+        allPass = allPass && ok;
+    }
+
+    // Gate 15: Custom IR Folder Prev/Next Natural-Sort Browser
+    std::cout << "[Gate 15] Testing Custom IR Folder Prev/Next Browser...\n";
+    {
+        auto tmpDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                          .getChildFile("nconv_ir_browser_test_" + juce::String(juce::Time::currentTimeMillis()));
+        tmpDir.createDirectory();
+
+        auto writeTinyWav = [](const juce::File& f, float amp) -> bool
+        {
+            juce::WavAudioFormat wav;
+            std::unique_ptr<juce::OutputStream> stream(f.createOutputStream());
+            if (!stream)
+                return false;
+            auto writer = wav.createWriterFor(stream,
+                juce::AudioFormatWriterOptions()
+                    .withSampleRate(48000.0)
+                    .withNumChannels(2)
+                    .withBitsPerSample(24));
+            if (!writer)
+                return false;
+            juce::AudioBuffer<float> buf(2, 256);
+            buf.clear();
+            buf.setSample(0, 4, amp);
+            buf.setSample(1, 4, amp);
+            return writer->writeFromAudioSampleBuffer(buf, 0, 256);
+        };
+
+        const auto f1  = tmpDir.getChildFile("cab_1.wav");
+        const auto f2  = tmpDir.getChildFile("cab_2.wav");
+        const auto f10 = tmpDir.getChildFile("cab_10.wav");
+        const bool wroteOk = writeTinyWav(f1, 0.8f) && writeTinyWav(f2, 0.7f) && writeTinyWav(f10, 0.6f);
+
+        NConvAudioProcessor proc;
+        proc.prepareToPlay(48000.0, 512);
+        juce::String err;
+        const bool loadOk = wroteOk && proc.loadCustomIr(f1, err, false);
+        const int cnt = proc.getDsp().getCustomIrFolderCount(false);
+        const int idx0 = proc.getDsp().getCustomIrFolderIndex(false);
+        const bool step1 = proc.stepCustomIr(1, err, false);
+        const auto name1 = proc.getDsp().getCustomIrName(false);
+        const bool step2 = proc.stepCustomIr(1, err, false);
+        const auto name2 = proc.getDsp().getCustomIrName(false);
+        const bool stepWrap = proc.stepCustomIr(1, err, false);
+        const auto nameWrap = proc.getDsp().getCustomIrName(false);
+        const bool stepBack = proc.stepCustomIr(-1, err, false);
+        const auto nameBack = proc.getDsp().getCustomIrName(false);
+
+        tmpDir.deleteRecursively();
+
+        const bool ok = loadOk && cnt == 3 && idx0 == 0
+                     && step1 && name1 == "cab_2"
+                     && step2 && name2 == "cab_10"
+                     && stepWrap && nameWrap == "cab_1"
+                     && stepBack && nameBack == "cab_10";
+        std::cout << "  count=" << cnt << ", order=(" << name1 << " -> " << name2
+                  << " -> " << nameWrap << " <- " << nameBack << ")"
+                  << (ok ? " [PASS]" : " [FAIL]") << "\n";
+        allPass = allPass && ok;
+    }
+
     std::cout << "=== Overall: " << (allPass ? "ALL GATES PASSED" : "FAILED") << " ===\n";
     return allPass ? 0 : 1;
 }

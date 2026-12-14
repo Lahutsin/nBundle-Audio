@@ -128,7 +128,7 @@ int main(int argc, char* argv[])
 
     std::cout << "=== nFilter Offline DSP Verification ===\n";
 
-    // Gate 1: All 6 filter modes finite & active
+    // Gate 1: All 7 filter modes finite & active
     for (int mode = 0; mode < NFilter::params::kFilterModeCount; ++mode)
     {
         NFilterAudioProcessor proc;
@@ -536,6 +536,197 @@ int main(int argc, char* argv[])
         std::cout << "[Gate 11] MIDI Key-Track & Retrig: stepBefore=" << stepBefore
                   << ", stepAfter=" << stepAfter << ", trackedFc=" << std::fixed << std::setprecision(1)
                   << trackedFc << " Hz -> " << (pass ? "PASS" : "FAIL") << "\n";
+    }
+
+    // Gate 12: Dedicated 3-Band FORMANT Mode (A vs I Vowel Morphing)
+    {
+        auto measureFormantTone = [&](float cutoffHz, double probeFreqHz) -> double
+        {
+            NFilterAudioProcessor proc;
+            proc.prepareToPlay(kSr, kBlock);
+            auto& st = proc.getState();
+            setParam(st, NFilter::params::kPower, 1.0f);
+            setParam(st, NFilter::params::kFilterMode, 6.0f); // FORMANT
+            setParam(st, NFilter::params::kFilterRouting, 0.0f);
+            setParam(st, NFilter::params::kCutoff, cutoffHz);
+            setParam(st, NFilter::params::kResonance, 75.0f);
+            setParam(st, NFilter::params::kDrive, 0.0f);
+            setParam(st, NFilter::params::kMix, 100.0f);
+            setParam(st, NFilter::params::kLfoDepth, 0.0f);
+            setParam(st, NFilter::params::kEnvDepth, 0.0f);
+            setParam(st, NFilter::params::kStepDepth, 0.0f);
+
+            juce::AudioBuffer<float> buf(2, kBlock);
+            juce::MidiBuffer midi;
+            double ph = 0.0;
+            for (int blk = 0; blk < 20; ++blk)
+            {
+                fillSine(buf, probeFreqHz, 0.4, kSr, ph);
+                proc.processBlock(buf, midi);
+            }
+            return bufferRms(buf);
+        };
+
+        // Cutoff=20Hz -> Vowel A (F1=730, F2=1090, F3=2440)
+        // Cutoff=632.5Hz -> Vowel I (F1=270, F2=2290, F3=3010)
+        const double rmsA_730  = measureFormantTone(20.0f, 730.0);
+        const double rmsA_270  = measureFormantTone(20.0f, 270.0);
+        const double rmsA_1600 = measureFormantTone(20.0f, 1600.0);
+        const double rmsA_2440 = measureFormantTone(20.0f, 2440.0);
+
+        const double rmsI_270  = measureFormantTone(632.5f, 270.0);
+        const double rmsI_730  = measureFormantTone(632.5f, 730.0);
+        const double rmsI_2290 = measureFormantTone(632.5f, 2290.0);
+
+        const bool passA = (rmsA_730 > rmsA_270 * 2.0) && (rmsA_2440 > rmsA_1600 * 1.4);
+        const bool passI = (rmsI_270 > rmsI_730 * 2.0) && (rmsI_2290 > rmsI_730 * 1.8);
+        const bool passMorph = (rmsA_730 > rmsI_730 * 2.0) && (rmsI_270 > rmsA_270 * 2.0);
+        const bool pass = passA && passI && passMorph;
+        allPass = allPass && pass;
+        std::cout << "[Gate 12] FORMANT 3-Peak Morph (A: 730Hz=" << std::fixed << std::setprecision(4) << rmsA_730
+                  << ", 270Hz=" << rmsA_270 << ", 2440Hz=" << rmsA_2440
+                  << " | I: 270Hz=" << rmsI_270 << ", 730Hz=" << rmsI_730 << ", 2290Hz=" << rmsI_2290
+                  << ") -> " << (pass ? "PASS" : "FAIL") << "\n";
+    }
+
+    // Gate 13: Drive Routing (PRE vs POST vs BOTH)
+    {
+        auto renderDriveMode = [&](int drivePos, std::vector<float>& outSamples) -> bool
+        {
+            NFilterAudioProcessor proc;
+            proc.prepareToPlay(kSr, kBlock);
+            auto& st = proc.getState();
+            setParam(st, NFilter::params::kPower, 1.0f);
+            setParam(st, NFilter::params::kFilterMode, 0.0f); // LP 24dB
+            setParam(st, NFilter::params::kCutoff, 600.0f);
+            setParam(st, NFilter::params::kResonance, 72.0f);
+            setParam(st, NFilter::params::kDrive, 85.0f);
+            setParam(st, NFilter::params::kDrivePos, static_cast<float>(drivePos));
+            setParam(st, NFilter::params::kMix, 100.0f);
+            setParam(st, NFilter::params::kLfoDepth, 0.0f);
+            setParam(st, NFilter::params::kEnvDepth, 0.0f);
+            setParam(st, NFilter::params::kStepDepth, 0.0f);
+
+            juce::AudioBuffer<float> buf(2, kBlock);
+            juce::MidiBuffer midi;
+            double ph = 0.0;
+            bool finite = true;
+            for (int blk = 0; blk < 16; ++blk)
+            {
+                fillSine(buf, 580.0, 0.65, kSr, ph);
+                proc.processBlock(buf, midi);
+                finite = finite && checkFinite(buf);
+            }
+            outSamples.resize(static_cast<size_t>(kBlock));
+            for (int i = 0; i < kBlock; ++i)
+                outSamples[static_cast<size_t>(i)] = buf.getSample(0, i);
+            return finite;
+        };
+
+        auto diffRms = [](const std::vector<float>& a, const std::vector<float>& b) -> double
+        {
+            double s = 0.0;
+            for (size_t i = 0; i < a.size(); ++i)
+            {
+                const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+                s += d * d;
+            }
+            return std::sqrt(s / std::max<size_t>(1, a.size()));
+        };
+
+        std::vector<float> preBuf, postBuf, bothBuf;
+        const bool okPre  = renderDriveMode(0, preBuf);
+        const bool okPost = renderDriveMode(1, postBuf);
+        const bool okBoth = renderDriveMode(2, bothBuf);
+        const double dPrePost  = diffRms(preBuf, postBuf);
+        const double dPreBoth  = diffRms(preBuf, bothBuf);
+        const double dPostBoth = diffRms(postBuf, bothBuf);
+        const bool pass = okPre && okPost && okBoth
+                       && (dPrePost > 0.02) && (dPreBoth > 0.01) && (dPostBoth > 0.02);
+        allPass = allPass && pass;
+        std::cout << "[Gate 13] Drive Routing PRE/POST/BOTH diffs: pre-post=" << std::fixed << std::setprecision(4)
+                  << dPrePost << ", pre-both=" << dPreBoth << ", post-both=" << dPostBoth
+                  << " -> " << (pass ? "PASS" : "FAIL") << "\n";
+    }
+
+    // Gate 14: MIDI Velocity-to-Cutoff & MIDI ADSR Envelope
+    {
+        auto measureVelCutoff = [&](juce::uint8 velocity) -> float
+        {
+            NFilterAudioProcessor proc;
+            proc.prepareToPlay(kSr, kBlock);
+            auto& st = proc.getState();
+            setParam(st, NFilter::params::kPower, 1.0f);
+            setParam(st, NFilter::params::kCutoff, 300.0f);
+            setParam(st, NFilter::params::kLfoDepth, 0.0f);
+            setParam(st, NFilter::params::kEnvDepth, 0.0f);
+            setParam(st, NFilter::params::kStepDepth, 0.0f);
+            setParam(st, NFilter::params::kMidiTrack, 0.0f);
+            setParam(st, NFilter::params::kMidiVel, 100.0f);
+            setParam(st, NFilter::params::kMidiEnv, 0.0f);
+
+            juce::AudioBuffer<float> buf(2, kBlock);
+            juce::MidiBuffer midi;
+            midi.addEvent(juce::MidiMessage::noteOn(1, 60, velocity), 0);
+            buf.clear();
+            proc.processBlock(buf, midi);
+            midi.clear();
+            for (int blk = 0; blk < 4; ++blk)
+            {
+                buf.clear();
+                proc.processBlock(buf, midi);
+            }
+            return proc.getDsp().getMeterSnapshot().modCutoffL;
+        };
+
+        const float fcSoft = measureVelCutoff(20);
+        const float fcHard = measureVelCutoff(127);
+
+        // MIDI ADSR Envelope on silent audio
+        NFilterAudioProcessor envProc;
+        envProc.prepareToPlay(kSr, kBlock);
+        auto& est = envProc.getState();
+        setParam(est, NFilter::params::kPower, 1.0f);
+        setParam(est, NFilter::params::kCutoff, 300.0f);
+        setParam(est, NFilter::params::kLfoDepth, 0.0f);
+        setParam(est, NFilter::params::kStepDepth, 0.0f);
+        setParam(est, NFilter::params::kEnvDepth, 80.0f);
+        setParam(est, NFilter::params::kEnvAttack, 2.0f);
+        setParam(est, NFilter::params::kEnvRelease, 60.0f);
+        setParam(est, NFilter::params::kMidiVel, 0.0f);
+        setParam(est, NFilter::params::kMidiEnv, 1.0f);
+
+        juce::AudioBuffer<float> buf(2, kBlock);
+        juce::MidiBuffer midi;
+        buf.clear();
+        envProc.processBlock(buf, midi);
+        const float fcIdle = envProc.getDsp().getMeterSnapshot().modCutoffL;
+
+        midi.addEvent(juce::MidiMessage::noteOn(1, 60, (juce::uint8) 110), 0);
+        buf.clear();
+        envProc.processBlock(buf, midi);
+        const float fcPeak = envProc.getDsp().getMeterSnapshot().modCutoffL;
+
+        midi.clear();
+        midi.addEvent(juce::MidiMessage::noteOff(1, 60), 0);
+        buf.clear();
+        envProc.processBlock(buf, midi);
+        midi.clear();
+        for (int blk = 0; blk < 30; ++blk)
+        {
+            buf.clear();
+            envProc.processBlock(buf, midi);
+        }
+        const float fcReleased = envProc.getDsp().getMeterSnapshot().modCutoffL;
+
+        const bool passVel = (fcHard > fcSoft * 3.5f);
+        const bool passEnv = (fcPeak > fcIdle * 3.0f) && (fcReleased < fcPeak * 0.4f);
+        const bool pass = passVel && passEnv;
+        allPass = allPass && pass;
+        std::cout << "[Gate 14] MIDI Vel & ADSR Env: velSoft=" << std::fixed << std::setprecision(1) << fcSoft
+                  << " Hz, velHard=" << fcHard << " Hz | envIdle=" << fcIdle
+                  << " Hz, envPeak=" << fcPeak << " Hz, envRel=" << fcReleased
+                  << " Hz -> " << (pass ? "PASS" : "FAIL") << "\n";
     }
 
     std::cout << "Overall: " << (allPass ? "ALL GATES PASSED" : "FAILED") << "\n";

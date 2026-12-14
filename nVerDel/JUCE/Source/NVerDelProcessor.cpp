@@ -114,8 +114,12 @@ void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
         fdnLines[static_cast<size_t>(i)].allocate(fdnMax);
 
     const int echoMax = static_cast<int>(sr * 2.5) + 128;
+    const int echoPitchMax = static_cast<int>(sr * 0.20) + 64;
     for (int i = 0; i < kEchoVoices; ++i)
+    {
         echoLines[static_cast<size_t>(i)].allocate(echoMax);
+        echoPitchBuf[static_cast<size_t>(i)].allocate(echoPitchMax);
+    }
 
     constexpr std::array<double, 4> kSpreadApMs { 13.7, 19.3, 27.1, 35.9 };
     for (int i = 0; i < 4; ++i)
@@ -145,6 +149,8 @@ void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
     lastToneDriveDetune = -1.0;
     lastEchoHpf = -1.0;
     lastEchoLpf = -1.0;
+    lastDuckHpf = -1.0;
+    lastDuckLpf = -1.0;
 
     reset();
 }
@@ -190,6 +196,8 @@ void Processor::reset() noexcept
     {
         const auto idx = static_cast<size_t>(i);
         echoLines[idx].clear();
+        echoPitchBuf[idx].clear();
+        echoPitchHead[idx].reset();
         echoFeedbackState[idx] = 0.0;
         echoLfoPhase[idx] = static_cast<double>(i) * 0.25;
         echoSpreadAp[idx].dl.clear();
@@ -217,6 +225,8 @@ void Processor::reset() noexcept
     echoFreezeCaptureTimer = 0.0;
     lastEchoFreeze = false;
     duckEnv = 0.0;
+    duckScHpfL.reset(); duckScHpfR.reset();
+    duckScLpfL.reset(); duckScLpfR.reset();
 
     {
         const juce::SpinLock::ScopedLockType lock(historyLock);
@@ -381,6 +391,47 @@ void Processor::updateEchoFeedbackFilters(double hpfHz, double lpfHz) noexcept
             echoFbLpf[idx].setLowpass(sr, clampedLpf, 0.7071);
         else
             echoFbLpf[idx].setUnity();
+    }
+}
+
+void Processor::updateDuckSidechainFilters(double hpfHz, double lpfHz) noexcept
+{
+    if (std::abs(hpfHz - lastDuckHpf) < 0.5 && std::abs(lpfHz - lastDuckLpf) < 1.0)
+        return;
+
+    const bool prevHpfActive = duckScHpfActive;
+    const bool prevLpfActive = duckScLpfActive;
+    lastDuckHpf = hpfHz;
+    lastDuckLpf = lpfHz;
+    duckScHpfActive = (hpfHz > 20.5);
+    duckScLpfActive = (lpfHz < 19950.0);
+
+    const double maxFreq = sr * 0.44;
+    const double clampedHpf = std::clamp(hpfHz, 20.0, std::min(1000.0, maxFreq));
+    const double clampedLpf = std::clamp(lpfHz, 1000.0, maxFreq);
+
+    if (duckScHpfActive)
+    {
+        duckScHpfL.setHighpass(sr, clampedHpf, 0.7071);
+        duckScHpfR.setHighpass(sr, clampedHpf, 0.7071);
+        if (!prevHpfActive) { duckScHpfL.reset(); duckScHpfR.reset(); }
+    }
+    else
+    {
+        duckScHpfL.setUnity(); duckScHpfR.setUnity();
+        duckScHpfL.reset();    duckScHpfR.reset();
+    }
+
+    if (duckScLpfActive)
+    {
+        duckScLpfL.setLowpass(sr, clampedLpf, 0.7071);
+        duckScLpfR.setLowpass(sr, clampedLpf, 0.7071);
+        if (!prevLpfActive) { duckScLpfL.reset(); duckScLpfR.reset(); }
+    }
+    else
+    {
+        duckScLpfL.setUnity(); duckScLpfR.setUnity();
+        duckScLpfL.reset();    duckScLpfR.reset();
     }
 }
 
@@ -659,12 +710,21 @@ void Processor::processReverbSample(double inL, double inR,
 
 void Processor::processEchoSample(double inL, double inR,
                                   int echoMode, int /*colorMode*/, int echoTimeMode,
+                                  int echoPitch, int echoPattern,
                                   double delayMs, double delayMsR, double feedback01,
                                   double spread01, double driveDetune01,
                                   double /*echoHpfHz*/, double /*echoLpfHz*/,
                                   bool pingPong, bool echoFreeze,
                                   double& outL, double& outR) noexcept
 {
+    constexpr std::array<std::array<double, 4>, params::kEchoPatternCount> kPatternScales {{
+        { 1.0,  1.0,         0.75,        0.5         }, // 0: STRAIGHT (exact legacy)
+        { 1.0,  0.618033989, 0.381966011, 0.236067977 }, // 1: GOLDEN (phi cascade)
+        { 1.0,  0.666666667, 0.333333333, 0.833333333 }, // 2: TRIPLET (triplet shuffle)
+        { 0.25, 0.50,        0.75,        1.0         }  // 3: CASCADE (ascending staircase)
+    }};
+    const int patIdx = std::clamp(echoPattern, 0, params::kEchoPatternCount - 1);
+    const auto& patScales = kPatternScales[static_cast<size_t>(patIdx)];
     // Smooth echo freeze crossfade + gentle RMS stabilization
     echoFreezeMix += freezeSmoothCoeff * ((echoFreeze ? 1.0 : 0.0) - echoFreezeMix);
     const double echoCurRms = std::sqrt(std::max(0.0, echoFreezeRmsSq));
@@ -749,10 +809,12 @@ void Processor::processEchoSample(double inL, double inR,
             const double dRA = std::clamp(4.0 + std::fmod(revHeadPhaseA * ratioR, 1.0) * winLenR, 4.0, winLenR + 8.0);
             const double dRB = std::clamp(4.0 + std::fmod(revHeadPhaseB * ratioR, 1.0) * winLenR, 4.0, winLenR + 8.0);
 
-            outTap[0] = wA * echoLines[0].readCubic(dLA) + wB * echoLines[0].readCubic(dLB);
-            outTap[1] = wA * echoLines[1].readCubic(dRA) + wB * echoLines[1].readCubic(dRB);
-            outTap[2] = wA * echoLines[2].readCubic(dLA * 1.015) + wB * echoLines[2].readCubic(dLB * 1.015);
-            outTap[3] = wA * echoLines[3].readCubic(dRA * 0.985) + wB * echoLines[3].readCubic(dRB * 0.985);
+            const double s2 = (patIdx == 0) ? 1.015 : patScales[2];
+            const double s3 = (patIdx == 0) ? 0.985 : patScales[3];
+            outTap[0] = wA * echoLines[0].readCubic(std::max(4.0, dLA * patScales[0])) + wB * echoLines[0].readCubic(std::max(4.0, dLB * patScales[0]));
+            outTap[1] = wA * echoLines[1].readCubic(std::max(4.0, dRA * patScales[1])) + wB * echoLines[1].readCubic(std::max(4.0, dRB * patScales[1]));
+            outTap[2] = wA * echoLines[2].readCubic(std::max(4.0, dLA * s2))           + wB * echoLines[2].readCubic(std::max(4.0, dLB * s2));
+            outTap[3] = wA * echoLines[3].readCubic(std::max(4.0, dRA * s3))           + wB * echoLines[3].readCubic(std::max(4.0, dRB * s3));
         }
         else if (echoMode == 10)
         {
@@ -772,11 +834,13 @@ void Processor::processEchoSample(double inL, double inR,
             const double wA = hannWindow(pitchL.phaseA);
             const double wB = hannWindow(pitchL.phaseB);
 
-            outTap[0] = wA * echoLines[0].readCubic(dA) + wB * echoLines[0].readCubic(dB);
-            outTap[1] = wA * echoLines[1].readCubic(dA * rOffsetScale * (1.0 + detuneOffset))
-                      + wB * echoLines[1].readCubic(dB * rOffsetScale * (1.0 + detuneOffset));
-            outTap[2] = echoLines[2].readCubic(dSampL * 0.997);
-            outTap[3] = echoLines[3].readCubic(dSampR * 1.003);
+            const double sp2 = (patIdx == 0) ? 0.997 : patScales[2];
+            const double sp3 = (patIdx == 0) ? 1.003 : patScales[3];
+            outTap[0] = wA * echoLines[0].readCubic(std::max(4.0, dA * patScales[0])) + wB * echoLines[0].readCubic(std::max(4.0, dB * patScales[0]));
+            outTap[1] = wA * echoLines[1].readCubic(std::max(4.0, dA * rOffsetScale * patScales[1] * (1.0 + detuneOffset)))
+                      + wB * echoLines[1].readCubic(std::max(4.0, dB * rOffsetScale * patScales[1] * (1.0 + detuneOffset)));
+            outTap[2] = echoLines[2].readCubic(std::max(4.0, dSampL * sp2));
+            outTap[3] = echoLines[3].readCubic(std::max(4.0, dSampR * sp3));
             outTap[0] = 0.72 * outTap[0] + 0.28 * outTap[2];
             outTap[1] = 0.72 * outTap[1] + 0.28 * outTap[3];
         }
@@ -794,7 +858,8 @@ void Processor::processEchoSample(double inL, double inR,
                 }
                 const double mod = std::sin(nbundle::dsp::kTwoPi * echoLfoPhase[idx]) * (0.0025 * sr);
                 const double vBase = ((v & 1) != 0) ? dSampR : dSampL;
-                const double d = std::max(8.0, vBase * kSwarmRatios[idx] + mod);
+                const double swarmRatio = (patIdx == 0) ? kSwarmRatios[idx] : (0.5 * kSwarmRatios[idx] + 0.5 * patScales[idx]);
+                const double d = std::max(8.0, vBase * swarmRatio + mod);
                 outTap[idx] = echoLines[idx].readCubic(d);
             }
         }
@@ -814,7 +879,6 @@ void Processor::processEchoSample(double inL, double inR,
                 modDepthSamples = (0.001 + driveDetune01 * 0.0045) * sr;
             }
 
-            constexpr std::array<double, 4> kVoiceScale { 1.0, 1.0, 0.75, 0.5 };
             for (int v = 0; v < kEchoVoices; ++v)
             {
                 const auto idx = static_cast<size_t>(v);
@@ -828,7 +892,7 @@ void Processor::processEchoSample(double inL, double inR,
                     mod += std::sin(nbundle::dsp::kTwoPi * 5.8 * echoLfoPhase[idx]) * (0.0003 * sr * driveDetune01);
 
                 const double vBase = ((v & 1) != 0) ? dSampR : dSampL;
-                const double d = std::max(6.0, vBase * kVoiceScale[idx] + mod);
+                const double d = std::max(6.0, vBase * patScales[idx] + mod);
                 outTap[idx] = echoLines[idx].readCubic(d);
             }
         }
@@ -964,6 +1028,34 @@ void Processor::processEchoSample(double inL, double inR,
             }
         }
 
+        // Dual-Hann granular pitch-shifter inside Echo feedback loop (bypassed at OFF and during echoFreeze)
+        for (int v = 0; v < kEchoVoices; ++v)
+            echoPitchBuf[static_cast<size_t>(v)].write(sanitize(tap[static_cast<size_t>(v)]));
+
+        if (echoPitch > 0 && echoPitch < params::kEchoPitchCount)
+        {
+            constexpr std::array<double, params::kEchoPitchCount> kEchoPitchRatios {
+                1.0, 2.0, 0.5, 1.498307077, 0.667419927
+            };
+            const double ratio = kEchoPitchRatios[static_cast<size_t>(echoPitch)];
+            const double grainLen = std::clamp(0.055 * sr, 256.0, sr * 0.10);
+            const double phaseSlope = (1.0 - ratio) / grainLen;
+
+            for (int v = 0; v < kEchoVoices; ++v)
+            {
+                const auto idx = static_cast<size_t>(v);
+                auto& head = echoPitchHead[idx];
+                head.phaseA += phaseSlope;
+                head.phaseB += phaseSlope;
+                head.phaseA -= std::floor(head.phaseA);
+                head.phaseB -= std::floor(head.phaseB);
+                const double dA = 8.0 + head.phaseA * grainLen;
+                const double dB = 8.0 + head.phaseB * grainLen;
+                tap[idx] = hannWindow(head.phaseA) * echoPitchBuf[idx].readCubic(dA)
+                         + hannWindow(head.phaseB) * echoPitchBuf[idx].readCubic(dB);
+            }
+        }
+
         // User Echo Feedback HPF / LPF (all 4 voices, bypassed when at 20 Hz / 20 kHz)
         if (echoFbHpfActive)
         {
@@ -1007,8 +1099,9 @@ void Processor::processEchoSample(double inL, double inR,
     echoInstEnergy *= 0.25;
     echoFreezeRmsSq += freezeRmsCoeff * (echoInstEnergy - echoFreezeRmsSq);
 
-    double eL = echoFeedbackState[0] * (1.0 - 0.35 * spread01) + echoFeedbackState[2] * (0.35 * spread01);
-    double eR = echoFeedbackState[1] * (1.0 - 0.35 * spread01) + echoFeedbackState[3] * (0.35 * spread01);
+    const double auxTapMix = (patIdx == 0) ? (0.35 * spread01) : std::max(0.45, 0.35 * spread01);
+    double eL = echoFeedbackState[0] * (1.0 - auxTapMix) + echoFeedbackState[2] * auxTapMix;
+    double eR = echoFeedbackState[1] * (1.0 - auxTapMix) + echoFeedbackState[3] * auxTapMix;
 
     // Color EQ + DC block
     eL = echoColorHigh[0].process(echoColorLow[0].process(eL));
@@ -1070,6 +1163,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     const double echoHpf = nbundle::dsp::loadFloat(apvts, params::kEchoHpf, 20.0f);
     const double echoLpf = nbundle::dsp::loadFloat(apvts, params::kEchoLpf, 20000.0f);
     const int echoTimeMode = nbundle::dsp::loadInt(apvts, params::kEchoTimeMode, 0);
+    const int echoPitch = nbundle::dsp::loadInt(apvts, params::kEchoPitch, 0);
+    const int echoPattern = nbundle::dsp::loadInt(apvts, params::kEchoPattern, 0);
     const double echoOffset = nbundle::dsp::loadFloat(apvts, params::kEchoOffset, 0.0f);
     const double baseDelayMsR = (echoSync && echoSyncDivR > 0)
         ? std::clamp(nbundle::dsp::syncDivisionToMs(echoSyncDivR - 1, hostBpm), 1.0, 2000.0)
@@ -1086,6 +1181,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     const double duckAmount = nbundle::dsp::loadFloat(apvts, params::kDuck, 15.0f) * 0.01;
     const int duckTarget = nbundle::dsp::loadInt(apvts, params::kDuckTarget, 0);
     const double duckReleaseMs = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kDuckRelease, 140.0f)), 20.0, 500.0);
+    const double duckHpf = nbundle::dsp::loadFloat(apvts, params::kDuckHpf, 20.0f);
+    const double duckLpf = nbundle::dsp::loadFloat(apvts, params::kDuckLpf, 20000.0f);
     const double outGainTarget = nbundle::dsp::dbToLin(nbundle::dsp::loadFloat(apvts, params::kOutput, 0.0f));
     const bool killDry = nbundle::dsp::loadBool(apvts, params::kKillDry, false);
     const bool extSc = nbundle::dsp::loadBool(apvts, params::kExtSc, false);
@@ -1097,6 +1194,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     updateEchoFilters(colorMode);
     updateEchoToneFilters(echoMode, echoDriveDetune);
     updateEchoFeedbackFilters(echoHpf, echoLpf);
+    updateDuckSidechainFilters(duckHpf, duckLpf);
 
     const double duckAtkCoeff = 1.0 - std::exp(-1.0 / (sr * 0.004));
     const double duckRelCoeff = 1.0 - std::exp(-1.0 / (sr * (duckReleaseMs * 0.001)));
@@ -1138,9 +1236,9 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         if (routing == 0)
         {
             // ECHO > REV
-            processEchoSample(dryL, dryR, echoMode, colorMode, echoTimeMode, delayMs, delayMsR,
-                              echoFeedback, echoSpread, echoDriveDetune, echoHpf, echoLpf,
-                              echoPingPong, echoFreeze,
+            processEchoSample(dryL, dryR, echoMode, colorMode, echoTimeMode, echoPitch, echoPattern,
+                              delayMs, delayMsR, echoFeedback, echoSpread, echoDriveDetune,
+                              echoHpf, echoLpf, echoPingPong, echoFreeze,
                               echoOutL, echoOutR);
             const double revInL = dryL + echoOutL * smoothEchoLvl * smoothCrossSend;
             const double revInR = dryR + echoOutR * smoothEchoLvl * smoothCrossSend;
@@ -1156,17 +1254,17 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                                 freezeOn, revDiffusion, revShimmer, revShimmerPitch, revOutL, revOutR);
             const double echoInL = dryL + revOutL * smoothRevLvl * smoothCrossSend;
             const double echoInR = dryR + revOutR * smoothRevLvl * smoothCrossSend;
-            processEchoSample(echoInL, echoInR, echoMode, colorMode, echoTimeMode, delayMs, delayMsR,
-                              echoFeedback, echoSpread, echoDriveDetune, echoHpf, echoLpf,
-                              echoPingPong, echoFreeze,
+            processEchoSample(echoInL, echoInR, echoMode, colorMode, echoTimeMode, echoPitch, echoPattern,
+                              delayMs, delayMsR, echoFeedback, echoSpread, echoDriveDetune,
+                              echoHpf, echoLpf, echoPingPong, echoFreeze,
                               echoOutL, echoOutR);
         }
         else
         {
             // PARALLEL
-            processEchoSample(dryL, dryR, echoMode, colorMode, echoTimeMode, delayMs, delayMsR,
-                              echoFeedback, echoSpread, echoDriveDetune, echoHpf, echoLpf,
-                              echoPingPong, echoFreeze,
+            processEchoSample(dryL, dryR, echoMode, colorMode, echoTimeMode, echoPitch, echoPattern,
+                              delayMs, delayMsR, echoFeedback, echoSpread, echoDriveDetune,
+                              echoHpf, echoLpf, echoPingPong, echoFreeze,
                               echoOutL, echoOutR);
             processReverbSample(dryL, dryR, revMode, colorMode,
                                 revDecay, revPreDelay, revSize, revModRate, revModDepth,
@@ -1176,10 +1274,20 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         blockRevEnv = std::max(blockRevEnv, static_cast<float>(std::max(std::abs(revOutL), std::abs(revOutR))));
         blockEchoEnv = std::max(blockEchoEnv, static_cast<float>(std::max(std::abs(echoOutL), std::abs(echoOutR))));
 
-        // Self-Ducking (or External Sidechain) with Target (0=BOTH, 1=REV, 2=ECHO)
-        const double det = hasSc
-            ? std::max(std::abs(static_cast<double>(scL[i])), std::abs(static_cast<double>(scR[i])))
-            : std::max(std::abs(dryL), std::abs(dryR));
+        // Self-Ducking (or External Sidechain) with 2-pole Butterworth sidechain bandpass & Target (0=BOTH, 1=REV, 2=ECHO)
+        double detL = hasSc ? static_cast<double>(scL[i]) : dryL;
+        double detR = hasSc ? static_cast<double>(scR[i]) : dryR;
+        if (duckScHpfActive)
+        {
+            detL = duckScHpfL.process(detL);
+            detR = duckScHpfR.process(detR);
+        }
+        if (duckScLpfActive)
+        {
+            detL = duckScLpfL.process(detL);
+            detR = duckScLpfR.process(detR);
+        }
+        const double det = std::max(std::abs(detL), std::abs(detR));
         const double coeff = (det > duckEnv) ? duckAtkCoeff : duckRelCoeff;
         duckEnv += coeff * (det - duckEnv);
         const double duckDb = std::clamp(duckEnv * 4.5 * duckAmount * 18.0, 0.0, 24.0);

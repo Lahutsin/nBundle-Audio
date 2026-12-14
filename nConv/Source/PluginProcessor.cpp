@@ -86,6 +86,11 @@ bool NConvAudioProcessor::loadCustomIr(const juce::File& file, juce::String& err
     return dsp.loadCustomIrFromFile(file, errorOut, slotB);
 }
 
+bool NConvAudioProcessor::stepCustomIr(int delta, juce::String& errorOut, bool slotB)
+{
+    return dsp.stepCustomIrFolder(delta, errorOut, slotB);
+}
+
 void NConvAudioProcessor::selectBuiltInIr(int irBankIndex, bool slotB)
 {
     dsp.clearCustomIr(slotB);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <vector>
 #include <juce_audio_basics/juce_audio_basics.h>
 #include "DspHelpers.h"
 #include "DuckAnalysis.h"
@@ -32,11 +33,18 @@ public:
 
         float thresholdDb { -18.0f };
         float holdMs { 60.0f };
+        float lookaheadMs { 0.0f };
         float scGainDb { 0.0f };
         params::ScFilterType scFilter { params::ScFilterType::off };
         float scFreq { 150.0f };
         float scQ { 0.71f };
         bool scListen { false };
+
+        bool splitMode { false };
+        float splitFreq { 180.0f };
+        float highDepth { 0.0f };   // 0..1
+        params::ChannelMode channelMode { params::ChannelMode::stereo };
+        bool delta { false };
 
         bool rotateOn { false };
         float rotateDeg { 0.0f };
@@ -57,6 +65,7 @@ public:
     static constexpr float kTriggerHysteresisDb = 3.0f;
     static constexpr double kEnvelopeReleaseMs = 50.0;
     static constexpr double kRampMs = 10.0;
+    static constexpr double kMaxLookaheadMs = 15.0;
 
     void prepare(double sampleRate);
     void reset();
@@ -76,6 +85,7 @@ public:
     /** Peak of the trigger detector in the last block (after SC gain and EQ), linear. */
     float getDetectorPeak() const noexcept { return detectorPeak; }
     uint32_t getCycleStartCount() const noexcept { return cycleStartCount; }
+    int getLatencySamples() const noexcept { return reportedLatencySamples; }
 
     DuckAnalysis& getAnalysis() noexcept { return analysis; }
 
@@ -106,15 +116,27 @@ private:
     // Tools
     std::array<dsp::HilbertPair, kMaxChannels> rotators;
     dsp::LinkwitzRiley monoSplitSide, monoAllpassMid;
+    bool monoWasActive { false };
+    std::array<dsp::LinkwitzRiley, kMaxChannels> splitFilters;
+    bool splitWasActive { false };
+
+    // Lookahead delay buffer (AUDIO trigger mode)
+    std::array<std::vector<float>, kMaxChannels> lookaheadBuf;
+    int lookaheadBufSize { 1 };
+    int maxLookaheadSamples { 0 };
+    int lookaheadWriteIdx { 0 };
+    int reportedLatencySamples { 0 };
 
     float smoothedGain { 1.0f };
+    float smoothedHighGain { 1.0f };
     float lastCurveValue { 1.0f };
     float transitionFrom { 1.0f };
     double samplesSinceCycleStart { 1.0e9 };
     bool firstBlock { true };
 
-    juce::SmoothedValue<float> powerRamp, depthRamp, mixRamp, outputRamp;
+    juce::SmoothedValue<float> powerRamp, depthRamp, highDepthRamp, mixRamp, outputRamp;
     juce::SmoothedValue<float> rotateMixRamp, rotateCosRamp, rotateSinRamp, monoRamp, listenRamp;
+    juce::SmoothedValue<float> splitMixRamp, midWeightRamp, sideWeightRamp, deltaRamp, lookaheadSamplesRamp;
 
     DuckAnalysis analysis;
 

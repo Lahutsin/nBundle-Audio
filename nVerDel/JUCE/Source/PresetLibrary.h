@@ -34,9 +34,13 @@ struct PresetSpec
     float width;
     float duck;
     float output;
+    int echoPitch { 0 };       // 0=OFF, 1=+12 ST, 2=-12 ST, 3=+7 ST, 4=-7 ST
+    int echoPattern { 0 };     // 0=STRAIGHT, 1=GOLDEN, 2=TRIPLET, 3=CASCADE
+    float duckHpf { 20.0f };
+    float duckLpf { 20000.0f };
 };
 
-inline constexpr std::array<PresetSpec, 16> kFactoryPresets {{
+inline constexpr std::array<PresetSpec, 18> kFactoryPresets {{
     // Ambient & Space (4)
     {
         "Future Cathedral", "Ambient & Space",
@@ -125,6 +129,20 @@ inline constexpr std::array<PresetSpec, 16> kFactoryPresets {{
         "Tight Snare Chamber", "Rhythmic & Drums",
         0, 3, 1, 1.4f, 14.0f, 68.0f, 0.30f, 15.0f, 150.0f, 9800.0f, 80.0f, false,
         0, 125.0f, false, 2, 14.0f, 12.0f, 15.0f, 42.0f, 30.0f, 105.0f, 10.0f, 0.0f
+    },
+
+    // Flagship Showcase Presets (2)
+    {
+        "Crystal Pitch Echo", "Reverse & Pitch",
+        0, 0, 5, 5.6f, 28.0f, 126.0f, 0.35f, 40.0f, 140.0f, 14000.0f, 74.0f, false,
+        0, 375.0f, true, 6, 56.0f, 68.0f, 18.0f, 78.0f, 46.0f, 140.0f, 20.0f, 0.0f,
+        1, 1, 20.0f, 20000.0f
+    },
+    {
+        "Vocal Mid-Ducked Space", "Vocals & Plates",
+        0, 3, 2, 3.2f, 26.0f, 108.0f, 0.45f, 28.0f, 150.0f, 11500.0f, 82.0f, false,
+        0, 320.0f, true, 8, 36.0f, 48.0f, 14.0f, 58.0f, 40.0f, 125.0f, 65.0f, 0.0f,
+        0, 3, 300.0f, 5000.0f
     }
 }};
 
@@ -159,6 +177,8 @@ inline void applyPreset(juce::AudioProcessorValueTreeState& apvts, int index, bo
     nbundle::dsp::setParamPlain(apvts, params::kEchoHpf, 20.0f);
     nbundle::dsp::setParamPlain(apvts, params::kEchoLpf, 20000.0f);
     nbundle::dsp::setParamPlain(apvts, params::kEchoTimeMode, 0.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kEchoPitch, static_cast<float>(p.echoPitch));
+    nbundle::dsp::setParamPlain(apvts, params::kEchoPattern, static_cast<float>(p.echoPattern));
     nbundle::dsp::setParamPlain(apvts, params::kEchoLevel, p.echoLevel);
     nbundle::dsp::setParamPlain(apvts, params::kEchoFreeze, 0.0f);
 
@@ -170,6 +190,8 @@ inline void applyPreset(juce::AudioProcessorValueTreeState& apvts, int index, bo
     nbundle::dsp::setParamPlain(apvts, params::kDuck, p.duck);
     nbundle::dsp::setParamPlain(apvts, params::kDuckTarget, 0.0f);
     nbundle::dsp::setParamPlain(apvts, params::kDuckRelease, 140.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kDuckHpf, p.duckHpf);
+    nbundle::dsp::setParamPlain(apvts, params::kDuckLpf, p.duckLpf);
     nbundle::dsp::setParamPlain(apvts, params::kOutput, p.output);
 }
 } // namespace NVerDel::presets

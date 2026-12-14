@@ -41,6 +41,8 @@ inline constexpr const char* kEchoDriveDetune = "echoDriveDetune";
 inline constexpr const char* kEchoHpf         = "echoHpf";
 inline constexpr const char* kEchoLpf         = "echoLpf";
 inline constexpr const char* kEchoTimeMode    = "echoTimeMode";
+inline constexpr const char* kEchoPitch       = "echoPitch";
+inline constexpr const char* kEchoPattern     = "echoPattern";
 inline constexpr const char* kEchoLevel       = "echoLevel";
 inline constexpr const char* kEchoFreeze      = "echoFreeze";
 
@@ -53,12 +55,16 @@ inline constexpr const char* kWidth           = "width";
 inline constexpr const char* kDuck            = "duck";
 inline constexpr const char* kDuckTarget      = "duckTarget";
 inline constexpr const char* kDuckRelease     = "duckRelease";
+inline constexpr const char* kDuckHpf         = "duckHpf";
+inline constexpr const char* kDuckLpf         = "duckLpf";
 inline constexpr const char* kExtSc           = "extSc";
 inline constexpr const char* kOutput          = "output";
 
-inline constexpr int kRevModeCount   = 8;
-inline constexpr int kEchoModeCount  = 12;
-inline constexpr int kColorModeCount = 4;
+inline constexpr int kRevModeCount     = 8;
+inline constexpr int kEchoModeCount    = 12;
+inline constexpr int kColorModeCount   = 4;
+inline constexpr int kEchoPitchCount   = 5;
+inline constexpr int kEchoPatternCount = 4;
 
 inline const std::array<const char*, kRevModeCount> kRevModeNames {
     "ROOM", "CHAMBER", "PLATE", "HALL", "CATHEDRAL", "SPACE", "FROZEN", "NONLIN"
@@ -94,6 +100,14 @@ inline const std::array<const char*, 3> kDuckTargetNames {
 
 inline const std::array<const char*, 2> kEchoTimeModeNames {
     "GLIDE", "FADE"
+};
+
+inline const std::array<const char*, kEchoPitchCount> kEchoPitchNames {
+    "OFF", "+12 ST", "-12 ST", "+7 ST", "-7 ST"
+};
+
+inline const std::array<const char*, kEchoPatternCount> kEchoPatternNames {
+    "STRAIGHT", "GOLDEN", "TRIPLET", "CASCADE"
 };
 
 inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
@@ -183,6 +197,18 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
     addFloat(kEchoHpf,         "Echo HPF",       20.0f, 2000.0f, 1.0f, 0.40f, 20.0f);
     addFloat(kEchoLpf,         "Echo LPF",       500.0f, 20000.0f, 1.0f, 0.40f, 20000.0f);
     addChoice(kEchoTimeMode,   "Echo Time Mode", juce::StringArray { "GLIDE", "FADE" }, 0);
+    {
+        juce::StringArray echoPitchChoices;
+        for (auto* s : kEchoPitchNames)
+            echoPitchChoices.add(s);
+        addChoice(kEchoPitch, "Echo Pitch", echoPitchChoices, 0); // OFF
+    }
+    {
+        juce::StringArray echoPatternChoices;
+        for (auto* s : kEchoPatternNames)
+            echoPatternChoices.add(s);
+        addChoice(kEchoPattern, "Echo Pattern", echoPatternChoices, 0); // STRAIGHT
+    }
     addFloat(kEchoLevel,       "Echo Level",     0.0f, 100.0f, 0.1f, 1.0f, 65.0f);
     addBool(kEchoFreeze,       "Echo Freeze",    false);
 
@@ -195,6 +221,8 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
     addFloat(kDuck,        "Duck",         0.0f,    100.0f,  0.1f, 1.0f,  15.0f);
     addChoice(kDuckTarget, "Duck Target",  juce::StringArray { "BOTH", "REV", "ECHO" }, 0);
     addFloat(kDuckRelease, "Duck Release", 20.0f,   500.0f,  1.0f, 0.55f, 140.0f);
+    addFloat(kDuckHpf,     "Duck HPF",     20.0f,   1000.0f, 1.0f, 0.40f, 20.0f);
+    addFloat(kDuckLpf,     "Duck LPF",     1000.0f, 20000.0f, 1.0f, 0.40f, 20000.0f);
     addBool(kExtSc,        "Ext Sidechain",false);
     addFloat(kOutput,      "Output",       -12.0f,  12.0f,   0.1f, 1.0f,  0.0f);
 

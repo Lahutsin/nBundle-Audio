@@ -468,6 +468,204 @@ int main(int argc, char* argv[])
         check("External Sidechain Trigger", maxOut > 0.38f, "Steady 0.25 pad boosted to " + std::to_string(maxOut));
     }
 
+    // 11 & 12. Dynamic Attack Tone Tilt (+6 dB) & Sustain Tone Tilt (-6 dB) selectivity
+    {
+        auto measureToneRatios = [&](float attTiltDb, float susTiltDb, double& outTransRatioDb, double& outSusRatioDb)
+        {
+            proc.prepareToPlay(sr, blockSize);
+            proc.setCurrentProgram(static_cast<int>(NTraShaper::presets::kFactoryPresets.size()) - 1); // Init Neutral
+            setParam(state, NTraShaper::params::mode, 0.0f); // Single
+            setParam(state, NTraShaper::params::lookahead, 1.0f);
+            setParam(state, NTraShaper::params::softClip, 0.0f);
+            setParam(state, NTraShaper::params::attTilt, attTiltDb);
+            setParam(state, NTraShaper::params::susTilt, susTiltDb);
+
+            // Split output into LF (<600 Hz) and HF (>2500 Hz) for measurement
+            nbundle::dsp::Biquad64 lp, hp;
+            lp.setLowpass(sr, 600.0, 0.70710678);
+            hp.setHighpass(sr, 2500.0, 0.70710678);
+
+            juce::AudioBuffer<float> buf(2, blockSize);
+            juce::MidiBuffer midi;
+            const int hitStart = 4096; // After initial settle
+            const int lat = 72;        // 1.5 ms lookahead
+
+            double trLf = 0.0, trHf = 0.0;
+            double suLf = 0.0, suHf = 0.0;
+
+            for (int blk = 0; blk < 64; ++blk)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const int idx = blk * blockSize + i;
+                    double env = 0.0;
+                    if (idx >= hitStart)
+                    {
+                        const double lt = static_cast<double>(idx - hitStart) / sr;
+                        // Realistic snare envelope: sharp 12ms crack + sustained body/room tail
+                        const double crack = 0.65 * std::exp(-lt * 95.0) * (1.0 - std::exp(-lt * 2500.0));
+                        const double tail  = 0.14 * std::exp(-lt * 7.5)  * (1.0 - std::exp(-lt * 400.0));
+                        env = crack + tail;
+                    }
+                    const double t = static_cast<double>(idx) / sr;
+                    const double s = env * (std::sin(2.0 * juce::MathConstants<double>::pi * 220.0 * t)
+                                          + std::sin(2.0 * juce::MathConstants<double>::pi * 5200.0 * t));
+                    buf.setSample(0, i, static_cast<float>(s));
+                    buf.setSample(1, i, static_cast<float>(s));
+                }
+                proc.processBlock(buf, midi);
+
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const int idx = blk * blockSize + i;
+                    const double y = static_cast<double>(buf.getSample(0, i));
+                    const double yL = lp.process(y);
+                    const double yH = hp.process(y);
+                    const double msAfterHit = static_cast<double>(idx - (hitStart + lat)) * 1000.0 / sr;
+
+                    if (msAfterHit >= 2.0 && msAfterHit <= 16.0)
+                    {
+                        trLf += yL * yL;
+                        trHf += yH * yH;
+                    }
+                    else if (msAfterHit >= 65.0 && msAfterHit <= 180.0)
+                    {
+                        suLf += yL * yL;
+                        suHf += yH * yH;
+                    }
+                }
+            }
+
+            outTransRatioDb = 10.0 * std::log10((trHf + 1e-12) / (trLf + 1e-12));
+            outSusRatioDb   = 10.0 * std::log10((suHf + 1e-12) / (suLf + 1e-12));
+        };
+
+        double baseTr = 0.0, baseSu = 0.0;
+        double attTr  = 0.0, attSu  = 0.0;
+        double susTr  = 0.0, susSu  = 0.0;
+        measureToneRatios(0.0f,  0.0f, baseTr, baseSu);
+        measureToneRatios(6.0f,  0.0f, attTr,  attSu);
+        measureToneRatios(0.0f, -6.0f, susTr,  susSu);
+
+        const double attTrDelta = attTr - baseTr;
+        const double attSuDelta = attSu - baseSu;
+        check("Attack Tone Tilt (+6 dB Selective)", attTrDelta > 1.5 && std::abs(attSuDelta) < 0.45,
+              "transHF/LF=" + std::to_string(attTrDelta) + " dB, susHF/LF=" + std::to_string(attSuDelta) + " dB");
+
+        const double susTrDelta = susTr - baseTr;
+        const double susSuDelta = susSu - baseSu;
+        check("Sustain Tone Tilt (-6 dB Selective)", susSuDelta < -1.2 && std::abs(susTrDelta) < 0.45,
+              "susHF/LF=" + std::to_string(susSuDelta) + " dB, transHF/LF=" + std::to_string(susTrDelta) + " dB");
+    }
+
+    // 13. 2x Oversampled Soft-Clipper Latency, Ceiling & Delta Null
+    {
+        proc.prepareToPlay(sr, blockSize);
+        proc.setCurrentProgram(static_cast<int>(NTraShaper::presets::kFactoryPresets.size()) - 1); // Init Neutral
+        setParam(state, NTraShaper::params::mode, 0.0f);
+        setParam(state, NTraShaper::params::lookahead, 1.0f);
+        setParam(state, NTraShaper::params::softClip, 1.0f);
+        setParam(state, NTraShaper::params::delta, 1.0f);
+
+        juce::AudioBuffer<float> buf(2, blockSize);
+        juce::MidiBuffer midi;
+        double deltaRms = 0.0;
+        for (int blk = 0; blk < 20; ++blk)
+        {
+            generateDrumPattern(buf, sr, blk * blockSize);
+            proc.processBlock(buf, midi);
+            if (blk >= 10)
+                for (int i = 0; i < blockSize; ++i)
+                    deltaRms += buf.getSample(0, i) * buf.getSample(0, i);
+        }
+        const int latClipOn = proc.getDsp().getLatencySamples();
+        const double deltaDb = 10.0 * std::log10((deltaRms / (10.0 * blockSize)) + 1e-14);
+
+        // Extreme +15 dB transient boost into 2x OS clipper (-0.3 dBFS)
+        setParam(state, NTraShaper::params::delta, 0.0f);
+        setParam(state, NTraShaper::params::lowAttack, 100.0f);
+        setParam(state, NTraShaper::params::output, 12.0f);
+        setParam(state, NTraShaper::params::clipCeiling, -0.3f);
+        float maxOut = 0.0f;
+        bool finiteOk = true;
+        for (int blk = 0; blk < 20; ++blk)
+        {
+            generateDrumPattern(buf, sr, blk * blockSize);
+            proc.processBlock(buf, midi);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float s = buf.getSample(0, i);
+                if (!std::isfinite(s)) finiteOk = false;
+                maxOut = std::max(maxOut, std::abs(s));
+            }
+        }
+        const double maxDb = 20.0 * std::log10(std::max(1.0e-7f, maxOut));
+        const bool ok = finiteOk && (latClipOn > 72) && (deltaDb < -80.0) && (maxDb <= -0.25);
+        check("2x OS Clipper PDC, Ceiling & Delta", ok,
+              "lat=" + std::to_string(latClipOn) + " smp, delta=" + std::to_string(deltaDb)
+              + " dB, max=" + std::to_string(maxDb) + " dBFS");
+    }
+
+    // 14. Per-Band Timing Character (TIGHT 0.6x vs LOOSE 1.6x) & Band Independence
+    {
+        auto measureBandBurst = [&](double freqHz, int lowShape, int highShape) -> double
+        {
+            proc.prepareToPlay(sr, blockSize);
+            proc.setCurrentProgram(static_cast<int>(NTraShaper::presets::kFactoryPresets.size()) - 1);
+            setParam(state, NTraShaper::params::mode, 1.0f); // 3-Band
+            setParam(state, NTraShaper::params::lowAttack, 90.0f);
+            setParam(state, NTraShaper::params::highAttack, 90.0f);
+            setParam(state, NTraShaper::params::lowShape, static_cast<float>(lowShape));
+            setParam(state, NTraShaper::params::highShape, static_cast<float>(highShape));
+            setParam(state, NTraShaper::params::softClip, 0.0f);
+
+            juce::AudioBuffer<float> buf(2, blockSize);
+            juce::MidiBuffer midi;
+            const int hitStart = 4096;
+            const int lat = 72;
+            double postAttEnergy = 0.0;
+            for (int blk = 0; blk < 48; ++blk)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const int idx = blk * blockSize + i;
+                    double env = 0.0;
+                    if (idx >= hitStart)
+                    {
+                        const double lt = static_cast<double>(idx - hitStart) / sr;
+                        env = 0.35 * std::exp(-lt * 12.0) * (1.0 - std::exp(-lt * 1200.0));
+                    }
+                    const double t = static_cast<double>(idx) / sr;
+                    const float s = static_cast<float>(env * std::sin(2.0 * juce::MathConstants<double>::pi * freqHz * t));
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                }
+                proc.processBlock(buf, midi);
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const int idx = blk * blockSize + i;
+                    const double msAfterHit = static_cast<double>(idx - (hitStart + lat)) * 1000.0 / sr;
+                    if (msAfterHit >= 18.0 && msAfterHit <= 55.0)
+                    {
+                        const double y = static_cast<double>(buf.getSample(0, i));
+                        postAttEnergy += y * y;
+                    }
+                }
+            }
+            return 10.0 * std::log10(postAttEnergy + 1e-12);
+        };
+
+        const double lowTightDb = measureBandBurst(90.0, 0, 1);
+        const double lowLooseDb = measureBandBurst(90.0, 2, 1);
+        const double hiWhenLowTight = measureBandBurst(6500.0, 0, 1);
+        const double hiWhenLowLoose = measureBandBurst(6500.0, 2, 1);
+
+        const double lowDiff = lowLooseDb - lowTightDb;
+        const double hiCross = std::abs(hiWhenLowLoose - hiWhenLowTight);
+        check("Per-Band Timing TIGHT vs LOOSE", lowDiff > 0.6 && hiCross < 0.05,
+              "Low(LOOSE-TIGHT)=" + std::to_string(lowDiff) + " dB, High cross-talk=" + std::to_string(hiCross) + " dB");
+    }
+
     std::cout << "\nResult: " << (failures == 0 ? "ALL PASSED" : std::to_string(failures) + " FAILED") << "\n";
     return failures == 0 ? 0 : 1;
 }

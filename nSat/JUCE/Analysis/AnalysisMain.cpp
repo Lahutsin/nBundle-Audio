@@ -405,6 +405,192 @@ int main(int argc, char* argv[])
               "Finite=" + std::string(allFinite ? "yes" : "no") + " 35Hz+14kHz atten=" + std::to_string(attenDb).substr(0, 6) + " dB");
     }
 
+    // 9. Bipolar Dynamic Drive (+100% Transient Push vs -100% Transient Duck / Sustain Warmth)
+    {
+        struct DynMetrics { double transRms { 0.0 }; double sustRms { 0.0 }; bool finite { true }; };
+        auto runDynTest = [&](float envDrivePct) -> DynMetrics
+        {
+            proc.setCurrentProgram(0);
+            setParam(state, NSat::params::multiband, 0.0f);
+            setParam(state, NSat::params::model, 5.0f); // SOFT CLIP
+            setParam(state, NSat::params::midDrive, 40.0f);
+            setParam(state, NSat::params::bias, 0.0f);
+            setParam(state, NSat::params::sag, 0.0f);
+            setParam(state, NSat::params::envDrive, envDrivePct);
+            setParam(state, NSat::params::wowFlutter, 0.0f);
+            setParam(state, NSat::params::tone, 0.0f);
+            setParam(state, NSat::params::autoGain, 0.0f);
+            setParam(state, NSat::params::oversampling, 0.0f); // 1x for exact window alignment
+            setParam(state, NSat::params::delta, 1.0f);
+
+            juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+            dsp.prepare(spec);
+            juce::AudioBuffer<float> buf(2, blockSize);
+
+            const int totalSamples = static_cast<int>(0.42 * sr);
+            const int transStart   = static_cast<int>(0.080 * sr);
+            const int transEnd     = static_cast<int>(0.105 * sr);
+            const int mTransStart  = static_cast<int>(0.084 * sr);
+            const int mTransEnd    = static_cast<int>(0.102 * sr);
+            const int mSustStart   = static_cast<int>(0.260 * sr);
+            const int mSustEnd     = static_cast<int>(0.360 * sr);
+
+            double transSq = 0.0, sustSq = 0.0;
+            int transCnt = 0, sustCnt = 0;
+            bool ok = true;
+            double ph = 0.0;
+            const double inc = nbundle::dsp::kTwoPi * 500.0 / sr;
+
+            for (int pos = 0; pos < totalSamples; pos += blockSize)
+            {
+                const int n = std::min(blockSize, totalSamples - pos);
+                buf.setSize(2, n, false, false, true);
+                for (int i = 0; i < n; ++i)
+                {
+                    const int s = pos + i;
+                    double amp = 0.0;
+                    if (s >= transStart && s < transEnd) amp = 0.85;
+                    else if (s >= transEnd)              amp = 0.30;
+                    const float x = static_cast<float>(amp * std::sin(ph));
+                    buf.setSample(0, i, x);
+                    buf.setSample(1, i, x);
+                    ph += inc;
+                }
+                dsp.process(buf, state);
+                for (int i = 0; i < n; ++i)
+                {
+                    const int s = pos + i;
+                    const float y = buf.getSample(0, i);
+                    if (!std::isfinite(y)) ok = false;
+                    if (s >= mTransStart && s < mTransEnd) { transSq += static_cast<double>(y) * y; ++transCnt; }
+                    if (s >= mSustStart  && s < mSustEnd)  { sustSq  += static_cast<double>(y) * y; ++sustCnt;  }
+                }
+            }
+            return { std::sqrt(transSq / std::max(1, transCnt)), std::sqrt(sustSq / std::max(1, sustCnt)), ok };
+        };
+
+        const auto mPos  = runDynTest(100.0f);
+        const auto mZero = runDynTest(0.0f);
+        const auto mNeg  = runDynTest(-100.0f);
+
+        const bool pass = mPos.finite && mZero.finite && mNeg.finite
+            && (mPos.transRms > mZero.transRms * 1.15)
+            && (mNeg.transRms < mZero.transRms * 0.85)
+            && (mNeg.sustRms  > mZero.sustRms  * 1.10);
+
+        check("Bipolar Dynamic Drive (Trans vs Sust)", pass,
+              "Trans(+/0/-)=" + std::to_string(mPos.transRms).substr(0, 5) + "/"
+              + std::to_string(mZero.transRms).substr(0, 5) + "/"
+              + std::to_string(mNeg.transRms).substr(0, 5)
+              + " Sust(0/-)=" + std::to_string(mZero.sustRms).substr(0, 5) + "/"
+              + std::to_string(mNeg.sustRms).substr(0, 5));
+    }
+
+    // 10. Magnetic Hysteresis & Flux-Dependent HF Self-Erasure (TAPE 15, TAPE 30, XFMR)
+    {
+        const std::array<int, 3> magModels { 0, 1, 4 }; // TAPE 15, TAPE 30, XFMR
+        bool allFinite = true;
+        bool allSelfErase = true;
+        double minEraseDb = 0.0;
+
+        auto measureHfAmp = [&](int modelIdx, double lfFluxAmp) -> double
+        {
+            proc.setCurrentProgram(0);
+            setParam(state, NSat::params::multiband, 0.0f);
+            setParam(state, NSat::params::model, static_cast<float>(modelIdx));
+            setParam(state, NSat::params::midDrive, 80.0f);
+            setParam(state, NSat::params::bias, 0.0f);
+            setParam(state, NSat::params::sag, 0.0f);
+            setParam(state, NSat::params::envDrive, 0.0f);
+            setParam(state, NSat::params::wowFlutter, 0.0f);
+            setParam(state, NSat::params::tone, 0.0f);
+            setParam(state, NSat::params::autoGain, 0.0f);
+            setParam(state, NSat::params::oversampling, 1.0f); // 2x
+            setParam(state, NSat::params::delta, 0.0f);
+            setParam(state, NSat::params::mix, 100.0f);
+
+            juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+            dsp.prepare(spec);
+            juce::AudioBuffer<float> buf(2, blockSize);
+
+            const double fLf = 100.0;
+            const double fHf = 10000.0;
+            double phLf = 0.0, phHf = 0.0;
+            const double incLf = nbundle::dsp::kTwoPi * fLf / sr;
+            const double incHf = nbundle::dsp::kTwoPi * fHf / sr;
+            double re = 0.0, im = 0.0;
+            int cnt = 0;
+
+            for (int blk = 0; blk < 30; ++blk)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float x = static_cast<float>(lfFluxAmp * std::sin(phLf) + 0.08 * std::sin(phHf));
+                    buf.setSample(0, i, x);
+                    buf.setSample(1, i, x);
+                    phLf += incLf;
+                    phHf += incHf;
+                }
+                dsp.process(buf, state);
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float y = buf.getSample(0, i);
+                    if (!std::isfinite(y) || std::abs(y) > 10.0f) allFinite = false;
+                    if (blk >= 12)
+                    {
+                        const double angle = nbundle::dsp::kTwoPi * fHf * static_cast<double>(cnt) / sr;
+                        re += static_cast<double>(y) * std::cos(angle);
+                        im += static_cast<double>(y) * std::sin(angle);
+                        ++cnt;
+                    }
+                }
+            }
+            return (2.0 / std::max(1, cnt)) * std::hypot(re, im);
+        };
+
+        for (int m : magModels)
+        {
+            const double hfAlone    = measureHfAmp(m, 0.0);
+            const double hfWithFlux = measureHfAmp(m, 0.65);
+            const double eraseDb    = 20.0 * std::log10(std::max(1.0e-12, hfWithFlux) / std::max(1.0e-12, hfAlone));
+            if (!(hfWithFlux < hfAlone * 0.96))
+                allSelfErase = false;
+            minEraseDb = (m == 0) ? eraseDb : std::max(minEraseDb, eraseDb); // least negative attenuation
+        }
+
+        // Also stress-test extreme hot input (±2.5) at 100% drive for stability
+        for (int m : magModels)
+        {
+            proc.setCurrentProgram(0);
+            setParam(state, NSat::params::multiband, 0.0f);
+            setParam(state, NSat::params::model, static_cast<float>(m));
+            setParam(state, NSat::params::midDrive, 100.0f);
+            setParam(state, NSat::params::autoGain, 0.0f);
+            setParam(state, NSat::params::oversampling, 2.0f); // 4x
+            juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+            dsp.prepare(spec);
+            juce::AudioBuffer<float> buf(2, blockSize);
+            for (int blk = 0; blk < 10; ++blk)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float x = (blk == 0 && i == 0) ? 4.0f : static_cast<float>(2.5 * std::sin(0.13 * static_cast<double>(blk * blockSize + i)));
+                    buf.setSample(0, i, x);
+                    buf.setSample(1, i, -x);
+                }
+                dsp.process(buf, state);
+                for (int i = 0; i < blockSize; ++i)
+                    if (!std::isfinite(buf.getSample(0, i)) || !std::isfinite(buf.getSample(1, i))
+                        || std::abs(buf.getSample(0, i)) > 10.0f)
+                        allFinite = false;
+            }
+        }
+
+        check("Magnetic Hysteresis & HF Self-Erasure", allFinite && allSelfErase,
+              "Finite=" + std::string(allFinite ? "yes" : "no")
+              + " Min HF flux kiss=" + std::to_string(minEraseDb).substr(0, 6) + " dB");
+    }
+
     std::cout << "\nSummary: " << (failures == 0 ? "ALL GATES PASSED" : (std::to_string(failures) + " FAILED")) << "\n";
     return failures;
 }

@@ -210,6 +210,7 @@ void DoubleOledDisplay::paint(juce::Graphics& g)
     const float formant = nbundle::dsp::loadFloat(apvts, NDouble::params::kFormantSpread, 25.0f);
     const float hpfHz = nbundle::dsp::loadFloat(apvts, NDouble::params::kHpf, 120.0f);
     const float lpfHz = nbundle::dsp::loadFloat(apvts, NDouble::params::kLpf, 14000.0f);
+    const float lowMonoHz = nbundle::dsp::loadFloat(apvts, NDouble::params::kLowMonoFreq, 20.0f);
     const float widthPct = nbundle::dsp::loadFloat(apvts, NDouble::params::kWidth, 120.0f);
 
     // Top summary bar inside OLED
@@ -253,7 +254,7 @@ void DoubleOledDisplay::paint(juce::Graphics& g)
     g.drawText("R", static_cast<int>(cloudZone.getRight()) - 24, static_cast<int>(cy) - 14, 16, 12, juce::Justification::right);
     g.drawText("+6 dB", static_cast<int>(cx) + 6, static_cast<int>(cloudZone.getY()) + 4, 48, 12, juce::Justification::left);
     g.drawText("-12 dB", static_cast<int>(cx) + 6, static_cast<int>(cloudZone.getBottom()) - 16, 48, 12, juce::Justification::left);
-    g.drawText("VOICE STAGE  (DRAG PAN / LEVEL  •  DBL-CLICK RESET)", static_cast<int>(cloudZone.getX()) + 10, static_cast<int>(cloudZone.getY()) + 4, 310, 12, juce::Justification::left);
+    g.drawText("VOICE STAGE  (DRAG PAN / LEVEL  |  DBL-CLICK RESET)", static_cast<int>(cloudZone.getX()) + 10, static_cast<int>(cloudZone.getY()) + 4, 310, 12, juce::Justification::left);
 
     // Dry Center Reference
     g.setColour(kGold.withAlpha(powerOn ? 0.85f : 0.35f));
@@ -401,6 +402,14 @@ void DoubleOledDisplay::paint(juce::Graphics& g)
     }
     g.setColour(kCyan);
     g.strokePath(respPath, juce::PathStrokeType(1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+    if (lowMonoHz > 25.0f)
+    {
+        const float lmNorm = std::clamp(std::log10(lowMonoHz / 20.0f) / 3.0f, 0.0f, 1.0f);
+        const float lmX = plot.getX() + lmNorm * plot.getWidth();
+        g.setColour(kEmerald.withAlpha(0.75f));
+        g.drawVerticalLine(static_cast<int>(std::round(lmX)), plot.getY(), plot.getBottom());
+    }
 }
 
 //==============================================================================
@@ -498,6 +507,20 @@ NDoubleAudioProcessorEditor::NDoubleAudioProcessorEditor(NDoubleAudioProcessor& 
     addAndMakeVisible(harmonyBox);
     harmonyAtt = std::make_unique<ComboBoxAttachment>(processor.getState(), NDouble::params::kHarmonyMode, harmonyBox);
 
+    for (int i = 0; i < NDouble::params::kHarmKeyCount; ++i)
+        harmKeyBox.addItem(NDouble::params::kHarmKeyNames[static_cast<size_t>(i)], i + 1);
+    harmKeyBox.setJustificationType(juce::Justification::centred);
+    harmKeyBox.setTooltip("Diatonic Harmonizer Key");
+    addAndMakeVisible(harmKeyBox);
+    harmKeyAtt = std::make_unique<ComboBoxAttachment>(processor.getState(), NDouble::params::kHarmKey, harmKeyBox);
+
+    for (int i = 0; i < NDouble::params::kHarmScaleCount; ++i)
+        harmScaleBox.addItem(NDouble::params::kHarmScaleNames[static_cast<size_t>(i)], i + 1);
+    harmScaleBox.setJustificationType(juce::Justification::centred);
+    harmScaleBox.setTooltip("Diatonic Harmonizer Scale");
+    addAndMakeVisible(harmScaleBox);
+    harmScaleAtt = std::make_unique<ComboBoxAttachment>(processor.getState(), NDouble::params::kHarmScale, harmScaleBox);
+
     for (int i = 0; i < NDouble::params::kVoiceModeCount; ++i)
     {
         auto& btn = voiceModeBtns[static_cast<size_t>(i)];
@@ -547,6 +570,7 @@ NDoubleAudioProcessorEditor::NDoubleAudioProcessorEditor(NDoubleAudioProcessor& 
     // Card 2: Tone & Master
     nbundle::configureRotary(hpfSlider, "42b8d4", false, 120.0);
     nbundle::configureRotary(lpfSlider, "42b8d4", false, 14000.0);
+    nbundle::configureRotary(lowMonoSlider, "42c288", false, 20.0);
     nbundle::configureRotary(widthSlider, "42c288", false, 120.0);
     nbundle::configureRotary(duckSlider, "e87b4a", false, 0.0);
     nbundle::configureRotary(sibGuardSlider, "e87b4a", false, 0.0);
@@ -555,6 +579,7 @@ NDoubleAudioProcessorEditor::NDoubleAudioProcessorEditor(NDoubleAudioProcessor& 
 
     addAndMakeVisible(hpfSlider);
     addAndMakeVisible(lpfSlider);
+    addAndMakeVisible(lowMonoSlider);
     addAndMakeVisible(widthSlider);
     addAndMakeVisible(duckSlider);
     addAndMakeVisible(sibGuardSlider);
@@ -563,6 +588,7 @@ NDoubleAudioProcessorEditor::NDoubleAudioProcessorEditor(NDoubleAudioProcessor& 
 
     hpfAtt      = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kHpf, hpfSlider);
     lpfAtt      = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kLpf, lpfSlider);
+    lowMonoAtt  = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kLowMonoFreq, lowMonoSlider);
     widthAtt    = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kWidth, widthSlider);
     duckAtt     = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kDuck, duckSlider);
     sibGuardAtt = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kSibGuard, sibGuardSlider);
@@ -722,12 +748,16 @@ void NDoubleAudioProcessorEditor::refreshControlStates()
 {
     auto& apvts = processor.getState();
     const int voiceMode = nbundle::dsp::loadInt(apvts, NDouble::params::kVoices, 1);
+    const int harmonyMode = nbundle::dsp::loadInt(apvts, NDouble::params::kHarmonyMode, 0);
     const bool killDryOn = nbundle::dsp::loadBool(apvts, NDouble::params::kKillDry, false);
     const bool preSyncOn = nbundle::dsp::loadBool(apvts, NDouble::params::kPreSync, false);
 
     for (int i = 0; i < NDouble::params::kVoiceModeCount; ++i)
         voiceModeBtns[static_cast<size_t>(i)].setToggleState(i == voiceMode, juce::dontSendNotification);
 
+    const bool diatonicOn = (harmonyMode >= 5);
+    harmKeyBox.setEnabled(diatonicOn);
+    harmScaleBox.setEnabled(diatonicOn);
     preDelaySlider.setEnabled(!preSyncOn);
     preSyncDivBox.setEnabled(preSyncOn);
     mixSlider.setEnabled(!killDryOn);
@@ -790,19 +820,22 @@ void NDoubleAudioProcessorEditor::resized()
     placeKnob(modulationSlider,    voiceCx[3], 352, 54);
     placeKnob(formantSpreadSlider, voiceCx[4], 352, 54);
 
-    preSyncBtn.setBounds(198, 428, 42, 20);
-    preSyncDivBox.setBounds(244, 428, 70, 20);
-    formantLockBtn.setBounds(392, 428, 98, 20);
+    harmKeyBox.setBounds(52, 428, 48, 20);
+    harmScaleBox.setBounds(104, 428, 92, 20);
+    preSyncBtn.setBounds(212, 428, 42, 20);
+    preSyncDivBox.setBounds(258, 428, 66, 20);
+    formantLockBtn.setBounds(390, 428, 100, 20);
 
     // Card 2: Tone & Master (x=512..988, y=286..548)
-    const int toneCx[7] = { 555, 620, 685, 750, 815, 880, 945 };
-    placeKnob(hpfSlider,      toneCx[0], 356, 48);
-    placeKnob(lpfSlider,      toneCx[1], 356, 48);
-    placeKnob(widthSlider,    toneCx[2], 356, 48);
-    placeKnob(duckSlider,     toneCx[3], 356, 48);
-    placeKnob(sibGuardSlider, toneCx[4], 356, 48);
-    placeKnob(mixSlider,      toneCx[5], 356, 48);
-    placeKnob(outputSlider,   toneCx[6], 356, 48);
+    const int toneCx[8] = { 547, 605, 663, 721, 779, 837, 895, 953 };
+    placeKnob(hpfSlider,      toneCx[0], 358, 44);
+    placeKnob(lpfSlider,      toneCx[1], 358, 44);
+    placeKnob(lowMonoSlider,  toneCx[2], 358, 44);
+    placeKnob(widthSlider,    toneCx[3], 358, 44);
+    placeKnob(duckSlider,     toneCx[4], 358, 44);
+    placeKnob(sibGuardSlider, toneCx[5], 358, 44);
+    placeKnob(mixSlider,      toneCx[6], 358, 44);
+    placeKnob(outputSlider,   toneCx[7], 358, 44);
 
     if (presetBrowser)
         presetBrowser->setBounds(0, 0, kBaseW, kBaseH);
@@ -828,6 +861,8 @@ void NDoubleAudioProcessorEditor::paint(juce::Graphics& g)
     g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
     g.setColour(kTextMuted);
     g.drawText("HARMONY", 128, 294, 60, 22, juce::Justification::centredRight);
+    g.setColour(harmKeyBox.isEnabled() ? kGold : kTextDim);
+    g.drawText("KEY", 22, 428, 26, 20, juce::Justification::centredRight);
 
     // Card 1 Knob Readouts
     nbundle::drawKnobReadout(g, detuneSlider,        "DETUNE",     fmtCents(detuneSlider.getValue()));
@@ -844,6 +879,8 @@ void NDoubleAudioProcessorEditor::paint(juce::Graphics& g)
     // Card 2 Knob Readouts
     nbundle::drawKnobReadout(g, hpfSlider,      "HPF",       nbundle::fmtFreq(hpfSlider.getValue()));
     nbundle::drawKnobReadout(g, lpfSlider,      "LPF",       nbundle::fmtFreq(lpfSlider.getValue()));
+    const double lowMonoVal = lowMonoSlider.getValue();
+    nbundle::drawKnobReadout(g, lowMonoSlider,  "LOW MONO",  lowMonoVal > 25.0 ? nbundle::fmtFreq(lowMonoVal) : "OFF");
     nbundle::drawKnobReadout(g, widthSlider,    "WIDTH",     nbundle::fmtPct(widthSlider.getValue()));
     nbundle::drawKnobReadout(g, duckSlider,     "DUCK",      nbundle::fmtPct(duckSlider.getValue()));
     nbundle::drawKnobReadout(g, sibGuardSlider, "SIB GUARD", nbundle::fmtPct(sibGuardSlider.getValue()));
@@ -895,7 +932,9 @@ void NDoubleAudioProcessorEditor::paint(juce::Graphics& g)
 
         g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
         g.setColour(kCyan);
-        g.drawText("WET BAND: " + nbundle::fmtFreq(hpfSlider.getValue()) + " - " + nbundle::fmtFreq(lpfSlider.getValue())
+        const juce::String lmTag = (lowMonoVal > 25.0) ? nbundle::fmtFreq(lowMonoVal) : "OFF";
+        g.drawText("WET: " + nbundle::fmtFreq(hpfSlider.getValue()) + "-" + nbundle::fmtFreq(lpfSlider.getValue())
+                       + "  |  MONO<" + lmTag
                        + "  |  DUCK: " + juce::String(currentMeters.duckGrDb, 1) + "dB"
                        + "  |  SIB: " + juce::String(currentMeters.sibGrDb, 1) + "dB",
                    well.getX() + 14, well.getY() + 12, well.getWidth() - 28, 16, juce::Justification::centredLeft);
@@ -907,8 +946,11 @@ void NDoubleAudioProcessorEditor::paint(juce::Graphics& g)
 
         g.setFont(juce::Font(juce::FontOptions(9.5f)));
         g.setColour(powerOn ? kEmerald : kRedAlert);
-        const juce::String lockTag = currentMeters.vocalLockActive ? "  |  VOCAL LOCK" : "  |  WSOLA";
-        g.drawText(powerOn ? ("ENGINE: ACTIVE  |  HARMONY: " + harmonyBox.getText() + lockTag)
+        const juce::String lockTag = currentMeters.vocalLockActive ? "  |  PSOLA LOCK" : "  |  WSOLA";
+        const juce::String keyTag = harmKeyBox.isEnabled()
+            ? (" (" + harmKeyBox.getText() + " " + harmScaleBox.getText() + ")")
+            : "";
+        g.drawText(powerOn ? ("ENGINE: ACTIVE  |  HARMONY: " + harmonyBox.getText() + keyTag + lockTag)
                            : "ENGINE: BYPASSED",
                    well.getX() + 14, well.getY() + 48, well.getWidth() - 28, 14, juce::Justification::centredLeft);
     }

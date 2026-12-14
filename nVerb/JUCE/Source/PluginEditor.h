@@ -135,6 +135,7 @@ private:
     juce::Slider dampFreqSlider;
     juce::Slider erLevelSlider;
     juce::Slider bassMultSlider;
+    juce::Slider highMultSlider;
 
     // Bottom Row: Mod & Ducking
     juce::Slider modRateSlider;

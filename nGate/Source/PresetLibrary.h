@@ -24,9 +24,12 @@ struct PresetSpec
     bool extSc;
     float mix;           // 0..100 %
     float output;        // -12..+12 dB
+    int trigMode { 0 };  // 0=LEVEL, 1=TRANSIENT
+    bool splitGate { false };
+    float splitFreq { 800.0f }; // 150..4000 Hz
 };
 
-inline constexpr std::array<PresetSpec, 14> kFactoryPresets {{
+inline constexpr std::array<PresetSpec, 16> kFactoryPresets {{
     // Drums & Percussion (5)
     {
         "Tight Kick Gate", "Drums & Percussion",
@@ -89,6 +92,18 @@ inline constexpr std::array<PresetSpec, 14> kFactoryPresets {{
     {
         "Gentle Downward Expander", "Sidechain & Creative",
         1, -36.0f, 3.0f, -18.0f, 3.0f, 90.0f, 260.0f, 2.0f, 60.0f, 14000.0f, false, 100.0f, 0.0f
+    },
+
+    // Flagship Drum Showcase (appended for 100% preset index compatibility)
+    {
+        "Ghost-Note Snare", "Drums & Percussion",
+        0, -36.0f, 4.0f, -48.0f, 0.10f, 45.0f, 120.0f, 2.5f, 140.0f, 6500.0f, false, 100.0f, 0.0f,
+        1, false, 800.0f
+    },
+    {
+        "Split-Band Tom", "Drums & Percussion",
+        0, -30.0f, 5.0f, -56.0f, 0.20f, 70.0f, 320.0f, 2.5f, 60.0f, 4500.0f, false, 100.0f, 0.0f,
+        0, true, 650.0f
     }
 }};
 
@@ -121,5 +136,8 @@ inline void applyPreset(juce::AudioProcessorValueTreeState& apvts, int index, bo
     nbundle::dsp::setParamPlain(apvts, params::kMidiTrigger, 0.0f);
     nbundle::dsp::setParamPlain(apvts, params::kMidiOut,    0.0f);
     nbundle::dsp::setParamPlain(apvts, params::kMidiNote,   36.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kTrigMode,   static_cast<float>(p.trigMode));
+    nbundle::dsp::setParamPlain(apvts, params::kSplitGate,  p.splitGate ? 1.0f : 0.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kSplitFreq,  p.splitFreq);
 }
 } // namespace NGate::presets

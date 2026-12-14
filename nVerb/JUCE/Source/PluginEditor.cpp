@@ -329,7 +329,17 @@ void VerbOledDisplay::paint(juce::Graphics& g)
         envFill.lineTo(plot.getRight(), plot.getBottom());
         envFill.closeSubPath();
 
-        const juce::Colour tailCol = isFrozen ? kCyan : (modeIdx == NVerb::params::kShimmer ? kModAccent : kGold);
+        juce::Colour tailCol = kGold;
+        if (isFrozen)
+            tailCol = kCyan;
+        else if (modeIdx == NVerb::params::kShimmer)
+            tailCol = kModAccent;
+        else if (modeIdx == NVerb::params::kNonlin)
+            tailCol = kCoral;
+        else if (modeIdx == NVerb::params::kSpring)
+            tailCol = kEmerald;
+        else if (modeIdx == NVerb::params::kBlackhole)
+            tailCol = kCyan;
         g.setGradientFill(juce::ColourGradient(tailCol.withAlpha(0.32f), plot.getX(), plot.getY(),
                                                tailCol.withAlpha(0.02f), plot.getX(), plot.getBottom(), false));
         g.fillPath(envFill);
@@ -680,7 +690,12 @@ NVerbAudioProcessorEditor::NVerbAudioProcessorEditor(NVerbAudioProcessor& p)
     for (int i = 0; i < NVerb::params::kModeCount; ++i)
     {
         modeBtns[static_cast<size_t>(i)].setButtonText(NVerb::params::kModeNames[static_cast<size_t>(i)]);
-        modeBtns[static_cast<size_t>(i)].getProperties().set("accent", i == NVerb::params::kShimmer ? "c78cff" : "eab354");
+        const char* modeAccent = "eab354";
+        if (i == NVerb::params::kShimmer)        modeAccent = "c78cff";
+        else if (i == NVerb::params::kNonlin)    modeAccent = "e87b4a";
+        else if (i == NVerb::params::kSpring)    modeAccent = "42c288";
+        else if (i == NVerb::params::kBlackhole) modeAccent = "42b8d4";
+        modeBtns[static_cast<size_t>(i)].getProperties().set("accent", modeAccent);
         modeBtns[static_cast<size_t>(i)].onClick = [this, i] {
             setParamNormalized(processor.getState(), NVerb::params::mode, static_cast<float>(i));
             refreshControlStates();
@@ -701,6 +716,7 @@ NVerbAudioProcessorEditor::NVerbAudioProcessorEditor(NVerbAudioProcessor& p)
     attachSlider(dampFreqSlider,  NVerb::params::dampFreq,     "e87b4a", false, 6800.0);
     attachSlider(erLevelSlider,   NVerb::params::erLevel,      "eab354", false, 50.0);
     attachSlider(bassMultSlider,  NVerb::params::bassMult,     "e87b4a", true,  1.0);
+    attachSlider(highMultSlider,  NVerb::params::highMult,     "42b8d4", true,  1.0);
 
     // Bottom Row: Mod & Ducking
     attachSlider(modRateSlider,     NVerb::params::modRate,     "c78cff", false, 0.75);
@@ -936,16 +952,25 @@ void NVerbAudioProcessorEditor::resized()
     scaleBtn.setBounds(kBaseWidth - 12 - 52, hy, 52, hh);
 
     // Middle Row (y = 58..258, h = 200)
-    modeCardBounds  = { 12,  58, 136, 200 };
-    oledBounds      = { 158, 58, 784, 200 };
+    modeCardBounds  = { 12,  58, 196, 200 };
+    oledBounds      = { 218, 58, 724, 200 };
     meterCardBounds = { 952, 58, 116, 200 };
 
     {
-        auto inner = modeCardBounds.reduced(10, 8).withTrimmedTop(22);
-        const int btnH = 28;
-        const int gap = 5;
+        auto inner = modeCardBounds.reduced(8, 8).withTrimmedTop(24);
+        const int colGap = 6;
+        const int rowGap = 7;
+        const int btnW = (inner.getWidth() - colGap) / 2;
+        const int btnH = (inner.getHeight() - 3 * rowGap) / 4;
         for (int i = 0; i < NVerb::params::kModeCount; ++i)
-            modeBtns[static_cast<size_t>(i)].setBounds(inner.getX(), inner.getY() + i * (btnH + gap), inner.getWidth(), btnH);
+        {
+            const int col = i % 2;
+            const int row = i / 2;
+            modeBtns[static_cast<size_t>(i)].setBounds(
+                inner.getX() + col * (btnW + colGap),
+                inner.getY() + row * (btnH + rowGap),
+                btnW, btnH);
+        }
     }
 
     if (oledDisplay)
@@ -954,37 +979,34 @@ void NVerbAudioProcessorEditor::resized()
     meterBridge.setBounds(meterCardBounds.withTrimmedTop(24).reduced(4, 4));
 
     // Bottom Row (y = 268..548, h = 280) — 4 well-spaced cards
-    spaceCardBounds   = { 12,  268, 386, 280 };
-    modDuckCardBounds = { 408, 268, 218, 280 };
-    tailEqCardBounds  = { 636, 268, 218, 280 };
-    outputCardBounds  = { 864, 268, 204, 280 };
+    spaceCardBounds   = { 12,  268, 404, 280 };
+    modDuckCardBounds = { 426, 268, 212, 280 };
+    tailEqCardBounds  = { 648, 268, 212, 280 };
+    outputCardBounds  = { 870, 268, 198, 280 };
 
-    // Card 1: Algorithm & Space (7 knobs: top row 3, bottom row 4)
+    // Card 1: Algorithm & Space (8 knobs: clean 4x2 grid)
     {
-        const int topY  = spaceCardBounds.getY() + 48;
+        const int topY  = spaceCardBounds.getY() + 46;
         const int botY  = spaceCardBounds.getY() + 178;
-        const int ksTop = 70;
+        const int ksTop = 64;
         const int ksBot = 62;
 
-        const int colW3 = spaceCardBounds.getWidth() / 3;
-        const int c0 = spaceCardBounds.getX() + colW3 / 2;
-        const int c1 = spaceCardBounds.getX() + colW3 + colW3 / 2;
-        const int c2 = spaceCardBounds.getX() + 2 * colW3 + colW3 / 2;
+        const int colW4 = spaceCardBounds.getWidth() / 4;
+        const int c0 = spaceCardBounds.getX() + colW4 / 2;
+        const int c1 = spaceCardBounds.getX() + colW4 + colW4 / 2;
+        const int c2 = spaceCardBounds.getX() + 2 * colW4 + colW4 / 2;
+        const int c3 = spaceCardBounds.getX() + 3 * colW4 + colW4 / 2;
 
         decaySlider.setBounds(c0 - ksTop / 2, topY, ksTop, ksTop);
         preDelaySlider.setBounds(c1 - ksTop / 2, topY, ksTop, ksTop);
-        preDelaySyncBtn.setBounds(c1 - 24, topY + ksTop + 18, 48, 17);
+        preDelaySyncBtn.setBounds(c1 - 24, topY + ksTop + 17, 48, 17);
         sizeSlider.setBounds(c2 - ksTop / 2, topY, ksTop, ksTop);
+        diffusionSlider.setBounds(c3 - ksTop / 2, topY, ksTop, ksTop);
 
-        const int colW4 = spaceCardBounds.getWidth() / 4;
-        const int b0 = spaceCardBounds.getX() + colW4 / 2;
-        const int b1 = spaceCardBounds.getX() + colW4 + colW4 / 2;
-        const int b2 = spaceCardBounds.getX() + 2 * colW4 + colW4 / 2;
-        const int b3 = spaceCardBounds.getX() + 3 * colW4 + colW4 / 2;
-        diffusionSlider.setBounds(b0 - ksBot / 2, botY, ksBot, ksBot);
-        dampFreqSlider.setBounds(b1 - ksBot / 2, botY, ksBot, ksBot);
-        erLevelSlider.setBounds(b2 - ksBot / 2, botY, ksBot, ksBot);
-        bassMultSlider.setBounds(b3 - ksBot / 2, botY, ksBot, ksBot);
+        dampFreqSlider.setBounds(c0 - ksBot / 2, botY, ksBot, ksBot);
+        erLevelSlider.setBounds(c1 - ksBot / 2, botY, ksBot, ksBot);
+        bassMultSlider.setBounds(c2 - ksBot / 2, botY, ksBot, ksBot);
+        highMultSlider.setBounds(c3 - ksBot / 2, botY, ksBot, ksBot);
     }
 
     // Helper for 2x2 knob cards
@@ -1059,6 +1081,7 @@ void NVerbAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawKnobReadout(g, dampFreqSlider,  "DAMPING",   nbundle::fmtFreq(dampFreqSlider.getValue()));
     nbundle::drawKnobReadout(g, erLevelSlider,   "ER LEVEL",  nbundle::fmtPct(erLevelSlider.getValue()));
     nbundle::drawKnobReadout(g, bassMultSlider,  "BASS RT60", juce::String(bassMultSlider.getValue(), 2) + "x");
+    nbundle::drawKnobReadout(g, highMultSlider,  "HIGH RT60", juce::String(highMultSlider.getValue(), 2) + "x");
 
     // Knob Readouts: Mod & Ducking
     nbundle::drawKnobReadout(g, modRateSlider,     "MOD RATE",  fmtHz(modRateSlider.getValue()));

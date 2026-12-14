@@ -68,9 +68,18 @@ void DelayOledDisplay::paint(juce::Graphics& g)
     juce::String modeLabel = modeStr;
     if (snap.pingPongActive && modeIdx != NDelay::params::kModePingPong)
         modeLabel += " + PP";
-    juce::String statusText = modeLabel + sep + "L: " + nbundle::fmtMs(snap.effectiveTimeLMs)
-                            + "   R: " + nbundle::fmtMs(snap.effectiveTimeRMs)
+    if (snap.msModeActive)
+        modeLabel += " [M/S]";
+    juce::String statusText = modeLabel + sep
+                            + (snap.msModeActive ? "M: " : "L: ") + nbundle::fmtMs(snap.effectiveTimeLMs)
+                            + (snap.msModeActive ? "   S: " : "   R: ") + nbundle::fmtMs(snap.effectiveTimeRMs)
                             + sep + "FB: " + nbundle::fmtPct(snap.feedbackPct);
+    const int patIdx = juce::jlimit(0, NDelay::params::kTapPatternCount - 1, snap.tapPattern);
+    if (patIdx != NDelay::params::kTapPatternSingle)
+        statusText += sep + juce::String(NDelay::params::kTapPatternNames[static_cast<size_t>(patIdx)]);
+    const int pitchIdx = juce::jlimit(0, NDelay::params::kPitchFbCount - 1, snap.pitchFb);
+    if (pitchIdx != NDelay::params::kPitchFbOff)
+        statusText += sep + "PITCH " + juce::String(NDelay::params::kPitchFbNames[static_cast<size_t>(pitchIdx)]);
     if (snap.diffusionPct >= 0.5f)
         statusText += sep + "DIFF: " + nbundle::fmtPct(snap.diffusionPct);
     if (std::abs(snap.offsetPct) >= 0.1f)
@@ -236,9 +245,9 @@ void DelayOledDisplay::paint(juce::Graphics& g)
     // Channel badges on left
     g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
     g.setColour(kAmber.withAlpha(0.85f));
-    g.drawText("L", juce::roundToInt(plot.getX() + 4.0f), juce::roundToInt(plot.getY() + 2.0f), 14, 12, juce::Justification::left);
+    g.drawText(snap.msModeActive ? "M" : "L", juce::roundToInt(plot.getX() + 4.0f), juce::roundToInt(plot.getY() + 2.0f), 14, 12, juce::Justification::left);
     g.setColour(kSky.withAlpha(0.85f));
-    g.drawText("R", juce::roundToInt(plot.getX() + 4.0f), juce::roundToInt(plot.getBottom() - 14.0f), 14, 12, juce::Justification::left);
+    g.drawText(snap.msModeActive ? "S" : "R", juce::roundToInt(plot.getX() + 4.0f), juce::roundToInt(plot.getBottom() - 14.0f), 14, 12, juce::Justification::left);
 
     // Dry impulse stem at t = 0
     {
@@ -293,7 +302,39 @@ void DelayOledDisplay::paint(juce::Graphics& g)
         }
     };
 
-    if (isPingPong)
+    const int tapPatIdx = juce::jlimit(0, NDelay::params::kTapPatternCount - 1, snap.tapPattern);
+    if (tapPatIdx != NDelay::params::kTapPatternSingle)
+    {
+        const auto& spec = NDelay::params::getTapPatternSpec(tapPatIdx);
+        float amp = 1.0f;
+        for (int n = 0; n < 16 && amp >= 0.02f; ++n)
+        {
+            const float baseL = static_cast<float>(n) * tL;
+            const float baseR = static_cast<float>(n) * tR;
+            if (baseL > windowMs && baseR > windowMs)
+                break;
+
+            for (int k = 0; k < spec.count; ++k)
+            {
+                const auto& td = spec.taps[static_cast<size_t>(k)];
+                const float tapAmp = amp * td.gain;
+                if (snap.msModeActive)
+                {
+                    drawTap(baseL + td.ratio * tL, tapAmp, true);
+                    drawTap(baseR + td.ratio * tR, tapAmp, false);
+                }
+                else
+                {
+                    const float panAngle = (td.pan + 1.0f) * 0.25f * juce::MathConstants<float>::pi;
+                    const float tapT = baseL + td.ratio * tL;
+                    drawTap(tapT, tapAmp * std::cos(panAngle), true);
+                    drawTap(tapT, tapAmp * std::sin(panAngle), false);
+                }
+            }
+            amp *= (fb > 0.001f ? fb : 0.0f);
+        }
+    }
+    else if (isPingPong)
     {
         float t = tL;
         float amp = 1.0f;
@@ -431,11 +472,13 @@ NDelayAudioProcessorEditor::NDelayAudioProcessorEditor(NDelayAudioProcessor& p)
     pingPongBtn.getProperties().set("accent", "42b8d4");
     tapBtn.getProperties().set("accent", "f0a038");
     timeModeBtn.getProperties().set("accent", "42b8d4");
+    tapPatternBtn.getProperties().set("accent", "eab354");
     addAndMakeVisible(syncBtn);
     addAndMakeVisible(linkBtn);
     addAndMakeVisible(pingPongBtn);
     addAndMakeVisible(tapBtn);
     addAndMakeVisible(timeModeBtn);
+    addAndMakeVisible(tapPatternBtn);
     syncAtt     = std::make_unique<ButtonAttachment>(state, NDelay::params::sync, syncBtn);
     linkAtt     = std::make_unique<ButtonAttachment>(state, NDelay::params::link, linkBtn);
     pingPongAtt = std::make_unique<ButtonAttachment>(state, NDelay::params::pingPong, pingPongBtn);
@@ -449,6 +492,25 @@ NDelayAudioProcessorEditor::NDelayAudioProcessorEditor(NDelayAudioProcessor& p)
                        ? NDelay::params::kTimeModeFade
                        : NDelay::params::kTimeModeRepitch;
         nbundle::dsp::setParamPlain(st, NDelay::params::timeMode, static_cast<float>(next));
+        refreshControlStates();
+    };
+    tapPatternBtn.onClick = [this]
+    {
+        auto& st = processor.getState();
+        const int cur = nbundle::dsp::loadInt(st, NDelay::params::tapPattern, NDelay::params::kTapPatternSingle);
+        const int next = (cur + 1) % NDelay::params::kTapPatternCount;
+        nbundle::dsp::setParamPlain(st, NDelay::params::tapPattern, static_cast<float>(next));
+        refreshControlStates();
+    };
+
+    pitchFbBtn.getProperties().set("accent", "c78cff");
+    addAndMakeVisible(pitchFbBtn);
+    pitchFbBtn.onClick = [this]
+    {
+        auto& st = processor.getState();
+        const int cur = nbundle::dsp::loadInt(st, NDelay::params::pitchFb, NDelay::params::kPitchFbOff);
+        const int next = (cur + 1) % NDelay::params::kPitchFbCount;
+        nbundle::dsp::setParamPlain(st, NDelay::params::pitchFb, static_cast<float>(next));
         refreshControlStates();
     };
 
@@ -482,10 +544,13 @@ NDelayAudioProcessorEditor::NDelayAudioProcessorEditor(NDelayAudioProcessor& p)
 
     killDryBtn.getProperties().set("accent", "e87b4a");
     mixLockBtn.getProperties().set("accent", "42c288");
+    msModeBtn.getProperties().set("accent", "42b8d4");
     addAndMakeVisible(killDryBtn);
     addAndMakeVisible(mixLockBtn);
+    addAndMakeVisible(msModeBtn);
     killDryAtt = std::make_unique<ButtonAttachment>(state, NDelay::params::killDry, killDryBtn);
     mixLockAtt = std::make_unique<ButtonAttachment>(state, NDelay::params::mixLock, mixLockBtn);
+    msModeAtt  = std::make_unique<ButtonAttachment>(state, NDelay::params::msMode,  msModeBtn);
 
     for (auto* s : { &timeLSlider, &timeRSlider, &divLSlider, &divRSlider, &offsetSlider,
                      &feedbackSlider, &crossFbSlider, &driveSlider, &hpfSlider, &lpfSlider, &diffusionSlider,
@@ -586,7 +651,16 @@ NDelayAudioProcessorEditor::NDelayAudioProcessorEditor(NDelayAudioProcessor& p)
         adapter.onInit = [this]
         {
             currentUserPresetPath.clear();
-            processor.setCurrentProgram(static_cast<int>(NDelay::presets::kFactoryPresets.size()) - 1);
+            int initIdx = 15;
+            for (int i = 0; i < static_cast<int>(NDelay::presets::kFactoryPresets.size()); ++i)
+            {
+                if (juce::String(NDelay::presets::kFactoryPresets[static_cast<size_t>(i)].name) == "Init Clean Studio Delay")
+                {
+                    initIdx = i;
+                    break;
+                }
+            }
+            processor.setCurrentProgram(initIdx);
         };
         adapter.importPreset = [this](const juce::File& src, juce::String& statusOut) -> bool
         {
@@ -716,6 +790,23 @@ void NDelayAudioProcessorEditor::refreshControlStates()
     const bool isFade = (timeModeIdx == NDelay::params::kTimeModeFade);
     timeModeBtn.setButtonText(NDelay::params::kTimeModeNames[static_cast<size_t>(timeModeIdx)]);
     timeModeBtn.setToggleState(isFade, juce::dontSendNotification);
+
+    const int tapPatIdx = juce::jlimit(0, NDelay::params::kTapPatternCount - 1,
+                                       nbundle::dsp::loadInt(state, NDelay::params::tapPattern, NDelay::params::kTapPatternSingle));
+    tapPatternBtn.setButtonText(NDelay::params::kTapPatternNames[static_cast<size_t>(tapPatIdx)]);
+    tapPatternBtn.setToggleState(tapPatIdx != NDelay::params::kTapPatternSingle, juce::dontSendNotification);
+
+    const int pitchIdx = juce::jlimit(0, NDelay::params::kPitchFbCount - 1,
+                                      nbundle::dsp::loadInt(state, NDelay::params::pitchFb, NDelay::params::kPitchFbOff));
+    pitchFbBtn.setButtonText(pitchIdx == NDelay::params::kPitchFbOff
+                                 ? "PITCH: OFF"
+                                 : (pitchIdx == NDelay::params::kPitchFbDetune
+                                        ? "DETUNE"
+                                        : juce::String("PITCH ") + NDelay::params::kPitchFbNames[static_cast<size_t>(pitchIdx)]));
+    pitchFbBtn.setToggleState(pitchIdx != NDelay::params::kPitchFbOff, juce::dontSendNotification);
+
+    const bool msOn = nbundle::dsp::loadBool(state, NDelay::params::msMode, false);
+    msModeBtn.setButtonText(msOn ? "M/S" : "L/R");
 }
 
 void NDelayAudioProcessorEditor::handleTapTempo()
@@ -803,6 +894,7 @@ void NDelayAudioProcessorEditor::resized()
     };
 
     // Card 1: MODE & TIME
+    tapPatternBtn.setBounds(modeTimeCardRect.getRight() - 156, modeTimeCardRect.getY() + 7, 76, 18);
     timeModeBtn.setBounds(modeTimeCardRect.getRight() - 74, modeTimeCardRect.getY() + 7, 64, 18);
 
     constexpr std::array<int, 5> modeW { 48, 44, 62, 76, 48 };
@@ -825,6 +917,7 @@ void NDelayAudioProcessorEditor::resized()
     placeKnob(offsetSlider, 270, 394, 60);
 
     // Card 2: FEEDBACK & TONE (3x2 layout matching Card 3 spacing)
+    pitchFbBtn.setBounds(feedbackToneCardRect.getRight() - 90, feedbackToneCardRect.getY() + 7, 80, 18);
     placeKnob(feedbackSlider,  382, 314, 52);
     placeKnob(crossFbSlider,   459, 314, 52);
     placeKnob(driveSlider,     536, 314, 52);
@@ -841,6 +934,7 @@ void NDelayAudioProcessorEditor::resized()
     placeKnob(duckRelSlider,  788, 436, 52);
 
     // Card 4: OUTPUT & MIX
+    msModeBtn.setBounds(outputMixCardRect.getRight() - 56, outputMixCardRect.getY() + 7, 46, 18);
     placeKnob(widthSlider,  900, 312, 56);
     placeKnob(outputSlider, 1008, 312, 56);
     placeKnob(mixSlider,    954, 414, 62);
@@ -897,20 +991,24 @@ void NDelayAudioProcessorEditor::paint(juce::Graphics& g)
     }
 
     // Card 1: MODE & TIME readouts
+    const bool msOn = nbundle::dsp::loadBool(state, NDelay::params::msMode, false);
+    const juce::String lblA = msOn ? "TIME M" : "TIME L";
+    const juce::String lblB = msOn ? (linkOn ? "TIME S (LNK)" : "TIME S")
+                                   : (linkOn ? "TIME R (LNK)" : "TIME R");
     if (syncOn)
     {
         const int dL = juce::jlimit(0, NDelay::params::kNoteDivCount - 1,
                                     static_cast<int>(std::lround(divLSlider.getValue())));
         const int dR = linkOn ? dL : juce::jlimit(0, NDelay::params::kNoteDivCount - 1,
                                                   static_cast<int>(std::lround(divRSlider.getValue())));
-        nbundle::drawKnobReadout(g, divLSlider, "TIME L", nbundle::dsp::kSyncDivNames[static_cast<size_t>(dL)]);
-        nbundle::drawKnobReadout(g, divRSlider, linkOn ? "TIME R (LNK)" : "TIME R",
+        nbundle::drawKnobReadout(g, divLSlider, lblA, nbundle::dsp::kSyncDivNames[static_cast<size_t>(dL)]);
+        nbundle::drawKnobReadout(g, divRSlider, lblB,
                                  nbundle::dsp::kSyncDivNames[static_cast<size_t>(dR)]);
     }
     else
     {
-        nbundle::drawKnobReadout(g, timeLSlider, "TIME L", nbundle::fmtMs(timeLSlider.getValue()));
-        nbundle::drawKnobReadout(g, timeRSlider, linkOn ? "TIME R (LNK)" : "TIME R",
+        nbundle::drawKnobReadout(g, timeLSlider, lblA, nbundle::fmtMs(timeLSlider.getValue()));
+        nbundle::drawKnobReadout(g, timeRSlider, lblB,
                                  nbundle::fmtMs(linkOn ? timeLSlider.getValue() : timeRSlider.getValue()));
     }
     nbundle::drawKnobReadout(g, offsetSlider, "OFFSET", fmtOffsetPct(offsetSlider.getValue()));

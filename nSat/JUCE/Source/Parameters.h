@@ -33,6 +33,7 @@ inline constexpr const char* highModel    = "high_model";
 
 inline constexpr const char* bias         = "bias";
 inline constexpr const char* sag          = "sag";
+inline constexpr const char* envDrive     = "env_drive";
 inline constexpr const char* wowFlutter   = "wow_flutter";
 inline constexpr const char* tone         = "tone";
 inline constexpr const char* msBalance    = "ms_balance";
@@ -120,6 +121,7 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
 
     p.push_back(makeFloat(bias,       "Bias",        -100.0f, 100.0f,  12.0f, 0.1f));
     p.push_back(makeFloat(sag,        "Sag",            0.0f, 100.0f,   0.0f, 0.1f));
+    p.push_back(makeFloat(envDrive,   "Dynamic Drive",-100.0f, 100.0f,  0.0f, 0.1f));
     p.push_back(makeFloat(wowFlutter, "Wow/Flutter",    0.0f, 100.0f,   8.0f, 0.1f));
     p.push_back(makeFloat(tone,       "Tone",          -6.0f,   6.0f,   0.0f, 0.05f));
     p.push_back(makeFloat(msBalance,  "M/S Balance", -100.0f, 100.0f,   0.0f, 0.1f));

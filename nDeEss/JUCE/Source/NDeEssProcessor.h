@@ -18,6 +18,12 @@ inline constexpr int kFftSize           = 1 << kFftOrder; // 2048
 inline constexpr int kAnalyzerRingSize  = 16384;          // Power of 2, 8x FFT size
 inline constexpr int kAnalyzerRingMask  = kAnalyzerRingSize - 1;
 
+inline constexpr int kSpecFftOrder      = 10;
+inline constexpr int kSpecFftSize       = 1 << kSpecFftOrder;     // 1024
+inline constexpr int kSpecFftMask       = kSpecFftSize - 1;
+inline constexpr int kSpecHopSize       = kSpecFftSize / 4;       // 256 (75% overlap)
+inline constexpr int kSpecBins          = (kSpecFftSize / 2) + 1; // 513
+
 struct MeterSnapshot
 {
     float inDbL        { -60.0f };
@@ -54,7 +60,7 @@ class Processor
 public:
     Processor();
 
-    void prepare(const juce::dsp::ProcessSpec& spec, double initialLookaheadMs = 1.5);
+    void prepare(const juce::dsp::ProcessSpec& spec, double initialLookaheadMs = 1.5, int initialMode = 0);
     void reset();
     void process(juce::AudioBuffer<float>& buffer,
                  juce::AudioProcessorValueTreeState& state,
@@ -68,6 +74,7 @@ public:
     void resetPeakMeters() noexcept;
 
     static float binIndexToFreq(int idx) noexcept;
+    static double evalSensitivityDb(double freqHz, double sensLowDb, double sensMidDb, double sensHighDb) noexcept;
 
 private:
     struct CurveParamsSnapshot
@@ -82,7 +89,15 @@ private:
         bool   bypassed     { false };
         std::array<double, kResonanceBands> resFreqs {};
         std::array<double, kResonanceBands> resEffGrDb {};
+        std::array<float, kSpecBins> specGrDb {};
     };
+
+    void processSpectralFrame(int chMode, bool useExtSc, bool scListenOn,
+                              double freqHz, double widthQ, double threshDb,
+                              double maxRange, double sharp01, double kneeDb, double ratio,
+                              double hopAtt, double hopRel, bool relativeOn,
+                              double bbDbL, double bbDbR,
+                              double sensLowDb, double sensMidDb, double sensHighDb) noexcept;
 
     void updateDetectorFilters(double freqHz, double widthQ, double sharpness01, int mode);
     void updateDynamicFilters(int mode, double freqHz, double widthQ, double sharpness01,
@@ -141,6 +156,27 @@ private:
     std::array<double, kResonanceBands> resGrDbR {};
     std::array<double, kResonanceBands> resEffGrDbL {};
     std::array<double, kResonanceBands> resEffGrDbR {};
+
+    // High-Resolution 513-bin STFT 1024-pt 75% Overlap-Add Spectral Suppressor (zero-allocation)
+    juce::dsp::FFT specFft { kSpecFftOrder };
+    std::array<float, kSpecFftSize> specHann {};
+    std::array<std::array<float, kSpecFftSize>, 2> specInRing {};
+    std::array<std::array<float, kSpecFftSize>, 2> specDetRing {};
+    std::array<std::array<float, kSpecFftSize>, 2> specOutRing {};
+    std::array<float, kSpecFftSize * 2> specFftL {};
+    std::array<float, kSpecFftSize * 2> specFftR {};
+    std::array<float, kSpecFftSize * 2> specDetFftL {};
+    std::array<float, kSpecFftSize * 2> specDetFftR {};
+    std::array<double, kSpecBins> specBinDb {};
+    std::array<double, kSpecBins + 1> specPrefixDb {};
+    std::array<double, kSpecBins> specTargetGr {};
+    std::array<double, kSpecBins> specSmoothGr {};
+    std::array<std::array<double, kSpecBins>, 2> specGrDb {};
+    std::array<float, kSpecBins> specVisGrDb {};
+    int    specPos { 0 };
+    int    specHopCounter { 0 };
+    double specLastMaxGrDb { 0.0 };
+    double specLastDetDb { -72.0 };
 
     // DC blockers at output
     nbundle::dsp::DcBlocker dcL, dcR;

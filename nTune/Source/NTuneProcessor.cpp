@@ -184,7 +184,10 @@ void Processor::updateLatencyMode(bool wantLiveMode) noexcept
         liveModeActive = wantLiveMode;
 
         for (int ch = 0; ch < 2; ++ch)
+        {
             std::fill(outRing[static_cast<size_t>(ch)].begin(), outRing[static_cast<size_t>(ch)].end(), 0.0f);
+            std::fill(resRing[static_cast<size_t>(ch)].begin(), resRing[static_cast<size_t>(ch)].end(), 0.0f);
+        }
         std::fill(winRing.begin(), winRing.end(), 0.0f);
         synthCountdown = 0.0;
         lastEpochSample = std::max(0.0, totalSamples - static_cast<double>(inLookback));
@@ -227,7 +230,7 @@ double Processor::refineGciOffset(double candidateCenter, double pIn, double max
     for (int d = -searchRad; d <= searchRad; ++d)
     {
         const int idx = (baseIdx + d) & kRingMask;
-        const float mono = 0.5f * (inRing[0][static_cast<size_t>(idx)] + inRing[1][static_cast<size_t>(idx)]);
+        const float mono = 0.5f * (psolaRing[0][static_cast<size_t>(idx)] + psolaRing[1][static_cast<size_t>(idx)]);
         const float v = mono * gciPolarity;
         const float normD = static_cast<float>(d) * invRad;
         const float proxWeight = 1.0f - 0.12f * normD * normD;
@@ -250,9 +253,9 @@ double Processor::refineGciOffset(double candidateCenter, double pIn, double max
         const int i0 = (baseIdx + bestD - 1) & kRingMask;
         const int i1 = (baseIdx + bestD) & kRingMask;
         const int i2 = (baseIdx + bestD + 1) & kRingMask;
-        const double y0 = 0.5 * (inRing[0][static_cast<size_t>(i0)] + inRing[1][static_cast<size_t>(i0)]) * gciPolarity;
-        const double y1 = 0.5 * (inRing[0][static_cast<size_t>(i1)] + inRing[1][static_cast<size_t>(i1)]) * gciPolarity;
-        const double y2 = 0.5 * (inRing[0][static_cast<size_t>(i2)] + inRing[1][static_cast<size_t>(i2)]) * gciPolarity;
+        const double y0 = 0.5 * (psolaRing[0][static_cast<size_t>(i0)] + psolaRing[1][static_cast<size_t>(i0)]) * gciPolarity;
+        const double y1 = 0.5 * (psolaRing[0][static_cast<size_t>(i1)] + psolaRing[1][static_cast<size_t>(i1)]) * gciPolarity;
+        const double y2 = 0.5 * (psolaRing[0][static_cast<size_t>(i2)] + psolaRing[1][static_cast<size_t>(i2)]) * gciPolarity;
         const double denom = 2.0 * (2.0 * y1 - y0 - y2);
         if (denom > 1.0e-9)
             frac = std::clamp((y2 - y0) / denom, -0.5, 0.5);
@@ -284,11 +287,19 @@ void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
     // Band-limited vocal vibrato extractor (4-8 Hz passband, center 5.8 Hz)
     vibratoBp.setBandpass(sr, 5.8, 1.15);
 
+    // LR4 3.8 kHz crossover for STUDIO Harmonic + Residual (HPR) breath preservation
+    const double hprFc = std::min(3800.0, sr * 0.35);
     for (int ch = 0; ch < 2; ++ch)
     {
         inRing[static_cast<size_t>(ch)].assign(kRingSize, 0.0f);
+        psolaRing[static_cast<size_t>(ch)].assign(kRingSize, 0.0f);
+        resRing[static_cast<size_t>(ch)].assign(kRingSize, 0.0f);
         outRing[static_cast<size_t>(ch)].assign(kRingSize, 0.0f);
         dcBlockers[static_cast<size_t>(ch)].prepare(sr, 5.0);
+        hprLp1[static_cast<size_t>(ch)].setLowpass(sr, hprFc, 0.70710678);
+        hprLp2[static_cast<size_t>(ch)].setLowpass(sr, hprFc, 0.70710678);
+        hprHp1[static_cast<size_t>(ch)].setHighpass(sr, hprFc, 0.70710678);
+        hprHp2[static_cast<size_t>(ch)].setHighpass(sr, hprFc, 0.70710678);
     }
     winRing.assign(kRingSize, 0.0f);
 
@@ -305,6 +316,7 @@ void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
     unvoicedAtkAlpha = 1.0 - std::exp(-1.0 / (sr * 0.005));
     unvoicedRelAlpha = 1.0 - std::exp(-1.0 / (sr * 0.015));
     ratioSmoothAlpha = 1.0 - std::exp(-1.0 / (sr * 0.0012));
+    hprSmoothAlpha = 1.0 - std::exp(-1.0 / (sr * 0.010));
 
     reset();
 }
@@ -325,10 +337,20 @@ void Processor::reset()
     for (int ch = 0; ch < 2; ++ch)
     {
         std::fill(inRing[static_cast<size_t>(ch)].begin(), inRing[static_cast<size_t>(ch)].end(), 0.0f);
+        std::fill(psolaRing[static_cast<size_t>(ch)].begin(), psolaRing[static_cast<size_t>(ch)].end(), 0.0f);
+        std::fill(resRing[static_cast<size_t>(ch)].begin(), resRing[static_cast<size_t>(ch)].end(), 0.0f);
         std::fill(outRing[static_cast<size_t>(ch)].begin(), outRing[static_cast<size_t>(ch)].end(), 0.0f);
         dcBlockers[static_cast<size_t>(ch)].reset();
+        hprLp1[static_cast<size_t>(ch)].reset();
+        hprLp2[static_cast<size_t>(ch)].reset();
+        hprHp1[static_cast<size_t>(ch)].reset();
+        hprHp2[static_cast<size_t>(ch)].reset();
     }
     std::fill(winRing.begin(), winRing.end(), 0.0f);
+    hprGain = 0.0;
+    hprTargetGain = 0.0;
+    hprLfEnergySum = 0.0;
+    hprHfEnergySum = 0.0;
     ringWritePos = 0;
     synthCountdown = 0.0;
     totalSamples = 0.0;
@@ -341,6 +363,8 @@ void Processor::reset()
     targetMidi = 69.0;
     correctedMidi = 69.0;
     lastQuantizedMidi = 69.0;
+    slewedQuantizedMidi = 69.0;
+    slewInitialized = false;
     noteSustainSec = 0.0;
     pitchConfidence = 0.0;
     isVoiced = false;
@@ -350,6 +374,11 @@ void Processor::reset()
 
     heldMidiCount = 0;
     activeMidiNote = -1;
+    midiPitchBendSemis = 0.0;
+    smoothedMidiPitchBend = 0.0;
+    midiModWheelNorm = 0.0;
+    smoothedMidiModWheel = 0.0;
+    midiVibPhase = 0.0;
     clearKeyHistogram();
 
     framePrevMono = 0.0f;
@@ -489,6 +518,8 @@ void Processor::runYinDetection()
         slowMidi = detectedMidi;
         correctedMidi = detectedMidi;
         lastQuantizedMidi = std::round(detectedMidi);
+        slewedQuantizedMidi = detectedMidi;
+        slewInitialized = false;
         noteSustainSec = 0.0;
         vibratoBp.reset();
         lastEpochSample = std::max(0.0, totalSamples - static_cast<double>(inLookback));
@@ -543,7 +574,7 @@ float Processor::readCubic(int ch, double pos) const noexcept
     const int i2 = (i1 + 1) & kRingMask;
     const int i3 = (i1 + 2) & kRingMask;
 
-    const auto& buf = inRing[static_cast<size_t>(ch)];
+    const auto& buf = psolaRing[static_cast<size_t>(ch)];
     const float y0 = buf[static_cast<size_t>(i0)];
     const float y1 = buf[static_cast<size_t>(i1)];
     const float y2 = buf[static_cast<size_t>(i2)];
@@ -599,6 +630,15 @@ void Processor::process(juce::AudioBuffer<float>& buffer, const juce::MidiBuffer
             heldMidiCount = writeIdx;
             activeMidiNote = (heldMidiCount > 0) ? heldMidiNotes[static_cast<size_t>(heldMidiCount - 1)] : -1;
         }
+        else if (msg.isPitchWheel())
+        {
+            const double norm = (static_cast<double>(msg.getPitchWheelValue()) - 8192.0) / 8192.0;
+            midiPitchBendSemis = std::clamp(norm * 2.0, -2.0, 2.0);
+        }
+        else if (msg.isController() && msg.getControllerNumber() == 1)
+        {
+            midiModWheelNorm = std::clamp(static_cast<double>(msg.getControllerValue()) / 127.0, 0.0, 1.0);
+        }
         else if (msg.isAllNotesOff() || msg.isAllSoundOff())
         {
             heldMidiCount = 0;
@@ -618,6 +658,9 @@ void Processor::process(juce::AudioBuffer<float>& buffer, const juce::MidiBuffer
     const float retuneMs      = nbundle::dsp::loadFloat(apvts, params::kRetuneSpeed, 25.0f);
     const float humanizePct   = nbundle::dsp::loadFloat(apvts, params::kHumanize, 20.0f);
     const float vibratoPct    = nbundle::dsp::loadFloat(apvts, params::kVibrato, 50.0f);
+    const float amountPct     = nbundle::dsp::loadFloat(apvts, params::kAmount, 100.0f);
+    const float toleranceCt   = nbundle::dsp::loadFloat(apvts, params::kTolerance, 0.0f);
+    const float noteTransMs   = nbundle::dsp::loadFloat(apvts, params::kNoteTransition, 10.0f);
     const float formantSt     = nbundle::dsp::loadFloat(apvts, params::kFormant, 0.0f);
     const float detuneCt      = nbundle::dsp::loadFloat(apvts, params::kDetune, 0.0f);
     const float mixPct        = nbundle::dsp::loadFloat(apvts, params::kMix, 100.0f);
@@ -637,6 +680,12 @@ void Processor::process(juce::AudioBuffer<float>& buffer, const juce::MidiBuffer
     const double invSr = 1.0 / sr;
     const double humNorm = std::clamp(static_cast<double>(humanizePct) * 0.01, 0.0, 1.0);
     const double vibNorm = std::clamp(static_cast<double>(vibratoPct) * 0.01, 0.0, 1.0);
+    const double amountNorm = std::clamp(static_cast<double>(amountPct) * 0.01, 0.0, 1.0);
+    const double tolSemis = std::clamp(static_cast<double>(toleranceCt), 0.0, 50.0) * 0.01;
+    const double noteTransAlpha = (noteTransMs <= 0.5f)
+        ? 1.0
+        : (1.0 - std::exp(-1.0 / (sr * (static_cast<double>(noteTransMs) * 0.001))));
+    const double midiVibInc = 2.0 * nbundle::dsp::kPi * 5.5 * invSr;
 
     const float envAtk = 1.0f - static_cast<float>(std::exp(-1.0 / (sr * 0.010)));
     const float envRel = 1.0f - static_cast<float>(std::exp(-1.0 / (sr * 0.140)));
@@ -703,42 +752,105 @@ void Processor::process(juce::AudioBuffer<float>& buffer, const juce::MidiBuffer
                         isUnvoiced = false;
                     }
 
+                    if (!liveModeActive && isVoiced && !isUnvoiced)
+                    {
+                        const double hprHfRatio = hprHfEnergySum / (hprLfEnergySum + 1.0e-12);
+                        const double aspirationFactor = std::clamp(hprHfRatio * 6.0 + (1.0 - pitchConfidence) * 2.0, 0.0, 1.0);
+                        const double shiftFactor = std::clamp((std::abs(correctedMidi - detectedMidi) - 2.0) / 4.0, 0.0, 1.0);
+                        hprTargetGain = std::clamp(0.45 + 0.55 * std::max(aspirationFactor, shiftFactor), 0.45, 1.0);
+                    }
+                    else
+                    {
+                        hprTargetGain = 0.0;
+                    }
+
                     frameEnergySum = 0.0;
                     frameLfEnergySum = 0.0;
                     frameHfEnergySum = 0.0;
+                    hprLfEnergySum = 0.0;
+                    hprHfEnergySum = 0.0;
                     frameZeroCrossings = 0;
                     frameSampleCount = 0;
                 }
             }
         }
 
-        // Write input into TD-PSOLA ring buffer
+        // Write raw input into dry ring buffer, and split Harmonic + Residual (HPR) in STUDIO mode
         inRing[0][static_cast<size_t>(ringWritePos)] = inL;
         inRing[1][static_cast<size_t>(ringWritePos)] = inR;
 
-        // Smooth parameters
+        if (!liveModeActive)
+        {
+            const double lpL = hprLp2[0].process(hprLp1[0].process(static_cast<double>(inL)));
+            const double hpL = hprHp2[0].process(hprHp1[0].process(static_cast<double>(inL)));
+            const double lpR = (numCh > 1) ? hprLp2[1].process(hprLp1[1].process(static_cast<double>(inR))) : lpL;
+            const double hpR = (numCh > 1) ? hprHp2[1].process(hprHp1[1].process(static_cast<double>(inR))) : hpL;
+
+            const double lpM = 0.5 * (lpL + lpR);
+            const double hpM = 0.5 * (hpL + hpR);
+            hprLfEnergySum += lpM * lpM;
+            hprHfEnergySum += hpM * hpM;
+
+            hprGain += hprSmoothAlpha * (hprTargetGain - hprGain);
+            const double passHp = 1.0 - hprGain;
+            psolaRing[0][static_cast<size_t>(ringWritePos)] = static_cast<float>(lpL + passHp * hpL);
+            psolaRing[1][static_cast<size_t>(ringWritePos)] = static_cast<float>(lpR + passHp * hpR);
+            resRing[0][static_cast<size_t>(ringWritePos)]   = static_cast<float>(hprGain * hpL);
+            resRing[1][static_cast<size_t>(ringWritePos)]   = static_cast<float>(hprGain * hpR);
+        }
+        else
+        {
+            hprGain = 0.0;
+            hprTargetGain = 0.0;
+            psolaRing[0][static_cast<size_t>(ringWritePos)] = inL;
+            psolaRing[1][static_cast<size_t>(ringWritePos)] = inR;
+            resRing[0][static_cast<size_t>(ringWritePos)]   = 0.0f;
+            resRing[1][static_cast<size_t>(ringWritePos)]   = 0.0f;
+        }
+
+        // Smooth parameters & MIDI expression
         powerGain += smoothAlpha * (targetPower - powerGain);
         smoothedMix += smoothAlpha * (targetMix - smoothedMix);
         smoothedOutGain += smoothAlpha * (targetOutGain - smoothedOutGain);
         smoothedFormantSt += smoothAlpha * (static_cast<double>(formantSt) - smoothedFormantSt);
+        smoothedMidiPitchBend += smoothAlpha * (midiPitchBendSemis - smoothedMidiPitchBend);
+        smoothedMidiModWheel += smoothAlpha * (midiModWheelNorm - smoothedMidiModWheel);
+
+        midiVibPhase += midiVibInc;
+        if (midiVibPhase >= 2.0 * nbundle::dsp::kPi)
+            midiVibPhase -= 2.0 * nbundle::dsp::kPi;
+        const double midiModVibSemis = useMidiTarget
+            ? (smoothedMidiModWheel * 0.50 * std::sin(midiVibPhase))
+            : 0.0;
 
         const double targetShiftGain = (unvoicedBypass && isUnvoiced) ? 0.0 : 1.0;
         const double uvAlpha = (targetShiftGain < unvoicedShiftGain) ? unvoicedAtkAlpha : unvoicedRelAlpha;
         unvoicedShiftGain += uvAlpha * (targetShiftGain - unvoicedShiftGain);
 
-        // Compute pitch correction ratio (sustain-aware Humanize + band-limited 4-8 Hz Vibrato)
+        // Compute pitch correction ratio (Note Transition, Soft-Knee Tolerance, Correction Amount, Humanize & Vibrato)
         if (isVoiced && !isUnvoiced && scale != params::kScaleBypass)
         {
             slowMidi += slowMidiAlpha * (detectedMidi - slowMidi);
 
-            const double quantized = useMidiTarget
+            const double baseQuantized = useMidiTarget
                 ? static_cast<double>(activeMidiNote)
                 : quantizeMidiNote(detectedMidi, key, scale, customMask);
 
-            // Track sustain duration on the current target note
-            if (std::abs(quantized - lastQuantizedMidi) >= 0.5)
+            if (!slewInitialized)
             {
-                lastQuantizedMidi = quantized;
+                slewedQuantizedMidi = baseQuantized;
+                lastQuantizedMidi = baseQuantized;
+                slewInitialized = true;
+            }
+            else
+            {
+                slewedQuantizedMidi += noteTransAlpha * (baseQuantized - slewedQuantizedMidi);
+            }
+
+            // Track sustain duration on the current target note
+            if (std::abs(baseQuantized - lastQuantizedMidi) >= 0.5)
+            {
+                lastQuantizedMidi = baseQuantized;
                 noteSustainSec = 0.0;
                 vibratoBp.reset();
             }
@@ -746,6 +858,9 @@ void Processor::process(juce::AudioBuffer<float>& buffer, const juce::MidiBuffer
             {
                 noteSustainSec = std::min(10.0, noteSustainSec + invSr);
             }
+
+            const double midiBendOffset = useMidiTarget ? smoothedMidiPitchBend : 0.0;
+            const double noteTarget = slewedQuantizedMidi + midiBendOffset;
 
             // Sustain-aware Humanize: fast attack on note onset, progressively relaxes retune speed on sustained notes
             const double humSustain = std::clamp((noteSustainSec - 0.05) / 0.35, 0.0, 1.0);
@@ -755,16 +870,43 @@ void Processor::process(juce::AudioBuffer<float>& buffer, const juce::MidiBuffer
                 : (1.0 - std::exp(-1.0 / (sr * (effRetuneMs * 0.001))));
 
             const double humanizeOffset = humNorm * humSustain * 0.25
-                                        * std::clamp(detectedMidi - quantized, -0.5, 0.5);
+                                        * std::clamp(detectedMidi - noteTarget, -0.5, 0.5);
 
             // Band-limited 4-8 Hz Vibrato preservation gated by sustain (ignores fast note transitions)
-            const double pitchDev = std::clamp(detectedMidi - quantized, -2.0, 2.0);
+            const double pitchDev = std::clamp(detectedMidi - noteTarget, -2.0, 2.0);
             const double vibBand = vibratoBp.process(pitchDev);
             const double vibSustain = std::clamp((noteSustainSec - 0.10) / 0.18, 0.0, 1.0);
             const double vibratoOffset = vibNorm * vibSustain * std::clamp(vibBand, -1.5, 1.5);
 
-            targetMidi = quantized + static_cast<double>(detuneCt) * 0.01;
-            const double desiredMidi = targetMidi + humanizeOffset + vibratoOffset;
+            // Soft-knee Tolerance / Deadzone around noteTarget (C1 continuous)
+            const double rawErr = noteTarget - detectedMidi;
+            const double absErr = std::abs(rawErr);
+            double pullMag = absErr;
+            if (tolSemis > 1.0e-5)
+            {
+                const double k0 = tolSemis * 0.75;
+                const double k1 = tolSemis * 1.25;
+                const double kw = k1 - k0;
+                if (absErr <= k0)
+                {
+                    pullMag = 0.0;
+                }
+                else if (absErr < k1)
+                {
+                    const double d = absErr - k0;
+                    pullMag = (d * d) / (2.0 * kw);
+                }
+                else
+                {
+                    pullMag = absErr - tolSemis;
+                }
+            }
+            const double tolTargetMidi = detectedMidi + ((rawErr >= 0.0) ? pullMag : -pullMag);
+            const double pullMidi = (tolTargetMidi + humanizeOffset + vibratoOffset) - detectedMidi;
+            const double expressOffset = static_cast<double>(detuneCt) * 0.01 + midiModVibSemis;
+
+            targetMidi = noteTarget + expressOffset;
+            const double desiredMidi = detectedMidi + amountNorm * pullMidi + expressOffset;
 
             correctedMidi += effRetuneAlpha * (desiredMidi - correctedMidi);
             const double semiShift = std::clamp(correctedMidi - detectedMidi, -12.0, 12.0);
@@ -774,6 +916,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer, const juce::MidiBuffer
         else if (isVoiced && !isUnvoiced && scale == params::kScaleBypass)
         {
             noteSustainSec = 0.0;
+            slewInitialized = false;
             vibratoBp.reset();
             targetMidi = detectedMidi + static_cast<double>(detuneCt) * 0.01;
             correctedMidi = targetMidi;
@@ -783,6 +926,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer, const juce::MidiBuffer
         else
         {
             noteSustainSec = 0.0;
+            slewInitialized = false;
             vibratoBp.reset();
             currentPitchRatio += smoothAlpha * (1.0 - currentPitchRatio);
         }
@@ -871,9 +1015,11 @@ void Processor::process(juce::AudioBuffer<float>& buffer, const juce::MidiBuffer
             dryR = inRing[1][static_cast<size_t>(readDryIdx)];
         }
 
-        wetL = static_cast<float>(dcBlockers[0].process(static_cast<double>(wetL)));
+        wetL = static_cast<float>(dcBlockers[0].process(static_cast<double>(wetL)))
+             + resRing[0][static_cast<size_t>(readDryIdx)];
         if (numCh > 1)
-            wetR = static_cast<float>(dcBlockers[1].process(static_cast<double>(wetR)));
+            wetR = static_cast<float>(dcBlockers[1].process(static_cast<double>(wetR)))
+                 + resRing[1][static_cast<size_t>(readDryIdx)];
         else
             wetR = wetL;
 
@@ -928,7 +1074,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer, const juce::MidiBuffer
     if (isVoiced)
     {
         const double qMidi = useMidiTarget
-            ? static_cast<double>(activeMidiNote)
+            ? (static_cast<double>(activeMidiNote) + smoothedMidiPitchBend)
             : quantizeMidiNote(detectedMidi, key, scale, customMask);
         meterDetectedHz.store(static_cast<float>(detectedHz), std::memory_order_relaxed);
         meterTargetHz.store(static_cast<float>(midiToHz(correctedMidi, refPitchHz)), std::memory_order_relaxed);

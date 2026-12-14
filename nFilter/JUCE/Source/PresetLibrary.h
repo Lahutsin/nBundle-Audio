@@ -10,7 +10,7 @@ struct PresetSpec
 {
     const char* name;
     const char* category;
-    int filterMode;      // 0..5
+    int filterMode;      // 0..6
     float cutoff;        // Hz
     float resonance;     // %
     float drive;         // %
@@ -31,9 +31,14 @@ struct PresetSpec
     float stepRate;      // Hz
     int stepSyncDiv;     // 0..11
     std::array<float, 8> steps;
+    int drivePos         = 0;     // 0=PRE, 1=POST, 2=BOTH
+    float midiTrack      = 0.0f;  // %
+    float midiVel        = 0.0f;  // %
+    bool midiRetrig      = false;
+    bool midiEnv         = false;
 };
 
-inline constexpr std::array<PresetSpec, 14> kFactoryPresets {{
+inline constexpr std::array<PresetSpec, 16> kFactoryPresets {{
     // Funk & Envelope (3)
     {
         "Auto-Wah Funk", "Funk & Envelope",
@@ -138,6 +143,22 @@ inline constexpr std::array<PresetSpec, 14> kFactoryPresets {{
         0, true, 1.0f, 8, 15.0f, 60.0f,
         0.0f, 5.0f, 120.0f,
         76.0f, true, 4.0f, 2, { 0.15f, 0.45f, 0.75f, 1.00f, 0.85f, 0.60f, 0.35f, 0.90f }
+    },
+    {
+        "Vowel Morph A-E-I-O-U", "Funk & Envelope",
+        6, 650.0f, 68.0f, 28.0f, 22.0f, 100.0f, 0.0f,
+        0, true, 0.50f, 8, 58.0f, 60.0f,
+        35.0f, 8.0f, 160.0f,
+        0.0f, true, 4.0f, 5, { 0.20f, 0.50f, 0.80f, 0.40f, 0.95f, 0.65f, 0.30f, 0.75f },
+        2, 0.0f, 0.0f, false, false
+    },
+    {
+        "MIDI Playable Filter", "Comb & Creative",
+        0, 320.0f, 62.0f, 45.0f, 14.0f, 100.0f, 0.0f,
+        0, false, 0.80f, 5, 8.0f, 20.0f,
+        75.0f, 3.0f, 220.0f,
+        0.0f, true, 4.0f, 5, { 0.85f, 0.35f, 0.65f, 0.20f, 0.95f, 0.45f, 0.70f, 0.30f },
+        1, 100.0f, 80.0f, true, true
     }
 }};
 
@@ -155,6 +176,7 @@ inline void applyPreset(juce::AudioProcessorValueTreeState& apvts, int index, bo
     nbundle::dsp::setParamPlain(apvts, params::kCutoff, p.cutoff);
     nbundle::dsp::setParamPlain(apvts, params::kResonance, p.resonance);
     nbundle::dsp::setParamPlain(apvts, params::kDrive, p.drive);
+    nbundle::dsp::setParamPlain(apvts, params::kDrivePos, static_cast<float>(p.drivePos));
     nbundle::dsp::setParamPlain(apvts, params::kSpread, p.spread);
     if (!mixLocked)
         nbundle::dsp::setParamPlain(apvts, params::kMix, p.mix);
@@ -180,8 +202,10 @@ inline void applyPreset(juce::AudioProcessorValueTreeState& apvts, int index, bo
     nbundle::dsp::setParamPlain(apvts, params::kTrigReset, 0.0f);
     nbundle::dsp::setParamPlain(apvts, params::kTrigThresh, -18.0f);
     nbundle::dsp::setParamPlain(apvts, params::kExtSc, 0.0f);
-    nbundle::dsp::setParamPlain(apvts, params::kMidiTrack, 0.0f);
-    nbundle::dsp::setParamPlain(apvts, params::kMidiRetrig, 0.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kMidiTrack, p.midiTrack);
+    nbundle::dsp::setParamPlain(apvts, params::kMidiVel, p.midiVel);
+    nbundle::dsp::setParamPlain(apvts, params::kMidiRetrig, p.midiRetrig ? 1.0f : 0.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kMidiEnv, p.midiEnv ? 1.0f : 0.0f);
 
     for (int i = 0; i < 8; ++i)
         nbundle::dsp::setParamPlain(apvts, params::kStepIds[static_cast<size_t>(i)], p.steps[static_cast<size_t>(i)]);

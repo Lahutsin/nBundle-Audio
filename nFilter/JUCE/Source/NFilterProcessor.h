@@ -59,6 +59,18 @@ public:
                                      double resonancePct,
                                      double sampleRate) noexcept;
 
+    struct FormantParams
+    {
+        std::array<double, 3> freq {};
+        std::array<double, 3> gain {};
+        std::array<double, 3> k {};
+        double boost { 1.0 };
+        double morphPos { 0.0 }; // 0=A, 1=E, 2=I, 3=O, 4=U
+    };
+
+    static FormantParams computeFormantParams(double cutoffHz, double res01) noexcept;
+    static const char* getVowelLabel(double cutoffHz) noexcept;
+
 private:
     struct SvfStage
     {
@@ -171,7 +183,9 @@ private:
         std::array<SvfStage, 2> stage1;              // L/R primary SVF
         std::array<SvfStage, 2> stage2;              // L/R staggered-Q stage 2 (HP 24dB)
         std::array<CombChannel, 2> comb;             // L/R Hermite cubic comb/formant
+        std::array<std::array<SvfStage, 3>, 2> formant; // L/R 3-band parallel ZDF SVF vowel formant bank
         std::array<nbundle::dsp::AdaaTanh, 2> driveSat;
+        std::array<nbundle::dsp::AdaaTanh, 2> postDriveSat;
         std::array<nbundle::dsp::AdaaTanh, 2> combSat;
 
         void prepare(int maxSamples)
@@ -188,7 +202,10 @@ private:
                 stage1[static_cast<size_t>(ch)].reset();
                 stage2[static_cast<size_t>(ch)].reset();
                 comb[static_cast<size_t>(ch)].reset();
+                for (int b = 0; b < 3; ++b)
+                    formant[static_cast<size_t>(ch)][static_cast<size_t>(b)].reset();
                 driveSat[static_cast<size_t>(ch)].reset();
+                postDriveSat[static_cast<size_t>(ch)].reset();
                 combSat[static_cast<size_t>(ch)].reset();
             }
         }
@@ -197,6 +214,7 @@ private:
     double processFilterUnit(FilterUnit& unit,
                              int ch,
                              int mode,
+                             int drivePos,
                              double x,
                              double g,
                              double kSvf,
@@ -240,9 +258,10 @@ private:
     double smMix     { 1.0 };
     double smOutGain { 1.0 };
     double smStepVal { 0.5 };
-    double smBMorph  { 0.0 };
-    double smMidiOct { 0.0 };
-    double smPower   { 1.0 };
+    double smBMorph     { 0.0 };
+    double smMidiOct    { 0.0 };
+    double smMidiVelOct { 0.0 };
+    double smPower      { 1.0 };
 
     // Modulation state
     double lfoPhase      { 0.0 };
@@ -260,8 +279,13 @@ private:
     bool   wasPlaying    { false };
 
     // MIDI state
+    enum class MidiEnvStage { Idle, Attack, Decay, Release };
     double lastMidiNote { 60.0 };
+    double lastMidiVel  { 0.0 };
     bool   hasMidiNote  { false };
+    int    midiNotesHeld { 0 };
+    MidiEnvStage midiEnvStage { MidiEnvStage::Idle };
+    double midiEnvVal   { 0.0 };
 
     // Transient trigger state
     double trigEnv          { 0.0 };

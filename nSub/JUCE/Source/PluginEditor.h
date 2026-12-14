@@ -110,6 +110,7 @@ private:
     juce::Slider harmonicsSlider;
     juce::Slider oddEvenSlider;
     juce::Slider harmCutoffSlider;
+    juce::Slider harmShapeSlider;
 
     // Lower Deck: LOW-END CONTROL
     juce::Slider punchSlider;
@@ -122,6 +123,7 @@ private:
     // Lower Deck: OUTPUT & MIX
     juce::Slider mixSlider;
     juce::Slider outputSlider;
+    juce::Slider subLimitSlider;
 
     // Attachments
     std::vector<std::unique_ptr<SliderAttachment>> sliderAttachments;

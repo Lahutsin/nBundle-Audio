@@ -30,7 +30,10 @@ struct MeterSnapshot
     float feedbackPct     { 14.0f };
     float envModPct       { 0.0f };
     float dynEnv          { 0.0f };
+    bool  envInvert       { false };
+    bool  extSc           { false };
     bool  tzfActive       { true };
+    int   barberpole      { 0 };
     int   lfoShape        { 0 };
     float centerFreqPct   { 50.0f };
     bool  harmonicTrem    { false };
@@ -55,7 +58,8 @@ public:
                  double hostBpm,
                  bool hostIsPlaying = false,
                  bool hasHostPpq = false,
-                 double hostPpqPosition = 0.0) noexcept;
+                 double hostPpqPosition = 0.0,
+                 const juce::AudioBuffer<float>* sidechainBuffer = nullptr) noexcept;
 
     int computeLatencySamples(juce::AudioProcessorValueTreeState& state) const noexcept;
     int getCurrentLatencySamples() const noexcept { return aLatencySamples.load(std::memory_order_relaxed); }
@@ -138,14 +142,20 @@ private:
     std::array<FracDelayLine, 2> dryRefDelay;
     FracDelayLine subRefDelay;
 
-    // 12-stage allpass phaser per channel
+    // 12-stage allpass phaser per channel + 4-voice quadrature Barberpole phaser banks
+    static constexpr int kBarberpoleVoices = 4;
     std::array<std::array<Allpass1, 12>, 2> phaserStages;
+    std::array<std::array<std::array<Allpass1, 12>, kBarberpoleVoices>, 2> barberStages;
+    std::array<std::array<double, kBarberpoleVoices>, 2> barberFbState {{ { 0.0, 0.0, 0.0, 0.0 }, { 0.0, 0.0, 0.0, 0.0 } }};
     std::array<double, 2> phaserFbState { 0.0, 0.0 };
     std::array<double, 2> delayFbState  { 0.0, 0.0 };
 
-    // Analog BBD / Optical Warmth filters & ADAA saturators
+    // Analog BBD / Optical Warmth filters, soft-knee compander & ADAA saturators
     std::array<nbundle::dsp::Biquad64, 2> warmthLpf;
     std::array<nbundle::dsp::Biquad64, 2> warmthPre;
+    std::array<nbundle::dsp::Biquad64, 2> bbdPreEmph;
+    std::array<nbundle::dsp::Biquad64, 2> bbdDeEmph;
+    std::array<double, 2> bbdCompEnv { 0.0, 0.0 };
     std::array<nbundle::dsp::AdaaTanh, 2> warmthSat;
     std::array<nbundle::dsp::AdaaTanh, 2> fbSat;
     std::array<nbundle::dsp::DcBlocker, 2> dcBlock;
@@ -200,7 +210,10 @@ private:
     std::atomic<float> aFeedbackPct     { 14.0f };
     std::atomic<float> aEnvModPct       { 0.0f };
     std::atomic<float> aDynEnv          { 0.0f };
+    std::atomic<bool>  aEnvInvert       { false };
+    std::atomic<bool>  aExtSc           { false };
     std::atomic<bool>  aTzfActive       { true };
+    std::atomic<int>   aBarberpole      { 0 };
     std::atomic<int>   aLfoShape        { 0 };
     std::atomic<float> aCenterFreqPct   { 50.0f };
     std::atomic<bool>  aHarmonicTrem    { false };

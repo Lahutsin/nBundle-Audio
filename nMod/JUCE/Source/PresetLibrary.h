@@ -11,7 +11,7 @@ struct FactoryPreset
     const char* xml;
 };
 
-inline constexpr std::array<FactoryPreset, 15> kFactoryPresets {{
+inline constexpr std::array<FactoryPreset, 17> kFactoryPresets {{
     {
         "Juno 60 Lush Chorus",
         "Chorus & Dimension",
@@ -309,6 +309,56 @@ inline constexpr std::array<FactoryPreset, 15> kFactoryPresets {{
   <PARAM id="hpf" value="20"/>
   <PARAM id="width" value="100"/>
   <PARAM id="mix" value="50"/>
+  <PARAM id="output" value="0"/>
+</nmod_params>)xml"
+    },
+    {
+        "Infinite Barberpole Ascent",
+        "Phaser & Swirl",
+        R"xml(<nmod_params>
+  <PARAM id="power" value="1"/>
+  <PARAM id="mode" value="3"/>
+  <PARAM id="barberpole" value="1"/>
+  <PARAM id="sync" value="0"/>
+  <PARAM id="rate" value="0.28"/>
+  <PARAM id="syncDiv" value="10"/>
+  <PARAM id="depth" value="78"/>
+  <PARAM id="feedback" value="64"/>
+  <PARAM id="envMod" value="0"/>
+  <PARAM id="envInvert" value="0"/>
+  <PARAM id="extSc" value="0"/>
+  <PARAM id="voices" value="2"/>
+  <PARAM id="centerFreq" value="52"/>
+  <PARAM id="spread" value="90"/>
+  <PARAM id="warmth" value="46"/>
+  <PARAM id="hpf" value="85"/>
+  <PARAM id="width" value="145"/>
+  <PARAM id="mix" value="72"/>
+  <PARAM id="output" value="0"/>
+</nmod_params>)xml"
+    },
+    {
+        "Sidechain Ducking Chorus",
+        "Synth & Guitars",
+        R"xml(<nmod_params>
+  <PARAM id="power" value="1"/>
+  <PARAM id="mode" value="0"/>
+  <PARAM id="barberpole" value="0"/>
+  <PARAM id="sync" value="0"/>
+  <PARAM id="rate" value="0.65"/>
+  <PARAM id="syncDiv" value="8"/>
+  <PARAM id="depth" value="74"/>
+  <PARAM id="feedback" value="18"/>
+  <PARAM id="envMod" value="85"/>
+  <PARAM id="envInvert" value="1"/>
+  <PARAM id="extSc" value="1"/>
+  <PARAM id="voices" value="2"/>
+  <PARAM id="centerFreq" value="50"/>
+  <PARAM id="spread" value="130"/>
+  <PARAM id="warmth" value="64"/>
+  <PARAM id="hpf" value="110"/>
+  <PARAM id="width" value="140"/>
+  <PARAM id="mix" value="58"/>
   <PARAM id="output" value="0"/>
 </nmod_params>)xml"
     }

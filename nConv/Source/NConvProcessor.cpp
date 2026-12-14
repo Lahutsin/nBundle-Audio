@@ -149,9 +149,13 @@ void Processor::prepare(double sampleRate, int maxBlockSize)
 
     for (int ch = 0; ch < 2; ++ch)
     {
-        hpfFilter[static_cast<size_t>(ch)].reset();
-        lpfFilter[static_cast<size_t>(ch)].reset();
-        dcBlocker[static_cast<size_t>(ch)].prepare(sr, 5.0);
+        const auto idx = static_cast<size_t>(ch);
+        hpfFilter[idx].reset();
+        eqLowFilter[idx].reset();
+        eqMidFilter[idx].reset();
+        eqHighFilter[idx].reset();
+        lpfFilter[idx].reset();
+        dcBlocker[idx].prepare(sr, 5.0);
     }
 
     smoothMix.reset(sr, 0.015);
@@ -160,6 +164,7 @@ void Processor::prepare(double sampleRate, int maxBlockSize)
     smoothPreDelaySamp.reset(sr, 0.025);
     smoothTailMod.reset(sr, 0.020);
     smoothDuck.reset(sr, 0.020);
+    smoothAutoNormGain.reset(sr, 0.025);
 
     lastIrBank = -1;
     lastIrBankB = -1;
@@ -185,9 +190,13 @@ void Processor::reset()
 
     for (int ch = 0; ch < 2; ++ch)
     {
-        hpfFilter[static_cast<size_t>(ch)].reset();
-        lpfFilter[static_cast<size_t>(ch)].reset();
-        dcBlocker[static_cast<size_t>(ch)].reset();
+        const auto idx = static_cast<size_t>(ch);
+        hpfFilter[idx].reset();
+        eqLowFilter[idx].reset();
+        eqMidFilter[idx].reset();
+        eqHighFilter[idx].reset();
+        lpfFilter[idx].reset();
+        dcBlocker[idx].reset();
     }
 
     meterInL.store(-60.0f, std::memory_order_relaxed);
@@ -247,6 +256,34 @@ bool Processor::loadCustomIrFromFile(const juce::File& file, juce::String& error
         formatted.copyFrom(1, 0, loaded, fileCh > 1 ? 1 : 0, 0, numSamples);
     }
 
+    // Scan sibling .wav / .aiff / .aif files in the same folder (sorted naturally)
+    std::vector<juce::File> siblings;
+    int foundIdx = -1;
+    const auto parentDir = file.getParentDirectory();
+    if (parentDir.isDirectory())
+    {
+        auto allFiles = parentDir.findChildFiles(juce::File::findFiles, false, "*.wav;*.aiff;*.aif;*.WAV;*.AIFF;*.AIF");
+        siblings.reserve(static_cast<size_t>(allFiles.size()));
+        for (const auto& f : allFiles)
+            siblings.push_back(f);
+
+        std::sort(siblings.begin(), siblings.end(),
+                  [](const juce::File& a, const juce::File& b)
+                  {
+                      return a.getFileName().compareNatural(b.getFileName()) < 0;
+                  });
+        siblings.erase(std::unique(siblings.begin(), siblings.end()), siblings.end());
+
+        for (int i = 0; i < static_cast<int>(siblings.size()); ++i)
+        {
+            if (siblings[static_cast<size_t>(i)] == file)
+            {
+                foundIdx = i;
+                break;
+            }
+        }
+    }
+
     {
         const juce::ScopedLock sl(customIrLock);
         auto& slot = slotB ? customSlotB : customSlotA;
@@ -254,6 +291,8 @@ bool Processor::loadCustomIrFromFile(const juce::File& file, juce::String& error
         slot.sampleRate = std::max(8000.0, reader->sampleRate);
         slot.path = file.getFullPathName();
         slot.displayName = file.getFileNameWithoutExtension();
+        slot.folderFiles = std::move(siblings);
+        slot.folderIndex = foundIdx;
     }
 
     if (slotB)
@@ -300,6 +339,8 @@ bool Processor::loadCustomIrBuffer(const juce::AudioBuffer<float>& irBuffer, dou
         slot.sampleRate = std::max(8000.0, irSampleRate);
         slot.path.clear();
         slot.displayName = displayName.isNotEmpty() ? displayName : (slotB ? "Custom IR B" : "Custom IR A");
+        slot.folderFiles.clear();
+        slot.folderIndex = -1;
     }
 
     if (slotB)
@@ -315,6 +356,34 @@ bool Processor::loadCustomIrBuffer(const juce::AudioBuffer<float>& irBuffer, dou
 
     requestIrRebuild();
     return true;
+}
+
+bool Processor::stepCustomIrFolder(int delta, juce::String& errorOut, bool slotB)
+{
+    juce::File nextFile;
+    {
+        const juce::ScopedLock sl(customIrLock);
+        const auto& slot = slotB ? customSlotB : customSlotA;
+        const int count = static_cast<int>(slot.folderFiles.size());
+        if (count <= 1)
+            return false;
+        const int cur = std::clamp(slot.folderIndex, 0, count - 1);
+        const int nextIdx = ((cur + delta) % count + count) % count;
+        nextFile = slot.folderFiles[static_cast<size_t>(nextIdx)];
+    }
+    return loadCustomIrFromFile(nextFile, errorOut, slotB);
+}
+
+int Processor::getCustomIrFolderCount(bool slotB) const
+{
+    const juce::ScopedLock sl(customIrLock);
+    return static_cast<int>((slotB ? customSlotB : customSlotA).folderFiles.size());
+}
+
+int Processor::getCustomIrFolderIndex(bool slotB) const
+{
+    const juce::ScopedLock sl(customIrLock);
+    return (slotB ? customSlotB : customSlotA).folderIndex;
 }
 
 void Processor::clearCustomIr(bool slotB)
@@ -799,6 +868,30 @@ void Processor::rebuildAndLoadIr(int irBank, int irBankB, float irBlendPct,
 
     activeIrLengthMs.store(static_cast<float>(trimmedSamples * 1000.0 / irSr), std::memory_order_relaxed);
 
+    auto computeKWeightedAutoNorm = [&](const juce::AudioBuffer<float>& buf, double bufSr, double engineScale) -> float
+    {
+        const int chCount = buf.getNumChannels();
+        const int nSamps = buf.getNumSamples();
+        double kEnergyTotal = 0.0;
+        for (int ch = 0; ch < chCount; ++ch)
+        {
+            nbundle::dsp::KWeightFilter kw;
+            kw.prepare(bufSr);
+            const float* ptr = buf.getReadPointer(ch);
+            for (int i = 0; i < nSamps; ++i)
+            {
+                const double y = kw.process(static_cast<double>(ptr[i]) * engineScale);
+                kEnergyTotal += y * y;
+            }
+        }
+        // Mean K-weighted energy per stereo output channel (both 2-ch and 4-ch sum to 2 outputs)
+        const double meanKEnergy = kEnergyTotal * 0.5;
+        const double kRms = std::sqrt(std::max(0.0, meanKEnergy));
+        if (kRms <= 1.0e-7)
+            return 1.0f;
+        return static_cast<float>(std::clamp(0.125 / kRms, 0.01, 4096.0));
+    };
+
     if (irChannels == 4)
     {
         // True Stereo 4-channel IR:
@@ -817,6 +910,8 @@ void Processor::rebuildAndLoadIr(int irBank, int irBankB, float irBlendPct,
             const float normGain = static_cast<float>((0.125 / std::sqrt(2.0)) / std::sqrt(meanChannelEnergy));
             shaped.applyGain(normGain);
         }
+
+        irAutoNormGain.store(computeKWeightedAutoNorm(shaped, irSr, 1.0), std::memory_order_release);
 
         juce::AudioBuffer<float> irL(2, trimmedSamples);
         juce::AudioBuffer<float> irR(2, trimmedSamples);
@@ -837,6 +932,19 @@ void Processor::rebuildAndLoadIr(int irBank, int irBankB, float irBlendPct,
     }
     else
     {
+        // Account for JUCE Convolution::Normalise::yes exact scaling (0.125 / sqrt(maxSumSq) when >= 1e-8)
+        double maxSumSq = 0.0;
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            double chSumSq = 0.0;
+            const float* ptr = shaped.getReadPointer(ch);
+            for (int i = 0; i < trimmedSamples; ++i)
+                chSumSq += static_cast<double>(ptr[i]) * static_cast<double>(ptr[i]);
+            maxSumSq = std::max(maxSumSq, chSumSq);
+        }
+        const double juceNormScale = (maxSumSq < 1.0e-8) ? 1.0 : (0.125 / std::sqrt(maxSumSq));
+        irAutoNormGain.store(computeKWeightedAutoNorm(shaped, irSr, juceNormScale), std::memory_order_release);
+
         convL.loadImpulseResponse(std::move(shaped), irSr,
                                   juce::dsp::Convolution::Stereo::yes,
                                   juce::dsp::Convolution::Trim::no,
@@ -859,6 +967,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     const int   irBank       = nbundle::dsp::loadInt  (apvts, params::kIrBank,       1);
     const int   irBankB      = nbundle::dsp::loadInt  (apvts, params::kIrBankB,      2);
     const float irBlend      = nbundle::dsp::loadFloat(apvts, params::kIrBlend,      0.0f);
+    const bool  irAutoNorm   = nbundle::dsp::loadBool (apvts, params::kIrAutoNorm,   false);
     const float preDelayMs   = nbundle::dsp::loadFloat(apvts, params::kPreDelay,     12.0f);
     const bool  preDelaySync = nbundle::dsp::loadBool (apvts, params::kPreDelaySync, false);
     const int   preDelayDiv  = std::clamp(nbundle::dsp::loadInt(apvts, params::kPreDelayDiv, 3),
@@ -870,6 +979,9 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     const float decay        = nbundle::dsp::loadFloat(apvts, params::kDecay,        100.0f);
     const bool  reverseIr    = nbundle::dsp::loadBool (apvts, params::kReverse,      false);
     const float hpfHz        = nbundle::dsp::loadFloat(apvts, params::kHpf,          60.0f);
+    const float eqLowDb      = nbundle::dsp::loadFloat(apvts, params::kEqLowGain,    0.0f);
+    const float eqMidDb      = nbundle::dsp::loadFloat(apvts, params::kEqMidGain,    0.0f);
+    const float eqHighDb     = nbundle::dsp::loadFloat(apvts, params::kEqHighGain,   0.0f);
     const float lpfHz        = nbundle::dsp::loadFloat(apvts, params::kLpf,          14000.0f);
     const float widthPct     = nbundle::dsp::loadFloat(apvts, params::kWidth,        100.0f);
     const float tailModPct   = nbundle::dsp::loadFloat(apvts, params::kTailMod,      0.0f);
@@ -966,11 +1078,15 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     }
     activePreDelayMs.store(static_cast<float>(effPreDelayMs), std::memory_order_relaxed);
 
-    // Update tone filters & smoothed parameters
+    // Update tone filters (HPF, 3-band Tail EQ, LPF) & smoothed parameters
     for (int ch = 0; ch < 2; ++ch)
     {
-        hpfFilter[static_cast<size_t>(ch)].setHighpass(sr, static_cast<double>(hpfHz), 0.70710678);
-        lpfFilter[static_cast<size_t>(ch)].setLowpass(sr, static_cast<double>(lpfHz), 0.70710678);
+        const auto idx = static_cast<size_t>(ch);
+        hpfFilter[idx].setHighpass(sr, static_cast<double>(hpfHz), 0.70710678);
+        eqLowFilter[idx].setShelf(sr, params::kEqLowFreqHz, params::kEqShelfQ, static_cast<double>(eqLowDb), false);
+        eqMidFilter[idx].setPeak(sr, params::kEqMidFreqHz, params::kEqMidQ, static_cast<double>(eqMidDb));
+        eqHighFilter[idx].setShelf(sr, params::kEqHighFreqHz, params::kEqShelfQ, static_cast<double>(eqHighDb), true);
+        lpfFilter[idx].setLowpass(sr, static_cast<double>(lpfHz), 0.70710678);
     }
 
     smoothMix.setTargetValue(killDry ? 1.0f : std::clamp(mixPct * 0.01f, 0.0f, 1.0f));
@@ -981,6 +1097,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                                                                      static_cast<double>(preDelayMaxSamples - 8))));
     smoothTailMod.setTargetValue(std::clamp(tailModPct * 0.01f, 0.0f, 1.0f));
     smoothDuck.setTargetValue(std::clamp(duckPct * 0.01f, 0.0f, 1.0f));
+    smoothAutoNormGain.setTargetValue(irAutoNorm ? irAutoNormGain.load(std::memory_order_acquire) : 1.0f);
 
     const bool useExtSc = extSc && sidechainBuffer != nullptr
                        && sidechainBuffer->getNumChannels() > 0
@@ -1059,6 +1176,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             const float pdSamp = smoothPreDelaySamp.getNextValue();
             const float tailMod = smoothTailMod.getNextValue();
             const float duckAmt = smoothDuck.getNextValue();
+            const double autoNormGain = static_cast<double>(smoothAutoNormGain.getNextValue());
 
             // Write convolved wet to pre-delay ring buffer
             preDelayBufL[static_cast<size_t>(preDelayWritePos)] = wetL[i];
@@ -1073,9 +1191,21 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             }
             preDelayWritePos = (preDelayWritePos + 1) % preDelayMaxSamples;
 
-            // Tone filters + DC block on wet
-            double fL = dcBlocker[0].process(lpfFilter[0].process(hpfFilter[0].process(delL)));
-            double fR = dcBlocker[1].process(lpfFilter[1].process(hpfFilter[1].process(delR)));
+            delL *= autoNormGain;
+            delR *= autoNormGain;
+
+            // Tone filters (HPF -> 3-band Tail EQ -> LPF -> DC block) on wet
+            double fL = hpfFilter[0].process(delL);
+            fL = eqLowFilter[0].process(fL);
+            fL = eqMidFilter[0].process(fL);
+            fL = eqHighFilter[0].process(fL);
+            fL = dcBlocker[0].process(lpfFilter[0].process(fL));
+
+            double fR = hpfFilter[1].process(delR);
+            fR = eqLowFilter[1].process(fR);
+            fR = eqMidFilter[1].process(fR);
+            fR = eqHighFilter[1].process(fR);
+            fR = dcBlocker[1].process(lpfFilter[1].process(fR));
 
             // Stereo Tail Modulation (4-point Hermite cubic chorus / pitch-drift)
             modBufL[static_cast<size_t>(modWritePos)] = static_cast<float>(fL);
@@ -1179,11 +1309,19 @@ std::array<float, Processor::kWaveformPoints> Processor::getIrWaveform() const n
     return irWaveform;
 }
 
-double Processor::getColorEqMagnitude(double freqHz, float hpfHz, float lpfHz) const noexcept
+double Processor::getColorEqMagnitude(double freqHz, float hpfHz, float lpfHz,
+                                      float eqLowDb, float eqMidDb, float eqHighDb) const noexcept
 {
-    nbundle::dsp::Biquad64 hp, lp;
+    nbundle::dsp::Biquad64 hp, low, mid, high, lp;
     hp.setHighpass(sr, static_cast<double>(hpfHz), 0.70710678);
+    low.setShelf(sr, params::kEqLowFreqHz, params::kEqShelfQ, static_cast<double>(eqLowDb), false);
+    mid.setPeak(sr, params::kEqMidFreqHz, params::kEqMidQ, static_cast<double>(eqMidDb));
+    high.setShelf(sr, params::kEqHighFreqHz, params::kEqShelfQ, static_cast<double>(eqHighDb), true);
     lp.setLowpass(sr, static_cast<double>(lpfHz), 0.70710678);
-    return hp.magnitudeAt(freqHz, sr) * lp.magnitudeAt(freqHz, sr);
+    return hp.magnitudeAt(freqHz, sr)
+         * low.magnitudeAt(freqHz, sr)
+         * mid.magnitudeAt(freqHz, sr)
+         * high.magnitudeAt(freqHz, sr)
+         * lp.magnitudeAt(freqHz, sr);
 }
 } // namespace NConv

@@ -22,6 +22,13 @@ inline constexpr const char* output      = "output";
 inline constexpr const char* channelMode = "channelMode";
 inline constexpr const char* scListen    = "scListen";
 inline constexpr const char* extSc       = "extSc";
+inline constexpr const char* sensLow     = "sensLow";
+inline constexpr const char* sensMid     = "sensMid";
+inline constexpr const char* sensHigh    = "sensHigh";
+
+inline constexpr double kSensFreqLowHz  = 1500.0;
+inline constexpr double kSensFreqMidHz  = 5000.0;
+inline constexpr double kSensFreqHighHz = 11000.0;
 
 enum ModeIndex : int
 {
@@ -30,7 +37,8 @@ enum ModeIndex : int
     kWideband  = 2,
     kSplit     = 3,
     kMaster    = 4,
-    kModeCount = 5
+    kSpectral  = 5,
+    kModeCount = 6
 };
 
 enum ChannelModeIndex : int
@@ -43,11 +51,11 @@ enum ChannelModeIndex : int
 };
 
 inline constexpr std::array<const char*, kModeCount> kModeNames {
-    "VOCAL", "RESONANCE", "WIDEBAND", "SPLIT", "MASTER"
+    "VOCAL", "RESONANCE", "WIDEBAND", "SPLIT", "MASTER", "SPECTRAL"
 };
 
 inline constexpr std::array<const char*, kModeCount> kModeShortNames {
-    "VOCAL", "RESON", "WIDE", "SPLIT", "MASTER"
+    "VOCAL", "RESON", "WIDE", "SPLIT", "MASTR", "SPECTR"
 };
 
 inline constexpr std::array<const char*, kChCount> kChannelModeNames {
@@ -96,6 +104,10 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     p.push_back(std::make_unique<C>(channelMode, "Channel Mode", chChoices, kChStereo));
     p.push_back(std::make_unique<B>(scListen, "SC Listen", false));
     p.push_back(std::make_unique<B>(extSc, "External Sidechain", false));
+
+    p.push_back(std::make_unique<P>(sensLow,  "Sensitivity Low-Mid",  R(-12.0f, 12.0f, 0.1f, 1.0f), 0.0f));
+    p.push_back(std::make_unique<P>(sensMid,  "Sensitivity Presence", R(-12.0f, 12.0f, 0.1f, 1.0f), 0.0f));
+    p.push_back(std::make_unique<P>(sensHigh, "Sensitivity Air",      R(-12.0f, 12.0f, 0.1f, 1.0f), 0.0f));
 
     return { p.begin(), p.end() };
 }

@@ -100,6 +100,7 @@ inline void applyPreset(juce::AudioProcessorValueTreeState& apvts, int index, bo
     nbundle::dsp::setParamPlain(apvts, params::kIrBank,       static_cast<float>(p.irBank));
     nbundle::dsp::setParamPlain(apvts, params::kIrBankB,      2.0f);
     nbundle::dsp::setParamPlain(apvts, params::kIrBlend,      0.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kIrAutoNorm,   0.0f);
     nbundle::dsp::setParamPlain(apvts, params::kPreDelay,     p.preDelay);
     nbundle::dsp::setParamPlain(apvts, params::kPreDelaySync, 0.0f);
     nbundle::dsp::setParamPlain(apvts, params::kPreDelayDiv,  3.0f);
@@ -110,6 +111,9 @@ inline void applyPreset(juce::AudioProcessorValueTreeState& apvts, int index, bo
     nbundle::dsp::setParamPlain(apvts, params::kDecay,        p.decay);
     nbundle::dsp::setParamPlain(apvts, params::kReverse,      p.reverse ? 1.0f : 0.0f);
     nbundle::dsp::setParamPlain(apvts, params::kHpf,          p.hpf);
+    nbundle::dsp::setParamPlain(apvts, params::kEqLowGain,    0.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kEqMidGain,    0.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kEqHighGain,   0.0f);
     nbundle::dsp::setParamPlain(apvts, params::kLpf,          p.lpf);
     nbundle::dsp::setParamPlain(apvts, params::kWidth,        p.width);
     nbundle::dsp::setParamPlain(apvts, params::kTailMod,      0.0f);

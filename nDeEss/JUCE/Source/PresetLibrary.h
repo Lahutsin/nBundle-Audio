@@ -11,7 +11,7 @@ struct FactoryPreset
     const char* xml;
 };
 
-inline constexpr std::array<FactoryPreset, 14> kFactoryPresets {{
+inline constexpr std::array<FactoryPreset, 16> kFactoryPresets {{
     {
         "Init Vocal De-Esser",
         "Vocals",
@@ -290,6 +290,52 @@ inline constexpr std::array<FactoryPreset, 14> kFactoryPresets {{
           <PARAM id="delta" value="0"/>
           <PARAM id="mix" value="85.0"/>
           <PARAM id="output" value="0.0"/>
+        </ndeess_params>)"
+    },
+    {
+        "Spectral Vocal Silk",
+        "Vocals",
+        R"(<ndeess_params>
+          <PARAM id="bypass" value="0"/>
+          <PARAM id="mode" value="5"/>
+          <PARAM id="freq" value="5800.0"/>
+          <PARAM id="width" value="1.15"/>
+          <PARAM id="threshold" value="-22.0"/>
+          <PARAM id="range" value="12.0"/>
+          <PARAM id="sharpness" value="78.0"/>
+          <PARAM id="attack" value="2.0"/>
+          <PARAM id="release" value="70.0"/>
+          <PARAM id="lookahead" value="1.5"/>
+          <PARAM id="relative" value="1"/>
+          <PARAM id="delta" value="0"/>
+          <PARAM id="mix" value="100.0"/>
+          <PARAM id="output" value="0.0"/>
+          <PARAM id="sensLow" value="-2.0"/>
+          <PARAM id="sensMid" value="2.5"/>
+          <PARAM id="sensHigh" value="1.0"/>
+        </ndeess_params>)"
+    },
+    {
+        "Spectral Harshness Surgeon",
+        "Harshness & Synths",
+        R"(<ndeess_params>
+          <PARAM id="bypass" value="0"/>
+          <PARAM id="mode" value="5"/>
+          <PARAM id="freq" value="4400.0"/>
+          <PARAM id="width" value="0.95"/>
+          <PARAM id="threshold" value="-24.0"/>
+          <PARAM id="range" value="15.0"/>
+          <PARAM id="sharpness" value="88.0"/>
+          <PARAM id="attack" value="1.2"/>
+          <PARAM id="release" value="80.0"/>
+          <PARAM id="lookahead" value="1.5"/>
+          <PARAM id="relative" value="1"/>
+          <PARAM id="delta" value="0"/>
+          <PARAM id="mix" value="100.0"/>
+          <PARAM id="output" value="0.0"/>
+          <PARAM id="sensLow" value="0.0"/>
+          <PARAM id="sensMid" value="3.0"/>
+          <PARAM id="sensHigh" value="-1.5"/>
         </ndeess_params>)"
     }
 }};

@@ -19,7 +19,7 @@ public:
 
     //==============================================================================
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
-    void releaseResources() override {}
+    void releaseResources() override;
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     using juce::AudioProcessor::processBlock;
@@ -125,6 +125,7 @@ private:
     std::array<juce::ValueTree, 2> abSlots;
     int currentABSlot { 0 };
     nbundle::dsp::OutputSafetyGuard safetyGuard;
+    nbundle::dsp::AsyncLatencyReporter latencyReporter { *this };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NDuckAudioProcessor)
 };

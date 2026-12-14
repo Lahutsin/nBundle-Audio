@@ -26,7 +26,7 @@ public:
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 0.02; }
+    double getTailLengthSeconds() const override { return 0.025; }
 
     int getNumPrograms() override { return static_cast<int>(NDeEss::presets::kFactoryPresets.size()); }
     int getCurrentProgram() override { return currentPresetIndex; }

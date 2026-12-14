@@ -25,8 +25,15 @@ juce::String fmtDeg(double deg)
     return juce::String(static_cast<int>(std::round(deg))) + juce::String::fromUTF8("\xC2\xB0");
 }
 
-double evalVisWave(double phaseRad, double driftCycles, int mode, int voicesIdx, int lfoShapeIdx)
+double evalVisWave(double phaseRad, double driftCycles, int mode, int voicesIdx, int lfoShapeIdx, int barberpoleIdx = 0)
 {
+    if (mode == NMod::params::kModePhaser && barberpoleIdx != NMod::params::kBarberpoleOff)
+    {
+        double u = std::fmod(phaseRad / nbundle::dsp::kTwoPi, 1.0);
+        if (u < 0.0) u += 1.0;
+        return (barberpoleIdx == NMod::params::kBarberpoleUp) ? (u * 2.0 - 1.0) : (1.0 - u * 2.0);
+    }
+
     if (mode != NMod::params::kModeTremolo)
         return NMod::Processor::evalLfoWave(phaseRad, driftCycles, lfoShapeIdx);
 
@@ -68,26 +75,35 @@ void ModOledDisplay::paint(juce::Graphics& g)
     g.setColour(juce::Colours::black.withAlpha(0.5f));
     g.drawHorizontalLine(juce::roundToInt(bounds.getY() + 1.5f), bounds.getX() + 6.0f, bounds.getRight() - 6.0f);
 
-    const int modeIdx     = juce::jlimit(0, NMod::params::kModeCount - 1, snap.mode);
-    const int voicesIdx   = juce::jlimit(0, NMod::params::kVoicesCount - 1, snap.voicesIdx);
-    const int lfoShapeIdx = juce::jlimit(0, NMod::params::kLfoShapeCount - 1, snap.lfoShape);
+    const int modeIdx       = juce::jlimit(0, NMod::params::kModeCount - 1, snap.mode);
+    const int voicesIdx     = juce::jlimit(0, NMod::params::kVoicesCount - 1, snap.voicesIdx);
+    const int lfoShapeIdx   = juce::jlimit(0, NMod::params::kLfoShapeCount - 1, snap.lfoShape);
+    const int barberpoleIdx = juce::jlimit(0, NMod::params::kBarberpoleCount - 1, snap.barberpole);
     const juce::String modeSuffix = (modeIdx == NMod::params::kModeFlanger && snap.tzfActive)
                                         ? juce::String(" (TZF)")
                                         : (modeIdx == NMod::params::kModeTremolo && snap.harmonicTrem)
                                               ? juce::String(" (HARM)")
-                                              : juce::String();
+                                              : (modeIdx == NMod::params::kModePhaser && barberpoleIdx != NMod::params::kBarberpoleOff)
+                                                    ? juce::String(barberpoleIdx == NMod::params::kBarberpoleUp ? " (BP UP)" : " (BP DN)")
+                                                    : juce::String();
     const juce::String modeName = NMod::params::kModeNames[static_cast<size_t>(modeIdx)] + modeSuffix;
     const juce::String sep = juce::String::fromUTF8("   \xE2\x80\xA2   ");
 
     // Header telemetry strip
     const auto headerArea = bounds.reduced(14.0f, 8.0f).removeFromTop(18.0f);
+    juce::String envTag;
+    if (snap.envModPct >= 1.0f || snap.extSc)
+    {
+        envTag = sep + (snap.envInvert ? "DUCK: " : "ENV: ") + nbundle::fmtPct(snap.envModPct)
+               + (snap.extSc ? " [SC]" : "");
+    }
     juce::String status = modeName
                         + sep + (snap.syncActive
                                      ? (juce::String(static_cast<int>(std::round(snap.bpm))) + " BPM (" + fmtRateHz(snap.effectiveRateHz) + ")")
                                      : fmtRateHz(snap.effectiveRateHz))
                         + sep + "DEPTH: " + nbundle::fmtPct(snap.depthPct)
                         + sep + "FB: " + fmtSignedPct(snap.feedbackPct)
-                        + (snap.envModPct >= 1.0f ? (sep + "ENV: " + nbundle::fmtPct(snap.envModPct)) : juce::String())
+                        + envTag
                         + sep + "SPREAD: " + fmtDeg(snap.spreadDeg)
                         + sep + "HPF: " + nbundle::fmtFreq(snap.hpfHz);
 
@@ -127,8 +143,12 @@ void ModOledDisplay::paint(juce::Graphics& g)
 
         juce::String voiceBadge;
         if (modeIdx == NMod::params::kModePhaser)
+        {
             voiceBadge = juce::String(NMod::params::kPhaserStages[static_cast<size_t>(voicesIdx)]) + " STG • "
-                       + NMod::params::kLfoShapeNames[static_cast<size_t>(lfoShapeIdx)];
+                       + (barberpoleIdx != NMod::params::kBarberpoleOff
+                              ? juce::String(barberpoleIdx == NMod::params::kBarberpoleUp ? "BARBER UP" : "BARBER DN")
+                              : juce::String(NMod::params::kLfoShapeNames[static_cast<size_t>(lfoShapeIdx)]));
+        }
         else if (modeIdx == NMod::params::kModeTremolo)
         {
             static constexpr std::array<const char*, 4> kWaveNames { "OPTICAL SINE", "TUBE BIAS", "VINTAGE TRI", "CHOP TRAP" };
@@ -201,8 +221,8 @@ void ModOledDisplay::paint(juce::Graphics& g)
             const float norm = static_cast<float>(i) / static_cast<float>(pts);
             const double ph  = basePh + static_cast<double>(norm) * nbundle::dsp::kTwoPi * 2.0;
             const double dr  = baseDrift + static_cast<double>(norm) * 2.0;
-            const double vL  = evalVisWave(ph, dr, modeIdx, voicesIdx, lfoShapeIdx);
-            const double vR  = evalVisWave(ph + spreadRad, dr + driftSpr, modeIdx, voicesIdx, lfoShapeIdx);
+            const double vL  = evalVisWave(ph, dr, modeIdx, voicesIdx, lfoShapeIdx, barberpoleIdx);
+            const double vR  = evalVisWave(ph + spreadRad, dr + driftSpr, modeIdx, voicesIdx, lfoShapeIdx, barberpoleIdx);
 
             const float x  = plot.getX() + norm * plot.getWidth();
             const float yL = midY - static_cast<float>(vL) * ampY;
@@ -302,8 +322,8 @@ void ModOledDisplay::paint(juce::Graphics& g)
             const double norm = static_cast<double>(i) / static_cast<double>(lissPts);
             const double ph = norm * nbundle::dsp::kTwoPi;
             const double dr = baseDrift + norm * 2.0;
-            const float lx  = static_cast<float>(evalVisWave(ph, dr, modeIdx, voicesIdx, lfoShapeIdx));
-            const float ry  = static_cast<float>(evalVisWave(ph + spreadRad, dr + driftSpr, modeIdx, voicesIdx, lfoShapeIdx));
+            const float lx  = static_cast<float>(evalVisWave(ph, dr, modeIdx, voicesIdx, lfoShapeIdx, barberpoleIdx));
+            const float ry  = static_cast<float>(evalVisWave(ph + spreadRad, dr + driftSpr, modeIdx, voicesIdx, lfoShapeIdx, barberpoleIdx));
             const float px  = c.x + lx * scale;
             const float py  = c.y - ry * scale;
             if (i == 0) orbit.startNewSubPath(px, py);
@@ -549,6 +569,32 @@ NModAudioProcessorEditor::NModAudioProcessorEditor(NModAudioProcessor& p)
     addAndMakeVisible(harmTremBtn);
     harmTremAtt = std::make_unique<ButtonAttachment>(state, NMod::params::harmonicTrem, harmTremBtn);
 
+    barberpoleBtn.getProperties().set("accent", "c78cff");
+    barberpoleBtn.getProperties().set("solidOn", true);
+    barberpoleBtn.setTooltip("Barberpole Infinite-Sweep Phaser (OFF / UP / DOWN Shepard-tone quadrature allpass banks)");
+    barberpoleBtn.onClick = [this]
+    {
+        const int cur = juce::jlimit(0, NMod::params::kBarberpoleCount - 1,
+                                     nbundle::dsp::loadInt(processor.getState(), NMod::params::barberpole, 0));
+        const int next = (cur + 1) % NMod::params::kBarberpoleCount;
+        nbundle::dsp::setParamPlain(processor.getState(), NMod::params::barberpole, static_cast<float>(next));
+        refreshControlStates();
+    };
+    addAndMakeVisible(barberpoleBtn);
+
+    extScBtn.getProperties().set("accent", "4ea8e8");
+    extScBtn.getProperties().set("solidOn", true);
+    extScBtn.setTooltip("External Sidechain Input for Envelope Follower");
+    addAndMakeVisible(extScBtn);
+    extScAtt = std::make_unique<ButtonAttachment>(state, NMod::params::extSc, extScBtn);
+
+    envDuckBtn.getProperties().set("accent", "42c288");
+    envDuckBtn.getProperties().set("solidOn", true);
+    envDuckBtn.setTooltip("Invert Envelope Follower to Duck modulation depth & rate on loud signals");
+    envDuckBtn.onClick = [this] { repaint(); };
+    addAndMakeVisible(envDuckBtn);
+    envDuckAtt = std::make_unique<ButtonAttachment>(state, NMod::params::envInvert, envDuckBtn);
+
     nbundle::configureRotary(rateSlider,       "eab354", false, 0.55);
     nbundle::configureRotary(syncDivSlider,    "4ea8e8", false, 8.0);
     nbundle::configureRotary(spreadSlider,     "4ea8e8", false, 110.0);
@@ -659,7 +705,16 @@ NModAudioProcessorEditor::NModAudioProcessorEditor(NModAudioProcessor& p)
         adapter.onInit   = [this]
         {
             currentUserPresetPath.clear();
-            processor.setCurrentProgram(static_cast<int>(NMod::presets::kFactoryPresets.size()) - 1);
+            int initIdx = static_cast<int>(NMod::presets::kFactoryPresets.size()) - 1;
+            for (size_t i = 0; i < NMod::presets::kFactoryPresets.size(); ++i)
+            {
+                if (juce::String(NMod::presets::kFactoryPresets[i].name).startsWithIgnoreCase("Init"))
+                {
+                    initIdx = static_cast<int>(i);
+                    break;
+                }
+            }
+            processor.setCurrentProgram(initIdx);
             refreshControlStates();
         };
         adapter.importPreset = [this](const juce::File& file, juce::String& statusOut) -> bool
@@ -771,11 +826,12 @@ void NModAudioProcessorEditor::updatePresetDisplay()
 void NModAudioProcessorEditor::refreshControlStates()
 {
     auto& state = processor.getState();
-    const int  modeIdx     = juce::jlimit(0, NMod::params::kModeCount - 1, nbundle::dsp::loadInt(state, NMod::params::mode, 0));
-    const int  voicesIdx   = juce::jlimit(0, NMod::params::kVoicesCount - 1, nbundle::dsp::loadInt(state, NMod::params::voices, 1));
-    const int  lfoShapeIdx = juce::jlimit(0, NMod::params::kLfoShapeCount - 1, nbundle::dsp::loadInt(state, NMod::params::lfoShape, 0));
-    const bool syncOn      = nbundle::dsp::loadBool(state, NMod::params::sync, false);
-    const bool harmTremOn  = nbundle::dsp::loadBool(state, NMod::params::harmonicTrem, false);
+    const int  modeIdx       = juce::jlimit(0, NMod::params::kModeCount - 1, nbundle::dsp::loadInt(state, NMod::params::mode, 0));
+    const int  voicesIdx     = juce::jlimit(0, NMod::params::kVoicesCount - 1, nbundle::dsp::loadInt(state, NMod::params::voices, 1));
+    const int  lfoShapeIdx   = juce::jlimit(0, NMod::params::kLfoShapeCount - 1, nbundle::dsp::loadInt(state, NMod::params::lfoShape, 0));
+    const int  barberpoleIdx = juce::jlimit(0, NMod::params::kBarberpoleCount - 1, nbundle::dsp::loadInt(state, NMod::params::barberpole, 0));
+    const bool syncOn        = nbundle::dsp::loadBool(state, NMod::params::sync, false);
+    const bool harmTremOn    = nbundle::dsp::loadBool(state, NMod::params::harmonicTrem, false);
 
     for (int i = 0; i < NMod::params::kModeCount; ++i)
         modeBtns[static_cast<size_t>(i)].setToggleState(i == modeIdx, juce::dontSendNotification);
@@ -793,7 +849,8 @@ void NModAudioProcessorEditor::refreshControlStates()
             b.setButtonText(NMod::params::kVoiceLabels[static_cast<size_t>(i)]);
     }
 
-    const bool globalLfoActive = (modeIdx != NMod::params::kModeTremolo);
+    const bool globalLfoActive = (modeIdx != NMod::params::kModeTremolo)
+                              && !(modeIdx == NMod::params::kModePhaser && barberpoleIdx != NMod::params::kBarberpoleOff);
     for (int i = 0; i < NMod::params::kLfoShapeCount; ++i)
     {
         auto& b = lfoShapeBtns[static_cast<size_t>(i)];
@@ -806,6 +863,9 @@ void NModAudioProcessorEditor::refreshControlStates()
     syncDivSlider.setVisible(syncOn);
     tzfBtn.setVisible(modeIdx == NMod::params::kModeFlanger);
     harmTremBtn.setVisible(modeIdx == NMod::params::kModeTremolo);
+    barberpoleBtn.setVisible(modeIdx == NMod::params::kModePhaser);
+    barberpoleBtn.setButtonText(NMod::params::kBarberpoleShortNames[static_cast<size_t>(barberpoleIdx)]);
+    barberpoleBtn.setToggleState(barberpoleIdx != NMod::params::kBarberpoleOff, juce::dontSendNotification);
 
     const bool manualActive = (modeIdx != NMod::params::kModeTremolo) || harmTremOn;
     centerFreqSlider.setAlpha(manualActive ? 1.0f : 0.45f);
@@ -829,17 +889,19 @@ void NModAudioProcessorEditor::timerCallback()
 
     // Keep sync visibility & button toggles synced with host automation
     auto& state = processor.getState();
-    const bool syncOn      = nbundle::dsp::loadBool(state, NMod::params::sync, false);
-    const int  modeIdx     = juce::jlimit(0, NMod::params::kModeCount - 1, nbundle::dsp::loadInt(state, NMod::params::mode, 0));
-    const int  voicesIdx   = juce::jlimit(0, NMod::params::kVoicesCount - 1, nbundle::dsp::loadInt(state, NMod::params::voices, 1));
-    const int  lfoShapeIdx = juce::jlimit(0, NMod::params::kLfoShapeCount - 1, nbundle::dsp::loadInt(state, NMod::params::lfoShape, 0));
-    const bool harmTremOn  = nbundle::dsp::loadBool(state, NMod::params::harmonicTrem, false);
-    const bool manualActive = (modeIdx != NMod::params::kModeTremolo) || harmTremOn;
+    const bool syncOn        = nbundle::dsp::loadBool(state, NMod::params::sync, false);
+    const int  modeIdx       = juce::jlimit(0, NMod::params::kModeCount - 1, nbundle::dsp::loadInt(state, NMod::params::mode, 0));
+    const int  voicesIdx     = juce::jlimit(0, NMod::params::kVoicesCount - 1, nbundle::dsp::loadInt(state, NMod::params::voices, 1));
+    const int  lfoShapeIdx   = juce::jlimit(0, NMod::params::kLfoShapeCount - 1, nbundle::dsp::loadInt(state, NMod::params::lfoShape, 0));
+    const int  barberpoleIdx = juce::jlimit(0, NMod::params::kBarberpoleCount - 1, nbundle::dsp::loadInt(state, NMod::params::barberpole, 0));
+    const bool harmTremOn    = nbundle::dsp::loadBool(state, NMod::params::harmonicTrem, false);
+    const bool manualActive  = (modeIdx != NMod::params::kModeTremolo) || harmTremOn;
 
     if (rateSlider.isVisible() == syncOn
         || !modeBtns[static_cast<size_t>(modeIdx)].getToggleState()
         || !voicesBtns[static_cast<size_t>(voicesIdx)].getToggleState()
         || !lfoShapeBtns[static_cast<size_t>(lfoShapeIdx)].getToggleState()
+        || barberpoleBtn.getButtonText() != NMod::params::kBarberpoleShortNames[static_cast<size_t>(barberpoleIdx)]
         || (centerFreqSlider.getAlpha() > 0.7f) != manualActive)
     {
         refreshControlStates();
@@ -910,6 +972,7 @@ void NModAudioProcessorEditor::resized()
     {
         tzfBtn.setBounds(modeLfoCardRect.getRight() - 52, modeLfoCardRect.getY() + 7, 42, 18);
         harmTremBtn.setBounds(modeLfoCardRect.getRight() - 56, modeLfoCardRect.getY() + 7, 46, 18);
+        barberpoleBtn.setBounds(modeLfoCardRect.getRight() - 74, modeLfoCardRect.getY() + 7, 64, 18);
         auto inner = modeLfoCardRect.reduced(10, 10);
         inner.removeFromTop(22); // Card title
 
@@ -970,6 +1033,8 @@ void NModAudioProcessorEditor::resized()
 
     // --- Card 2: MODULATION ---
     {
+        envDuckBtn.setBounds(modulationCardRect.getRight() - 52, modulationCardRect.getY() + 7, 42, 18);
+        extScBtn.setBounds(modulationCardRect.getRight() - 104, modulationCardRect.getY() + 7, 48, 18);
         auto inner = modulationCardRect.reduced(8, 10);
         inner.removeFromTop(24);
         const int slotW = inner.getWidth() / 3;
@@ -1040,7 +1105,10 @@ void NModAudioProcessorEditor::paint(juce::Graphics& g)
                                                                           : "VOICES";
     g.drawText(rowTitle, voicesLabelRect, juce::Justification::centredLeft);
 
-    g.setColour(modeIdx == NMod::params::kModeTremolo ? kTextMuted.withAlpha(0.4f) : kTextMuted);
+    const int  barberpoleIdx = juce::jlimit(0, NMod::params::kBarberpoleCount - 1, nbundle::dsp::loadInt(state, NMod::params::barberpole, 0));
+    const bool shapeDimmed   = (modeIdx == NMod::params::kModeTremolo)
+                            || (modeIdx == NMod::params::kModePhaser && barberpoleIdx != NMod::params::kBarberpoleOff);
+    g.setColour(shapeDimmed ? kTextMuted.withAlpha(0.4f) : kTextMuted);
     g.drawText("SHAPE", lfoShapeLabelRect, juce::Justification::centredLeft);
 
     // Card 1 knob readouts
@@ -1057,11 +1125,12 @@ void NModAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawKnobReadout(g, spreadSlider, "SPREAD", fmtDeg(spreadSlider.getValue()));
 
     // Card 2 knob readouts
+    const bool envDuckOn = nbundle::dsp::loadBool(state, NMod::params::envInvert, false);
     nbundle::drawKnobReadout(g, depthSlider, "DEPTH", nbundle::fmtPct(depthSlider.getValue()));
     nbundle::drawKnobReadout(g, feedbackSlider,
                              (modeIdx == NMod::params::kModePhaser) ? "RESONANCE" : "FEEDBACK",
                              fmtSignedPct(feedbackSlider.getValue()));
-    nbundle::drawKnobReadout(g, envSlider, "ENV", nbundle::fmtPct(envSlider.getValue()));
+    nbundle::drawKnobReadout(g, envSlider, envDuckOn ? "ENV DUCK" : "ENV", nbundle::fmtPct(envSlider.getValue()));
 
     // Card 3 knob readouts
     {

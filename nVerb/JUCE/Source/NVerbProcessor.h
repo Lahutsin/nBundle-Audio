@@ -23,10 +23,11 @@ struct MeterSnapshot
 class Processor
 {
 public:
-    static constexpr int kNumLines    = 8;
-    static constexpr int kNumDiff     = 4;
-    static constexpr int kNumErTaps   = 6;
-    static constexpr int kHistorySize = 128;
+    static constexpr int kNumLines         = 8;
+    static constexpr int kNumDiff          = 4;
+    static constexpr int kNumErTaps        = 6;
+    static constexpr int kSpringDispStages = 12;
+    static constexpr int kHistorySize      = 128;
 
     static constexpr double kLowShelfHz  = 250.0;
     static constexpr double kHighShelfHz = 4000.0;
@@ -81,6 +82,20 @@ private:
         float process(float x, float g, float delaySamp) noexcept;
     };
 
+    struct FirstOrderAllpass
+    {
+        float x1 { 0.0f };
+        float y1 { 0.0f };
+        void clear() noexcept { x1 = 0.0f; y1 = 0.0f; }
+        inline float process(float x, float a) noexcept
+        {
+            const float y = a * x + x1 - a * y1;
+            x1 = x;
+            y1 = y;
+            return y;
+        }
+    };
+
     struct ShimmerShifter
     {
         std::vector<float> buf;
@@ -93,7 +108,7 @@ private:
 
         void prepare(double sampleRate, float startPhase = 0.0f);
         void clear();
-        float processSample(float x, float lpAlpha) noexcept;
+        float processSample(float x, float lpAlpha, float pitchRatio = 2.0f) noexcept;
     };
 
     static inline void hadamard8(std::array<float, kNumLines>& v) noexcept;
@@ -114,12 +129,21 @@ private:
     std::array<float, kNumLines> dampLpState {};
     std::array<float, kNumLines> dampHpState {};
     std::array<float, kNumLines> bassLpState {};
+    std::array<float, kNumLines> highLpState {};
     std::array<float, kNumLines> lfoPhase {};
     std::array<float, kNumLines> currentDelaySamples {};
 
-    // Shimmer octave-up pitch shifter (stereo)
+    // Shimmer (+12 st) / Blackhole (detuned drift) pitch shifters (stereo)
     ShimmerShifter shimmerL;
     ShimmerShifter shimmerR;
+
+    // Spring dispersive allpass chain (stereo x 12 stages) + resonant tank peak
+    std::array<std::array<FirstOrderAllpass, kSpringDispStages>, 2> springDisp;
+    std::array<nbundle::dsp::Biquad64, 2> springTankEq;
+
+    // Non-Linear / Gated reverb envelope state
+    int   nonlinHoldCounter { 0 };
+    float nonlinGateGain    { 1.0f };
 
     // 64-bit Tail EQ (HPF, LPF, Low Shelf, High Shelf)
     std::array<nbundle::dsp::Biquad64, 2> tailHpf;
