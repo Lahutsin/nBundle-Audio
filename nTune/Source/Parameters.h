@@ -17,6 +17,18 @@ inline constexpr const char* kMix         = "mix";
 inline constexpr const char* kOutput      = "output";
 inline constexpr const char* kUnvoicedBypass = "unvoicedBypass";
 inline constexpr const char* kScaleMask   = "scaleMask";
+inline constexpr const char* kLiveMode    = "liveMode";
+inline constexpr const char* kVoiceRange  = "voiceRange";
+inline constexpr const char* kMidiTarget  = "midiTarget";
+inline constexpr const char* kRefPitch    = "refPitch";
+
+inline constexpr int kVoiceRangeCount = 4;
+inline constexpr std::array<const char*, kVoiceRangeCount> kVoiceRangeNames {
+    "All", "Soprano", "Alto/Tenor", "Low Male"
+};
+inline constexpr std::array<const char*, kVoiceRangeCount> kVoiceRangeShortNames {
+    "ALL", "SOPRANO", "ALTO/TENOR", "LOW MALE"
+};
 
 inline constexpr int kKeyCount = 12;
 inline constexpr std::array<const char*, kKeyCount> kKeyNames {
@@ -105,6 +117,23 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
 
     p.push_back(std::make_unique<juce::AudioParameterInt>(
         juce::ParameterID(kScaleMask, 1), "Scale Mask", 0, 4095, 4095));
+
+    p.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID(kLiveMode, 1), "Live Mode", false));
+
+    juce::StringArray voiceRangeChoices;
+    for (const auto* n : kVoiceRangeNames) voiceRangeChoices.add(n);
+    p.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID(kVoiceRange, 1), "Voice Range", voiceRangeChoices, 0));
+
+    p.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID(kMidiTarget, 1), "MIDI Target", false));
+
+    auto hzFmt = [](float v, int) { return juce::String(v, 1) + " Hz"; };
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID(kRefPitch, 1), "A4 Reference",
+        juce::NormalisableRange<float>(415.0f, 466.0f, 0.1f), 440.0f,
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction(hzFmt)));
 
     return { p.begin(), p.end() };
 }

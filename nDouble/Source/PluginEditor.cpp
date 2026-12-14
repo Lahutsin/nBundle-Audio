@@ -48,6 +48,150 @@ void DoubleOledDisplay::resized()
     voiceModeBtns[1].setBounds(98, 8, 82, 22);
 }
 
+juce::Rectangle<float> DoubleOledDisplay::getCloudZone() const noexcept
+{
+    const auto b = getLocalBounds().toFloat();
+    return { 12.0f, 38.0f, 604.0f, b.getHeight() - 48.0f };
+}
+
+juce::Point<float> DoubleOledDisplay::getVoiceNodePos(int voiceIndex, const juce::Rectangle<float>& cloudZone) const noexcept
+{
+    auto& apvts = processor.getState();
+    const float panOff = nbundle::dsp::loadFloat(apvts, NDouble::params::kVoicePan[static_cast<size_t>(voiceIndex)], 0.0f);
+    const float trimDb = nbundle::dsp::loadFloat(apvts, NDouble::params::kVoiceTrim[static_cast<size_t>(voiceIndex)], 0.0f);
+    const float pan = std::clamp(static_cast<float>(NDouble::Processor::kVoicePanBase[static_cast<size_t>(voiceIndex)]) + panOff, -1.0f, 1.0f);
+
+    const float cx = cloudZone.getCentreX();
+    const float cy = cloudZone.getCentreY();
+    const float halfW = cloudZone.getWidth() * 0.42f;
+    const float halfH = cloudZone.getHeight() * 0.37f;
+
+    const float vx = cx + pan * halfW * 0.90f;
+    const float vy = (trimDb >= 0.0f)
+        ? (cy - (std::clamp(trimDb, 0.0f, 6.0f) / 6.0f) * halfH)
+        : (cy + (std::clamp(-trimDb, 0.0f, 12.0f) / 12.0f) * halfH);
+    return { vx, vy };
+}
+
+int DoubleOledDisplay::hitTestVoiceNode(juce::Point<float> pos) const noexcept
+{
+    const auto cloudZone = getCloudZone();
+    if (!cloudZone.contains(pos))
+        return -1;
+
+    const int activeCount = (nbundle::dsp::loadInt(processor.getState(), NDouble::params::kVoices, 1) == 1) ? 4 : 2;
+    int bestIdx = -1;
+    float bestDist = 20.0f;
+    for (int v = 0; v < activeCount; ++v)
+    {
+        const float d = getVoiceNodePos(v, cloudZone).getDistanceFrom(pos);
+        if (d < bestDist)
+        {
+            bestDist = d;
+            bestIdx = v;
+        }
+    }
+    return bestIdx;
+}
+
+void DoubleOledDisplay::resetVoice(int voiceIndex)
+{
+    auto& apvts = processor.getState();
+    if (voiceIndex >= 0 && voiceIndex < NDouble::Processor::kNumVoices)
+    {
+        nbundle::dsp::setParamPlain(apvts, NDouble::params::kVoicePan[static_cast<size_t>(voiceIndex)], 0.0f);
+        nbundle::dsp::setParamPlain(apvts, NDouble::params::kVoiceTrim[static_cast<size_t>(voiceIndex)], 0.0f);
+    }
+    else
+    {
+        for (int v = 0; v < NDouble::Processor::kNumVoices; ++v)
+        {
+            nbundle::dsp::setParamPlain(apvts, NDouble::params::kVoicePan[static_cast<size_t>(v)], 0.0f);
+            nbundle::dsp::setParamPlain(apvts, NDouble::params::kVoiceTrim[static_cast<size_t>(v)], 0.0f);
+        }
+    }
+    repaint();
+}
+
+void DoubleOledDisplay::mouseMove(const juce::MouseEvent& e)
+{
+    const int hit = hitTestVoiceNode(e.position);
+    if (hit != hoveredVoice)
+    {
+        hoveredVoice = hit;
+        setMouseCursor(hoveredVoice >= 0 ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
+        repaint();
+    }
+}
+
+void DoubleOledDisplay::mouseDown(const juce::MouseEvent& e)
+{
+    const int hit = hitTestVoiceNode(e.position);
+    if (hit >= 0)
+    {
+        draggedVoice = hit;
+        hoveredVoice = hit;
+        auto& apvts = processor.getState();
+        if (auto* pPan = apvts.getParameter(NDouble::params::kVoicePan[static_cast<size_t>(draggedVoice)]))
+            pPan->beginChangeGesture();
+        if (auto* pTrim = apvts.getParameter(NDouble::params::kVoiceTrim[static_cast<size_t>(draggedVoice)]))
+            pTrim->beginChangeGesture();
+        setMouseCursor(juce::MouseCursor::DraggingHandCursor);
+        repaint();
+    }
+}
+
+void DoubleOledDisplay::mouseDrag(const juce::MouseEvent& e)
+{
+    if (draggedVoice < 0 || draggedVoice >= NDouble::Processor::kNumVoices)
+        return;
+
+    const auto cloudZone = getCloudZone();
+    const float cx = cloudZone.getCentreX();
+    const float cy = cloudZone.getCentreY();
+    const float halfW = cloudZone.getWidth() * 0.42f;
+    const float halfH = cloudZone.getHeight() * 0.37f;
+
+    const float targetPan = std::clamp((e.position.x - cx) / std::max(1.0f, halfW * 0.90f), -1.0f, 1.0f);
+    const float basePan = static_cast<float>(NDouble::Processor::kVoicePanBase[static_cast<size_t>(draggedVoice)]);
+    const float panOffset = std::clamp(targetPan - basePan, -1.0f, 1.0f);
+
+    const float dy = cy - e.position.y;
+    const float trimDb = (dy >= 0.0f)
+        ? std::clamp((dy / std::max(1.0f, halfH)) * 6.0f, 0.0f, 6.0f)
+        : std::clamp((dy / std::max(1.0f, halfH)) * 12.0f, -12.0f, 0.0f);
+
+    auto& apvts = processor.getState();
+    nbundle::dsp::setParamPlain(apvts, NDouble::params::kVoicePan[static_cast<size_t>(draggedVoice)], panOffset);
+    nbundle::dsp::setParamPlain(apvts, NDouble::params::kVoiceTrim[static_cast<size_t>(draggedVoice)], trimDb);
+    repaint();
+}
+
+void DoubleOledDisplay::mouseUp(const juce::MouseEvent& e)
+{
+    if (draggedVoice >= 0 && draggedVoice < NDouble::Processor::kNumVoices)
+    {
+        auto& apvts = processor.getState();
+        if (auto* pPan = apvts.getParameter(NDouble::params::kVoicePan[static_cast<size_t>(draggedVoice)]))
+            pPan->endChangeGesture();
+        if (auto* pTrim = apvts.getParameter(NDouble::params::kVoiceTrim[static_cast<size_t>(draggedVoice)]))
+            pTrim->endChangeGesture();
+        draggedVoice = -1;
+        hoveredVoice = hitTestVoiceNode(e.position);
+        setMouseCursor(hoveredVoice >= 0 ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
+        repaint();
+    }
+}
+
+void DoubleOledDisplay::mouseDoubleClick(const juce::MouseEvent& e)
+{
+    const auto cloudZone = getCloudZone();
+    if (!cloudZone.contains(e.position))
+        return;
+    const int hit = hitTestVoiceNode(e.position);
+    resetVoice(hit); // -1 resets all voices; >= 0 resets that specific voice
+}
+
 void DoubleOledDisplay::paint(juce::Graphics& g)
 {
     using namespace nbundle::theme;
@@ -85,8 +229,8 @@ void DoubleOledDisplay::paint(juce::Graphics& g)
                    624, 8, 254, 22, juce::Justification::centredRight);
     }
 
-    // Left Zone: Stereo Doubler Cloud Visualizer
-    const juce::Rectangle<float> cloudZone(12.0f, 38.0f, 604.0f, b.getHeight() - 48.0f);
+    // Left Zone: Interactive Voice Stage (Drag: Pan / Level, Double-Click: Reset)
+    const juce::Rectangle<float> cloudZone = getCloudZone();
     g.setColour(juce::Colour(0xff0e1118));
     g.fillRoundedRectangle(cloudZone, 6.0f);
     g.setColour(kCardBorder.withAlpha(0.75f));
@@ -107,9 +251,9 @@ void DoubleOledDisplay::paint(juce::Graphics& g)
     g.setColour(kTextDim);
     g.drawText("L", static_cast<int>(cloudZone.getX()) + 8, static_cast<int>(cy) - 14, 16, 12, juce::Justification::left);
     g.drawText("R", static_cast<int>(cloudZone.getRight()) - 24, static_cast<int>(cy) - 14, 16, 12, juce::Justification::right);
-    g.drawText("+50 ct", static_cast<int>(cx) + 6, static_cast<int>(cloudZone.getY()) + 4, 48, 12, juce::Justification::left);
-    g.drawText("-50 ct", static_cast<int>(cx) + 6, static_cast<int>(cloudZone.getBottom()) - 16, 48, 12, juce::Justification::left);
-    g.drawText("PAN / PITCH / DELAY CLOUD", static_cast<int>(cloudZone.getX()) + 10, static_cast<int>(cloudZone.getY()) + 4, 180, 12, juce::Justification::left);
+    g.drawText("+6 dB", static_cast<int>(cx) + 6, static_cast<int>(cloudZone.getY()) + 4, 48, 12, juce::Justification::left);
+    g.drawText("-12 dB", static_cast<int>(cx) + 6, static_cast<int>(cloudZone.getBottom()) - 16, 48, 12, juce::Justification::left);
+    g.drawText("VOICE STAGE  (DRAG PAN / LEVEL  •  DBL-CLICK RESET)", static_cast<int>(cloudZone.getX()) + 10, static_cast<int>(cloudZone.getY()) + 4, 310, 12, juce::Justification::left);
 
     // Dry Center Reference
     g.setColour(kGold.withAlpha(powerOn ? 0.85f : 0.35f));
@@ -123,50 +267,69 @@ void DoubleOledDisplay::paint(juce::Graphics& g)
     // Voice Nodes
     constexpr std::array<const char*, 4> kVoiceNames { "L1", "R1", "L2", "R2" };
     const std::array<juce::Colour, 4> kVoiceColors { kSky, kGold, kModAccent, kCoral };
+    const int activeCount = (nbundle::dsp::loadInt(apvts, NDouble::params::kVoices, 1) == 1) ? 4 : 2;
 
-    const float halfW = cloudZone.getWidth() * 0.42f;
-    const float halfH = cloudZone.getHeight() * 0.39f;
-
-    for (int v = 0; v < NDouble::Processor::kNumVoices; ++v)
+    for (int v = 0; v < activeCount; ++v)
     {
         const auto& vt = latestMeters.voices[static_cast<size_t>(v)];
-        if (!vt.active)
-            continue;
-
-        const float vx = cx + std::clamp(vt.pan, -1.15f, 1.15f) * halfW * 0.85f;
-        const float vy = cy - std::clamp(vt.cents / 50.0f, -1.0f, 1.0f) * halfH;
+        const auto pt = getVoiceNodePos(v, cloudZone);
+        const float vx = pt.x;
+        const float vy = pt.y;
+        const bool isActiveDrag = (v == draggedVoice);
+        const bool isHover = (v == hoveredVoice);
         const juce::Colour col = kVoiceColors[static_cast<size_t>(v)].withAlpha(powerOn ? 1.0f : 0.35f);
 
         // Vector from DRY to voice
         juce::Path link;
         link.startNewSubPath(cx, cy);
         link.quadraticTo((cx + vx) * 0.5f, cy, vx, vy);
-        g.setColour(col.withAlpha(0.28f));
-        g.strokePath(link, juce::PathStrokeType(1.4f));
+        g.setColour(col.withAlpha(isActiveDrag ? 0.55f : 0.28f));
+        g.strokePath(link, juce::PathStrokeType(isActiveDrag ? 2.0f : 1.4f));
 
         // Delay halo proportional to delayMs & live envelope
         const float haloR = 11.0f + (vt.delayMs / 40.0f) * 16.0f + vt.level * 5.0f;
         g.setColour(col.withAlpha(0.14f + vt.level * 0.14f));
         g.fillEllipse(vx - haloR, vy - haloR, haloR * 2.0f, haloR * 2.0f);
-        g.setColour(col.withAlpha(0.45f));
-        g.drawEllipse(vx - haloR, vy - haloR, haloR * 2.0f, haloR * 2.0f, 1.0f);
+        g.setColour(col.withAlpha(isHover || isActiveDrag ? 0.85f : 0.45f));
+        g.drawEllipse(vx - haloR, vy - haloR, haloR * 2.0f, haloR * 2.0f, isHover || isActiveDrag ? 1.5f : 1.0f);
+
+        if (isHover || isActiveDrag)
+        {
+            g.setColour(kGold.withAlpha(isActiveDrag ? 0.95f : 0.65f));
+            g.drawEllipse(vx - 11.0f, vy - 11.0f, 22.0f, 22.0f, 1.5f);
+        }
 
         // Core node
         g.setColour(col);
-        g.fillEllipse(vx - 7.5f, vy - 7.5f, 15.0f, 15.0f);
+        g.fillEllipse(vx - 8.0f, vy - 8.0f, 16.0f, 16.0f);
         g.setColour(kBgObsidian);
         g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
         g.drawText(kVoiceNames[static_cast<size_t>(v)],
                    static_cast<int>(vx) - 10, static_cast<int>(vy) - 6, 20, 12, juce::Justification::centred);
 
-        // Telemetry label next to node
-        const juce::String pitchTag = (std::abs(vt.cents) >= 100.0f)
-            ? ((vt.cents >= 0.0f ? "+" : "") + juce::String(vt.cents / 100.0f, 1) + "st")
-            : ((vt.cents >= 0.0f ? "+" : "") + juce::String(vt.cents, 1) + "c");
-        const juce::String tag = pitchTag + "  " + juce::String(vt.delayMs, 1) + "ms";
+        // Telemetry label next to node (pitch + delay, or pan + trim when dragging/trimmed)
+        const float trimDb = nbundle::dsp::loadFloat(apvts, NDouble::params::kVoiceTrim[static_cast<size_t>(v)], 0.0f);
+        const float panOff = nbundle::dsp::loadFloat(apvts, NDouble::params::kVoicePan[static_cast<size_t>(v)], 0.0f);
+        const float panVal = std::clamp(static_cast<float>(NDouble::Processor::kVoicePanBase[static_cast<size_t>(v)]) + panOff, -1.0f, 1.0f);
+
+        juce::String tag;
+        if (isActiveDrag || std::abs(trimDb) > 0.15f)
+        {
+            const int panPct = static_cast<int>(std::round(std::abs(panVal) * 100.0f));
+            const juce::String panTag = (panPct < 3) ? "C" : ((panVal < 0.0f ? "L" : "R") + juce::String(panPct));
+            const juce::String trimTag = (trimDb >= 0.05f ? "+" : "") + juce::String(trimDb, 1) + "dB";
+            tag = panTag + "  " + trimTag;
+        }
+        else
+        {
+            const juce::String pitchTag = (std::abs(vt.cents) >= 100.0f)
+                ? ((vt.cents >= 0.0f ? "+" : "") + juce::String(vt.cents / 100.0f, 1) + "st")
+                : ((vt.cents >= 0.0f ? "+" : "") + juce::String(vt.cents, 1) + "c");
+            tag = pitchTag + "  " + juce::String(vt.delayMs, 1) + "ms";
+        }
         g.setFont(juce::Font(juce::FontOptions(8.5f)));
-        g.setColour(kTextMain.withAlpha(0.85f));
-        g.drawText(tag, static_cast<int>(vx) - 42, static_cast<int>(vy) + 10, 84, 11, juce::Justification::centred);
+        g.setColour(isActiveDrag ? kGold : kTextMain.withAlpha(0.85f));
+        g.drawText(tag, static_cast<int>(vx) - 46, static_cast<int>(vy) + 10, 92, 11, juce::Justification::centred);
     }
 
     // Right Zone Top: Live Goniometer / Stereo Field
@@ -364,6 +527,11 @@ NDoubleAudioProcessorEditor::NDoubleAudioProcessorEditor(NDoubleAudioProcessor& 
     addAndMakeVisible(preSyncBtn);
     preSyncAtt = std::make_unique<ButtonAttachment>(processor.getState(), NDouble::params::kPreSync, preSyncBtn);
 
+    formantLockBtn.getProperties().set("accent", "eab354");
+    formantLockBtn.setTooltip("PSOLA Formant-Preserving Vocal Harmony Lock");
+    addAndMakeVisible(formantLockBtn);
+    formantLockAtt = std::make_unique<ButtonAttachment>(processor.getState(), NDouble::params::kFormantLock, formantLockBtn);
+
     for (int i = 0; i < NDouble::params::kPreSyncDivCount; ++i)
         preSyncDivBox.addItem(NDouble::params::kPreSyncDivNames[static_cast<size_t>(i)], i + 1);
     preSyncDivBox.setJustificationType(juce::Justification::centred);
@@ -381,6 +549,7 @@ NDoubleAudioProcessorEditor::NDoubleAudioProcessorEditor(NDoubleAudioProcessor& 
     nbundle::configureRotary(lpfSlider, "42b8d4", false, 14000.0);
     nbundle::configureRotary(widthSlider, "42c288", false, 120.0);
     nbundle::configureRotary(duckSlider, "e87b4a", false, 0.0);
+    nbundle::configureRotary(sibGuardSlider, "e87b4a", false, 0.0);
     nbundle::configureRotary(mixSlider, "eab354", false, 42.0);
     nbundle::configureRotary(outputSlider, "eab354", true, 0.0);
 
@@ -388,15 +557,17 @@ NDoubleAudioProcessorEditor::NDoubleAudioProcessorEditor(NDoubleAudioProcessor& 
     addAndMakeVisible(lpfSlider);
     addAndMakeVisible(widthSlider);
     addAndMakeVisible(duckSlider);
+    addAndMakeVisible(sibGuardSlider);
     addAndMakeVisible(mixSlider);
     addAndMakeVisible(outputSlider);
 
-    hpfAtt    = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kHpf, hpfSlider);
-    lpfAtt    = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kLpf, lpfSlider);
-    widthAtt  = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kWidth, widthSlider);
-    duckAtt   = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kDuck, duckSlider);
-    mixAtt    = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kMix, mixSlider);
-    outputAtt = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kOutput, outputSlider);
+    hpfAtt      = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kHpf, hpfSlider);
+    lpfAtt      = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kLpf, lpfSlider);
+    widthAtt    = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kWidth, widthSlider);
+    duckAtt     = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kDuck, duckSlider);
+    sibGuardAtt = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kSibGuard, sibGuardSlider);
+    mixAtt      = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kMix, mixSlider);
+    outputAtt   = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kOutput, outputSlider);
 
     // Preset Browser Overlay
     nbundle::PresetBrowser::Adapter adapter;
@@ -621,15 +792,17 @@ void NDoubleAudioProcessorEditor::resized()
 
     preSyncBtn.setBounds(198, 428, 42, 20);
     preSyncDivBox.setBounds(244, 428, 70, 20);
+    formantLockBtn.setBounds(392, 428, 98, 20);
 
     // Card 2: Tone & Master (x=512..988, y=286..548)
-    const int toneCx[6] = { 556, 633, 710, 787, 864, 941 };
-    placeKnob(hpfSlider,    toneCx[0], 356, 50);
-    placeKnob(lpfSlider,    toneCx[1], 356, 50);
-    placeKnob(widthSlider,  toneCx[2], 356, 50);
-    placeKnob(duckSlider,   toneCx[3], 356, 50);
-    placeKnob(mixSlider,    toneCx[4], 356, 50);
-    placeKnob(outputSlider, toneCx[5], 356, 50);
+    const int toneCx[7] = { 555, 620, 685, 750, 815, 880, 945 };
+    placeKnob(hpfSlider,      toneCx[0], 356, 48);
+    placeKnob(lpfSlider,      toneCx[1], 356, 48);
+    placeKnob(widthSlider,    toneCx[2], 356, 48);
+    placeKnob(duckSlider,     toneCx[3], 356, 48);
+    placeKnob(sibGuardSlider, toneCx[4], 356, 48);
+    placeKnob(mixSlider,      toneCx[5], 356, 48);
+    placeKnob(outputSlider,   toneCx[6], 356, 48);
 
     if (presetBrowser)
         presetBrowser->setBounds(0, 0, kBaseW, kBaseH);
@@ -669,12 +842,13 @@ void NDoubleAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawKnobReadout(g, formantSpreadSlider, "FORMANT",    formStr);
 
     // Card 2 Knob Readouts
-    nbundle::drawKnobReadout(g, hpfSlider,    "HPF",    nbundle::fmtFreq(hpfSlider.getValue()));
-    nbundle::drawKnobReadout(g, lpfSlider,    "LPF",    nbundle::fmtFreq(lpfSlider.getValue()));
-    nbundle::drawKnobReadout(g, widthSlider,  "WIDTH",  nbundle::fmtPct(widthSlider.getValue()));
-    nbundle::drawKnobReadout(g, duckSlider,   "DUCK",   nbundle::fmtPct(duckSlider.getValue()));
-    nbundle::drawKnobReadout(g, mixSlider,    "MIX",    nbundle::fmtPct(mixSlider.getValue()));
-    nbundle::drawKnobReadout(g, outputSlider, "OUTPUT", nbundle::fmtDb(outputSlider.getValue()));
+    nbundle::drawKnobReadout(g, hpfSlider,      "HPF",       nbundle::fmtFreq(hpfSlider.getValue()));
+    nbundle::drawKnobReadout(g, lpfSlider,      "LPF",       nbundle::fmtFreq(lpfSlider.getValue()));
+    nbundle::drawKnobReadout(g, widthSlider,    "WIDTH",     nbundle::fmtPct(widthSlider.getValue()));
+    nbundle::drawKnobReadout(g, duckSlider,     "DUCK",      nbundle::fmtPct(duckSlider.getValue()));
+    nbundle::drawKnobReadout(g, sibGuardSlider, "SIB GUARD", nbundle::fmtPct(sibGuardSlider.getValue()));
+    nbundle::drawKnobReadout(g, mixSlider,      "MIX",       nbundle::fmtPct(mixSlider.getValue()));
+    nbundle::drawKnobReadout(g, outputSlider,   "OUTPUT",    nbundle::fmtDb(outputSlider.getValue()));
 
     // Card 1 Lower Info Well: Per-Voice Telemetry
     {
@@ -722,7 +896,8 @@ void NDoubleAudioProcessorEditor::paint(juce::Graphics& g)
         g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
         g.setColour(kCyan);
         g.drawText("WET BAND: " + nbundle::fmtFreq(hpfSlider.getValue()) + " - " + nbundle::fmtFreq(lpfSlider.getValue())
-                       + "   |   DUCK GR: " + juce::String(currentMeters.duckGrDb, 1) + " dB",
+                       + "  |  DUCK: " + juce::String(currentMeters.duckGrDb, 1) + "dB"
+                       + "  |  SIB: " + juce::String(currentMeters.sibGrDb, 1) + "dB",
                    well.getX() + 14, well.getY() + 12, well.getWidth() - 28, 16, juce::Justification::centredLeft);
 
         g.setColour(killDryOn ? kCoral : kTextMain);
@@ -732,7 +907,8 @@ void NDoubleAudioProcessorEditor::paint(juce::Graphics& g)
 
         g.setFont(juce::Font(juce::FontOptions(9.5f)));
         g.setColour(powerOn ? kEmerald : kRedAlert);
-        g.drawText(powerOn ? ("ENGINE: ACTIVE  |  HARMONY: " + harmonyBox.getText() + "  |  MONO-SAFE")
+        const juce::String lockTag = currentMeters.vocalLockActive ? "  |  VOCAL LOCK" : "  |  WSOLA";
+        g.drawText(powerOn ? ("ENGINE: ACTIVE  |  HARMONY: " + harmonyBox.getText() + lockTag)
                            : "ENGINE: BYPASSED",
                    well.getX() + 14, well.getY() + 48, well.getWidth() - 28, 14, juce::Justification::centredLeft);
     }

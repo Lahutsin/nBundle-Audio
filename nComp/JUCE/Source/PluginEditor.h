@@ -157,10 +157,10 @@ private:
     juce::Slider attack1Slider, attack2Slider, release1Slider, release2Slider;
     juce::Slider kneeSlider, rangeSlider, driveSlider, mixSlider;
 
-    // 5 Precision horizontal utility sliders
-    juce::Slider linkAmountSlider, sidechainHpfSlider, sidechainTiltSlider, sidechainFocusSlider, lookaheadSlider;
-    juce::Label linkAmountLabel, sidechainHpfLabel, sidechainTiltLabel, sidechainFocusLabel, lookaheadLabel;
-    juce::Label linkAmountVal, sidechainHpfVal, sidechainTiltVal, sidechainFocusVal, lookaheadVal;
+    // 7 Precision horizontal utility sliders
+    juce::Slider linkAmountSlider, sidechainHpfSlider, sidechainLpfSlider, sidechainTiltSlider, sidechainFocusSlider, sidechainFocusFreqSlider, lookaheadSlider;
+    juce::Label linkAmountLabel, sidechainHpfLabel, sidechainLpfLabel, sidechainTiltLabel, sidechainFocusLabel, sidechainFocusFreqLabel, lookaheadLabel;
+    juce::Label linkAmountVal, sidechainHpfVal, sidechainLpfVal, sidechainTiltVal, sidechainFocusVal, sidechainFocusFreqVal, lookaheadVal;
 
     // 7-Position Topology Strip (6 classic + flagship Transparent 20dB Dual-Stage)
     std::array<std::unique_ptr<NCompButton>, 7> topologyButtons;
@@ -170,6 +170,7 @@ private:
     NCompButton listenButton { "Sidechain Listen", NCompButton::Style::toggle, "SC AUD" };
     NCompButton scButton { "Sidechain", NCompButton::Style::toggle, "EXT SC" };
     NCompButton autoGainButton { "Auto Gain", NCompButton::Style::toggle, "AUTO" };
+    NCompButton autoRelButton { "Auto Release", NCompButton::Style::toggle, "AUTO REL" };
     NCompButton mslrButton { "L/R | M/S", NCompButton::Style::mode, "L/R", "M/S" };
     NCompButton powerButton { "Power", NCompButton::Style::power, "" };
 

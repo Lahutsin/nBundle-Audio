@@ -22,6 +22,7 @@ void NMeterAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
         2
     };
     dsp.prepare(spec);
+    safetyGuard.prepare(sampleRate);
     setLatencySamples(0);
 }
 
@@ -45,7 +46,20 @@ void NMeterAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
 {
     juce::ignoreUnused(midiMessages);
     juce::ScopedNoDenormals noDenormals;
-    dsp.process(buffer, apvts);
+
+    NMeter::TransportInfo transport;
+    if (auto* ph = getPlayHead())
+    {
+        if (const auto pos = ph->getPosition())
+        {
+            transport.valid = true;
+            transport.isPlaying = pos->getIsPlaying();
+            if (const auto samples = pos->getTimeInSamples())
+                transport.samplePosition = *samples;
+        }
+    }
+
+    dsp.process(buffer, apvts, transport);
     safetyGuard.process(buffer);
 }
 

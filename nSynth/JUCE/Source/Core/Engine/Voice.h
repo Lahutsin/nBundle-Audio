@@ -206,7 +206,7 @@ private:
     int noiseCountdown { 0 };
     float levelAnalog { 0.0f }, levelGain { 1.0f };      // ANALOG level offset, recomputed when ANALOG moves
 
-    SmoothedValue sLpf, sHpf, sRes, sMix, sVcaEnv, sMorph, sDetune, sCross, sTune, sF2Cutoff;
+    SmoothedValue sLpf, sHpf, sRes, sMix, sVcaEnv, sMorph, sDetune, sCross, sTune, sF2Cutoff, sWarp;
     std::array<float, ModMatrixData::sourceCount> lastModSources {};
     std::array<float, kLayerParamCount> modOffsets {};
     std::array<double, kMaxMsegs> msegPhase {};

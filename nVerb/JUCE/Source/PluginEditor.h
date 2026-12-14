@@ -16,15 +16,45 @@ public:
 
     void updateData(const NVerb::MeterSnapshot& meters);
     void paint(juce::Graphics& g) override;
+    void mouseMove(const juce::MouseEvent& e) override;
+    void mouseExit(const juce::MouseEvent& e) override;
+    void mouseDown(const juce::MouseEvent& e) override;
+    void mouseDrag(const juce::MouseEvent& e) override;
+    void mouseUp(const juce::MouseEvent& e) override;
+    void mouseDoubleClick(const juce::MouseEvent& e) override;
 
 private:
+    enum EqHandle
+    {
+        kHandleNone = 0,
+        kHandleHpf = 1,
+        kHandleLowShelf = 2,
+        kHandleHighShelf = 3,
+        kHandleLpf = 4
+    };
+
+    static constexpr float kEqMinDb = -28.0f;
+    static constexpr float kEqMaxDb = 12.0f;
+
+    juce::Rectangle<float> getPlotArea() const noexcept;
     float freqToX(float freqHz, juce::Rectangle<float> plot) const noexcept;
+    float xToFreq(float x, juce::Rectangle<float> plot) const noexcept;
     float dbToY(float db, juce::Rectangle<float> plot, float minDb, float maxDb) const noexcept;
+    juce::Point<float> getHandlePosition(EqHandle handle, juce::Rectangle<float> plot) const noexcept;
+    EqHandle hitTestHandle(juce::Point<float> pos, juce::Rectangle<float> plot) const noexcept;
+    const char* getParamIdForHandle(EqHandle handle) const noexcept;
+    void updateCursorForHandle(EqHandle handle);
 
     NVerbAudioProcessor& processor;
     NVerb::MeterSnapshot latestMeters {};
     std::array<float, NVerb::Processor::kHistorySize> tailHistory {};
     std::array<float, NVerb::Processor::kHistorySize> duckHistory {};
+
+    EqHandle hoverHandle { kHandleNone };
+    EqHandle activeHandle { kHandleNone };
+    juce::RangedAudioParameter* activeParam { nullptr };
+    float dragStartY { 0.0f };
+    float dragStartPlain { 0.0f };
 };
 
 class VerbMeterBridge : public juce::Component
@@ -87,6 +117,7 @@ private:
     juce::TextButton undoBtn { "UNDO" };
     juce::TextButton redoBtn { "REDO" };
     juce::ToggleButton freezeBtn { "FREEZE" };
+    juce::ToggleButton mixLockBtn { "MIX LOCK" };
     juce::ToggleButton killDryBtn { "KILL DRY" };
     juce::TextButton scaleBtn { "100%" };
 
@@ -102,12 +133,15 @@ private:
     juce::Slider sizeSlider;
     juce::Slider diffusionSlider;
     juce::Slider dampFreqSlider;
+    juce::Slider erLevelSlider;
+    juce::Slider bassMultSlider;
 
     // Bottom Row: Mod & Ducking
     juce::Slider modRateSlider;
     juce::Slider modDepthSlider;
     juce::Slider duckAmountSlider;
     juce::Slider duckReleaseSlider;
+    juce::ToggleButton extScBtn { "EXT SC" };
 
     // Bottom Row: Tail EQ
     juce::Slider hpfFreqSlider;
@@ -117,6 +151,7 @@ private:
 
     // Bottom Row: Output & Mix
     juce::Slider widthSlider;
+    juce::Slider outputGainSlider;
     juce::Slider mixSlider;
 
     // Attachments

@@ -17,21 +17,27 @@ inline constexpr const char* lowDrive     = "low_drive";
 inline constexpr const char* lowLevel     = "low_level";
 inline constexpr const char* lowSolo      = "low_solo";
 inline constexpr const char* lowBypass    = "low_bypass";
+inline constexpr const char* lowModel     = "low_model";
 
 inline constexpr const char* midDrive     = "mid_drive";
 inline constexpr const char* midLevel     = "mid_level";
 inline constexpr const char* midSolo      = "mid_solo";
 inline constexpr const char* midBypass    = "mid_bypass";
+inline constexpr const char* midModel     = "mid_model";
 
 inline constexpr const char* highDrive    = "high_drive";
 inline constexpr const char* highLevel    = "high_level";
 inline constexpr const char* highSolo     = "high_solo";
 inline constexpr const char* highBypass   = "high_bypass";
+inline constexpr const char* highModel    = "high_model";
 
 inline constexpr const char* bias         = "bias";
+inline constexpr const char* sag          = "sag";
 inline constexpr const char* wowFlutter   = "wow_flutter";
 inline constexpr const char* tone         = "tone";
 inline constexpr const char* msBalance    = "ms_balance";
+inline constexpr const char* preHpf       = "pre_hpf";
+inline constexpr const char* postLpf      = "post_lpf";
 
 inline constexpr const char* oversampling = "oversampling";
 inline constexpr const char* autoGain     = "auto_gain";
@@ -42,6 +48,11 @@ inline constexpr const char* output       = "output";
 inline constexpr int kModelCount = 7;
 inline constexpr std::array<const char*, kModelCount> kModelNames {
     "TAPE 15", "TAPE 30", "TRIODE", "PENTODE", "XFMR", "SOFT CLIP", "HARD CLIP"
+};
+
+inline constexpr int kBandModelCount = 8;
+inline constexpr std::array<const char*, kBandModelCount> kBandModelNames {
+    "GLOBAL", "TAPE 15", "TAPE 30", "TRIODE", "PENTODE", "XFMR", "SOFT CLIP", "HARD CLIP"
 };
 
 inline constexpr int kOsCount = 3;
@@ -76,6 +87,9 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     juce::StringArray modelChoices;
     for (const auto* n : kModelNames) modelChoices.add(n);
 
+    juce::StringArray bandModelChoices;
+    for (const auto* n : kBandModelNames) bandModelChoices.add(n);
+
     juce::StringArray osChoices;
     for (const auto* n : kOsNames) osChoices.add(n);
 
@@ -90,21 +104,27 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     p.push_back(makeFloat(lowLevel,  "Low Level", -12.0f,  12.0f,  0.0f, 0.1f));
     p.push_back(makeBool(lowSolo,    "Low Solo",   false));
     p.push_back(makeBool(lowBypass,  "Low Bypass", false));
+    p.push_back(makeChoice(lowModel, "Low Model",  bandModelChoices, 0));
 
     p.push_back(makeFloat(midDrive,  "Mid Drive",   0.0f, 100.0f, 38.0f, 0.1f));
     p.push_back(makeFloat(midLevel,  "Mid Level", -12.0f,  12.0f,  0.0f, 0.1f));
     p.push_back(makeBool(midSolo,    "Mid Solo",   false));
     p.push_back(makeBool(midBypass,  "Mid Bypass", false));
+    p.push_back(makeChoice(midModel, "Mid Model",  bandModelChoices, 0));
 
     p.push_back(makeFloat(highDrive,  "High Drive",   0.0f, 100.0f, 25.0f, 0.1f));
     p.push_back(makeFloat(highLevel,  "High Level", -12.0f,  12.0f,  0.0f, 0.1f));
     p.push_back(makeBool(highSolo,    "High Solo",   false));
     p.push_back(makeBool(highBypass,  "High Bypass", false));
+    p.push_back(makeChoice(highModel, "High Model",  bandModelChoices, 0));
 
-    p.push_back(makeFloat(bias,       "Bias",        -100.0f, 100.0f, 12.0f, 0.1f));
-    p.push_back(makeFloat(wowFlutter, "Wow/Flutter",    0.0f, 100.0f,  8.0f, 0.1f));
-    p.push_back(makeFloat(tone,       "Tone",          -6.0f,   6.0f,  0.0f, 0.05f));
-    p.push_back(makeFloat(msBalance,  "M/S Balance", -100.0f, 100.0f,  0.0f, 0.1f));
+    p.push_back(makeFloat(bias,       "Bias",        -100.0f, 100.0f,  12.0f, 0.1f));
+    p.push_back(makeFloat(sag,        "Sag",            0.0f, 100.0f,   0.0f, 0.1f));
+    p.push_back(makeFloat(wowFlutter, "Wow/Flutter",    0.0f, 100.0f,   8.0f, 0.1f));
+    p.push_back(makeFloat(tone,       "Tone",          -6.0f,   6.0f,   0.0f, 0.05f));
+    p.push_back(makeFloat(msBalance,  "M/S Balance", -100.0f, 100.0f,   0.0f, 0.1f));
+    p.push_back(makeFloat(preHpf,     "Pre HPF",       20.0f, 300.0f,  20.0f, 1.0f, 0.5f));
+    p.push_back(makeFloat(postLpf,    "Post LPF",    3000.0f, 20000.0f, 20000.0f, 10.0f, 0.5f));
 
     p.push_back(makeChoice(oversampling, "Oversampling", osChoices, 1));
     p.push_back(makeBool(autoGain, "Auto-Gain", true));

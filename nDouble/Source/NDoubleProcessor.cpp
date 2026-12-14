@@ -11,7 +11,6 @@ constexpr std::array<double, Processor::kNumVoices> kBaseLfoPhases { 0.0, 0.27, 
 constexpr std::array<double, Processor::kNumVoices> kShifterInitPhases { 0.0, 0.33, 0.67, 0.17 };
 
 // Voice configuration: L1, R1, L2, R2
-constexpr std::array<double, Processor::kNumVoices> kVoicePanBase { -0.86, 0.86, -0.52, 0.52 };
 constexpr std::array<double, Processor::kNumVoices> kVoiceDetuneMult { 1.0, -1.0, -0.58, 0.58 };
 constexpr std::array<double, Processor::kNumVoices> kVoiceDelayMult2V { 0.30, 0.82, 0.30, 0.82 };
 constexpr std::array<double, Processor::kNumVoices> kVoiceDelayMult4V { 0.20, 0.46, 0.74, 1.00 };
@@ -41,6 +40,7 @@ void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
         auto& ve = voices[static_cast<size_t>(v)];
         ve.microDelay.allocate(maxDelaySamples);
         ve.shifter.prepare(sr, kShifterInitPhases[static_cast<size_t>(v)]);
+        ve.psola.prepare(sr);
         ve.lfoRateHz = kBaseLfoRates[static_cast<size_t>(v)];
         ve.lfoPhase = kBaseLfoPhases[static_cast<size_t>(v)];
 
@@ -56,8 +56,25 @@ void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
         ve.formantHigh.setUnity();
         ve.smoothedDelaySamples = 8.0 * 0.001 * sr;
         ve.smoothedCents = 0.0;
+        ve.smoothedPan = kVoicePanBase[static_cast<size_t>(v)];
+        ve.smoothedTrimLin = 1.0;
+        ve.psolaBlend = 0.0;
         ve.env = 0.0;
     }
+
+    // Prepare 2x-decimated YIN pitch tracker for VOCAL LOCK
+    yinSr = sr * 0.5;
+    yinMinTau = std::max(2, static_cast<int>(std::floor(yinSr / 1000.0)));
+    yinMaxTau = std::min(kYinRingSize / 2 - 16, std::max(yinMinTau + 8, static_cast<int>(std::ceil(yinSr / 65.0))));
+    yinWindowSize = std::clamp(static_cast<int>(std::round(yinSr * 0.016)), 128, 768);
+    yinHopSize = std::clamp(static_cast<int>(std::round(yinSr * 0.008)), 64, 384);
+    yinInputBuf.assign(kYinRingSize, 0.0f);
+    yinWorkBuf.assign(static_cast<size_t>(yinWindowSize + yinMaxTau + 4), 0.0f);
+    yinDiffBuf.assign(static_cast<size_t>(yinMaxTau + 2), 0.0f);
+    yinCmndfBuf.assign(static_cast<size_t>(yinMaxTau + 2), 1.0f);
+
+    // Prepare Sibilance Guard bandpass (5-10 kHz center ~7.2 kHz)
+    sibBandpass.setBandpass(sr, 7200.0, 1.1);
 
     cachedHpf = -1.0;
     cachedLpf = -1.0;
@@ -72,12 +89,35 @@ void Processor::reset() noexcept
         auto& ve = voices[static_cast<size_t>(v)];
         ve.microDelay.clear();
         ve.shifter.reset(kShifterInitPhases[static_cast<size_t>(v)]);
+        ve.psola.reset();
         for (auto& ap : ve.allpass)
             ap.dl.clear();
         ve.formantLow.reset();
         ve.formantHigh.reset();
+        ve.smoothedPan = kVoicePanBase[static_cast<size_t>(v)];
+        ve.smoothedTrimLin = 1.0;
+        ve.psolaBlend = 0.0;
         ve.env = 0.0;
     }
+
+    std::fill(yinInputBuf.begin(), yinInputBuf.end(), 0.0f);
+    std::fill(yinWorkBuf.begin(), yinWorkBuf.end(), 0.0f);
+    std::fill(yinDiffBuf.begin(), yinDiffBuf.end(), 0.0f);
+    std::fill(yinCmndfBuf.begin(), yinCmndfBuf.end(), 1.0f);
+    yinWritePos = 0;
+    yinHopCounter = 0;
+    yinPrevMono = 0.0f;
+    yinDecimPhase = 0;
+    detectedHz = 180.0;
+    isVoiced = false;
+
+    sibBandpass.reset();
+    sibFullEnv = 0.0;
+    sibHfEnv = 0.0;
+    sibZcrEnv = 0.0;
+    sibPrevMono = 0.0;
+    sibDuckState = 0.0;
+    smoothedSibGuardNorm = 0.0;
 
     preDelayLineL.clear();
     preDelayLineR.clear();
@@ -91,7 +131,9 @@ void Processor::reset() noexcept
     wetLpfR.reset();
 
     mDuckGrDb.store(0.0f, std::memory_order_relaxed);
+    mSibGrDb.store(0.0f, std::memory_order_relaxed);
     mPreDelayMs.store(0.0f, std::memory_order_relaxed);
+    mVocalLockActive.store(false, std::memory_order_relaxed);
 
     corrNum = 0.0;
     corrDenL = 1.0e-6;
@@ -102,6 +144,110 @@ void Processor::reset() noexcept
         scopeL[static_cast<size_t>(i)].store(0.0f, std::memory_order_relaxed);
         scopeR[static_cast<size_t>(i)].store(0.0f, std::memory_order_relaxed);
     }
+}
+
+void Processor::runYinDetection() noexcept
+{
+    const int totalNeed = yinWindowSize + yinMaxTau;
+    if (static_cast<int>(yinWorkBuf.size()) < totalNeed || yinInputBuf.empty())
+        return;
+
+    const int startIdx = (yinWritePos - totalNeed) & kYinRingMask;
+    float energy = 0.0f;
+    for (int j = 0; j < totalNeed; ++j)
+    {
+        const float s = yinInputBuf[static_cast<size_t>((startIdx + j) & kYinRingMask)];
+        yinWorkBuf[static_cast<size_t>(j)] = s;
+        if (j < yinWindowSize)
+            energy += s * s;
+    }
+
+    const float rms = std::sqrt(energy / static_cast<float>(std::max(1, yinWindowSize)));
+    if (rms < 0.0018f)
+    {
+        isVoiced = false;
+        return;
+    }
+
+    const float* x = yinWorkBuf.data();
+    yinDiffBuf[0] = 0.0f;
+    yinCmndfBuf[0] = 1.0f;
+    double runningSum = 0.0;
+
+    for (int tau = 1; tau <= yinMaxTau; ++tau)
+    {
+        float sum = 0.0f;
+        const float* xShifted = x + tau;
+        for (int j = 0; j < yinWindowSize; ++j)
+        {
+            const float d = x[j] - xShifted[j];
+            sum += d * d;
+        }
+        yinDiffBuf[static_cast<size_t>(tau)] = sum;
+        runningSum += static_cast<double>(sum);
+        yinCmndfBuf[static_cast<size_t>(tau)] = (runningSum > 1.0e-12)
+            ? static_cast<float>(static_cast<double>(sum) * static_cast<double>(tau) / runningSum)
+            : 1.0f;
+    }
+
+    int bestTau = -1;
+    for (int tau = yinMinTau; tau <= yinMaxTau; ++tau)
+    {
+        if (yinCmndfBuf[static_cast<size_t>(tau)] < 0.16f)
+        {
+            while (tau + 1 <= yinMaxTau &&
+                   yinCmndfBuf[static_cast<size_t>(tau + 1)] < yinCmndfBuf[static_cast<size_t>(tau)])
+            {
+                ++tau;
+            }
+            bestTau = tau;
+            break;
+        }
+    }
+
+    if (bestTau < 0)
+    {
+        float minVal = 10.0f;
+        int minIdx = -1;
+        for (int tau = yinMinTau; tau <= yinMaxTau; ++tau)
+        {
+            const float v = yinCmndfBuf[static_cast<size_t>(tau)];
+            if (v < minVal)
+            {
+                minVal = v;
+                minIdx = tau;
+            }
+        }
+        if (minIdx >= yinMinTau && minVal < 0.35f)
+            bestTau = minIdx;
+    }
+
+    if (bestTau < yinMinTau || bestTau > yinMaxTau)
+    {
+        isVoiced = false;
+        return;
+    }
+
+    double betterTau = static_cast<double>(bestTau);
+    if (bestTau > 1 && bestTau < yinMaxTau)
+    {
+        const double s0 = yinCmndfBuf[static_cast<size_t>(bestTau - 1)];
+        const double s1 = yinCmndfBuf[static_cast<size_t>(bestTau)];
+        const double s2 = yinCmndfBuf[static_cast<size_t>(bestTau + 1)];
+        const double denom = 2.0 * (2.0 * s1 - s2 - s0);
+        if (std::abs(denom) > 1.0e-12)
+            betterTau += std::clamp((s2 - s0) / denom, -0.5, 0.5);
+    }
+
+    const double freq = yinSr / std::max(1.0, betterTau);
+    if (freq < 60.0 || freq > 1050.0)
+    {
+        isVoiced = false;
+        return;
+    }
+
+    detectedHz = freq;
+    isVoiced = true;
 }
 
 void Processor::process(juce::AudioBuffer<float>& buffer,
@@ -124,13 +270,29 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     const int preSyncDiv = std::clamp(nbundle::dsp::loadInt(apvts, params::kPreSyncDiv, 2), 0, params::kPreSyncDivCount - 1);
     const double modNorm = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kModulation, 28.0f)) * 0.01, 0.0, 1.0);
     const double formantNorm = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kFormantSpread, 25.0f)) * 0.01, -1.0, 1.0);
+    const bool formantLock = nbundle::dsp::loadBool(apvts, params::kFormantLock, false);
     const double widthNorm = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kWidth, 120.0f)) * 0.01, 0.0, 2.0);
     const double hpfHz = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kHpf, 120.0f)), 20.0, 600.0);
     const double lpfHz = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kLpf, 14000.0f)), 2000.0, 20000.0);
     const double duckNorm = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kDuck, 0.0f)) * 0.01, 0.0, 1.0);
+    const double sibGuardNorm = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kSibGuard, 0.0f)) * 0.01, 0.0, 1.0);
     const double mixNorm = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kMix, 42.0f)) * 0.01, 0.0, 1.0);
     const bool killDry = nbundle::dsp::loadBool(apvts, params::kKillDry, false);
     const double outGainTarget = nbundle::dsp::dbToLin(std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kOutput, 0.0f)), -12.0, 12.0));
+
+    std::array<double, kNumVoices> voicePanTarget {};
+    std::array<double, kNumVoices> voiceTrimDb {};
+    std::array<double, kNumVoices> voiceTrimLinTarget {};
+    for (int v = 0; v < kNumVoices; ++v)
+    {
+        const double panOff = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kVoicePan[static_cast<size_t>(v)], 0.0f)), -1.0, 1.0);
+        const double trimDb = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kVoiceTrim[static_cast<size_t>(v)], 0.0f)), -12.0, 6.0);
+        voicePanTarget[static_cast<size_t>(v)] = std::clamp(kVoicePanBase[static_cast<size_t>(v)] + panOff, -1.0, 1.0);
+        voiceTrimDb[static_cast<size_t>(v)] = trimDb;
+        voiceTrimLinTarget[static_cast<size_t>(v)] = nbundle::dsp::dbToLin(trimDb);
+    }
+
+    const bool vocalLockNeeded = formantLock && (harmonyMode != 0);
 
     double targetPreDelayMs = preDelayManualMs;
     if (preSync)
@@ -190,7 +352,14 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     const double envRelease = 1.0 - std::exp(-1.0 / (sr * 0.120));
     const double duckAttack  = 1.0 - std::exp(-1.0 / (sr * 0.005));
     const double duckRelease = 1.0 - std::exp(-1.0 / (sr * 0.150));
-    const double corrAlpha  = 1.0 - std::exp(-1.0 / (sr * 0.080));
+    const double sibFullAtk  = 1.0 - std::exp(-1.0 / (sr * 0.002));
+    const double sibFullRel  = 1.0 - std::exp(-1.0 / (sr * 0.045));
+    const double sibHfAtk    = 1.0 - std::exp(-1.0 / (sr * 0.0015));
+    const double sibHfRel    = 1.0 - std::exp(-1.0 / (sr * 0.035));
+    const double sibZcrAlpha = 1.0 - std::exp(-1.0 / (sr * 0.005));
+    const double sibDuckAtk  = 1.0 - std::exp(-1.0 / (sr * 0.002));
+    const double sibDuckRel  = 1.0 - std::exp(-1.0 / (sr * 0.045));
+    const double corrAlpha   = 1.0 - std::exp(-1.0 / (sr * 0.080));
 
     const double targetBypass = powerOn ? 1.0 : 0.0;
     const double targetFourBlend = fourVoices ? 1.0 : 0.0;
@@ -198,6 +367,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     float inPeakL = 0.0f, inPeakR = 0.0f;
     float outPeakL = 0.0f, outPeakR = 0.0f;
     float maxDuckGrDb = 0.0f;
+    float maxSibGrDb = 0.0f;
 
     std::array<double, kNumVoices> lastCents {};
     std::array<double, kNumVoices> lastDelayMs {};
@@ -217,6 +387,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         smoothedOutGain += smoothFast * (outGainTarget - smoothedOutGain);
         smoothedPreDelaySamples += smoothFast * (targetPreDelaySamples - smoothedPreDelaySamples);
         smoothedDuckNorm += smoothFast * (duckNorm - smoothedDuckNorm);
+        smoothedSibGuardNorm += smoothFast * (sibGuardNorm - smoothedSibGuardNorm);
 
         const double inLeftFeed  = (numCh > 1) ? (0.78 * dryL + 0.22 * dryR) : dryL;
         const double inRightFeed = (numCh > 1) ? (0.78 * dryR + 0.22 * dryL) : dryL;
@@ -236,6 +407,28 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             const double frac = smoothedPreDelaySamples * 0.5;
             delayedL = inLeftFeed + frac * (preDelayLineL.readCubic(2.0) - inLeftFeed);
             delayedR = inRightFeed + frac * (preDelayLineR.readCubic(2.0) - inRightFeed);
+        }
+
+        // Feed shared 2x-decimated YIN pitch tracker only when VOCAL LOCK + Harmony is active
+        if (vocalLockNeeded)
+        {
+            const float monoFeed = static_cast<float>(0.5 * (delayedL + delayedR));
+            if (yinDecimPhase == 0)
+            {
+                yinPrevMono = monoFeed;
+                yinDecimPhase = 1;
+            }
+            else
+            {
+                yinInputBuf[static_cast<size_t>(yinWritePos)] = 0.5f * (yinPrevMono + monoFeed);
+                yinWritePos = (yinWritePos + 1) & kYinRingMask;
+                yinDecimPhase = 0;
+                if (++yinHopCounter >= yinHopSize)
+                {
+                    yinHopCounter = 0;
+                    runYinDetection();
+                }
+            }
         }
 
         double wetL = 0.0;
@@ -264,7 +457,11 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             ve.smoothedDelaySamples += smoothSlow * (targetDelaySamples - ve.smoothedDelaySamples);
 
             const double modCents = modNorm * 10.5 * lfo;
-            const double harmonyCents = (v >= 2) ? kHarmonyCents[static_cast<size_t>(harmonyMode)][static_cast<size_t>(v - 2)] : 0.0;
+            // In 4 VOICES: voices 2 & 3 (L2, R2) carry harmony while L1/R1 stay unison.
+            // In 2 VOICES: active voices 0 & 1 (L1, R1) carry harmony cleanly.
+            const double harmonyCents = fourVoices
+                ? ((v >= 2) ? kHarmonyCents[static_cast<size_t>(harmonyMode)][static_cast<size_t>(v - 2)] : 0.0)
+                : ((v < 2)  ? kHarmonyCents[static_cast<size_t>(harmonyMode)][static_cast<size_t>(v)]     : 0.0);
             const double targetCents = detuneCents * kVoiceDetuneMult[static_cast<size_t>(v)] + modCents + harmonyCents;
             ve.smoothedCents += smoothSlow * (targetCents - ve.smoothedCents);
 
@@ -272,8 +469,21 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             ve.microDelay.write(voiceIn);
             double sig = ve.microDelay.readCubic(ve.smoothedDelaySamples);
 
-            // 2. Granular dual-Hann micro-pitch shifter
-            sig = ve.shifter.process(sig, ve.smoothedCents);
+            // 2. WSOLA Granular micro-pitch shifter (+ optional TD-PSOLA VOCAL LOCK for harmonies)
+            const double targetPsolaBlend = (formantLock && std::abs(harmonyCents) > 50.0) ? 1.0 : 0.0;
+            ve.psolaBlend += smoothSlow * (targetPsolaBlend - ve.psolaBlend);
+
+            const double granularSig = ve.shifter.process(sig, ve.smoothedCents);
+            if (ve.psolaBlend > 1.0e-4)
+            {
+                const double psolaSig = ve.psola.process(sig, ve.smoothedCents, detectedHz, isVoiced, sr);
+                sig = granularSig + ve.psolaBlend * (psolaSig - granularSig);
+            }
+            else
+            {
+                ve.psola.writePassive(sig);
+                sig = granularSig;
+            }
 
             // 3. Formant/timbre tilt
             sig = ve.formantHigh.process(ve.formantLow.process(sig));
@@ -282,17 +492,22 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             for (int s = 0; s < kAllpassStages; ++s)
                 sig = ve.allpass[static_cast<size_t>(s)].process(sig);
 
+            // Per-voice stage pan & level trim smoothing
+            ve.smoothedPan += smoothFast * (voicePanTarget[static_cast<size_t>(v)] - ve.smoothedPan);
+            ve.smoothedTrimLin += smoothFast * (voiceTrimLinTarget[static_cast<size_t>(v)] - ve.smoothedTrimLin);
+
             // Voice weight (fade voices 2 & 3 smoothly when switching 2 <-> 4 voices)
-            const double voiceGain = (v < 2)
+            const double baseVoiceGain = (v < 2)
                 ? (0.70710678 - 0.20710678 * smoothedFourVoiceBlend)
                 : (0.50 * smoothedFourVoiceBlend);
+            const double voiceGain = baseVoiceGain * ve.smoothedTrimLin;
 
             const double absSig = std::abs(sig * voiceGain);
             const double envCoeff = (absSig > ve.env) ? envAttack : envRelease;
             ve.env += envCoeff * (absSig - ve.env);
 
             // Equal-power-ish stereo pan
-            const double pan = kVoicePanBase[static_cast<size_t>(v)];
+            const double pan = std::clamp(ve.smoothedPan, -1.0, 1.0);
             const double panAngle = (pan * 0.5 + 0.5) * (nbundle::dsp::kPi * 0.5);
             const double gL = std::cos(panAngle) * 1.41421356 * voiceGain;
             const double gR = std::sin(panAngle) * 1.41421356 * voiceGain;
@@ -329,6 +544,40 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         wetR *= duckGain;
         if (powerOn)
             maxDuckGrDb = std::max(maxDuckGrDb, static_cast<float>(grDb));
+
+        // Wet Sibilance Guard (5-10 kHz HF + ZCR consonant duck, up to 12 dB on wet voices only)
+        const double dryMono = 0.5 * (dryL + dryR);
+        const double absMono = std::abs(dryMono);
+        const double sibHf = std::abs(sibBandpass.process(dryMono));
+        sibFullEnv += ((absMono > sibFullEnv) ? sibFullAtk : sibFullRel) * (absMono - sibFullEnv);
+        sibHfEnv   += ((sibHf > sibHfEnv) ? sibHfAtk : sibHfRel) * (sibHf - sibHfEnv);
+        const double zc = ((dryMono >= 0.0) != (sibPrevMono >= 0.0)) ? 1.0 : 0.0;
+        sibPrevMono = dryMono;
+        sibZcrEnv += sibZcrAlpha * (zc - sibZcrEnv);
+
+        double sibGrDb = 0.0;
+        if (smoothedSibGuardNorm > 1.0e-4)
+        {
+            const double hfRatio = sibHfEnv / (sibFullEnv + 1.0e-5);
+            const double normZcr = sibZcrEnv * (sr / 48000.0);
+            const double hfDrive = std::clamp((hfRatio - 0.18) / 0.45, 0.0, 1.0);
+            const double zcrDrive = std::clamp((normZcr - 0.12) / 0.20, 0.0, 1.0);
+            const double levelGate = std::clamp((sibHfEnv - 0.0015) / 0.008, 0.0, 1.0);
+            const double rawSib = levelGate * std::clamp(0.65 * hfDrive + 0.55 * zcrDrive, 0.0, 1.0);
+            const double sCoeff = (rawSib > sibDuckState) ? sibDuckAtk : sibDuckRel;
+            sibDuckState += sCoeff * (rawSib - sibDuckState);
+
+            sibGrDb = 12.0 * smoothedSibGuardNorm * sibDuckState;
+            const double sibGain = nbundle::dsp::dbToLin(-sibGrDb);
+            wetL *= sibGain;
+            wetR *= sibGain;
+        }
+        else
+        {
+            sibDuckState += sibDuckRel * (0.0 - sibDuckState);
+        }
+        if (powerOn)
+            maxSibGrDb = std::max(maxSibGrDb, static_cast<float>(sibGrDb));
 
         const double dryWeight = killDry ? 0.0 : (1.0 - smoothedMix * 0.65);
         const double wetWeight = killDry ? 1.0 : smoothedMix;
@@ -368,17 +617,20 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     const double denom = std::sqrt(std::max(1.0e-12, corrDenL * corrDenR));
     mCorrelation.store(static_cast<float>(std::clamp(corrNum / denom, -1.0, 1.0)), std::memory_order_relaxed);
     mDuckGrDb.store(maxDuckGrDb, std::memory_order_relaxed);
+    mSibGrDb.store(maxSibGrDb, std::memory_order_relaxed);
     mPreDelayMs.store(static_cast<float>(targetPreDelayMs), std::memory_order_relaxed);
     mActiveVoices.store(fourVoices ? 4 : 2, std::memory_order_relaxed);
+    mVocalLockActive.store(vocalLockNeeded, std::memory_order_relaxed);
 
     for (int v = 0; v < kNumVoices; ++v)
     {
         auto& av = mVoices[static_cast<size_t>(v)];
-        av.pan.store(static_cast<float>(kVoicePanBase[static_cast<size_t>(v)] * std::clamp(widthNorm, 0.2, 1.4)), std::memory_order_relaxed);
+        av.pan.store(static_cast<float>(voices[static_cast<size_t>(v)].smoothedPan), std::memory_order_relaxed);
         av.cents.store(static_cast<float>(lastCents[static_cast<size_t>(v)]), std::memory_order_relaxed);
         av.delayMs.store(static_cast<float>(lastDelayMs[static_cast<size_t>(v)]), std::memory_order_relaxed);
         av.formant.store(static_cast<float>(formantNorm * kVoiceFormantSign[static_cast<size_t>(v)]), std::memory_order_relaxed);
         av.level.store(static_cast<float>(std::clamp(voices[static_cast<size_t>(v)].env * 3.0, 0.0, 1.0)), std::memory_order_relaxed);
+        av.trimDb.store(static_cast<float>(voiceTrimDb[static_cast<size_t>(v)]), std::memory_order_relaxed);
         av.active.store(fourVoices || v < 2, std::memory_order_relaxed);
     }
 }
@@ -392,8 +644,10 @@ MeterSnapshot Processor::getMeterSnapshot() const noexcept
     snap.outRDb = mOutRDb.load(std::memory_order_relaxed);
     snap.correlation = mCorrelation.load(std::memory_order_relaxed);
     snap.duckGrDb = mDuckGrDb.load(std::memory_order_relaxed);
+    snap.sibGrDb = mSibGrDb.load(std::memory_order_relaxed);
     snap.preDelayMs = mPreDelayMs.load(std::memory_order_relaxed);
     snap.activeVoices = mActiveVoices.load(std::memory_order_relaxed);
+    snap.vocalLockActive = mVocalLockActive.load(std::memory_order_relaxed);
 
     for (int v = 0; v < kNumVoices; ++v)
     {
@@ -404,6 +658,7 @@ MeterSnapshot Processor::getMeterSnapshot() const noexcept
         dst.delayMs = av.delayMs.load(std::memory_order_relaxed);
         dst.formant = av.formant.load(std::memory_order_relaxed);
         dst.level = av.level.load(std::memory_order_relaxed);
+        dst.trimDb = av.trimDb.load(std::memory_order_relaxed);
         dst.active = av.active.load(std::memory_order_relaxed);
     }
     return snap;

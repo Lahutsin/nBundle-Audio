@@ -41,8 +41,15 @@ inline constexpr const char* kStepDepth   = "step_depth";
 inline constexpr const char* kStepSync    = "step_sync";
 inline constexpr const char* kStepRate    = "step_rate";
 inline constexpr const char* kStepSyncDiv = "step_sync_div";
+inline constexpr const char* kStepSmooth  = "step_smooth";
+inline constexpr const char* kStepLength  = "step_length";
 inline constexpr const char* kTrigReset   = "trig_reset";
 inline constexpr const char* kTrigThresh  = "trig_thresh";
+
+// Sidechain & MIDI
+inline constexpr const char* kExtSc       = "ext_sc";
+inline constexpr const char* kMidiTrack   = "midi_track";
+inline constexpr const char* kMidiRetrig  = "midi_retrig";
 
 inline constexpr std::array<const char*, 8> kStepIds {{
     "step_0", "step_1", "step_2", "step_3", "step_4", "step_5", "step_6", "step_7"
@@ -97,7 +104,7 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
     p.push_back(std::make_unique<juce::AudioParameterChoice>(kFilterBMode, "Filter B Mode", makeChoices(kFilterBModeNames), 2));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(kFilterBMorph, "Filter B Morph", normRange(-36.0f, 36.0f, 0.1f), 0.0f));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(kCutoff, "Cutoff", normRange(20.0f, 20000.0f, 0.1f, 0.28f), 1200.0f));
-    p.push_back(std::make_unique<juce::AudioParameterFloat>(kResonance, "Resonance", normRange(0.0f, 95.0f, 0.1f), 25.0f));
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(kResonance, "Resonance", normRange(0.0f, 100.0f, 0.1f), 25.0f));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(kDrive, "Drive", normRange(0.0f, 100.0f, 0.1f), 12.0f));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(kSpread, "Spread", normRange(-100.0f, 100.0f, 0.1f), 0.0f));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(kMix, "Mix", normRange(0.0f, 100.0f, 0.1f), 100.0f));
@@ -121,8 +128,15 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
     p.push_back(std::make_unique<juce::AudioParameterBool>(kStepSync, "Step Sync", true));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(kStepRate, "Step Rate", normRange(0.25f, 20.0f, 0.01f, 0.40f), 4.0f));
     p.push_back(std::make_unique<juce::AudioParameterChoice>(kStepSyncDiv, "Step Sync Div", makeChoices(nbundle::dsp::kSyncDivNames), 2));
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(kStepSmooth, "Step Smooth", normRange(0.0f, 100.0f, 0.1f), 10.0f));
+    p.push_back(std::make_unique<juce::AudioParameterInt>(kStepLength, "Step Length", 2, 8, 8));
     p.push_back(std::make_unique<juce::AudioParameterBool>(kTrigReset, "Trigger Reset", false));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(kTrigThresh, "Trigger Threshold", normRange(-48.0f, 0.0f, 0.5f), -18.0f));
+
+    // Sidechain & MIDI
+    p.push_back(std::make_unique<juce::AudioParameterBool>(kExtSc, "Ext Sidechain", false));
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(kMidiTrack, "MIDI Track", normRange(0.0f, 100.0f, 0.1f), 0.0f));
+    p.push_back(std::make_unique<juce::AudioParameterBool>(kMidiRetrig, "MIDI Retrig", false));
 
     constexpr std::array<float, 8> kDefaultSteps {{ 0.85f, 0.35f, 0.65f, 0.20f, 0.95f, 0.45f, 0.70f, 0.30f }};
     for (int i = 0; i < 8; ++i)

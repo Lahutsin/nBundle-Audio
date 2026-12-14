@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <vector>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_dsp/juce_dsp.h>
@@ -10,10 +11,12 @@
 
 namespace NDeEss
 {
-inline constexpr int kResonanceBands = 16;
-inline constexpr int kSpectrumBins   = 128;
-inline constexpr int kFftOrder       = 11;
-inline constexpr int kFftSize        = 1 << kFftOrder; // 2048
+inline constexpr int kResonanceBands    = 16;
+inline constexpr int kSpectrumBins      = 128;
+inline constexpr int kFftOrder          = 11;
+inline constexpr int kFftSize           = 1 << kFftOrder; // 2048
+inline constexpr int kAnalyzerRingSize  = 16384;          // Power of 2, 8x FFT size
+inline constexpr int kAnalyzerRingMask  = kAnalyzerRingSize - 1;
 
 struct MeterSnapshot
 {
@@ -24,9 +27,14 @@ struct MeterSnapshot
     float currentGrDb  { 0.0f };   // Positive dB of attenuation (0..24)
     float peakGrDb     { 0.0f };   // Peak-hold GR (0..24)
     float detectorDb   { -60.0f }; // Active sidechain detector level
+    float voicedGuard  { 0.0f };   // 0..1 voiced formant guard activity in VOCAL Relative mode
     int   activeMode   { 0 };
+    int   channelMode  { 0 };
     bool  relativeOn   { true };
     bool  deltaOn      { false };
+    bool  scListenOn   { false };
+    bool  extScOn      { false };
+    bool  extScConnected { false };
     bool  bypassed     { false };
     std::array<float, kResonanceBands> bandFreqsHz {};
     std::array<float, kResonanceBands> bandGrDb    {};
@@ -34,8 +42,8 @@ struct MeterSnapshot
 
 struct SpectrumSnapshot
 {
-    std::array<float, kSpectrumBins> preDb  {}; // -72..0 dB
-    std::array<float, kSpectrumBins> postDb {}; // -72..0 dB
+    std::array<float, kSpectrumBins> preDb     {}; // -72..0 dB
+    std::array<float, kSpectrumBins> postDb    {}; // -72..0 dB
     std::array<float, kSpectrumBins> grCurveDb {}; // 0..-24 dB (negative = attenuation)
     std::array<float, kResonanceBands> bandFreqsHz {};
     std::array<float, kResonanceBands> bandGrDb    {};
@@ -46,56 +54,93 @@ class Processor
 public:
     Processor();
 
-    void prepare(const juce::dsp::ProcessSpec& spec);
+    void prepare(const juce::dsp::ProcessSpec& spec, double initialLookaheadMs = 1.5);
     void reset();
-    void process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorValueTreeState& state);
+    void process(juce::AudioBuffer<float>& buffer,
+                 juce::AudioProcessorValueTreeState& state,
+                 const juce::AudioBuffer<float>* externalSidechain = nullptr);
 
     int getLatencySamples() const noexcept { return currentLatencySamples.load(std::memory_order_relaxed); }
 
     MeterSnapshot getMeters() const noexcept;
     void copySpectrum(SpectrumSnapshot& dst) const noexcept;
+    void updateSpectrumOnUiThread(SpectrumSnapshot& dst) noexcept;
     void resetPeakMeters() noexcept;
 
     static float binIndexToFreq(int idx) noexcept;
 
 private:
+    struct CurveParamsSnapshot
+    {
+        double sampleRate   { 48000.0 };
+        int    mode         { 0 };
+        double freqHz       { 6500.0 };
+        double widthQ       { 1.6 };
+        double sharpness01  { 0.55 };
+        double mix01        { 1.0 };
+        double singleGrDb   { 0.0 };
+        bool   bypassed     { false };
+        std::array<double, kResonanceBands> resFreqs {};
+        std::array<double, kResonanceBands> resEffGrDb {};
+    };
+
     void updateDetectorFilters(double freqHz, double widthQ, double sharpness01, int mode);
-    void updateDynamicFilters(int mode, double freqHz, double widthQ, double sharpness01);
-    void computeFftAndCurve(int mode, double freqHz, double widthQ, double mix01, bool bypassed);
+    void updateDynamicFilters(int mode, double freqHz, double widthQ, double sharpness01,
+                              double grL, double grR);
+    double normalizeResonanceGr(const std::array<double, kResonanceBands>& rawGr,
+                                std::array<double, kResonanceBands>& effGr,
+                                double maxRangeDb) const noexcept;
     static double computeSoftKneeGr(double overDb, double kneeDb, double ratio, double maxRangeDb) noexcept;
 
     double sampleRate { 48000.0 };
     int maxBlockSize { 512 };
     std::atomic<int> currentLatencySamples { 0 };
 
-    // Lookahead delay buffer (stereo, up to 10ms headroom)
+    // Lookahead delay buffer (stereo, up to 12 ms headroom)
     std::vector<double> delayBufL;
     std::vector<double> delayBufR;
     int delayBufSize { 2048 };
     int delayWritePos { 0 };
+    double smoothLookSamples { 0.0 };
+    bool delayInitialized { false };
 
-    // Broadband RMS reference (for Relative / Auto threshold)
-    double broadbandRmsSq { 1.0e-10 };
+    // Click-free ~10 ms bypass crossfade (1.0 = active, 0.0 = bypassed)
+    double activeFade { 1.0 };
+
+    // Broadband RMS & 200-1200 Hz Vocal Formant RMS references (per-channel for Dual-Mono/M/S)
+    double broadbandRmsSqL { 1.0e-10 };
+    double broadbandRmsSqR { 1.0e-10 };
+    double formantRmsSqL   { 1.0e-10 };
+    double formantRmsSqR   { 1.0e-10 };
+    nbundle::dsp::Biquad64 formantHpL, formantLpL;
+    nbundle::dsp::Biquad64 formantHpR, formantLpR;
 
     // Single-band detector filters (Vocal / Wideband / Split / Master)
     nbundle::dsp::Biquad64 detFilterL1, detFilterR1;
     nbundle::dsp::Biquad64 detFilterL2, detFilterR2;
-    double singleEnv { 1.0e-7 };
-    double singleGrDb { 0.0 };
+    double singleEnvL { 1.0e-7 };
+    double singleEnvR { 1.0e-7 };
+    double singleGrDbL { 0.0 };
+    double singleGrDbR { 0.0 };
 
-    // Vocal dynamic peaking filter & Master dynamic high-shelf filter
-    nbundle::dsp::Biquad64 dynFilterL, dynFilterR;
+    // Zero-Delay Feedback TPT SVF dynamic peaking (Vocal) & dynamic high-shelf (Master)
+    nbundle::dsp::TptSvf64 dynFilterL, dynFilterR;
 
     // Split-band LR4 crossover (Low = LP1->LP2, High = HP1->HP2)
     nbundle::dsp::Biquad64 splitLpL1, splitLpL2, splitHpL1, splitHpL2;
     nbundle::dsp::Biquad64 splitLpR1, splitLpR2, splitHpR1, splitHpR2;
 
-    // 16-band Resonance Suppressor
+    // 16-band Overlap-Normalized Resonance Suppressor (TPT SVF notches)
     std::array<double, kResonanceBands> resFreqs {};
+    std::array<std::array<double, kResonanceBands>, kResonanceBands> resOverlap {};
     std::array<nbundle::dsp::Biquad64, kResonanceBands> resDetL, resDetR;
-    std::array<nbundle::dsp::Biquad64, kResonanceBands> resNotchL, resNotchR;
-    std::array<double, kResonanceBands> resEnv {};
-    std::array<double, kResonanceBands> resGrDb {};
+    std::array<nbundle::dsp::TptSvf64, kResonanceBands> resNotchL, resNotchR;
+    std::array<double, kResonanceBands> resEnvL {};
+    std::array<double, kResonanceBands> resEnvR {};
+    std::array<double, kResonanceBands> resGrDbL {};
+    std::array<double, kResonanceBands> resGrDbR {};
+    std::array<double, kResonanceBands> resEffGrDbL {};
+    std::array<double, kResonanceBands> resEffGrDbR {};
 
     // DC blockers at output
     nbundle::dsp::DcBlocker dcL, dcR;
@@ -112,14 +157,18 @@ private:
     double smoothOutGain { 1.0 };
     double smoothMix { 1.0 };
 
-    // Real-time 2048-pt FFT for Pre & Post spectrum
+    // Lock-free audio-to-UI ring buffer (audio thread writes only, UI thread reads & runs FFT)
+    std::array<float, kAnalyzerRingSize> preRing {};
+    std::array<float, kAnalyzerRingSize> postRing {};
+    std::atomic<uint64_t> analyzerWriteCount { 0 };
+
+    // UI-thread-only FFT & curve computation state (never touched on audio thread)
     juce::dsp::FFT fft { kFftOrder };
     std::array<float, kFftSize> hannWindow {};
-    std::array<float, kFftSize> preRing {};
-    std::array<float, kFftSize> postRing {};
+    std::array<float, kFftSize> uiPreCopy {};
+    std::array<float, kFftSize> uiPostCopy {};
     std::array<float, kFftSize * 2> fftWork {};
-    int fftWritePos { 0 };
-    int fftHopCounter { 0 };
+    uint64_t lastAnalyzerReadCount { 0 };
     std::array<float, kSpectrumBins> smoothPreDb {};
     std::array<float, kSpectrumBins> smoothPostDb {};
     std::array<float, kSpectrumBins> smoothGrCurveDb {};
@@ -128,6 +177,9 @@ private:
     mutable juce::SpinLock meterLock;
     MeterSnapshot meterSnap {};
     float peakGrHold { 0.0f };
+
+    mutable juce::SpinLock curveLock;
+    CurveParamsSnapshot curveParams {};
 
     mutable juce::SpinLock spectrumLock;
     SpectrumSnapshot spectrumSnap {};

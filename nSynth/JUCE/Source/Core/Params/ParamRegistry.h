@@ -15,7 +15,9 @@ enum class Section
     dds1, dds2, mixer, ddsMod, vcf, vca, env1, env2, lfo1, perfControl,
     voiceAssign, fx, delay, reverb, performance,
     // Added in parameter version 2 (appended after every version 1 parameter).
-    macros, mseg, filter2, fxDistortion, fxEq, fxCompressor, fxPhaser, fxFlanger
+    macros, mseg, filter2, fxDistortion, fxEq, fxCompressor, fxPhaser, fxFlanger,
+    // Added in parameter version 5.
+    arp
 };
 
 // MSEGs per layer (the patch says how many exist, see ModMatrixData::msegCount).
@@ -244,6 +246,19 @@ namespace pid
     // ---- version 4 (and the parameters of MSEG 3..16, see msegSuffix()) ---------
     inline constexpr const char* eqLowQ = "eq_low_q";
     inline constexpr const char* eqHighQ = "eq_high_q";
+
+    // ---- version 5 -------------------------------------------------------------
+    inline constexpr const char* dds1WaveScan = "dds1_wave_scan";
+    inline constexpr const char* dds1WarpMode = "dds1_warp_mode";
+    inline constexpr const char* dds1Warp = "dds1_warp";
+    inline constexpr const char* monoPriority = "mono_priority";
+    inline constexpr const char* arpEnabled = "arp_enabled";
+    inline constexpr const char* arpLatch = "arp_latch";
+    inline constexpr const char* arpMode = "arp_mode";
+    inline constexpr const char* arpOctaves = "arp_octaves";
+    inline constexpr const char* arpDivision = "arp_div";
+    inline constexpr const char* arpGate = "arp_gate";
+    inline constexpr const char* arpSwing = "arp_swing";
 
     // performance
     inline constexpr const char* kbdMode = "kbd_mode";

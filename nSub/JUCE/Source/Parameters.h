@@ -9,10 +9,13 @@ inline constexpr const char* xoverFreq  = "xover_freq";
 inline constexpr const char* subLevel   = "sub_level";
 inline constexpr const char* subLp      = "sub_lp";
 inline constexpr const char* subPhase   = "sub_phase";
+inline constexpr const char* subMode    = "sub_mode";
 inline constexpr const char* harmonics  = "harmonics";
 inline constexpr const char* oddEven    = "odd_even";
 inline constexpr const char* harmCutoff = "harm_cutoff";
 inline constexpr const char* punch      = "punch";
+inline constexpr const char* subTight   = "sub_tight";
+inline constexpr const char* origBass   = "orig_bass";
 inline constexpr const char* subMono    = "sub_mono";
 inline constexpr const char* hpfOn      = "hpf_on";
 inline constexpr const char* hpfFreq    = "hpf_freq";
@@ -25,7 +28,7 @@ inline constexpr const char* output     = "output";
 inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
 {
     std::vector<std::unique_ptr<juce::RangedAudioParameter>> p;
-    p.reserve(17);
+    p.reserve(20);
 
     p.push_back(std::make_unique<juce::AudioParameterBool>(
         juce::ParameterID(bypass, 1), "Bypass", false));
@@ -46,6 +49,10 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
         juce::ParameterID(subPhase, 1), "Sub Phase",
         juce::NormalisableRange<float>(0.0f, 360.0f, 1.0f), 0.0f));
 
+    p.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID(subMode, 1), "Sub Mode",
+        juce::StringArray { "DIVIDER", "PLL SYNTH", "RESONATOR" }, 0));
+
     p.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID(harmonics, 1), "Harmonics",
         juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 45.0f));
@@ -61,6 +68,14 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     p.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID(punch, 1), "Punch / Tightness",
         juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 30.0f));
+
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID(subTight, 1), "Sub Tight",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 0.0f));
+
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID(origBass, 1), "Orig Bass",
+        juce::NormalisableRange<float>(-12.0f, 0.0f, 0.1f), 0.0f));
 
     p.push_back(std::make_unique<juce::AudioParameterBool>(
         juce::ParameterID(subMono, 1), "Sub Mono", true));

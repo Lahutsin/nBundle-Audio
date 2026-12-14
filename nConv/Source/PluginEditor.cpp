@@ -24,6 +24,70 @@ void NConvOledDisplay::updateData(const NConv::MeterSnapshot& meters)
     repaint();
 }
 
+bool NConvOledDisplay::isSupportedAudioFile(const juce::String& path)
+{
+    const auto ext = juce::File(path).getFileExtension().toLowerCase();
+    return ext == ".wav" || ext == ".aiff" || ext == ".aif";
+}
+
+bool NConvOledDisplay::isInterestedInFileDrag(const juce::StringArray& files)
+{
+    for (const auto& f : files)
+        if (isSupportedAudioFile(f))
+            return true;
+    return false;
+}
+
+void NConvOledDisplay::fileDragEnter(const juce::StringArray&, int, int)
+{
+    isFileDragOver = true;
+    repaint();
+}
+
+void NConvOledDisplay::fileDragExit(const juce::StringArray&)
+{
+    isFileDragOver = false;
+    repaint();
+}
+
+void NConvOledDisplay::filesDropped(const juce::StringArray& files, int, int)
+{
+    isFileDragOver = false;
+    const bool targetSlotB = juce::ModifierKeys::getCurrentModifiers().isShiftDown();
+    for (const auto& path : files)
+    {
+        if (isSupportedAudioFile(path))
+        {
+            juce::String err;
+            if (processor.loadCustomIr(juce::File(path), err, targetSlotB))
+            {
+                if (onIrDropped)
+                    onIrDropped();
+            }
+            break;
+        }
+    }
+    repaint();
+}
+
+juce::Rectangle<float> NConvOledDisplay::getWaveBox() const noexcept
+{
+    const auto bounds = getLocalBounds().toFloat();
+    const auto plotArea = juce::Rectangle<float>(12.0f, 38.0f, bounds.getWidth() - 24.0f, bounds.getHeight() - 48.0f);
+    const float waveW = plotArea.getWidth() * 0.62f;
+    const auto waveZone = juce::Rectangle<float>(plotArea.getX(), plotArea.getY(), waveW, plotArea.getHeight());
+    return waveZone.withTrimmedTop(18.0f).withTrimmedBottom(14.0f);
+}
+
+juce::Rectangle<float> NConvOledDisplay::getIrPlotBox(float effectivePreDelayMs) const noexcept
+{
+    const auto wfBox = getWaveBox();
+    const float totalSpanMs = std::max(50.0f, latestMeters.irLengthMs + effectivePreDelayMs);
+    const float pdFrac = std::clamp(effectivePreDelayMs / totalSpanMs, 0.0f, 0.35f);
+    const float pdW = wfBox.getWidth() * pdFrac;
+    return wfBox.withTrimmedLeft(pdW + 2.0f).reduced(2.0f, 4.0f);
+}
+
 juce::Rectangle<float> NConvOledDisplay::getEqBox() const noexcept
 {
     const auto bounds = getLocalBounds().toFloat();
@@ -54,49 +118,60 @@ float NConvOledDisplay::dbToY(float db, juce::Rectangle<float> plot, float minDb
 
 void NConvOledDisplay::mouseMove(const juce::MouseEvent& e)
 {
-    const auto eqBox = getEqBox();
+    auto& apvts = processor.getState();
     const auto pos = e.position;
-    if (!eqBox.expanded(12.0f).contains(pos))
+    int newHover = 0;
+
+    // Check Waveform Start / End Trim handles
+    const auto irPlot = getIrPlotBox(latestMeters.effectivePreDelayMs);
+    if (irPlot.expanded(10.0f, 6.0f).contains(pos))
     {
-        if (hoverEqHandle != 0)
-        {
-            hoverEqHandle = 0;
-            setMouseCursor(juce::MouseCursor::NormalCursor);
-            repaint();
-        }
-        return;
+        const float irStart = nbundle::dsp::loadFloat(apvts, NConv::params::kIrStart, 0.0f);
+        const float irTrim  = nbundle::dsp::loadFloat(apvts, NConv::params::kIrTrim, 100.0f);
+        const float startX  = irPlot.getX() + (irStart * 0.01f) * irPlot.getWidth();
+        const float endX    = irPlot.getX() + (irTrim  * 0.01f) * irPlot.getWidth();
+        const float dStart  = std::abs(pos.x - startX);
+        const float dEnd    = std::abs(pos.x - endX);
+        if (dStart < 12.0f || dEnd < 12.0f)
+            newHover = (dStart <= dEnd) ? 3 : 4;
     }
 
-    auto& apvts = processor.getState();
-    const float hpf = nbundle::dsp::loadFloat(apvts, NConv::params::kHpf, 60.0f);
-    const float lpf = nbundle::dsp::loadFloat(apvts, NConv::params::kLpf, 14000.0f);
-
-    auto ptFor = [&](float freq) -> juce::Point<float>
+    // Check EQ HPF / LPF handles
+    if (newHover == 0)
     {
-        const double mag = processor.getDsp().getColorEqMagnitude(freq, hpf, lpf);
-        const float db = static_cast<float>(20.0 * std::log10(std::max(1.0e-4, mag)));
-        return { freqToX(freq, eqBox), dbToY(db, eqBox, -18.0f, 6.0f) };
-    };
+        const auto eqBox = getEqBox();
+        if (eqBox.expanded(12.0f).contains(pos))
+        {
+            const float hpf = nbundle::dsp::loadFloat(apvts, NConv::params::kHpf, 60.0f);
+            const float lpf = nbundle::dsp::loadFloat(apvts, NConv::params::kLpf, 14000.0f);
 
-    const float dHpf = pos.getDistanceFrom(ptFor(hpf));
-    const float dLpf = pos.getDistanceFrom(ptFor(lpf));
-    int newHover = 0;
-    if (dHpf < 14.0f || dLpf < 14.0f)
-        newHover = (dHpf <= dLpf) ? 1 : 2;
+            auto ptFor = [&](float freq) -> juce::Point<float>
+            {
+                const double mag = processor.getDsp().getColorEqMagnitude(freq, hpf, lpf);
+                const float db = static_cast<float>(20.0 * std::log10(std::max(1.0e-4, mag)));
+                return { freqToX(freq, eqBox), dbToY(db, eqBox, -18.0f, 6.0f) };
+            };
 
-    if (newHover != hoverEqHandle)
+            const float dHpf = pos.getDistanceFrom(ptFor(hpf));
+            const float dLpf = pos.getDistanceFrom(ptFor(lpf));
+            if (dHpf < 14.0f || dLpf < 14.0f)
+                newHover = (dHpf <= dLpf) ? 1 : 2;
+        }
+    }
+
+    if (newHover != hoverHandle)
     {
-        hoverEqHandle = newHover;
-        setMouseCursor(hoverEqHandle != 0 ? juce::MouseCursor::LeftRightResizeCursor : juce::MouseCursor::NormalCursor);
+        hoverHandle = newHover;
+        setMouseCursor(hoverHandle != 0 ? juce::MouseCursor::LeftRightResizeCursor : juce::MouseCursor::NormalCursor);
         repaint();
     }
 }
 
 void NConvOledDisplay::mouseExit(const juce::MouseEvent&)
 {
-    if (hoverEqHandle != 0 && activeEqHandle == 0)
+    if (hoverHandle != 0 && activeHandle == 0)
     {
-        hoverEqHandle = 0;
+        hoverHandle = 0;
         setMouseCursor(juce::MouseCursor::NormalCursor);
         repaint();
     }
@@ -104,44 +179,83 @@ void NConvOledDisplay::mouseExit(const juce::MouseEvent&)
 
 void NConvOledDisplay::mouseDown(const juce::MouseEvent& e)
 {
-    const auto eqBox = getEqBox();
-    if (!eqBox.expanded(12.0f).contains(e.position))
-        return;
-
     auto& apvts = processor.getState();
-    const float hpf = nbundle::dsp::loadFloat(apvts, NConv::params::kHpf, 60.0f);
-    const float lpf = nbundle::dsp::loadFloat(apvts, NConv::params::kLpf, 14000.0f);
+    const auto pos = e.position;
 
-    auto ptFor = [&](float freq) -> juce::Point<float>
+    // Waveform Start / End Trim handles
+    const auto irPlot = getIrPlotBox(latestMeters.effectivePreDelayMs);
+    if (irPlot.expanded(10.0f, 6.0f).contains(pos))
     {
-        const double mag = processor.getDsp().getColorEqMagnitude(freq, hpf, lpf);
-        const float db = static_cast<float>(20.0 * std::log10(std::max(1.0e-4, mag)));
-        return { freqToX(freq, eqBox), dbToY(db, eqBox, -18.0f, 6.0f) };
-    };
+        const float irStart = nbundle::dsp::loadFloat(apvts, NConv::params::kIrStart, 0.0f);
+        const float irTrim  = nbundle::dsp::loadFloat(apvts, NConv::params::kIrTrim, 100.0f);
+        const float startX  = irPlot.getX() + (irStart * 0.01f) * irPlot.getWidth();
+        const float endX    = irPlot.getX() + (irTrim  * 0.01f) * irPlot.getWidth();
+        const float dStart  = std::abs(pos.x - startX);
+        const float dEnd    = std::abs(pos.x - endX);
+        activeHandle = (dStart <= dEnd) ? 3 : 4;
+        mouseDrag(e);
+        return;
+    }
 
-    const float dHpf = e.position.getDistanceFrom(ptFor(hpf));
-    const float dLpf = e.position.getDistanceFrom(ptFor(lpf));
-    activeEqHandle = (dHpf <= dLpf) ? 1 : 2;
-    mouseDrag(e);
+    // EQ HPF / LPF handles
+    const auto eqBox = getEqBox();
+    if (eqBox.expanded(12.0f).contains(pos))
+    {
+        const float hpf = nbundle::dsp::loadFloat(apvts, NConv::params::kHpf, 60.0f);
+        const float lpf = nbundle::dsp::loadFloat(apvts, NConv::params::kLpf, 14000.0f);
+
+        auto ptFor = [&](float freq) -> juce::Point<float>
+        {
+            const double mag = processor.getDsp().getColorEqMagnitude(freq, hpf, lpf);
+            const float db = static_cast<float>(20.0 * std::log10(std::max(1.0e-4, mag)));
+            return { freqToX(freq, eqBox), dbToY(db, eqBox, -18.0f, 6.0f) };
+        };
+
+        const float dHpf = pos.getDistanceFrom(ptFor(hpf));
+        const float dLpf = pos.getDistanceFrom(ptFor(lpf));
+        activeHandle = (dHpf <= dLpf) ? 1 : 2;
+        mouseDrag(e);
+    }
 }
 
 void NConvOledDisplay::mouseDrag(const juce::MouseEvent& e)
 {
-    if (activeEqHandle == 0)
+    if (activeHandle == 0)
         return;
-    const auto eqBox = getEqBox();
-    const float freq = xToFreq(e.position.x, eqBox);
+
     auto& apvts = processor.getState();
-    if (activeEqHandle == 1)
-        nbundle::dsp::setParamPlain(apvts, NConv::params::kHpf, std::clamp(freq, 20.0f, 800.0f));
-    else
-        nbundle::dsp::setParamPlain(apvts, NConv::params::kLpf, std::clamp(freq, 1000.0f, 20000.0f));
+    if (activeHandle == 1 || activeHandle == 2)
+    {
+        const auto eqBox = getEqBox();
+        const float freq = xToFreq(e.position.x, eqBox);
+        if (activeHandle == 1)
+            nbundle::dsp::setParamPlain(apvts, NConv::params::kHpf, std::clamp(freq, 20.0f, 800.0f));
+        else
+            nbundle::dsp::setParamPlain(apvts, NConv::params::kLpf, std::clamp(freq, 1000.0f, 20000.0f));
+    }
+    else if (activeHandle == 3 || activeHandle == 4)
+    {
+        const auto irPlot = getIrPlotBox(latestMeters.effectivePreDelayMs);
+        const float normPct = std::clamp((e.position.x - irPlot.getX()) / std::max(1.0f, irPlot.getWidth()), 0.0f, 1.0f) * 100.0f;
+        if (activeHandle == 3)
+        {
+            const float curTrim = nbundle::dsp::loadFloat(apvts, NConv::params::kIrTrim, 100.0f);
+            const float maxStart = std::min(50.0f, std::max(0.0f, curTrim - 5.0f));
+            nbundle::dsp::setParamPlain(apvts, NConv::params::kIrStart, std::clamp(normPct, 0.0f, maxStart));
+        }
+        else
+        {
+            const float curStart = nbundle::dsp::loadFloat(apvts, NConv::params::kIrStart, 0.0f);
+            const float minTrim = std::max(10.0f, curStart + 5.0f);
+            nbundle::dsp::setParamPlain(apvts, NConv::params::kIrTrim, std::clamp(normPct, minTrim, 100.0f));
+        }
+    }
     repaint();
 }
 
 void NConvOledDisplay::mouseUp(const juce::MouseEvent&)
 {
-    activeEqHandle = 0;
+    activeHandle = 0;
 }
 
 void NConvOledDisplay::paint(juce::Graphics& g)
@@ -152,48 +266,61 @@ void NConvOledDisplay::paint(juce::Graphics& g)
     // Recessed OLED panel
     g.setColour(kSurfaceWell);
     g.fillRoundedRectangle(bounds, 7.0f);
-    g.setColour(kCardBorder);
-    g.drawRoundedRectangle(bounds.reduced(0.5f), 7.0f, 1.0f);
+    g.setColour(isFileDragOver ? kGold : kCardBorder);
+    g.drawRoundedRectangle(bounds.reduced(0.5f), 7.0f, isFileDragOver ? 2.0f : 1.0f);
 
     auto& apvts = processor.getState();
-    const int   irBank     = nbundle::dsp::loadInt  (apvts, NConv::params::kIrBank, 1);
-    const int   irBankB    = nbundle::dsp::loadInt  (apvts, NConv::params::kIrBankB, 2);
-    const float irBlend    = nbundle::dsp::loadFloat(apvts, NConv::params::kIrBlend, 0.0f);
-    const float preDelayMs = nbundle::dsp::loadFloat(apvts, NConv::params::kPreDelay, 12.0f);
-    const float irTrim     = nbundle::dsp::loadFloat(apvts, NConv::params::kIrTrim, 100.0f);
-    const float irStretch  = nbundle::dsp::loadFloat(apvts, NConv::params::kIrStretch, 1.0f);
-    const float decay      = nbundle::dsp::loadFloat(apvts, NConv::params::kDecay, 100.0f);
-    const bool  reverseIr  = nbundle::dsp::loadBool (apvts, NConv::params::kReverse, false);
-    const float hpfHz      = nbundle::dsp::loadFloat(apvts, NConv::params::kHpf, 60.0f);
-    const float lpfHz      = nbundle::dsp::loadFloat(apvts, NConv::params::kLpf, 14000.0f);
-    const float widthPct   = nbundle::dsp::loadFloat(apvts, NConv::params::kWidth, 100.0f);
-    const bool  killDry    = nbundle::dsp::loadBool (apvts, NConv::params::kKillDry, false);
+    const int   irBank       = nbundle::dsp::loadInt  (apvts, NConv::params::kIrBank, 1);
+    const int   irBankB      = nbundle::dsp::loadInt  (apvts, NConv::params::kIrBankB, 2);
+    const float irBlend      = nbundle::dsp::loadFloat(apvts, NConv::params::kIrBlend, 0.0f);
+    const bool  preDelaySync = nbundle::dsp::loadBool (apvts, NConv::params::kPreDelaySync, false);
+    const int   preDelayDiv  = std::clamp(nbundle::dsp::loadInt(apvts, NConv::params::kPreDelayDiv, 3),
+                                          0, NConv::params::kPreDelayDivCount - 1);
+    const float irStart      = nbundle::dsp::loadFloat(apvts, NConv::params::kIrStart, 0.0f);
+    const float irTrim       = nbundle::dsp::loadFloat(apvts, NConv::params::kIrTrim, 100.0f);
+    const float irAttack     = nbundle::dsp::loadFloat(apvts, NConv::params::kIrAttack, 0.0f);
+    const float irStretch    = nbundle::dsp::loadFloat(apvts, NConv::params::kIrStretch, 1.0f);
+    const float decay        = nbundle::dsp::loadFloat(apvts, NConv::params::kDecay, 100.0f);
+    const bool  reverseIr    = nbundle::dsp::loadBool (apvts, NConv::params::kReverse, false);
+    const float hpfHz        = nbundle::dsp::loadFloat(apvts, NConv::params::kHpf, 60.0f);
+    const float lpfHz        = nbundle::dsp::loadFloat(apvts, NConv::params::kLpf, 14000.0f);
+    const float widthPct     = nbundle::dsp::loadFloat(apvts, NConv::params::kWidth, 100.0f);
+    const bool  killDry      = nbundle::dsp::loadBool (apvts, NConv::params::kKillDry, false);
+
+    const float effPreDelayMs = latestMeters.effectivePreDelayMs;
 
     // Top OLED status strip (y = 8..30)
-    const auto nameA = juce::String(NConv::params::kIrBankShortNames[static_cast<size_t>(std::clamp(irBank, 0, NConv::params::kIrBankCount - 1))]);
-    const auto nameB = juce::String(NConv::params::kIrBankShortNames[static_cast<size_t>(std::clamp(irBankB, 0, NConv::params::kIrBankCount - 1))]);
-    const juce::String irTitle = latestMeters.customIrActive
-        ? ("CUSTOM IR: " + processor.getDsp().getCustomIrName().toUpperCase())
-        : (irBlend > 0.5f
-            ? ("IR A+B: " + nameA + " + " + nameB + " (" + nbundle::fmtPct(irBlend) + ")")
-            : ("IR BANK: " + nameA));
+    const auto nameA = latestMeters.customIrActive
+        ? processor.getDsp().getCustomIrName(false).toUpperCase()
+        : juce::String(NConv::params::kIrBankShortNames[static_cast<size_t>(std::clamp(irBank, 0, NConv::params::kIrBankCount - 1))]);
+    const auto nameB = latestMeters.customIrBActive
+        ? processor.getDsp().getCustomIrName(true).toUpperCase()
+        : juce::String(NConv::params::kIrBankShortNames[static_cast<size_t>(std::clamp(irBankB, 0, NConv::params::kIrBankCount - 1))]);
+
+    const juce::String irTitle = (irBlend > 0.5f)
+        ? ("IR A+B: " + nameA + " + " + nameB + " (" + nbundle::fmtPct(irBlend) + ")")
+        : (latestMeters.customIrActive ? ("CUSTOM IR: " + nameA) : ("IR BANK: " + nameA));
 
     g.setFont(juce::Font(juce::FontOptions(10.5f, juce::Font::bold)));
-    g.setColour(latestMeters.customIrActive ? kCyan : kGold);
+    g.setColour((latestMeters.customIrActive || latestMeters.customIrBActive) ? kCyan : kGold);
     g.drawFittedText(irTitle, 14, 9, 340, 18, juce::Justification::centredLeft, 1);
 
     const juce::String metaText = "LEN: " + nbundle::fmtMs(latestMeters.irLengthMs)
+                                + (latestMeters.trueStereoActive ? "  •  4CH TRUE STEREO" : "")
                                 + (std::abs(irStretch - 1.0f) > 0.01f ? ("  •  " + juce::String(irStretch, 2) + "x") : "")
                                 + (reverseIr ? "  •  REV" : "")
                                 + (killDry ? "  •  KILL DRY" : "");
     g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
-    g.setColour(kTextMuted);
-    g.drawText(metaText, 360, 9, 240, 18, juce::Justification::centred);
+    g.setColour(latestMeters.trueStereoActive ? kEmerald : kTextMuted);
+    g.drawFittedText(metaText, 358, 9, 252, 18, juce::Justification::centred, 1);
 
-    const juce::String rightMeta = "PRE: " + nbundle::fmtMs(preDelayMs)
-                                 + "  •  TRIM: " + nbundle::fmtPct(irTrim)
+    const juce::String preStr = preDelaySync
+        ? (juce::String(NConv::params::kPreDelayDivNames[static_cast<size_t>(preDelayDiv)]) + " (" + nbundle::fmtMs(effPreDelayMs) + ")")
+        : nbundle::fmtMs(effPreDelayMs);
+    const juce::String rightMeta = "PRE: " + preStr
                                  + "  •  WIDTH: " + nbundle::fmtPct(widthPct);
-    g.drawText(rightMeta, static_cast<int>(bounds.getWidth()) - 285, 9, 272, 18, juce::Justification::centredRight);
+    g.setColour(kTextMuted);
+    g.drawText(rightMeta, static_cast<int>(bounds.getWidth()) - 275, 9, 262, 18, juce::Justification::centredRight);
 
     g.setColour(kCardBorder.withAlpha(0.75f));
     g.drawHorizontalLine(32, 12.0f, bounds.getWidth() - 12.0f);
@@ -205,17 +332,18 @@ void NConvOledDisplay::paint(juce::Graphics& g)
                                                  plotArea.getWidth() - waveW - 14.0f, plotArea.getHeight());
 
     //--------------------------------------------------------------------------
-    // ZONE 1: Impulse Response Waveform & Pre-Delay / Decay Envelope
+    // ZONE 1: Impulse Response Waveform & Interactive Start/End Trim + Attack
     //--------------------------------------------------------------------------
     {
         g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
         g.setColour(kTextMuted);
-        g.drawText("IMPULSE RESPONSE ENVELOPE", waveZone.getX(), waveZone.getY(), 200.0f, 14.0f, juce::Justification::centredLeft);
+        g.drawText("IMPULSE RESPONSE ENVELOPE  (DRAG TRIM / DROP WAV)", waveZone.getX(), waveZone.getY(), 310.0f, 14.0f, juce::Justification::centredLeft);
 
         g.setColour(kGold.withAlpha(0.85f));
-        g.drawText("DECAY " + nbundle::fmtPct(decay), waveZone.getRight() - 100.0f, waveZone.getY(), 100.0f, 14.0f, juce::Justification::centredRight);
+        g.drawText("ATK " + nbundle::fmtMs(irAttack) + "  •  DECAY " + nbundle::fmtPct(decay),
+                   waveZone.getRight() - 180.0f, waveZone.getY(), 180.0f, 14.0f, juce::Justification::centredRight);
 
-        const auto wfBox = waveZone.withTrimmedTop(18.0f).withTrimmedBottom(14.0f);
+        const auto wfBox = getWaveBox();
         g.setColour(kCardBg.withAlpha(0.45f));
         g.fillRoundedRectangle(wfBox, 4.0f);
         g.setColour(kCardBorder.withAlpha(0.65f));
@@ -232,8 +360,8 @@ void NConvOledDisplay::paint(juce::Graphics& g)
         }
 
         // Pre-delay gap indicator
-        const float totalSpanMs = std::max(50.0f, latestMeters.irLengthMs + preDelayMs);
-        const float pdFrac = std::clamp(preDelayMs / totalSpanMs, 0.0f, 0.35f);
+        const float totalSpanMs = std::max(50.0f, latestMeters.irLengthMs + effPreDelayMs);
+        const float pdFrac = std::clamp(effPreDelayMs / totalSpanMs, 0.0f, 0.35f);
         const float pdW = wfBox.getWidth() * pdFrac;
         if (pdW > 2.0f)
         {
@@ -244,8 +372,11 @@ void NConvOledDisplay::paint(juce::Graphics& g)
         }
 
         // Mirrored IR envelope polygon
-        const auto irPlot = wfBox.withTrimmedLeft(pdW + 2.0f).reduced(2.0f, 4.0f);
+        const auto irPlot = getIrPlotBox(effPreDelayMs);
         const int numPts = static_cast<int>(irWaveform.size());
+        const float startX = irPlot.getX() + (irStart * 0.01f) * irPlot.getWidth();
+        const float endX   = irPlot.getX() + (irTrim  * 0.01f) * irPlot.getWidth();
+
         if (numPts > 2 && irPlot.getWidth() > 4.0f)
         {
             juce::Path fillPath;
@@ -285,6 +416,54 @@ void NConvOledDisplay::paint(juce::Graphics& g)
 
             g.setColour(irCol.withAlpha(0.90f));
             g.strokePath(topLine, juce::PathStrokeType(1.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+            // Shade trimmed-out regions outside [startX, endX]
+            if (startX > irPlot.getX() + 1.0f)
+            {
+                g.setColour(kBgObsidian.withAlpha(0.62f));
+                g.fillRect(irPlot.getX(), wfBox.getY() + 1.0f, startX - irPlot.getX(), wfBox.getHeight() - 2.0f);
+            }
+            if (endX < irPlot.getRight() - 1.0f)
+            {
+                g.setColour(kBgObsidian.withAlpha(0.62f));
+                g.fillRect(endX, wfBox.getY() + 1.0f, irPlot.getRight() - endX, wfBox.getHeight() - 2.0f);
+            }
+
+            // Attack Fade-In curve preview
+            if (irAttack > 0.5f && latestMeters.irLengthMs > 1.0f)
+            {
+                const float activeW = std::max(4.0f, endX - startX);
+                const float attW = std::min(activeW * 0.5f, activeW * (irAttack / std::max(10.0f, latestMeters.irLengthMs)));
+                juce::Path attPath;
+                attPath.startNewSubPath(startX, irPlot.getBottom());
+                for (int s = 1; s <= 16; ++s)
+                {
+                    const float t = static_cast<float>(s) / 16.0f;
+                    const float gain = 0.5f - 0.5f * std::cos(juce::MathConstants<float>::pi * t);
+                    attPath.lineTo(startX + t * attW, irPlot.getBottom() - gain * irPlot.getHeight());
+                }
+                g.setColour(kEmerald.withAlpha(0.85f));
+                g.strokePath(attPath, juce::PathStrokeType(1.5f));
+            }
+
+            // Draggable Start Trim & End Trim vertical handles
+            auto drawTrimHandle = [&](float hx, juce::Colour col, bool active, bool isStart)
+            {
+                g.setColour(col.withAlpha(active ? 1.0f : 0.78f));
+                g.drawVerticalLine(juce::roundToInt(hx), wfBox.getY() + 2.0f, wfBox.getBottom() - 2.0f);
+
+                juce::Path tab;
+                const float ty = wfBox.getY() + 2.0f;
+                const float dir = isStart ? 1.0f : -1.0f;
+                tab.startNewSubPath(hx, ty);
+                tab.lineTo(hx + dir * 7.0f, ty);
+                tab.lineTo(hx, ty + 8.0f);
+                tab.closeSubPath();
+                g.fillPath(tab);
+            };
+
+            drawTrimHandle(startX, kEmerald, hoverHandle == 3 || activeHandle == 3, true);
+            drawTrimHandle(endX,   kGold,    hoverHandle == 4 || activeHandle == 4, false);
         }
 
         // Bottom time scale labels
@@ -367,14 +546,25 @@ void NConvOledDisplay::paint(juce::Graphics& g)
             g.fillEllipse(cx - r, cy - r, r * 2.0f, r * 2.0f);
         };
 
-        drawNode(hpfHz, kEmerald, hoverEqHandle == 1 || activeEqHandle == 1);
-        drawNode(lpfHz, kGold,    hoverEqHandle == 2 || activeEqHandle == 2);
+        drawNode(hpfHz, kEmerald, hoverHandle == 1 || activeHandle == 1);
+        drawNode(lpfHz, kGold,    hoverHandle == 2 || activeHandle == 2);
 
         g.setFont(juce::Font(juce::FontOptions(8.5f)));
         g.setColour(kTextDim);
         g.drawText("20 Hz", eqBox.getX(), eqBox.getBottom() + 2.0f, 45.0f, 11.0f, juce::Justification::centredLeft);
         g.drawText("1 kHz", freqToX(1000.0f, eqBox) - 22.0f, eqBox.getBottom() + 2.0f, 44.0f, 11.0f, juce::Justification::centred);
         g.drawText("20 kHz", eqBox.getRight() - 48.0f, eqBox.getBottom() + 2.0f, 48.0f, 11.0f, juce::Justification::centredRight);
+    }
+
+    // Drag-and-Drop Overlay
+    if (isFileDragOver)
+    {
+        g.setColour(kBgObsidian.withAlpha(0.78f));
+        g.fillRoundedRectangle(bounds.reduced(2.0f), 6.0f);
+        g.setColour(kGold);
+        g.setFont(juce::Font(juce::FontOptions(14.0f, juce::Font::bold)));
+        g.drawText("DROP .WAV / .AIFF TO LOAD IR SLOT A   (HOLD SHIFT FOR SLOT B)",
+                   bounds.toNearestInt(), juce::Justification::centred);
     }
 }
 
@@ -438,19 +628,28 @@ NConvAudioProcessorEditor::NConvAudioProcessorEditor(NConvAudioProcessor& p)
     addAndMakeVisible(undoBtn);
     addAndMakeVisible(redoBtn);
 
+    mixLockBtn.getProperties().set("accent", "eab354");
+    mixLockAtt = std::make_unique<ButtonAttachment>(apvts, NConv::params::kMixLock, mixLockBtn);
+    addAndMakeVisible(mixLockBtn);
+
     killDryBtn.getProperties().set("accent", "e87b4a");
     killDryAtt = std::make_unique<ButtonAttachment>(apvts, NConv::params::kKillDry, killDryBtn);
     addAndMakeVisible(killDryBtn);
 
     loadIrBtn.getProperties().set("accent", "42b8d4");
-    loadIrBtn.onClick = [this] { loadCustomIrDialog(); };
+    loadIrBtn.onClick = [this] { loadCustomIrDialog(false); };
     addAndMakeVisible(loadIrBtn);
+
+    loadIrBBtn.getProperties().set("accent", "c78cff");
+    loadIrBBtn.onClick = [this] { loadCustomIrDialog(true); };
+    addAndMakeVisible(loadIrBBtn);
 
     scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4); };
     addAndMakeVisible(scaleBtn);
 
     // Upper Deck
     oledDisplay = std::make_unique<NConvOledDisplay>(processor);
+    oledDisplay->onIrDropped = [this] { refreshControlStates(); };
     addAndMakeVisible(*oledDisplay);
     addAndMakeVisible(meterBridge);
 
@@ -462,20 +661,37 @@ NConvAudioProcessorEditor::NConvAudioProcessorEditor(NConvAudioProcessor& p)
         b.getProperties().set("accent", "eab354");
         b.onClick = [this, i]
         {
-            processor.selectBuiltInIr(i);
+            processor.selectBuiltInIr(i, false);
             refreshControlStates();
         };
         addAndMakeVisible(b);
     }
 
+    for (int i = 0; i < NConv::params::kIrBankCount; ++i)
+        irBankBBox.addItem(NConv::params::kIrBankNames[static_cast<size_t>(i)], i + 1);
+    irBankBBox.onChange = [this]
+    {
+        const int id = irBankBBox.getSelectedId();
+        if (id >= 1 && id <= NConv::params::kIrBankCount)
+        {
+            processor.selectBuiltInIr(id - 1, true);
+            refreshControlStates();
+        }
+    };
+    addAndMakeVisible(irBankBBox);
+
+    preDelaySyncBtn.getProperties().set("accent", "42b8d4");
+    preDelaySyncAtt = std::make_unique<ButtonAttachment>(apvts, NConv::params::kPreDelaySync, preDelaySyncBtn);
+    addAndMakeVisible(preDelaySyncBtn);
+
+    for (int i = 0; i < NConv::params::kPreDelayDivCount; ++i)
+        preDelayDivBox.addItem(NConv::params::kPreDelayDivNames[static_cast<size_t>(i)], i + 1);
+    preDelayDivAtt = std::make_unique<ComboBoxAttachment>(apvts, NConv::params::kPreDelayDiv, preDelayDivBox);
+    addAndMakeVisible(preDelayDivBox);
+
     reverseBtn.getProperties().set("accent", "c78cff");
     reverseAtt = std::make_unique<ButtonAttachment>(apvts, NConv::params::kReverse, reverseBtn);
     addAndMakeVisible(reverseBtn);
-
-    for (int i = 0; i < NConv::params::kIrBankCount; ++i)
-        irBankBBox.addItem(NConv::params::kIrBankNames[static_cast<size_t>(i)], i + 1);
-    irBankBAtt = std::make_unique<ComboBoxAttachment>(apvts, NConv::params::kIrBankB, irBankBBox);
-    addAndMakeVisible(irBankBBox);
 
     auto initKnob = [this](juce::Slider& s, const juce::String& accent, double defVal, bool bipolar = false)
     {
@@ -484,18 +700,26 @@ NConvAudioProcessorEditor::NConvAudioProcessorEditor(NConvAudioProcessor& p)
     };
 
     initKnob(preDelaySlider,  "42b8d4", 12.0);
+    initKnob(irStartSlider,   "42c288", 0.0);
     initKnob(irTrimSlider,    "eab354", 100.0);
+    initKnob(irAttackSlider,  "42c288", 0.0);
     initKnob(irStretchSlider, "42b8d4", 1.0);
     initKnob(decaySlider,     "eab354", 100.0);
     initKnob(irBlendSlider,   "c78cff", 0.0);
 
     preDelayAtt  = std::make_unique<SliderAttachment>(apvts, NConv::params::kPreDelay,  preDelaySlider);
+    irStartAtt   = std::make_unique<SliderAttachment>(apvts, NConv::params::kIrStart,   irStartSlider);
     irTrimAtt    = std::make_unique<SliderAttachment>(apvts, NConv::params::kIrTrim,    irTrimSlider);
+    irAttackAtt  = std::make_unique<SliderAttachment>(apvts, NConv::params::kIrAttack,  irAttackSlider);
     irStretchAtt = std::make_unique<SliderAttachment>(apvts, NConv::params::kIrStretch, irStretchSlider);
     decayAtt     = std::make_unique<SliderAttachment>(apvts, NConv::params::kDecay,     decaySlider);
     irBlendAtt   = std::make_unique<SliderAttachment>(apvts, NConv::params::kIrBlend,   irBlendSlider);
 
     // Card 2: Tone & Master
+    extScBtn.getProperties().set("accent", "e87b4a");
+    extScAtt = std::make_unique<ButtonAttachment>(apvts, NConv::params::kExtSc, extScBtn);
+    addAndMakeVisible(extScBtn);
+
     initKnob(hpfSlider,     "42c288", 60.0);
     initKnob(lpfSlider,     "4ea8e8", 14000.0);
     initKnob(widthSlider,   "42b8d4", 100.0);
@@ -641,20 +865,20 @@ void NConvAudioProcessorEditor::savePresetDialog()
         });
 }
 
-void NConvAudioProcessorEditor::loadCustomIrDialog()
+void NConvAudioProcessorEditor::loadCustomIrDialog(bool slotB)
 {
     fileChooser = std::make_unique<juce::FileChooser>(
-        "Load Impulse Response (.wav / .aiff)",
+        slotB ? "Load Impulse Response Slot B (.wav / .aiff)" : "Load Impulse Response Slot A (.wav / .aiff)",
         juce::File::getSpecialLocation(juce::File::userDocumentsDirectory),
         "*.wav;*.aiff;*.aif");
     fileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-        [this](const juce::FileChooser& fc)
+        [this, slotB](const juce::FileChooser& fc)
         {
             auto file = fc.getResult();
             if (file.existsAsFile())
             {
                 juce::String err;
-                if (processor.loadCustomIr(file, err))
+                if (processor.loadCustomIr(file, err, slotB))
                     refreshControlStates();
             }
         });
@@ -672,16 +896,27 @@ void NConvAudioProcessorEditor::updatePresetDisplay()
 void NConvAudioProcessorEditor::refreshControlStates()
 {
     auto& apvts = processor.getState();
-    const int irBank = nbundle::dsp::loadInt(apvts, NConv::params::kIrBank, 1);
-    const bool customActive = processor.getDsp().isCustomIrActive();
+    const int irBank  = nbundle::dsp::loadInt(apvts, NConv::params::kIrBank, 1);
+    const int irBankB = nbundle::dsp::loadInt(apvts, NConv::params::kIrBankB, 2);
+    const bool customA = processor.getDsp().isCustomIrActive(false);
+    const bool customB = processor.getDsp().isCustomIrActive(true);
     const bool killDryOn = nbundle::dsp::loadBool(apvts, NConv::params::kKillDry, false);
+    const bool syncOn = nbundle::dsp::loadBool(apvts, NConv::params::kPreDelaySync, false);
 
     for (int i = 0; i < NConv::params::kIrBankCount; ++i)
-        irBankBtns[static_cast<size_t>(i)].setToggleState(!customActive && i == irBank, juce::dontSendNotification);
+        irBankBtns[static_cast<size_t>(i)].setToggleState(!customA && i == irBank, juce::dontSendNotification);
 
-    loadIrBtn.setToggleState(customActive, juce::dontSendNotification);
-    irBankBBox.setEnabled(!customActive);
-    irBlendSlider.setEnabled(!customActive);
+    if (irBankBBox.getSelectedId() != irBankB + 1)
+        irBankBBox.setSelectedId(irBankB + 1, juce::dontSendNotification);
+
+    loadIrBtn.setToggleState(customA, juce::dontSendNotification);
+    loadIrBBtn.setToggleState(customB, juce::dontSendNotification);
+
+    // Dual IR blending always remains available (including with Custom IR A and/or B)
+    irBankBBox.setEnabled(true);
+    irBlendSlider.setEnabled(true);
+    preDelaySlider.setEnabled(!syncOn);
+    preDelayDivBox.setEnabled(syncOn);
     mixSlider.setEnabled(!killDryOn);
 
     slotABtn.setToggleState(!processor.isSlotBActive(), juce::dontSendNotification);
@@ -706,20 +941,22 @@ void NConvAudioProcessorEditor::resized()
 {
     // Top bar (y=0..48)
     powerBtn.setBounds(144, 11, 28, 26);
-    prevPresetBtn.setBounds(180, 11, 26, 26);
-    presetDisplay.setBounds(208, 10, 250, 28);
-    nextPresetBtn.setBounds(460, 11, 26, 26);
-    savePresetBtn.setBounds(492, 11, 48, 26);
+    prevPresetBtn.setBounds(178, 11, 24, 26);
+    presetDisplay.setBounds(204, 10, 232, 28);
+    nextPresetBtn.setBounds(438, 11, 24, 26);
+    savePresetBtn.setBounds(466, 11, 44, 26);
 
-    slotABtn.setBounds(552, 11, 26, 26);
-    copyABBtn.setBounds(580, 11, 22, 26);
-    slotBBtn.setBounds(604, 11, 26, 26);
-    undoBtn.setBounds(642, 11, 46, 26);
-    redoBtn.setBounds(690, 11, 46, 26);
+    slotABtn.setBounds(516, 11, 24, 26);
+    copyABBtn.setBounds(542, 11, 20, 26);
+    slotBBtn.setBounds(564, 11, 24, 26);
+    undoBtn.setBounds(596, 11, 42, 26);
+    redoBtn.setBounds(640, 11, 42, 26);
 
-    killDryBtn.setBounds(748, 11, 74, 26);
-    loadIrBtn.setBounds(830, 11, 80, 26);
-    scaleBtn.setBounds(934, 11, 52, 26);
+    mixLockBtn.setBounds(690, 11, 48, 26);
+    killDryBtn.setBounds(742, 11, 68, 26);
+    loadIrBtn.setBounds(816, 11, 60, 26);
+    loadIrBBtn.setBounds(880, 11, 58, 26);
+    scaleBtn.setBounds(944, 11, 44, 26);
 
     // Upper Deck (y=58..264)
     if (oledDisplay)
@@ -727,14 +964,16 @@ void NConvAudioProcessorEditor::resized()
     meterBridge.setBounds(910, 58, 78, 206);
 
     // Card 1: IR Engine (x=12..532, y=274..548)
-    irBankBBox.setBounds(256, 280, 158, 22);
-    reverseBtn.setBounds(424, 280, 96, 22);
+    irBankBBox.setBounds(198, 280, 140, 22);
+    preDelaySyncBtn.setBounds(344, 280, 48, 22);
+    preDelayDivBox.setBounds(396, 280, 56, 22);
+    reverseBtn.setBounds(456, 280, 64, 22);
 
     for (int i = 0; i < NConv::params::kIrBankCount; ++i)
     {
         const int col = i % 4;
         const int row = i / 4;
-        irBankBtns[static_cast<size_t>(i)].setBounds(24 + col * 124, 312 + row * 32, 118, 26);
+        irBankBtns[static_cast<size_t>(i)].setBounds(24 + col * 124, 310 + row * 29, 118, 24);
     }
 
     auto placeKnob = [](juce::Slider& s, int cx, int y, int size)
@@ -742,13 +981,18 @@ void NConvAudioProcessorEditor::resized()
         s.setBounds(cx - size / 2, y, size, size);
     };
 
-    placeKnob(preDelaySlider,   74, 408, 48);
-    placeKnob(irTrimSlider,    173, 408, 48);
-    placeKnob(irStretchSlider, 272, 408, 48);
-    placeKnob(decaySlider,     371, 408, 48);
-    placeKnob(irBlendSlider,   470, 408, 48);
+    // 7 knobs evenly spaced across Card 1 (x=24..520)
+    placeKnob(preDelaySlider,   59, 404, 44);
+    placeKnob(irStartSlider,   130, 404, 44);
+    placeKnob(irTrimSlider,    201, 404, 44);
+    placeKnob(irAttackSlider,  272, 404, 44);
+    placeKnob(irStretchSlider, 343, 404, 44);
+    placeKnob(decaySlider,     414, 404, 44);
+    placeKnob(irBlendSlider,   485, 404, 44);
 
     // Card 2: Tone & Master (x=542..988, y=274..548)
+    extScBtn.setBounds(912, 280, 64, 22);
+
     placeKnob(hpfSlider,     607, 324, 46);
     placeKnob(lpfSlider,     712, 324, 46);
     placeKnob(widthSlider,   818, 324, 46);
@@ -779,32 +1023,43 @@ void NConvAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawCard(g, { 542, 274, 446, 274 }, "TONE & MASTER", kSky);
 
     auto& apvts = processor.getState();
-    const int   irBank     = nbundle::dsp::loadInt  (apvts, NConv::params::kIrBank, 1);
-    const int   irBankB    = nbundle::dsp::loadInt  (apvts, NConv::params::kIrBankB, 2);
-    const float irBlend    = nbundle::dsp::loadFloat(apvts, NConv::params::kIrBlend, 0.0f);
-    const float preDelayMs = nbundle::dsp::loadFloat(apvts, NConv::params::kPreDelay, 12.0f);
-    const float irTrim     = nbundle::dsp::loadFloat(apvts, NConv::params::kIrTrim, 100.0f);
-    const float irStretch  = nbundle::dsp::loadFloat(apvts, NConv::params::kIrStretch, 1.0f);
-    const float decay      = nbundle::dsp::loadFloat(apvts, NConv::params::kDecay, 100.0f);
-    const float hpfHz      = nbundle::dsp::loadFloat(apvts, NConv::params::kHpf, 60.0f);
-    const float lpfHz      = nbundle::dsp::loadFloat(apvts, NConv::params::kLpf, 14000.0f);
-    const float widthPct   = nbundle::dsp::loadFloat(apvts, NConv::params::kWidth, 100.0f);
-    const float tailModPct = nbundle::dsp::loadFloat(apvts, NConv::params::kTailMod, 0.0f);
-    const float duckPct    = nbundle::dsp::loadFloat(apvts, NConv::params::kDuck, 0.0f);
-    const float mixPct     = nbundle::dsp::loadFloat(apvts, NConv::params::kMix, 38.0f);
-    const bool  killDry    = nbundle::dsp::loadBool (apvts, NConv::params::kKillDry, false);
-    const float outDb      = nbundle::dsp::loadFloat(apvts, NConv::params::kOutput, 0.0f);
+    const int   irBank       = nbundle::dsp::loadInt  (apvts, NConv::params::kIrBank, 1);
+    const int   irBankB      = nbundle::dsp::loadInt  (apvts, NConv::params::kIrBankB, 2);
+    const float irBlend      = nbundle::dsp::loadFloat(apvts, NConv::params::kIrBlend, 0.0f);
+    const float preDelayMs   = nbundle::dsp::loadFloat(apvts, NConv::params::kPreDelay, 12.0f);
+    const bool  preDelaySync = nbundle::dsp::loadBool (apvts, NConv::params::kPreDelaySync, false);
+    const int   preDelayDiv  = std::clamp(nbundle::dsp::loadInt(apvts, NConv::params::kPreDelayDiv, 3),
+                                          0, NConv::params::kPreDelayDivCount - 1);
+    const float irStart      = nbundle::dsp::loadFloat(apvts, NConv::params::kIrStart, 0.0f);
+    const float irTrim       = nbundle::dsp::loadFloat(apvts, NConv::params::kIrTrim, 100.0f);
+    const float irAttack     = nbundle::dsp::loadFloat(apvts, NConv::params::kIrAttack, 0.0f);
+    const float irStretch    = nbundle::dsp::loadFloat(apvts, NConv::params::kIrStretch, 1.0f);
+    const float decay        = nbundle::dsp::loadFloat(apvts, NConv::params::kDecay, 100.0f);
+    const float hpfHz        = nbundle::dsp::loadFloat(apvts, NConv::params::kHpf, 60.0f);
+    const float lpfHz        = nbundle::dsp::loadFloat(apvts, NConv::params::kLpf, 14000.0f);
+    const float widthPct     = nbundle::dsp::loadFloat(apvts, NConv::params::kWidth, 100.0f);
+    const float tailModPct   = nbundle::dsp::loadFloat(apvts, NConv::params::kTailMod, 0.0f);
+    const float duckPct      = nbundle::dsp::loadFloat(apvts, NConv::params::kDuck, 0.0f);
+    const bool  extSc        = nbundle::dsp::loadBool (apvts, NConv::params::kExtSc, false);
+    const float mixPct       = nbundle::dsp::loadFloat(apvts, NConv::params::kMix, 38.0f);
+    const bool  killDry      = nbundle::dsp::loadBool (apvts, NConv::params::kKillDry, false);
+    const float outDb        = nbundle::dsp::loadFloat(apvts, NConv::params::kOutput, 0.0f);
 
     g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
     g.setColour(kTextMuted);
-    g.drawText("IR B", 216, 280, 34, 22, juce::Justification::centredRight);
+    g.drawText("IR B", 160, 280, 34, 22, juce::Justification::centredRight);
 
     // Card 1 Knobs
-    nbundle::drawKnobReadout(g, preDelaySlider,  "PRE-DELAY", nbundle::fmtMs(preDelayMs));
-    nbundle::drawKnobReadout(g, irTrimSlider,    "IR LENGTH", nbundle::fmtPct(irTrim));
-    nbundle::drawKnobReadout(g, irStretchSlider, "STRETCH",   juce::String(irStretch, 2) + "x");
-    nbundle::drawKnobReadout(g, decaySlider,     "DECAY",     nbundle::fmtPct(decay));
-    nbundle::drawKnobReadout(g, irBlendSlider,   "IR BLEND",  nbundle::fmtPct(irBlend));
+    const juce::String preVal = preDelaySync
+        ? juce::String(NConv::params::kPreDelayDivNames[static_cast<size_t>(preDelayDiv)])
+        : nbundle::fmtMs(preDelayMs);
+    nbundle::drawKnobReadout(g, preDelaySlider,  "PRE-DEL", preVal);
+    nbundle::drawKnobReadout(g, irStartSlider,   "START",   nbundle::fmtPct(irStart));
+    nbundle::drawKnobReadout(g, irTrimSlider,    "LENGTH",  nbundle::fmtPct(irTrim));
+    nbundle::drawKnobReadout(g, irAttackSlider,  "ATTACK",  nbundle::fmtMs(irAttack));
+    nbundle::drawKnobReadout(g, irStretchSlider, "STRETCH", juce::String(irStretch, 2) + "x");
+    nbundle::drawKnobReadout(g, decaySlider,     "DECAY",   nbundle::fmtPct(decay));
+    nbundle::drawKnobReadout(g, irBlendSlider,   "BLEND",   nbundle::fmtPct(irBlend));
 
     // Card 1 Bottom Status Pill
     const juce::Rectangle<float> statusPill(24.0f, 502.0f, 496.0f, 30.0f);
@@ -813,15 +1068,22 @@ void NConvAudioProcessorEditor::paint(juce::Graphics& g)
     g.setColour(kCardBorder);
     g.drawRoundedRectangle(statusPill, 5.0f, 1.0f);
 
-    const auto bankAName = juce::String(NConv::params::kIrBankNames[static_cast<size_t>(std::clamp(irBank, 0, NConv::params::kIrBankCount - 1))]);
-    const auto bankBName = juce::String(NConv::params::kIrBankNames[static_cast<size_t>(std::clamp(irBankB, 0, NConv::params::kIrBankCount - 1))]);
-    const juce::String irDesc = currentMeters.customIrActive
-        ? ("CUSTOM WAV/AIFF: " + processor.getDsp().getCustomIrName() + "  •  " + nbundle::fmtMs(currentMeters.irLengthMs))
-        : (irBlend > 0.5f
-            ? ("BLEND: " + bankAName + " / " + bankBName + " (" + nbundle::fmtPct(irBlend) + ")  •  " + nbundle::fmtMs(currentMeters.irLengthMs))
-            : ("BANK: " + bankAName + "  •  " + nbundle::fmtMs(currentMeters.irLengthMs) + "  •  ZERO-LATENCY FFT"));
+    const auto slotAName = currentMeters.customIrActive
+        ? ("CUSTOM: " + processor.getDsp().getCustomIrName(false))
+        : juce::String(NConv::params::kIrBankNames[static_cast<size_t>(std::clamp(irBank, 0, NConv::params::kIrBankCount - 1))]);
+    const auto slotBName = currentMeters.customIrBActive
+        ? ("CUSTOM: " + processor.getDsp().getCustomIrName(true))
+        : juce::String(NConv::params::kIrBankNames[static_cast<size_t>(std::clamp(irBankB, 0, NConv::params::kIrBankCount - 1))]);
+
+    const juce::String modeSuffix = currentMeters.trueStereoActive
+        ? "  •  TRUE STEREO 4CH"
+        : "  •  ZERO-LATENCY FFT";
+    const juce::String irDesc = (irBlend > 0.5f)
+        ? ("BLEND: " + slotAName + " / " + slotBName + " (" + nbundle::fmtPct(irBlend) + ")  •  " + nbundle::fmtMs(currentMeters.irLengthMs))
+        : (slotAName + "  •  " + nbundle::fmtMs(currentMeters.irLengthMs) + modeSuffix);
+
     g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
-    g.setColour(currentMeters.customIrActive ? kCyan : kTextMuted);
+    g.setColour((currentMeters.customIrActive || currentMeters.customIrBActive) ? kCyan : kTextMuted);
     g.drawFittedText(irDesc, statusPill.toNearestInt().reduced(10, 2), juce::Justification::centred, 1);
 
     // Card 2 Knobs
@@ -829,7 +1091,7 @@ void NConvAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawKnobReadout(g, lpfSlider,     "LPF",      nbundle::fmtFreq(lpfHz));
     nbundle::drawKnobReadout(g, widthSlider,   "WIDTH",    nbundle::fmtPct(widthPct));
     nbundle::drawKnobReadout(g, tailModSlider, "TAIL MOD", nbundle::fmtPct(tailModPct));
-    nbundle::drawKnobReadout(g, duckSlider,    "DUCK",     nbundle::fmtPct(duckPct));
+    nbundle::drawKnobReadout(g, duckSlider,    extSc ? "DUCK (SC)" : "DUCK", nbundle::fmtPct(duckPct));
     nbundle::drawKnobReadout(g, mixSlider,     "MIX",      killDry ? "KILL DRY" : nbundle::fmtPct(mixPct));
     nbundle::drawKnobReadout(g, outputSlider,  "OUTPUT",   nbundle::fmtDb(outDb));
 }

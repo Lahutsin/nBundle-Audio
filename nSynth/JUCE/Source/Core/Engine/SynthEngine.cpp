@@ -188,11 +188,11 @@ void SynthEngine::process (juce::AudioBuffer<float>& mix, juce::AudioBuffer<floa
         int t = juce::jlimit (0, n, meta.samplePosition);
         if (! message.isNoteOnOrOff())
             t = juce::jmax (pos, t - t % kControlGrid);
-        renderSegmentsCombined (pos, t - pos);
+        renderSegmentsWithArp (pos, t - pos);
         pos = t;
         handleMidi (message);
     }
-    renderSegmentsCombined (pos, n - pos);
+    renderSegmentsWithArp (pos, n - pos);
 
     // Both dry layer signals first: either compressor may key on the other layer.
     upper.finishVoices (n);
@@ -248,6 +248,21 @@ void SynthEngine::process (juce::AudioBuffer<float>& mix, juce::AudioBuffer<floa
         updatePeak (outputPeakR, pR);
         if (limiter.getGain() < 0.995f)
             limiterEngaged.store (true, std::memory_order_relaxed);
+
+        // Lock-free mini oscilloscope tap (2x decimated mono sum, zero allocation).
+        const float* lPtr = mix.getReadPointer (0);
+        const float* rPtr = mix.getReadPointer (1);
+        uint32_t w = scopeWritePos.load (std::memory_order_relaxed);
+        for (int i = 0; i < n; ++i)
+        {
+            if (++scopeDecimCounter >= 2)
+            {
+                scopeDecimCounter = 0;
+                scopeRing[w & (uint32_t) (kScopeSize - 1)].store (0.5f * (lPtr[i] + rPtr[i]), std::memory_order_relaxed);
+                ++w;
+            }
+        }
+        scopeWritePos.store (w, std::memory_order_release);
     }
     for (int ch = 2; ch < mix.getNumChannels(); ++ch)
         mix.clear (ch, 0, n);
@@ -367,6 +382,33 @@ void SynthEngine::renderCombinedVoiceItem (void* rawContext, int itemIndex, int 
     for (int k = 0; k < item.voiceCount; ++k)
         item.voices[(size_t) k]->render (left, right, item.startSample, item.numSamples,
                                          layer.snap, layer.ctx, *layer.blockModMatrix);
+}
+
+void SynthEngine::renderSegmentsWithArp (int hostStart, int hostNum) noexcept
+{
+    int cur = hostStart;
+    int remaining = hostNum;
+    // Also fire any 0-sample pending arp triggers at block start or immediately on note-on.
+    upper.advanceArp (0);
+    lower.advanceArp (0);
+    while (remaining > 0)
+    {
+        int step = remaining;
+        step = juce::jmin (step, upper.nextArpEventSamples (step));
+        step = juce::jmin (step, lower.nextArpEventSamples (step));
+        if (step <= 0)
+        {
+            upper.advanceArp (0);
+            lower.advanceArp (0);
+            step = juce::jmin (remaining, juce::jmax (1, juce::jmin (upper.nextArpEventSamples (remaining),
+                                                                     lower.nextArpEventSamples (remaining))));
+        }
+        renderSegmentsCombined (cur, step);
+        upper.advanceArp (step);
+        lower.advanceArp (step);
+        cur += step;
+        remaining -= step;
+    }
 }
 
 void SynthEngine::renderSegmentsCombined (int hostStart, int hostNum) noexcept

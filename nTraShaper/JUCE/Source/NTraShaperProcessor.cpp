@@ -24,15 +24,26 @@ void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
     scopeHopSamples = std::max(64, static_cast<int>(std::round(sr * 0.00333))); // ~3.33 ms per column (~0.85 s history)
 
     const double rampSec = 0.015;
+    const double fastRampSec = 0.010;
     powerSmooth.reset(sr, rampSec);
     modeBlendSmooth.reset(sr, rampSec);
+    msBlendSmooth.reset(sr, fastRampSec);
+    linkBlendSmooth.reset(sr, fastRampSec);
+    lookaheadBlendSmooth.reset(sr, fastRampSec);
     lowXoverSmooth.reset(sr, 0.020);
     highXoverSmooth.reset(sr, 0.020);
     speedSmooth.reset(sr, rampSec);
+    sustainSpeedSmooth.reset(sr, rampSec);
+    extScBlendSmooth.reset(sr, fastRampSec);
+    scHpfSmooth.reset(sr, 0.020);
+    scLpfSmooth.reset(sr, 0.020);
+    scHpfActiveSmooth.reset(sr, fastRampSec);
+    scLpfActiveSmooth.reset(sr, fastRampSec);
     mixSmooth.reset(sr, rampSec);
     outputSmooth.reset(sr, rampSec);
     deltaSmooth.reset(sr, rampSec);
     softClipSmooth.reset(sr, rampSec);
+    clipCeilingSmooth.reset(sr, rampSec);
     autoGainSmooth.reset(sr, rampSec);
 
     for (int b = 0; b < params::kNumBands; ++b)
@@ -52,6 +63,10 @@ void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
 
     lastLowXoverHz = -1.0;
     lastHighXoverHz = -1.0;
+    lastSpeedVal = -1.0;
+    lastSusSpeedVal = -1.0;
+    lastScHpfHz = -1.0;
+    lastScLpfHz = -1.0;
 
     lookaheadSamples = std::max(1, static_cast<int>(std::round(sr * 0.0015)));
     int cap = 1;
@@ -69,21 +84,33 @@ void Processor::reset()
 {
     for (int ch = 0; ch < 2; ++ch)
     {
-        xover[static_cast<size_t>(ch)].reset();
-        softClipper[static_cast<size_t>(ch)].reset();
-        dcBlocker[static_cast<size_t>(ch)].reset();
-        kwIn[static_cast<size_t>(ch)].reset();
-        kwOut[static_cast<size_t>(ch)].reset();
-    }
+        const size_t uch = static_cast<size_t>(ch);
+        xover[uch].reset();
+        detXover[uch].reset();
+        scHpfFilterA[uch].reset();
+        scHpfFilterB[uch].reset();
+        scLpfFilterA[uch].reset();
+        scLpfFilterB[uch].reset();
+        softClipper[uch].reset();
+        dcBlocker[uch].reset();
+        kwIn[uch].reset();
+        kwOut[uch].reset();
 
-    for (auto& d : bandDet)
-        d.reset();
-    fullbandDet.reset();
+        for (auto& d : bandDet[uch])
+            d.reset();
+        fullbandDet[uch].reset();
+    }
 
     kwInMs = 1.0e-7;
     kwOutMs = 1.0e-7;
     currentAutoGainLin = 1.0;
     firstBlock = true;
+    lastLowXoverHz = -1.0;
+    lastHighXoverHz = -1.0;
+    lastSpeedVal = -1.0;
+    lastSusSpeedVal = -1.0;
+    lastScHpfHz = -1.0;
+    lastScLpfHz = -1.0;
 
     std::fill(delayRing.begin(), delayRing.end(), 0.0);
     delayWritePos = 0;
@@ -105,11 +132,12 @@ void Processor::reset()
     meterClipActive.store(false, std::memory_order_relaxed);
 }
 
-Processor::EnvCoeffs Processor::computeEnvCoeffs(double speed01, int bandIndex, bool multiband) const noexcept
+Processor::EnvCoeffs Processor::computeEnvCoeffs(double attSpeed01, double susSpeed01, int bandIndex, bool multiband) const noexcept
 {
-    // Higher speed (1.0) -> tighter, faster transient tracking (0.5x time constants)
+    // Higher speed (1.0) -> tighter, faster tracking (0.5x time constants)
     // Lower speed  (0.0) -> broader, smoother tracking (1.8x time constants)
-    const double speedScale = 1.8 - 1.3 * std::clamp(speed01, 0.0, 1.0);
+    const double attScale = 1.8 - 1.3 * std::clamp(attSpeed01, 0.0, 1.0);
+    const double susScale = 1.8 - 1.3 * std::clamp(susSpeed01, 0.0, 1.0);
     double bandScale = 1.0;
     if (multiband)
     {
@@ -117,27 +145,24 @@ Processor::EnvCoeffs Processor::computeEnvCoeffs(double speed01, int bandIndex, 
         else if (bandIndex == 2) bandScale = 0.72; // High band: crisp stick/air attack
     }
 
-    const double s = speedScale * bandScale;
+    const double sAtt = attScale * bandScale;
+    const double sSus = susScale * bandScale;
     EnvCoeffs c;
-    c.fastAtt = msToCoeff(0.45 * s, sr);
-    c.fastRel = msToCoeff(16.0 * s, sr);
-    c.medAtt  = msToCoeff(16.0 * s, sr);
-    c.medRel  = msToCoeff(85.0 * s, sr);
-    c.slowAtt = msToCoeff(55.0 * s, sr);
-    c.slowRel = msToCoeff(280.0 * s, sr);
+    c.fastAtt    = msToCoeff(0.45 * sAtt, sr);
+    c.fastRel    = msToCoeff(16.0 * sAtt, sr);
+    c.medAtt     = msToCoeff(16.0 * sAtt, sr);
+    c.medRel     = msToCoeff(85.0 * sSus, sr);
+    c.slowAtt    = msToCoeff(55.0 * sSus, sr);
+    c.slowRel    = msToCoeff(280.0 * sSus, sr);
+    c.susGainRel = msToCoeff(4.5 * susScale, sr);
     return c;
 }
 
 double Processor::processBandDetector(BandDetector& det, const EnvCoeffs& c,
-                                      double absL, double absR,
+                                      double level,
                                       double attackPct, double sustainPct,
                                       double& outAttDb, double& outSusDb) noexcept
 {
-    // Stereo-linked hybrid peak/RMS level
-    const double peak = std::max(absL, absR);
-    const double avg = 0.5 * (absL + absR);
-    const double level = 0.75 * peak + 0.25 * avg;
-
     // Three leaky envelopes: fast (transient), medium (body), slow (tail)
     det.envFast = (level > det.envFast)
         ? (c.fastAtt * det.envFast + (1.0 - c.fastAtt) * level)
@@ -171,13 +196,13 @@ double Processor::processBandDetector(BandDetector& det, const EnvCoeffs& c,
     const double targetAttDb = (attackPct * 0.01) * 15.0 * attAmt;
     const double targetSusDb = (sustainPct * 0.01) * 18.0 * susAmt;
 
-    // Click-free gain smoothing
+    // Click-free gain smoothing (independent sustain release scaling)
     const double attCoeff = (std::abs(targetAttDb) > std::abs(det.smoothAttDb))
         ? smoothGainAttCoeff : smoothGainRelCoeff;
     det.smoothAttDb = attCoeff * det.smoothAttDb + (1.0 - attCoeff) * targetAttDb;
 
     const double susCoeff = (std::abs(targetSusDb) > std::abs(det.smoothSusDb))
-        ? smoothGainAttCoeff : smoothGainRelCoeff;
+        ? smoothGainAttCoeff : c.susGainRel;
     det.smoothSusDb = susCoeff * det.smoothSusDb + (1.0 - susCoeff) * targetSusDb;
 
     outAttDb = det.smoothAttDb;
@@ -186,7 +211,9 @@ double Processor::processBandDetector(BandDetector& det, const EnvCoeffs& c,
     return det.lastTotalDb;
 }
 
-void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorValueTreeState& state)
+void Processor::process(juce::AudioBuffer<float>& buffer,
+                        juce::AudioProcessorValueTreeState& state,
+                        const juce::AudioBuffer<float>* sidechainBuffer)
 {
     juce::ScopedNoDenormals noDenormals;
 
@@ -198,16 +225,28 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
     const bool isPowerOn = nbundle::dsp::loadBool(state, params::power, true);
     const int modeIdx = nbundle::dsp::loadInt(state, params::mode, 1);
     const bool isMultiband = (modeIdx != 0);
+    const int chModeIdx = std::clamp(nbundle::dsp::loadInt(state, params::channelMode, 0), 0, params::kChannelModeCount - 1);
     const double lowXoverHz = static_cast<double>(nbundle::dsp::loadFloat(state, params::lowXover, 180.0f));
     const double highXoverHz = static_cast<double>(nbundle::dsp::loadFloat(state, params::highXover, 3200.0f));
     const double speedVal = static_cast<double>(nbundle::dsp::loadFloat(state, params::speed, 55.0f)) * 0.01;
+    const double susSpeedVal = static_cast<double>(nbundle::dsp::loadFloat(state, params::sustainSpeed, 55.0f)) * 0.01;
+
+    const bool extScReq = nbundle::dsp::loadBool(state, params::extSc, false);
+    const double scHpfHz = static_cast<double>(nbundle::dsp::loadFloat(state, params::scHpf, 20.0f));
+    const double scLpfHz = static_cast<double>(nbundle::dsp::loadFloat(state, params::scLpf, 20000.0f));
 
     const bool lookaheadOn = nbundle::dsp::loadBool(state, params::lookahead, true);
     const bool softClipOn = nbundle::dsp::loadBool(state, params::softClip, true);
+    const double clipCeilDb = static_cast<double>(nbundle::dsp::loadFloat(state, params::clipCeiling, -0.3f));
     const bool autoGainOn = nbundle::dsp::loadBool(state, params::autoGain, false);
     const bool deltaOn = nbundle::dsp::loadBool(state, params::delta, false);
     const double mixVal = static_cast<double>(nbundle::dsp::loadFloat(state, params::mix, 100.0f)) * 0.01;
     const double outDb = static_cast<double>(nbundle::dsp::loadFloat(state, params::output, 0.0f));
+
+    const bool hasExtScBus = (sidechainBuffer != nullptr
+                              && sidechainBuffer->getNumChannels() > 0
+                              && sidechainBuffer->getNumSamples() >= numSamples);
+    const bool extScActive = extScReq && hasExtScBus;
 
     const int activeDelay = (lookaheadOn && delayCap > 0) ? lookaheadSamples : 0;
     currentLatencySamples.store(activeDelay, std::memory_order_relaxed);
@@ -232,13 +271,23 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
 
     setSmooth(powerSmooth, isPowerOn ? 1.0 : 0.0);
     setSmooth(modeBlendSmooth, isMultiband ? 1.0 : 0.0);
+    setSmooth(msBlendSmooth, (chModeIdx == 1) ? 1.0 : 0.0);
+    setSmooth(linkBlendSmooth, (chModeIdx == 0) ? 1.0 : 0.0);
+    setSmooth(lookaheadBlendSmooth, (lookaheadOn && delayCap > 0) ? 1.0 : 0.0);
     setSmooth(lowXoverSmooth, lowXoverHz);
     setSmooth(highXoverSmooth, highXoverHz);
     setSmooth(speedSmooth, speedVal);
+    setSmooth(sustainSpeedSmooth, susSpeedVal);
+    setSmooth(extScBlendSmooth, extScActive ? 1.0 : 0.0);
+    setSmooth(scHpfSmooth, scHpfHz);
+    setSmooth(scLpfSmooth, scLpfHz);
+    setSmooth(scHpfActiveSmooth, (scHpfHz > 20.5) ? 1.0 : 0.0);
+    setSmooth(scLpfActiveSmooth, (scLpfHz < 19950.0) ? 1.0 : 0.0);
     setSmooth(mixSmooth, mixVal);
     setSmooth(outputSmooth, nbundle::dsp::dbToLin(outDb));
     setSmooth(deltaSmooth, deltaOn ? 1.0 : 0.0);
     setSmooth(softClipSmooth, softClipOn ? 1.0 : 0.0);
+    setSmooth(clipCeilingSmooth, nbundle::dsp::dbToLin(std::clamp(clipCeilDb, -12.0, 0.0)));
     setSmooth(autoGainSmooth, autoGainOn ? 1.0 : 0.0);
 
     for (int b = 0; b < params::kNumBands; ++b)
@@ -254,27 +303,45 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
     }
     firstBlock = false;
 
-    // Initialize crossover on first block
+    // Initialize crossovers, focus filters & envelope coefficients on first block
     if (lastLowXoverHz < 0.0)
     {
         lastLowXoverHz = lowXoverHz;
         lastHighXoverHz = highXoverHz;
         for (int ch = 0; ch < 2; ++ch)
+        {
             xover[static_cast<size_t>(ch)].setCrossovers(sr, lastLowXoverHz, lastHighXoverHz);
+            detXover[static_cast<size_t>(ch)].setCrossovers(sr, lastLowXoverHz, lastHighXoverHz);
+        }
     }
-
-    const EnvCoeffs fbCoeffs = computeEnvCoeffs(speedVal, 0, false);
-    const std::array<EnvCoeffs, params::kNumBands> mbCoeffs {
-        computeEnvCoeffs(speedVal, 0, true),
-        computeEnvCoeffs(speedVal, 1, true),
-        computeEnvCoeffs(speedVal, 2, true)
-    };
-
-    constexpr double kClipCeiling = 0.9660508789898134; // -0.3 dBFS
-    constexpr double kInvClipCeiling = 1.0 / kClipCeiling;
+    if (lastScHpfHz < 0.0)
+    {
+        lastScHpfHz = scHpfHz;
+        lastScLpfHz = scLpfHz;
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            const size_t uch = static_cast<size_t>(ch);
+            scHpfFilterA[uch].setHighpass(sr, lastScHpfHz, 0.70710678);
+            scHpfFilterB[uch].setHighpass(sr, lastScHpfHz, 0.70710678);
+            scLpfFilterA[uch].setLowpass(sr, lastScLpfHz, 0.70710678);
+            scLpfFilterB[uch].setLowpass(sr, lastScLpfHz, 0.70710678);
+        }
+    }
+    if (lastSpeedVal < 0.0)
+    {
+        lastSpeedVal = speedVal;
+        lastSusSpeedVal = susSpeedVal;
+        fbCoeffs = computeEnvCoeffs(lastSpeedVal, lastSusSpeedVal, 0, false);
+        for (int b = 0; b < params::kNumBands; ++b)
+            mbCoeffs[static_cast<size_t>(b)] = computeEnvCoeffs(lastSpeedVal, lastSusSpeedVal, b, true);
+    }
 
     float* chL = buffer.getWritePointer(0);
     float* chR = (numChannels > 1) ? buffer.getWritePointer(1) : nullptr;
+    const float* scChL = extScActive ? sidechainBuffer->getReadPointer(0) : nullptr;
+    const float* scChR = extScActive
+        ? ((sidechainBuffer->getNumChannels() > 1) ? sidechainBuffer->getReadPointer(1) : scChL)
+        : nullptr;
 
     double blockInPeakL = 0.0, blockInPeakR = 0.0;
     double blockOutPeakL = 0.0, blockOutPeakR = 0.0;
@@ -282,29 +349,73 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
     std::array<double, params::kNumBands> blockBandGainDb { 0.0, 0.0, 0.0 };
     bool blockClipped = false;
 
+    auto maxAbsPair = [](double a, double b) noexcept -> double
+    {
+        return (std::abs(a) >= std::abs(b)) ? a : b;
+    };
+
     for (int i = 0; i < numSamples; ++i)
     {
         const double inL = static_cast<double>(chL[i]);
         const double inR = chR ? static_cast<double>(chR[i]) : inL;
+        const double rawScL = scChL ? static_cast<double>(scChL[i]) : inL;
+        const double rawScR = scChR ? static_cast<double>(scChR[i]) : inR;
 
         const double pwr = powerSmooth.getNextValue();
         const double mbBlend = modeBlendSmooth.getNextValue();
+        const double msBlend = msBlendSmooth.getNextValue();
+        const double linkBlend = linkBlendSmooth.getNextValue();
+        const double laBlend = lookaheadBlendSmooth.getNextValue();
         const double curLowX = lowXoverSmooth.getNextValue();
         const double curHighX = highXoverSmooth.getNextValue();
-        (void) speedSmooth.getNextValue();
+        const double curSpeed = speedSmooth.getNextValue();
+        const double curSusSpeed = sustainSpeedSmooth.getNextValue();
+        const double extBlend = extScBlendSmooth.getNextValue();
+        const double curScHpf = scHpfSmooth.getNextValue();
+        const double curScLpf = scLpfSmooth.getNextValue();
+        const double hpfAct = scHpfActiveSmooth.getNextValue();
+        const double lpfAct = scLpfActiveSmooth.getNextValue();
         const double mix = mixSmooth.getNextValue();
         const double outTrim = outputSmooth.getNextValue();
         const double deltaBlend = deltaSmooth.getNextValue();
         const double clipBlend = softClipSmooth.getNextValue();
+        const double curClipCeil = clipCeilingSmooth.getNextValue();
         const double autoBlend = autoGainSmooth.getNextValue();
 
-        // Update crossover coefficients every 16 samples if frequency moved
-        if ((i & 15) == 0 && (std::abs(curLowX - lastLowXoverHz) > 0.05 || std::abs(curHighX - lastHighXoverHz) > 0.1))
+        // Update filter & envelope coefficients every 16 samples when automated
+        if ((i & 15) == 0)
         {
-            lastLowXoverHz = curLowX;
-            lastHighXoverHz = curHighX;
-            for (int ch = 0; ch < 2; ++ch)
-                xover[static_cast<size_t>(ch)].setCrossovers(sr, lastLowXoverHz, lastHighXoverHz);
+            if (std::abs(curLowX - lastLowXoverHz) > 0.05 || std::abs(curHighX - lastHighXoverHz) > 0.1)
+            {
+                lastLowXoverHz = curLowX;
+                lastHighXoverHz = curHighX;
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    xover[static_cast<size_t>(ch)].setCrossovers(sr, lastLowXoverHz, lastHighXoverHz);
+                    detXover[static_cast<size_t>(ch)].setCrossovers(sr, lastLowXoverHz, lastHighXoverHz);
+                }
+            }
+            if (std::abs(curScHpf - lastScHpfHz) > 0.1 || std::abs(curScLpf - lastScLpfHz) > 0.5)
+            {
+                lastScHpfHz = curScHpf;
+                lastScLpfHz = curScLpf;
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    const size_t uch = static_cast<size_t>(ch);
+                    scHpfFilterA[uch].setHighpass(sr, lastScHpfHz, 0.70710678);
+                    scHpfFilterB[uch].setHighpass(sr, lastScHpfHz, 0.70710678);
+                    scLpfFilterA[uch].setLowpass(sr, lastScLpfHz, 0.70710678);
+                    scLpfFilterB[uch].setLowpass(sr, lastScLpfHz, 0.70710678);
+                }
+            }
+            if (std::abs(curSpeed - lastSpeedVal) > 1.0e-4 || std::abs(curSusSpeed - lastSusSpeedVal) > 1.0e-4)
+            {
+                lastSpeedVal = curSpeed;
+                lastSusSpeedVal = curSusSpeed;
+                fbCoeffs = computeEnvCoeffs(lastSpeedVal, lastSusSpeedVal, 0, false);
+                for (int b = 0; b < params::kNumBands; ++b)
+                    mbCoeffs[static_cast<size_t>(b)] = computeEnvCoeffs(lastSpeedVal, lastSusSpeedVal, b, true);
+            }
         }
 
         std::array<double, params::kNumBands> attPct {};
@@ -320,23 +431,61 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
             bAct[ub]   = bandActiveSmooth[ub].getNextValue();
         }
 
-        // --- Fullband detector (runs ahead on un-delayed input) ---
-        double fbAttDb = 0.0, fbSusDb = 0.0;
-        const double fbTotalDb = processBandDetector(
-            fullbandDet, fbCoeffs, std::abs(inL), std::abs(inR),
-            attPct[0], susPct[0], fbAttDb, fbSusDb);
-        const double fbLin = nbundle::dsp::dbToLin(fbTotalDb) * bGain[0] * bAct[0];
+        // --- Detection source (Main vs External Sidechain) + Focus Filter (SC HPF/LPF) ---
+        const double detSrcL = inL + extBlend * (rawScL - inL);
+        const double detSrcR = inR + extBlend * (rawScR - inR);
 
-        // --- 3-Band LR4 crossover & detectors (run ahead on un-delayed input) ---
+        const double hpL = scHpfFilterB[0].process(scHpfFilterA[0].process(detSrcL));
+        const double hpR = scHpfFilterB[1].process(scHpfFilterA[1].process(detSrcR));
+        double detFiltL = detSrcL + hpfAct * (hpL - detSrcL);
+        double detFiltR = detSrcR + hpfAct * (hpR - detSrcR);
+
+        const double lpL = scLpfFilterB[0].process(scLpfFilterA[0].process(detFiltL));
+        const double lpR = scLpfFilterB[1].process(scLpfFilterA[1].process(detFiltR));
+        detFiltL = detFiltL + lpfAct * (lpL - detFiltL);
+        detFiltR = detFiltR + lpfAct * (lpR - detFiltR);
+
+        // Compute detector levels for Stereo / M-S / Dual-Mono
+        auto computeDetLevels = [&](double dL, double dR, double& lvl0, double& lvl1) noexcept
+        {
+            const double aL = std::abs(dL);
+            const double aR = std::abs(dR);
+            const double linked = 0.75 * std::max(aL, aR) + 0.25 * 0.5 * (aL + aR);
+            const double lr0 = aL + linkBlend * (linked - aL);
+            const double lr1 = aR + linkBlend * (linked - aR);
+            const double ms0 = std::abs(0.5 * (dL + dR));
+            const double ms1 = std::abs(0.5 * (dL - dR));
+            lvl0 = lr0 + msBlend * (ms0 - lr0);
+            lvl1 = lr1 + msBlend * (ms1 - lr1);
+        };
+
+        // --- Fullband detectors (run ahead on un-delayed detection input) ---
+        double fbLvl0 = 0.0, fbLvl1 = 0.0;
+        computeDetLevels(detFiltL, detFiltR, fbLvl0, fbLvl1);
+        double fbAttDb0 = 0.0, fbSusDb0 = 0.0;
+        double fbAttDb1 = 0.0, fbSusDb1 = 0.0;
+        const double fbTotalDb0 = processBandDetector(fullbandDet[0], fbCoeffs, fbLvl0, attPct[0], susPct[0], fbAttDb0, fbSusDb0);
+        const double fbTotalDb1 = processBandDetector(fullbandDet[1], fbCoeffs, fbLvl1, attPct[0], susPct[0], fbAttDb1, fbSusDb1);
+        const double fbLin0 = nbundle::dsp::dbToLin(fbTotalDb0) * bGain[0] * bAct[0];
+        const double fbLin1 = nbundle::dsp::dbToLin(fbTotalDb1) * bGain[0] * bAct[0];
+        const double fbAttDb = maxAbsPair(fbAttDb0, fbAttDb1);
+        const double fbSusDb = maxAbsPair(fbSusDb0, fbSusDb1);
+
+        // --- 3-Band LR4 crossovers (audio path + independent detection path) ---
         double loL = 0.0, midL = 0.0, hiL = 0.0;
         double loR = 0.0, midR = 0.0, hiR = 0.0;
         xover[0].process(inL, loL, midL, hiL);
         xover[1].process(inR, loR, midR, hiR);
 
-        const std::array<double, params::kNumBands> bInL { loL, midL, hiL };
-        const std::array<double, params::kNumBands> bInR { loR, midR, hiR };
+        double detLoL = 0.0, detMidL = 0.0, detHiL = 0.0;
+        double detLoR = 0.0, detMidR = 0.0, detHiR = 0.0;
+        detXover[0].process(detFiltL, detLoL, detMidL, detHiL);
+        detXover[1].process(detFiltR, detLoR, detMidR, detHiR);
 
-        // --- 1.5 ms Lookahead delay ring (latency-aligns dry + 3 bands) ---
+        const std::array<double, params::kNumBands> bDetL { detLoL, detMidL, detHiL };
+        const std::array<double, params::kNumBands> bDetR { detLoR, detMidR, detHiR };
+
+        // --- Click-free 1.5 ms Lookahead delay ring (crossfades 0-delay vs lookahead tap) ---
         double dryL = inL;
         double dryR = inR;
         std::array<double, params::kNumBands> dInL { loL, midL, hiL };
@@ -353,16 +502,16 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
             delayRing[wBase + 6] = hiL;
             delayRing[wBase + 7] = hiR;
 
-            const int rPos = (delayWritePos - activeDelay) & delayMask;
+            const int rPos = (delayWritePos - lookaheadSamples) & delayMask;
             const size_t rBase = static_cast<size_t>(rPos * kDelayChannels);
-            dryL    = delayRing[rBase + 0];
-            dryR    = delayRing[rBase + 1];
-            dInL[0] = delayRing[rBase + 2];
-            dInR[0] = delayRing[rBase + 3];
-            dInL[1] = delayRing[rBase + 4];
-            dInR[1] = delayRing[rBase + 5];
-            dInL[2] = delayRing[rBase + 6];
-            dInR[2] = delayRing[rBase + 7];
+            dryL    = inL  + laBlend * (delayRing[rBase + 0] - inL);
+            dryR    = inR  + laBlend * (delayRing[rBase + 1] - inR);
+            dInL[0] = loL  + laBlend * (delayRing[rBase + 2] - loL);
+            dInR[0] = loR  + laBlend * (delayRing[rBase + 3] - loR);
+            dInL[1] = midL + laBlend * (delayRing[rBase + 4] - midL);
+            dInR[1] = midR + laBlend * (delayRing[rBase + 5] - midR);
+            dInL[2] = hiL  + laBlend * (delayRing[rBase + 6] - hiL);
+            dInR[2] = hiR  + laBlend * (delayRing[rBase + 7] - hiR);
 
             delayWritePos = (delayWritePos + 1) & delayMask;
         }
@@ -370,8 +519,20 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         blockInPeakL = std::max(blockInPeakL, std::abs(dryL));
         blockInPeakR = std::max(blockInPeakR, std::abs(dryR));
 
-        const double fbL = dryL * fbLin;
-        const double fbR = dryR * fbLin;
+        auto applyChannelGain = [&](double aL, double aR, double g0, double g1, double& oL, double& oR) noexcept
+        {
+            const double lrL = aL * g0;
+            const double lrR = aR * g1;
+            const double aM = 0.5 * (aL + aR);
+            const double aS = 0.5 * (aL - aR);
+            const double msL = aM * g0 + aS * g1;
+            const double msR = aM * g0 - aS * g1;
+            oL = lrL + msBlend * (msL - lrL);
+            oR = lrR + msBlend * (msR - lrR);
+        };
+
+        double fbL = 0.0, fbR = 0.0;
+        applyChannelGain(dryL, dryR, fbLin0, fbLin1, fbL, fbR);
 
         double mbL = 0.0, mbR = 0.0;
         double mbWeightedAttDb = 0.0, mbWeightedSusDb = 0.0, mbWeightSum = 1.0e-6;
@@ -379,13 +540,25 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         for (int b = 0; b < params::kNumBands; ++b)
         {
             const size_t ub = static_cast<size_t>(b);
-            double aDb = 0.0, sDb = 0.0;
-            const double totDb = processBandDetector(
-                bandDet[ub], mbCoeffs[ub], std::abs(bInL[ub]), std::abs(bInR[ub]),
-                attPct[ub], susPct[ub], aDb, sDb);
-            const double lin = nbundle::dsp::dbToLin(totDb) * bGain[ub] * bAct[ub];
-            mbL += dInL[ub] * lin;
-            mbR += dInR[ub] * lin;
+            double lvl0 = 0.0, lvl1 = 0.0;
+            computeDetLevels(bDetL[ub], bDetR[ub], lvl0, lvl1);
+
+            double aDb0 = 0.0, sDb0 = 0.0;
+            double aDb1 = 0.0, sDb1 = 0.0;
+            const double totDb0 = processBandDetector(bandDet[0][ub], mbCoeffs[ub], lvl0, attPct[ub], susPct[ub], aDb0, sDb0);
+            const double totDb1 = processBandDetector(bandDet[1][ub], mbCoeffs[ub], lvl1, attPct[ub], susPct[ub], aDb1, sDb1);
+
+            const double lin0 = nbundle::dsp::dbToLin(totDb0) * bGain[ub] * bAct[ub];
+            const double lin1 = nbundle::dsp::dbToLin(totDb1) * bGain[ub] * bAct[ub];
+
+            double bOutL = 0.0, bOutR = 0.0;
+            applyChannelGain(dInL[ub], dInR[ub], lin0, lin1, bOutL, bOutR);
+            mbL += bOutL;
+            mbR += bOutR;
+
+            const double aDb = maxAbsPair(aDb0, aDb1);
+            const double sDb = maxAbsPair(sDb0, sDb1);
+            const double totDb = maxAbsPair(totDb0, totDb1);
 
             // Energy-weighted aggregate curve for OLED display
             const double w = (std::abs(dInL[ub]) + std::abs(dInR[ub])) * 0.5 * bAct[ub] + 1.0e-5;
@@ -447,17 +620,18 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         stageL = dcBlocker[0].process(stageL);
         stageR = dcBlocker[1].process(stageR);
 
-        // Transparent ADAA1 Soft Clip (-0.3 dBFS ceiling)
-        const double clippedL = kClipCeiling * softClipper[0].process(stageL * kInvClipCeiling);
-        const double clippedR = kClipCeiling * softClipper[1].process(stageR * kInvClipCeiling);
-        if (clipBlend > 0.5 && (std::abs(stageL) > kClipCeiling * 0.78 || std::abs(stageR) > kClipCeiling * 0.78))
+        // Transparent ADAA1 Soft Clip (adjustable ceiling -12 .. 0 dBFS)
+        const double safeClipCeil = std::max(0.05, curClipCeil);
+        const double invClipCeil = 1.0 / safeClipCeil;
+        const double clippedL = safeClipCeil * softClipper[0].process(stageL * invClipCeil);
+        const double clippedR = safeClipCeil * softClipper[1].process(stageR * invClipCeil);
+        if (clipBlend > 0.5 && (std::abs(stageL) > safeClipCeil * 0.78 || std::abs(stageR) > safeClipCeil * 0.78))
             blockClipped = true;
 
         stageL = stageL + clipBlend * (clippedL - stageL);
         stageR = stageR + clipBlend * (clippedR - stageR);
 
         // Power bypass crossfade (latency-aligned dry buffer)
-
         const double finalL = dryL + pwr * (stageL - dryL);
         const double finalR = dryR + pwr * (stageR - dryR);
 
@@ -521,6 +695,11 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
     meterIsMultiband.store(isMultiband, std::memory_order_relaxed);
     meterLowXoverHz.store(static_cast<float>(lowXoverHz), std::memory_order_relaxed);
     meterHighXoverHz.store(static_cast<float>(highXoverHz), std::memory_order_relaxed);
+    meterChannelMode.store(chModeIdx, std::memory_order_relaxed);
+    meterExtScActive.store(extScActive, std::memory_order_relaxed);
+    meterScHpfHz.store(static_cast<float>(scHpfHz), std::memory_order_relaxed);
+    meterScLpfHz.store(static_cast<float>(scLpfHz), std::memory_order_relaxed);
+    meterClipCeilingDb.store(static_cast<float>(clipCeilDb), std::memory_order_relaxed);
 }
 
 MeterSnapshot Processor::getMeterSnapshot() const noexcept
@@ -540,6 +719,11 @@ MeterSnapshot Processor::getMeterSnapshot() const noexcept
     s.latencySamples = currentLatencySamples.load(std::memory_order_relaxed);
     s.lowXoverHz = meterLowXoverHz.load(std::memory_order_relaxed);
     s.highXoverHz = meterHighXoverHz.load(std::memory_order_relaxed);
+    s.channelMode = meterChannelMode.load(std::memory_order_relaxed);
+    s.extScActive = meterExtScActive.load(std::memory_order_relaxed);
+    s.scHpfHz = meterScHpfHz.load(std::memory_order_relaxed);
+    s.scLpfHz = meterScLpfHz.load(std::memory_order_relaxed);
+    s.clipCeilingDb = meterClipCeilingDb.load(std::memory_order_relaxed);
     return s;
 }
 

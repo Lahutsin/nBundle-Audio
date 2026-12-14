@@ -238,6 +238,56 @@ public:
         beginTest ("DDS2 LFO range maps TUNE -7..+7 to ~0.1..100 Hz");
         expectWithinAbsoluteError (rates::dds2LfoHz (-7.0f), 0.1, 1.0e-9);
         expectWithinAbsoluteError (rates::dds2LfoHz (7.0f), 100.0, 1.0e-6);
+
+        beginTest ("DDS1 multi-frame wavetable scanning and phase warp stay finite and alter waveform");
+        {
+            Dds1 a, b;
+            a.setWaveBank (&bank); a.setSampleRate (sr); a.resetPhases();
+            b.setWaveBank (&bank); b.setSampleRate (sr); b.resetPhases();
+            Dds1::Settings sOff, sScan;
+            sOff.wave = sScan.wave = Dds1Wave::alt;
+            sOff.altA = sScan.altA = 0;
+            sOff.altB = sScan.altB = 1;
+            sOff.morph = sScan.morph = 0.5f;
+            sOff.waveScan = Dds1WaveScan::off;
+            sScan.waveScan = Dds1WaveScan::scan16;
+            double diff = 0.0;
+            bool finite = true;
+            for (int i = 0; i < 4096; ++i)
+            {
+                WrapEvent wa, wb;
+                const float va = a.process (440.0, sOff, rng, wa);
+                const float vb = b.process (440.0, sScan, rng, wb);
+                finite = finite && std::isfinite (va) && std::isfinite (vb);
+                diff += std::abs (va - vb);
+            }
+            expect (finite);
+            expectGreaterThan (diff / 4096.0, 0.01);
+
+            for (auto mode : { Dds1WarpMode::bend, Dds1WarpMode::fold, Dds1WarpMode::sync })
+            {
+                Dds1 clean, warped;
+                clean.setWaveBank (&bank); clean.setSampleRate (sr); clean.resetPhases();
+                warped.setWaveBank (&bank); warped.setSampleRate (sr); warped.resetPhases();
+                Dds1::Settings sc, sw;
+                sc.wave = sw.wave = Dds1Wave::sine;
+                sc.warpMode = sw.warpMode = mode;
+                sc.warp = 0.0f;
+                sw.warp = 0.65f;
+                double wDiff = 0.0;
+                bool wFinite = true;
+                for (int i = 0; i < 4096; ++i)
+                {
+                    WrapEvent wc, ww;
+                    const float vc = clean.process (330.0, sc, rng, wc);
+                    const float vw = warped.process (330.0, sw, rng, ww);
+                    wFinite = wFinite && std::isfinite (vw) && std::abs (vw) <= 1.25f;
+                    wDiff += std::abs (vc - vw);
+                }
+                expect (wFinite);
+                expectGreaterThan (wDiff / 4096.0, 0.05);
+            }
+        }
     }
 };
 

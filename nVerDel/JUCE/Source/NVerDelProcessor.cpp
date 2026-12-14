@@ -130,10 +130,21 @@ void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
     echoDcL.prepare(sr, 5.0);
     echoDcR.prepare(sr, 5.0);
 
+    // Sample-rate-independent smoothing coefficients
+    delaySmoothCoeff    = 1.0 - std::exp(-1.0 / (sr * 0.0085));
+    preDelaySmoothCoeff = 1.0 - std::exp(-1.0 / (sr * 0.012));
+    paramSmoothCoeff    = 1.0 - std::exp(-1.0 / (sr * 0.010));
+    freezeSmoothCoeff   = 1.0 - std::exp(-1.0 / (sr * 0.015));
+    freezeRmsCoeff      = 1.0 - std::exp(-1.0 / (sr * 0.100));
+
     lastRevColor = -1;
     lastRevHpf = -1.0;
     lastRevLpf = -1.0;
     lastEchoColor = -1;
+    lastToneEchoMode = -1;
+    lastToneDriveDetune = -1.0;
+    lastEchoHpf = -1.0;
+    lastEchoLpf = -1.0;
 
     reset();
 }
@@ -163,6 +174,11 @@ void Processor::reset() noexcept
     nonlinEnv = 0.0;
     nonlinPeak = 0.0;
     nonlinHold = 0.0;
+    revFreezeMix = 0.0;
+    revFreezeRmsSq = 0.0;
+    revFreezeTargetRms = 0.0;
+    revFreezeCaptureTimer = 0.0;
+    lastRevFreeze = false;
 
     revHpfL.reset(); revHpfR.reset();
     revLpfL.reset(); revLpfR.reset();
@@ -172,14 +188,18 @@ void Processor::reset() noexcept
 
     for (int i = 0; i < kEchoVoices; ++i)
     {
-        echoLines[static_cast<size_t>(i)].clear();
-        echoFeedbackState[static_cast<size_t>(i)] = 0.0;
-        echoLfoPhase[static_cast<size_t>(i)] = static_cast<double>(i) * 0.25;
-        echoSpreadAp[static_cast<size_t>(i)].dl.clear();
+        const auto idx = static_cast<size_t>(i);
+        echoLines[idx].clear();
+        echoFeedbackState[idx] = 0.0;
+        echoLfoPhase[idx] = static_cast<double>(i) * 0.25;
+        echoSpreadAp[idx].dl.clear();
+        tapeSat[idx].reset();
+        echoToneLp[idx].reset();
+        echoToneHp[idx].reset();
+        echoFbHpf[idx].reset();
+        echoFbLpf[idx].reset();
+        lofiHold[idx] = 0.0;
     }
-    tapeSat[0].reset(); tapeSat[1].reset();
-    echoToneLp[0].reset(); echoToneLp[1].reset();
-    echoToneHp[0].reset(); echoToneHp[1].reset();
     echoColorLow[0].reset(); echoColorLow[1].reset();
     echoColorHigh[0].reset(); echoColorHigh[1].reset();
     echoDcL.reset(); echoDcR.reset();
@@ -188,9 +208,14 @@ void Processor::reset() noexcept
     pitchR.reset();
     revHeadPhaseA = 0.0;
     revHeadPhaseB = 0.5;
-    lofiHoldL = 0.0;
-    lofiHoldR = 0.0;
     lofiCounter = 0.0;
+    fadeActive = false;
+    fadePos = 1.0;
+    echoFreezeMix = 0.0;
+    echoFreezeRmsSq = 0.0;
+    echoFreezeTargetRms = 0.0;
+    echoFreezeCaptureTimer = 0.0;
+    lastEchoFreeze = false;
     duckEnv = 0.0;
 
     {
@@ -278,6 +303,87 @@ void Processor::updateEchoFilters(int colorMode) noexcept
     }
 }
 
+void Processor::updateEchoToneFilters(int echoMode, double driveDetune01) noexcept
+{
+    if (echoMode == lastToneEchoMode && std::abs(driveDetune01 - lastToneDriveDetune) < 1.0e-4)
+        return;
+
+    const bool modeChanged = (echoMode != lastToneEchoMode);
+    lastToneEchoMode = echoMode;
+    lastToneDriveDetune = driveDetune01;
+
+    if (modeChanged)
+    {
+        for (int v = 0; v < kEchoVoices; ++v)
+        {
+            const auto idx = static_cast<size_t>(v);
+            echoToneLp[idx].reset();
+            echoToneHp[idx].reset();
+            tapeSat[idx].reset();
+        }
+    }
+
+    const double maxFreq = sr * 0.44;
+    if (echoMode == 1) // TAPE
+    {
+        const double fc = std::clamp(5200.0 - driveDetune01 * 1800.0, 500.0, maxFreq);
+        for (int v = 0; v < kEchoVoices; ++v)
+            echoToneLp[static_cast<size_t>(v)].setLowpass(sr, fc, 0.707);
+    }
+    else if (echoMode == 2) // DIGITAL
+    {
+        const double fc = std::clamp(8200.0, 500.0, maxFreq);
+        for (int v = 0; v < kEchoVoices; ++v)
+            echoToneLp[static_cast<size_t>(v)].setLowpass(sr, fc, 1.1);
+    }
+    else if (echoMode == 3) // ANALOG
+    {
+        const double fc = std::clamp(3100.0 - driveDetune01 * 900.0, 500.0, maxFreq);
+        for (int v = 0; v < kEchoVoices; ++v)
+            echoToneLp[static_cast<size_t>(v)].setLowpass(sr, fc, 0.75);
+    }
+    else if (echoMode == 4) // LOFI
+    {
+        const double hpFc = std::clamp(260.0, 40.0, maxFreq);
+        const double lpFc = std::clamp(3400.0, 500.0, maxFreq);
+        for (int v = 0; v < kEchoVoices; ++v)
+        {
+            const auto idx = static_cast<size_t>(v);
+            echoToneHp[idx].setHighpass(sr, hpFc, 0.707);
+            echoToneLp[idx].setLowpass(sr, lpFc, 0.707);
+        }
+    }
+}
+
+void Processor::updateEchoFeedbackFilters(double hpfHz, double lpfHz) noexcept
+{
+    if (std::abs(hpfHz - lastEchoHpf) < 0.5 && std::abs(lpfHz - lastEchoLpf) < 1.0)
+        return;
+
+    lastEchoHpf = hpfHz;
+    lastEchoLpf = lpfHz;
+    echoFbHpfActive = (hpfHz > 20.5);
+    echoFbLpfActive = (lpfHz < 19950.0);
+
+    const double maxFreq = sr * 0.44;
+    const double clampedHpf = std::clamp(hpfHz, 20.0, maxFreq);
+    const double clampedLpf = std::clamp(lpfHz, 500.0, maxFreq);
+
+    for (int v = 0; v < kEchoVoices; ++v)
+    {
+        const auto idx = static_cast<size_t>(v);
+        if (echoFbHpfActive)
+            echoFbHpf[idx].setHighpass(sr, clampedHpf, 0.7071);
+        else
+            echoFbHpf[idx].setUnity();
+
+        if (echoFbLpfActive)
+            echoFbLpf[idx].setLowpass(sr, clampedLpf, 0.7071);
+        else
+            echoFbLpf[idx].setUnity();
+    }
+}
+
 double Processor::getColorEqMagnitude(double freqHz, int colorMode, double hpfHz, double lpfHz) const noexcept
 {
     nbundle::dsp::Biquad64 hpf, lpf, cLow, cHigh;
@@ -343,19 +449,48 @@ void Processor::processReverbSample(double inL, double inR,
     else if (colorMode == 3) modeDampFreq *= 1.15; // STUDIO
     modeDampFreq = std::clamp(modeDampFreq, 1200.0, sr * 0.44);
 
-    // Pre-delay
+    // Pre-delay (smoothed to eliminate automation clicks)
+    smoothPreDelayMs += preDelaySmoothCoeff * (preDelayMs - smoothPreDelayMs);
     preDelayL.write(inL);
     preDelayR.write(inR);
-    const double preSamples = std::max(1.0, preDelayMs * 0.001 * sr);
+    const double preSamples = std::max(1.0, smoothPreDelayMs * 0.001 * sr);
     double pL = preDelayL.readLinear(preSamples);
     double pR = preDelayR.readLinear(preSamples);
 
-    // When FREEZE toggle is engaged, mute new input into the FDN so the captured tail sustains cleanly
+    // Smooth freeze crossfade + RMS energy guard
+    revFreezeMix += freezeSmoothCoeff * ((freezeOn ? 1.0 : 0.0) - revFreezeMix);
+    const double revCurRms = std::sqrt(std::max(0.0, revFreezeRmsSq));
+    if (freezeOn && !lastRevFreeze)
+    {
+        revFreezeCaptureTimer = sr * 0.12;
+        revFreezeTargetRms = std::min(revCurRms, 0.70);
+    }
+    else if (!freezeOn)
+    {
+        revFreezeCaptureTimer = 0.0;
+        revFreezeTargetRms = 0.0;
+    }
+    lastRevFreeze = freezeOn;
+
+    double revFreezeStabGain = 1.0;
     if (freezeOn)
     {
-        pL = 0.0;
-        pR = 0.0;
+        if (revFreezeCaptureTimer > 0.0)
+        {
+            revFreezeCaptureTimer -= 1.0;
+            revFreezeTargetRms = std::max(revFreezeTargetRms, std::min(revCurRms, 0.70));
+        }
+        else if (revCurRms > 1.0e-4 && revFreezeTargetRms > 1.0e-4)
+        {
+            revFreezeStabGain = std::clamp(std::pow(revFreezeTargetRms / revCurRms, 0.10), 0.985, 1.012);
+        }
+        if (revCurRms > 0.75)
+            revFreezeStabGain = std::min(revFreezeStabGain, 0.985);
     }
+
+    const double normalMix = 1.0 - revFreezeMix;
+    pL *= normalMix;
+    pR *= normalMix;
 
     const double sizeScale = std::clamp(sizePct * 0.01, 0.2, 1.5) * modeSizeScale;
 
@@ -406,7 +541,8 @@ void Processor::processReverbSample(double inL, double inR,
 
         double tap = fdnLines[static_cast<size_t>(ch)].readCubic(delaySamples);
 
-        if (!freezeOn)
+        double normalTap = tap;
+        if (revFreezeMix < 0.9995)
         {
             // RT60 gain per channel
             const double loopSec = delaySamples / sr;
@@ -417,11 +553,20 @@ void Processor::processReverbSample(double inL, double inR,
             fdnLpState[static_cast<size_t>(ch)] = (1.0 - lpCoeff) * tap + lpCoeff * fdnLpState[static_cast<size_t>(ch)];
             const double damped = (revMode == 6) ? tap : fdnLpState[static_cast<size_t>(ch)];
             fdnHpState[static_cast<size_t>(ch)] = (1.0 - hpCoeff) * damped + hpCoeff * fdnHpState[static_cast<size_t>(ch)];
-            tap = (damped - fdnHpState[static_cast<size_t>(ch)]) * g;
+            normalTap = (damped - fdnHpState[static_cast<size_t>(ch)]) * g;
         }
+
+        const double frozenTap = tap * revFreezeStabGain;
+        tap = normalTap * normalMix + frozenTap * revFreezeMix;
 
         fdnOut[static_cast<size_t>(ch)] = sanitize(tap);
     }
+
+    double fdnInstEnergy = 0.0;
+    for (int ch = 0; ch < kFdnChannels; ++ch)
+        fdnInstEnergy += fdnOut[static_cast<size_t>(ch)] * fdnOut[static_cast<size_t>(ch)];
+    fdnInstEnergy *= (1.0 / static_cast<double>(kFdnChannels));
+    revFreezeRmsSq += freezeRmsCoeff * (fdnInstEnergy - revFreezeRmsSq);
 
     auto mixed = fdnOut;
     hadamard8(mixed);
@@ -434,7 +579,7 @@ void Processor::processReverbSample(double inL, double inR,
     revPitchBufL.write(sanitize(fdnLoopL));
     revPitchBufR.write(sanitize(fdnLoopR));
 
-    if (shimmer01 > 0.001 && !freezeOn)
+    if (shimmer01 > 0.001 && normalMix > 0.001)
     {
         constexpr std::array<double, 5> kPitchRatios {
             0.5, 0.667419927, 1.334839854, 1.498307077, 2.0
@@ -455,12 +600,12 @@ void Processor::processReverbSample(double inL, double inR,
                  + hannWindow(head.phaseB) * buf.readCubic(dB);
         };
 
-        shimmerL = stepPitch(revPitchL, revPitchBufL) * shimmer01 * 0.55;
-        shimmerR = stepPitch(revPitchR, revPitchBufR) * shimmer01 * 0.55;
+        shimmerL = stepPitch(revPitchL, revPitchBufL) * shimmer01 * 0.55 * normalMix;
+        shimmerR = stepPitch(revPitchR, revPitchBufR) * shimmer01 * 0.55 * normalMix;
     }
 
     // Inject stereo diffused input + shimmer feedback into FDN channels
-    const double inGain = freezeOn ? 0.0 : 0.35;
+    const double inGain = 0.35 * normalMix;
     for (int ch = 0; ch < kFdnChannels; ++ch)
     {
         const double inject = (ch & 1) == 0 ? diffL : diffR;
@@ -513,21 +658,50 @@ void Processor::processReverbSample(double inL, double inR,
 }
 
 void Processor::processEchoSample(double inL, double inR,
-                                  int echoMode, int colorMode,
+                                  int echoMode, int /*colorMode*/, int echoTimeMode,
                                   double delayMs, double delayMsR, double feedback01,
                                   double spread01, double driveDetune01,
+                                  double /*echoHpfHz*/, double /*echoLpfHz*/,
                                   bool pingPong, bool echoFreeze,
                                   double& outL, double& outR) noexcept
 {
-    smoothDelayMs += 0.0025 * (delayMs - smoothDelayMs);
-    smoothDelayMsR += 0.0025 * (delayMsR - smoothDelayMsR);
-    const double baseDelaySamples = std::clamp(smoothDelayMs * 0.001 * sr, 8.0, sr * 2.2);
-    const double baseDelaySamplesR = std::clamp(smoothDelayMsR * 0.001 * sr, 8.0, sr * 2.2);
-    const double rOffsetScale = baseDelaySamplesR / std::max(1.0, baseDelaySamples);
-    const double fb = echoFreeze ? 1.0 : std::clamp(feedback01, 0.0, 0.96);
+    // Smooth echo freeze crossfade + gentle RMS stabilization
+    echoFreezeMix += freezeSmoothCoeff * ((echoFreeze ? 1.0 : 0.0) - echoFreezeMix);
+    const double echoCurRms = std::sqrt(std::max(0.0, echoFreezeRmsSq));
+    if (echoFreeze && !lastEchoFreeze)
+    {
+        echoFreezeCaptureTimer = std::max(0.06, delayMs * 0.001) * sr;
+        echoFreezeTargetRms = std::min(echoCurRms, 0.75);
+    }
+    else if (!echoFreeze)
+    {
+        echoFreezeCaptureTimer = 0.0;
+        echoFreezeTargetRms = 0.0;
+    }
+    lastEchoFreeze = echoFreeze;
 
-    const double effInL = echoFreeze ? 0.0 : (pingPong ? 0.5 * (inL + inR) : inL);
-    const double effInR = echoFreeze ? 0.0 : (pingPong ? 0.0 : inR);
+    double echoFreezeStabGain = 1.0;
+    if (echoFreeze)
+    {
+        if (echoFreezeCaptureTimer > 0.0)
+        {
+            echoFreezeCaptureTimer -= 1.0;
+            echoFreezeTargetRms = std::max(echoFreezeTargetRms, std::min(echoCurRms, 0.75));
+        }
+        else if (echoCurRms > 1.0e-4 && echoFreezeTargetRms > 1.0e-4)
+        {
+            echoFreezeStabGain = std::clamp(std::pow(echoFreezeTargetRms / echoCurRms, 0.12), 0.985, 1.015);
+        }
+        if (echoCurRms > 0.85)
+            echoFreezeStabGain = std::min(echoFreezeStabGain, 0.98);
+    }
+
+    const double normalEchoMix = 1.0 - echoFreezeMix;
+    const double normalFb = std::clamp(feedback01, 0.0, 0.96);
+    const double fb = normalFb * normalEchoMix + echoFreezeStabGain * echoFreezeMix;
+
+    const double effInL = normalEchoMix * (pingPong ? 0.5 * (inL + inR) : inL);
+    const double effInR = normalEchoMix * (pingPong ? 0.0 : inR);
 
     // Write stereo input + feedback into voices 0..3
     // Voices 0,2 = Left-leaning; Voices 1,3 = Right-leaning
@@ -541,156 +715,276 @@ void Processor::processEchoSample(double inL, double inR,
     for (int v = 0; v < kEchoVoices; ++v)
         echoLines[static_cast<size_t>(v)].write(sanitize(voiceIn[static_cast<size_t>(v)]));
 
+    // Helper to read all 4 voice taps at a given (delaySamplesL, delaySamplesR)
+    auto readTapsAt = [&](double dSampL, double dSampR, std::array<double, kEchoVoices>& outTap, bool advanceMod) noexcept
+    {
+        const double rOffsetScale = dSampR / std::max(1.0, dSampL);
+
+        if (echoMode >= 6 && echoMode <= 9)
+        {
+            // Windowed Reverse modes: 6=REVERSE, 7=REV OCT UP, 8=REV OCT DN, 9=REV UP/DN
+            const double winLen = std::max(64.0, dSampL);
+            const double winLenR = std::max(64.0, dSampR);
+            const double rateBase = 1.0 / winLen;
+
+            double ratioL = 2.0;
+            double ratioR = 2.0;
+            if (echoMode == 7) { ratioL = 3.0; ratioR = 3.0; }
+            else if (echoMode == 8) { ratioL = 1.5; ratioR = 1.5; }
+            else if (echoMode == 9) { ratioL = 3.0; ratioR = 1.5; }
+
+            if (advanceMod)
+            {
+                revHeadPhaseA += rateBase;
+                revHeadPhaseB += rateBase;
+                if (revHeadPhaseA >= 1.0) revHeadPhaseA -= 1.0;
+                if (revHeadPhaseB >= 1.0) revHeadPhaseB -= 1.0;
+            }
+
+            const double wA = hannWindow(revHeadPhaseA);
+            const double wB = hannWindow(revHeadPhaseB);
+
+            const double dLA = std::clamp(4.0 + std::fmod(revHeadPhaseA * ratioL, 1.0) * winLen, 4.0, winLen + 8.0);
+            const double dLB = std::clamp(4.0 + std::fmod(revHeadPhaseB * ratioL, 1.0) * winLen, 4.0, winLen + 8.0);
+            const double dRA = std::clamp(4.0 + std::fmod(revHeadPhaseA * ratioR, 1.0) * winLenR, 4.0, winLenR + 8.0);
+            const double dRB = std::clamp(4.0 + std::fmod(revHeadPhaseB * ratioR, 1.0) * winLenR, 4.0, winLenR + 8.0);
+
+            outTap[0] = wA * echoLines[0].readCubic(dLA) + wB * echoLines[0].readCubic(dLB);
+            outTap[1] = wA * echoLines[1].readCubic(dRA) + wB * echoLines[1].readCubic(dRB);
+            outTap[2] = wA * echoLines[2].readCubic(dLA * 1.015) + wB * echoLines[2].readCubic(dLB * 1.015);
+            outTap[3] = wA * echoLines[3].readCubic(dRA * 0.985) + wB * echoLines[3].readCubic(dRB * 0.985);
+        }
+        else if (echoMode == 10)
+        {
+            // SPARKLE: +12 st shimmer pitch-shifted echoes using dual Hann-windowed grains
+            const double grainLen = std::clamp(0.065 * sr, 256.0, dSampL * 0.85);
+            if (advanceMod)
+            {
+                const double speed = 1.0 / grainLen;
+                pitchL.phaseA += speed; pitchL.phaseB += speed;
+                if (pitchL.phaseA >= 1.0) pitchL.phaseA -= 1.0;
+                if (pitchL.phaseB >= 1.0) pitchL.phaseB -= 1.0;
+            }
+
+            const double detuneOffset = driveDetune01 * 0.008;
+            const double dA = std::max(4.0, dSampL - pitchL.phaseA * grainLen);
+            const double dB = std::max(4.0, dSampL - pitchL.phaseB * grainLen);
+            const double wA = hannWindow(pitchL.phaseA);
+            const double wB = hannWindow(pitchL.phaseB);
+
+            outTap[0] = wA * echoLines[0].readCubic(dA) + wB * echoLines[0].readCubic(dB);
+            outTap[1] = wA * echoLines[1].readCubic(dA * rOffsetScale * (1.0 + detuneOffset))
+                      + wB * echoLines[1].readCubic(dB * rOffsetScale * (1.0 + detuneOffset));
+            outTap[2] = echoLines[2].readCubic(dSampL * 0.997);
+            outTap[3] = echoLines[3].readCubic(dSampR * 1.003);
+            outTap[0] = 0.72 * outTap[0] + 0.28 * outTap[2];
+            outTap[1] = 0.72 * outTap[1] + 0.28 * outTap[3];
+        }
+        else if (echoMode == 11)
+        {
+            // SWARM: dense multi-tap swarming delay network
+            constexpr std::array<double, 4> kSwarmRatios { 0.37, 0.61, 0.83, 1.0 };
+            for (int v = 0; v < kEchoVoices; ++v)
+            {
+                const auto idx = static_cast<size_t>(v);
+                if (advanceMod)
+                {
+                    echoLfoPhase[idx] += (0.35 + 0.17 * v) / sr;
+                    if (echoLfoPhase[idx] >= 1.0) echoLfoPhase[idx] -= 1.0;
+                }
+                const double mod = std::sin(nbundle::dsp::kTwoPi * echoLfoPhase[idx]) * (0.0025 * sr);
+                const double vBase = ((v & 1) != 0) ? dSampR : dSampL;
+                const double d = std::max(8.0, vBase * kSwarmRatios[idx] + mod);
+                outTap[idx] = echoLines[idx].readCubic(d);
+            }
+        }
+        else
+        {
+            // MODERN (0), TAPE (1), DIGITAL (2), ANALOG (3), LOFI (4), DETUNE (5)
+            double modRate = 0.45;
+            double modDepthSamples = 0.0008 * sr;
+            if (echoMode == 1) // TAPE wow & flutter
+            {
+                modRate = 0.42 + driveDetune01 * 0.6;
+                modDepthSamples = (0.0005 + driveDetune01 * 0.0025) * sr;
+            }
+            else if (echoMode == 5) // DETUNE
+            {
+                modRate = 0.85 + driveDetune01 * 1.4;
+                modDepthSamples = (0.001 + driveDetune01 * 0.0045) * sr;
+            }
+
+            constexpr std::array<double, 4> kVoiceScale { 1.0, 1.0, 0.75, 0.5 };
+            for (int v = 0; v < kEchoVoices; ++v)
+            {
+                const auto idx = static_cast<size_t>(v);
+                if (advanceMod)
+                {
+                    echoLfoPhase[idx] += modRate / sr;
+                    if (echoLfoPhase[idx] >= 1.0) echoLfoPhase[idx] -= 1.0;
+                }
+                double mod = std::sin(nbundle::dsp::kTwoPi * echoLfoPhase[idx]) * modDepthSamples;
+                if (echoMode == 1) // add tape flutter
+                    mod += std::sin(nbundle::dsp::kTwoPi * 5.8 * echoLfoPhase[idx]) * (0.0003 * sr * driveDetune01);
+
+                const double vBase = ((v & 1) != 0) ? dSampR : dSampL;
+                const double d = std::max(6.0, vBase * kVoiceScale[idx] + mod);
+                outTap[idx] = echoLines[idx].readCubic(d);
+            }
+        }
+    };
+
     std::array<double, kEchoVoices> tap {};
 
-    // Mode-specific tap reading
-    if (echoMode >= 6 && echoMode <= 9)
+    if (echoTimeMode == 1) // FADE: dual-tap crossfade without pitch warble
     {
-        // Windowed Reverse modes: 6=REVERSE, 7=REV OCT UP, 8=REV OCT DN, 9=REV UP/DN
-        const double winLen = std::max(64.0, baseDelaySamples);
-        const double winLenR = std::max(64.0, baseDelaySamplesR);
-        const double rateBase = 1.0 / winLen;
+        if (!fadeActive)
+        {
+            if (std::abs(delayMs - fadeCurMs) > 0.25 || std::abs(delayMsR - fadeCurMsR) > 0.25)
+            {
+                fadeNextMs = delayMs;
+                fadeNextMsR = delayMsR;
+                fadePos = 0.0;
+                fadeActive = true;
+            }
+        }
 
-        double ratioL = 2.0; // backward 1x relative to write head (1 + 1 = 2)
-        double ratioR = 2.0;
-        if (echoMode == 7) { ratioL = 3.0; ratioR = 3.0; }       // +12 st reverse (write +1, read -2 => 3.0)
-        else if (echoMode == 8) { ratioL = 1.5; ratioR = 1.5; }  // -12 st reverse (write +1, read -0.5 => 1.5)
-        else if (echoMode == 9) { ratioL = 3.0; ratioR = 1.5; }  // alternating +12/-12 st reverse
+        if (fadeActive)
+        {
+            const double dCurL  = std::clamp(fadeCurMs  * 0.001 * sr, 8.0, sr * 2.2);
+            const double dCurR  = std::clamp(fadeCurMsR * 0.001 * sr, 8.0, sr * 2.2);
+            const double dNextL = std::clamp(fadeNextMs  * 0.001 * sr, 8.0, sr * 2.2);
+            const double dNextR = std::clamp(fadeNextMsR * 0.001 * sr, 8.0, sr * 2.2);
 
-        revHeadPhaseA += rateBase;
-        revHeadPhaseB += rateBase;
-        if (revHeadPhaseA >= 1.0) revHeadPhaseA -= 1.0;
-        if (revHeadPhaseB >= 1.0) revHeadPhaseB -= 1.0;
+            std::array<double, kEchoVoices> tapA {};
+            std::array<double, kEchoVoices> tapB {};
+            readTapsAt(dCurL, dCurR, tapA, true);
+            readTapsAt(dNextL, dNextR, tapB, false);
 
-        const double wA = hannWindow(revHeadPhaseA);
-        const double wB = hannWindow(revHeadPhaseB);
+            const double wB = 0.5 * (1.0 - std::cos(nbundle::dsp::kPi * std::clamp(fadePos, 0.0, 1.0)));
+            const double wA = 1.0 - wB;
+            for (int v = 0; v < kEchoVoices; ++v)
+            {
+                const auto idx = static_cast<size_t>(v);
+                tap[idx] = wA * tapA[idx] + wB * tapB[idx];
+            }
 
-        const double dLA = std::clamp(4.0 + std::fmod(revHeadPhaseA * ratioL, 1.0) * winLen, 4.0, winLen + 8.0);
-        const double dLB = std::clamp(4.0 + std::fmod(revHeadPhaseB * ratioL, 1.0) * winLen, 4.0, winLen + 8.0);
-        const double dRA = std::clamp(4.0 + std::fmod(revHeadPhaseA * ratioR, 1.0) * winLenR, 4.0, winLenR + 8.0);
-        const double dRB = std::clamp(4.0 + std::fmod(revHeadPhaseB * ratioR, 1.0) * winLenR, 4.0, winLenR + 8.0);
+            fadePos += 1.0 / (sr * 0.035);
+            if (fadePos >= 1.0)
+            {
+                fadeCurMs = fadeNextMs;
+                fadeCurMsR = fadeNextMsR;
+                fadePos = 1.0;
+                fadeActive = false;
+            }
+        }
+        else
+        {
+            const double dCurL = std::clamp(fadeCurMs  * 0.001 * sr, 8.0, sr * 2.2);
+            const double dCurR = std::clamp(fadeCurMsR * 0.001 * sr, 8.0, sr * 2.2);
+            readTapsAt(dCurL, dCurR, tap, true);
+        }
 
-        tap[0] = wA * echoLines[0].readCubic(dLA) + wB * echoLines[0].readCubic(dLB);
-        tap[1] = wA * echoLines[1].readCubic(dRA) + wB * echoLines[1].readCubic(dRB);
-        tap[2] = wA * echoLines[2].readCubic(dLA * 1.015) + wB * echoLines[2].readCubic(dLB * 1.015);
-        tap[3] = wA * echoLines[3].readCubic(dRA * 0.985) + wB * echoLines[3].readCubic(dRB * 0.985);
+        smoothDelayMs = fadeCurMs;
+        smoothDelayMsR = fadeCurMsR;
     }
-    else if (echoMode == 10)
+    else // GLIDE: sample-rate-independent smooth delay time gliding
     {
-        // SPARKLE: +12 st shimmer pitch-shifted echoes using dual Hann-windowed grains
-        const double grainLen = std::clamp(0.065 * sr, 256.0, baseDelaySamples * 0.85);
-        const double speed = 1.0 / grainLen;
-        pitchL.phaseA += speed; pitchL.phaseB += speed;
-        if (pitchL.phaseA >= 1.0) pitchL.phaseA -= 1.0;
-        if (pitchL.phaseB >= 1.0) pitchL.phaseB -= 1.0;
+        smoothDelayMs  += delaySmoothCoeff * (delayMs  - smoothDelayMs);
+        smoothDelayMsR += delaySmoothCoeff * (delayMsR - smoothDelayMsR);
+        fadeCurMs = smoothDelayMs;
+        fadeCurMsR = smoothDelayMsR;
+        fadeActive = false;
+        fadePos = 1.0;
 
-        const double detuneOffset = driveDetune01 * 0.008;
-        const double dA = std::max(4.0, baseDelaySamples - pitchL.phaseA * grainLen);
-        const double dB = std::max(4.0, baseDelaySamples - pitchL.phaseB * grainLen);
-        const double wA = hannWindow(pitchL.phaseA);
-        const double wB = hannWindow(pitchL.phaseB);
-
-        tap[0] = wA * echoLines[0].readCubic(dA) + wB * echoLines[0].readCubic(dB);
-        tap[1] = wA * echoLines[1].readCubic(dA * rOffsetScale * (1.0 + detuneOffset)) + wB * echoLines[1].readCubic(dB * rOffsetScale * (1.0 + detuneOffset));
-        tap[2] = echoLines[2].readCubic(baseDelaySamples * 0.997);
-        tap[3] = echoLines[3].readCubic(baseDelaySamplesR * 1.003);
-        tap[0] = 0.72 * tap[0] + 0.28 * tap[2];
-        tap[1] = 0.72 * tap[1] + 0.28 * tap[3];
+        const double baseDelaySamples  = std::clamp(smoothDelayMs  * 0.001 * sr, 8.0, sr * 2.2);
+        const double baseDelaySamplesR = std::clamp(smoothDelayMsR * 0.001 * sr, 8.0, sr * 2.2);
+        readTapsAt(baseDelaySamples, baseDelaySamplesR, tap, true);
     }
-    else if (echoMode == 11)
+
+    // Preserve clean taps for echoFreeze crossfade
+    const auto rawTap = tap;
+
+    // Mode-specific character processing on all 4 voices (bypassed smoothly when echoFreeze is active)
+    if (echoFreezeMix < 0.9995)
     {
-        // SWARM: dense multi-tap swarming delay network
-        constexpr std::array<double, 4> kSwarmRatios { 0.37, 0.61, 0.83, 1.0 };
+        if (echoMode == 1) // TAPE: per-voice ADAA1 saturation + cached NAB HF rolloff
+        {
+            const double drive = 1.0 + driveDetune01 * 3.2;
+            const double invSqrtDrive = 1.0 / std::sqrt(drive);
+            for (int v = 0; v < kEchoVoices; ++v)
+            {
+                const auto idx = static_cast<size_t>(v);
+                tap[idx] = tapeSat[idx].process(tap[idx] * drive) * invSqrtDrive;
+                tap[idx] = echoToneLp[idx].process(tap[idx]);
+            }
+        }
+        else if (echoMode == 2) // DIGITAL: 12-bit/7-bit companded crunch + cached steep LPF
+        {
+            const double bits = 12.0 - driveDetune01 * 5.0;
+            const double levels = std::pow(2.0, bits);
+            const double invLevels = 1.0 / levels;
+            for (int v = 0; v < kEchoVoices; ++v)
+            {
+                const auto idx = static_cast<size_t>(v);
+                tap[idx] = std::round(tap[idx] * levels) * invLevels;
+                tap[idx] = echoToneLp[idx].process(tap[idx]);
+            }
+        }
+        else if (echoMode == 3) // ANALOG: warm BBD dark repeats on all 4 voices
+        {
+            const double drive = 1.0 + driveDetune01 * 1.8;
+            const double invDrive = 1.0 / drive;
+            for (int v = 0; v < kEchoVoices; ++v)
+            {
+                const auto idx = static_cast<size_t>(v);
+                tap[idx] = std::tanh(tap[idx] * drive) * invDrive;
+                tap[idx] = echoToneLp[idx].process(tap[idx]);
+            }
+        }
+        else if (echoMode == 4) // LOFI: sample-rate decimation + bit reduction + cached mid focus on all 4 voices
+        {
+            const double holdInterval = 1.0 + driveDetune01 * 10.0;
+            lofiCounter += 1.0;
+            if (lofiCounter >= holdInterval)
+            {
+                lofiCounter -= holdInterval;
+                const double levels = std::pow(2.0, 10.0 - driveDetune01 * 4.5);
+                const double invLevels = 1.0 / levels;
+                for (int v = 0; v < kEchoVoices; ++v)
+                {
+                    const auto idx = static_cast<size_t>(v);
+                    lofiHold[idx] = std::round(tap[idx] * levels) * invLevels;
+                }
+            }
+            for (int v = 0; v < kEchoVoices; ++v)
+            {
+                const auto idx = static_cast<size_t>(v);
+                tap[idx] = echoToneLp[idx].process(echoToneHp[idx].process(lofiHold[idx]));
+            }
+        }
+
+        // User Echo Feedback HPF / LPF (all 4 voices, bypassed when at 20 Hz / 20 kHz)
+        if (echoFbHpfActive)
+        {
+            for (int v = 0; v < kEchoVoices; ++v)
+                tap[static_cast<size_t>(v)] = echoFbHpf[static_cast<size_t>(v)].process(tap[static_cast<size_t>(v)]);
+        }
+        if (echoFbLpfActive)
+        {
+            for (int v = 0; v < kEchoVoices; ++v)
+                tap[static_cast<size_t>(v)] = echoFbLpf[static_cast<size_t>(v)].process(tap[static_cast<size_t>(v)]);
+        }
+    }
+
+    // Crossfade processed taps with clean raw taps during echoFreeze
+    if (echoFreezeMix > 0.0005)
+    {
         for (int v = 0; v < kEchoVoices; ++v)
         {
-            echoLfoPhase[static_cast<size_t>(v)] += (0.35 + 0.17 * v) / sr;
-            if (echoLfoPhase[static_cast<size_t>(v)] >= 1.0) echoLfoPhase[static_cast<size_t>(v)] -= 1.0;
-            const double mod = std::sin(nbundle::dsp::kTwoPi * echoLfoPhase[static_cast<size_t>(v)]) * (0.0025 * sr);
-            const double vBase = ((v & 1) != 0) ? baseDelaySamplesR : baseDelaySamples;
-            const double d = std::max(8.0, vBase * kSwarmRatios[static_cast<size_t>(v)] + mod);
-            tap[static_cast<size_t>(v)] = echoLines[static_cast<size_t>(v)].readCubic(d);
+            const auto idx = static_cast<size_t>(v);
+            tap[idx] = tap[idx] * normalEchoMix + rawTap[idx] * echoFreezeMix;
         }
-    }
-    else
-    {
-        // MODERN (0), TAPE (1), DIGITAL (2), ANALOG (3), LOFI (4), DETUNE (5)
-        double modRate = 0.45;
-        double modDepthSamples = 0.0008 * sr;
-        if (echoMode == 1) // TAPE wow & flutter
-        {
-            modRate = 0.42 + driveDetune01 * 0.6;
-            modDepthSamples = (0.0005 + driveDetune01 * 0.0025) * sr;
-        }
-        else if (echoMode == 5) // DETUNE
-        {
-            modRate = 0.85 + driveDetune01 * 1.4;
-            modDepthSamples = (0.001 + driveDetune01 * 0.0045) * sr;
-        }
-
-        constexpr std::array<double, 4> kVoiceScale { 1.0, 1.0, 0.75, 0.5 };
-        for (int v = 0; v < kEchoVoices; ++v)
-        {
-            echoLfoPhase[static_cast<size_t>(v)] += modRate / sr;
-            if (echoLfoPhase[static_cast<size_t>(v)] >= 1.0) echoLfoPhase[static_cast<size_t>(v)] -= 1.0;
-            double mod = std::sin(nbundle::dsp::kTwoPi * echoLfoPhase[static_cast<size_t>(v)]) * modDepthSamples;
-            if (echoMode == 1) // add tape flutter
-                mod += std::sin(nbundle::dsp::kTwoPi * 5.8 * echoLfoPhase[static_cast<size_t>(v)]) * (0.0003 * sr * driveDetune01);
-
-            const double vBase = ((v & 1) != 0) ? baseDelaySamplesR : baseDelaySamples;
-            const double d = std::max(6.0, vBase * kVoiceScale[static_cast<size_t>(v)] + mod);
-            tap[static_cast<size_t>(v)] = echoLines[static_cast<size_t>(v)].readCubic(d);
-        }
-    }
-
-    // Mode-specific character processing on stereo pair (tap[0], tap[1]) and voices
-    if (echoMode == 1) // TAPE: ADAA1 saturation + NAB HF rolloff
-    {
-        const double drive = 1.0 + driveDetune01 * 3.2;
-        for (int v = 0; v < kEchoVoices; ++v)
-            tap[static_cast<size_t>(v)] = tapeSat[static_cast<size_t>(v & 1)].process(tap[static_cast<size_t>(v)] * drive) / std::sqrt(drive);
-        echoToneLp[0].setLowpass(sr, 5200.0 - driveDetune01 * 1800.0, 0.707);
-        echoToneLp[1].setLowpass(sr, 5200.0 - driveDetune01 * 1800.0, 0.707);
-        tap[0] = echoToneLp[0].process(tap[0]);
-        tap[1] = echoToneLp[1].process(tap[1]);
-    }
-    else if (echoMode == 2) // DIGITAL: 12-bit/8-bit companded crunch + steep LPF
-    {
-        const double bits = 12.0 - driveDetune01 * 5.0; // 12-bit down to 7-bit
-        const double levels = std::pow(2.0, bits);
-        for (int v = 0; v < kEchoVoices; ++v)
-            tap[static_cast<size_t>(v)] = std::round(tap[static_cast<size_t>(v)] * levels) / levels;
-        echoToneLp[0].setLowpass(sr, 8200.0, 1.1);
-        echoToneLp[1].setLowpass(sr, 8200.0, 1.1);
-        tap[0] = echoToneLp[0].process(tap[0]);
-        tap[1] = echoToneLp[1].process(tap[1]);
-    }
-    else if (echoMode == 3) // ANALOG: warm BBD dark repeats
-    {
-        const double drive = 1.0 + driveDetune01 * 1.8;
-        tap[0] = std::tanh(tap[0] * drive) / drive;
-        tap[1] = std::tanh(tap[1] * drive) / drive;
-        echoToneLp[0].setLowpass(sr, 3100.0 - driveDetune01 * 900.0, 0.75);
-        echoToneLp[1].setLowpass(sr, 3100.0 - driveDetune01 * 900.0, 0.75);
-        tap[0] = echoToneLp[0].process(tap[0]);
-        tap[1] = echoToneLp[1].process(tap[1]);
-    }
-    else if (echoMode == 4) // LOFI: sample-rate decimation + bit reduction + mid focus
-    {
-        const double holdInterval = 1.0 + driveDetune01 * 10.0;
-        lofiCounter += 1.0;
-        if (lofiCounter >= holdInterval)
-        {
-            lofiCounter -= holdInterval;
-            const double levels = std::pow(2.0, 10.0 - driveDetune01 * 4.5);
-            lofiHoldL = std::round(tap[0] * levels) / levels;
-            lofiHoldR = std::round(tap[1] * levels) / levels;
-        }
-        echoToneHp[0].setHighpass(sr, 260.0, 0.707);
-        echoToneHp[1].setHighpass(sr, 260.0, 0.707);
-        echoToneLp[0].setLowpass(sr, 3400.0, 0.707);
-        echoToneLp[1].setLowpass(sr, 3400.0, 0.707);
-        tap[0] = echoToneLp[0].process(echoToneHp[0].process(lofiHoldL));
-        tap[1] = echoToneLp[1].process(echoToneHp[1].process(lofiHoldR));
     }
 
     // SPREAD (0..100%): morphs stereo delay into 4-voice Hadamard + allpass diffused feedback network
@@ -702,18 +996,21 @@ void Processor::processEchoSample(double inL, double inR,
         hadamard4(diffused);
     }
 
+    double echoInstEnergy = 0.0;
     for (int v = 0; v < kEchoVoices; ++v)
     {
-        const double blended = tap[static_cast<size_t>(v)] * (1.0 - spread01)
-                             + diffused[static_cast<size_t>(v)] * spread01;
-        echoFeedbackState[static_cast<size_t>(v)] = sanitize(blended);
+        const auto idx = static_cast<size_t>(v);
+        const double blended = tap[idx] * (1.0 - spread01) + diffused[idx] * spread01;
+        echoFeedbackState[idx] = sanitize(blended);
+        echoInstEnergy += echoFeedbackState[idx] * echoFeedbackState[idx];
     }
+    echoInstEnergy *= 0.25;
+    echoFreezeRmsSq += freezeRmsCoeff * (echoInstEnergy - echoFreezeRmsSq);
 
     double eL = echoFeedbackState[0] * (1.0 - 0.35 * spread01) + echoFeedbackState[2] * (0.35 * spread01);
     double eR = echoFeedbackState[1] * (1.0 - 0.35 * spread01) + echoFeedbackState[3] * (0.35 * spread01);
 
     // Color EQ + DC block
-    updateEchoFilters(colorMode);
     eL = echoColorHigh[0].process(echoColorLow[0].process(eL));
     eR = echoColorHigh[1].process(echoColorLow[1].process(eR));
 
@@ -770,6 +1067,9 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     const double echoFeedback = nbundle::dsp::loadFloat(apvts, params::kEchoFeedback, 38.0f) * 0.01;
     const double echoSpread = nbundle::dsp::loadFloat(apvts, params::kEchoSpread, 30.0f) * 0.01;
     const double echoDriveDetune = nbundle::dsp::loadFloat(apvts, params::kEchoDriveDetune, 20.0f) * 0.01;
+    const double echoHpf = nbundle::dsp::loadFloat(apvts, params::kEchoHpf, 20.0f);
+    const double echoLpf = nbundle::dsp::loadFloat(apvts, params::kEchoLpf, 20000.0f);
+    const int echoTimeMode = nbundle::dsp::loadInt(apvts, params::kEchoTimeMode, 0);
     const double echoOffset = nbundle::dsp::loadFloat(apvts, params::kEchoOffset, 0.0f);
     const double baseDelayMsR = (echoSync && echoSyncDivR > 0)
         ? std::clamp(nbundle::dsp::syncDivisionToMs(echoSyncDivR - 1, hostBpm), 1.0, 2000.0)
@@ -780,9 +1080,12 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     const double echoLevelTarget = nbundle::dsp::loadFloat(apvts, params::kEchoLevel, 65.0f) * 0.01;
 
     // Master params
+    const double crossSendTarget = nbundle::dsp::loadFloat(apvts, params::kCrossSend, 100.0f) * 0.01;
     const double mixTarget = nbundle::dsp::loadFloat(apvts, params::kMix, 42.0f) * 0.01;
     const double widthTarget = nbundle::dsp::loadFloat(apvts, params::kWidth, 100.0f) * 0.01;
     const double duckAmount = nbundle::dsp::loadFloat(apvts, params::kDuck, 15.0f) * 0.01;
+    const int duckTarget = nbundle::dsp::loadInt(apvts, params::kDuckTarget, 0);
+    const double duckReleaseMs = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kDuckRelease, 140.0f)), 20.0, 500.0);
     const double outGainTarget = nbundle::dsp::dbToLin(nbundle::dsp::loadFloat(apvts, params::kOutput, 0.0f));
     const bool killDry = nbundle::dsp::loadBool(apvts, params::kKillDry, false);
     const bool extSc = nbundle::dsp::loadBool(apvts, params::kExtSc, false);
@@ -791,9 +1094,12 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     const float* scR = (hasSc && sidechainBuffer->getNumChannels() > 1) ? sidechainBuffer->getReadPointer(1) : scL;
 
     updateReverbFilters(colorMode, revHpf, revLpf);
+    updateEchoFilters(colorMode);
+    updateEchoToneFilters(echoMode, echoDriveDetune);
+    updateEchoFeedbackFilters(echoHpf, echoLpf);
 
     const double duckAtkCoeff = 1.0 - std::exp(-1.0 / (sr * 0.004));
-    const double duckRelCoeff = 1.0 - std::exp(-1.0 / (sr * 0.140));
+    const double duckRelCoeff = 1.0 - std::exp(-1.0 / (sr * (duckReleaseMs * 0.001)));
 
     float peakInL = 0.0f, peakInR = 0.0f;
     float peakOutL = 0.0f, peakOutR = 0.0f;
@@ -819,11 +1125,12 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             continue;
         }
 
-        smoothMix += 0.002 * (mixTarget - smoothMix);
-        smoothWidth += 0.002 * (widthTarget - smoothWidth);
-        smoothOutGain += 0.002 * (outGainTarget - smoothOutGain);
-        smoothRevLvl += 0.002 * (revLevelTarget - smoothRevLvl);
-        smoothEchoLvl += 0.002 * (echoLevelTarget - smoothEchoLvl);
+        smoothMix       += paramSmoothCoeff * (mixTarget - smoothMix);
+        smoothWidth     += paramSmoothCoeff * (widthTarget - smoothWidth);
+        smoothOutGain   += paramSmoothCoeff * (outGainTarget - smoothOutGain);
+        smoothRevLvl    += paramSmoothCoeff * (revLevelTarget - smoothRevLvl);
+        smoothEchoLvl   += paramSmoothCoeff * (echoLevelTarget - smoothEchoLvl);
+        smoothCrossSend += paramSmoothCoeff * (crossSendTarget - smoothCrossSend);
 
         double echoOutL = 0.0, echoOutR = 0.0;
         double revOutL = 0.0, revOutR = 0.0;
@@ -831,12 +1138,12 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         if (routing == 0)
         {
             // ECHO > REV
-            processEchoSample(dryL, dryR, echoMode, colorMode, delayMs, delayMsR,
-                              echoFeedback, echoSpread, echoDriveDetune,
+            processEchoSample(dryL, dryR, echoMode, colorMode, echoTimeMode, delayMs, delayMsR,
+                              echoFeedback, echoSpread, echoDriveDetune, echoHpf, echoLpf,
                               echoPingPong, echoFreeze,
                               echoOutL, echoOutR);
-            const double revInL = dryL + echoOutL * smoothEchoLvl;
-            const double revInR = dryR + echoOutR * smoothEchoLvl;
+            const double revInL = dryL + echoOutL * smoothEchoLvl * smoothCrossSend;
+            const double revInR = dryR + echoOutR * smoothEchoLvl * smoothCrossSend;
             processReverbSample(revInL, revInR, revMode, colorMode,
                                 revDecay, revPreDelay, revSize, revModRate, revModDepth,
                                 freezeOn, revDiffusion, revShimmer, revShimmerPitch, revOutL, revOutR);
@@ -847,18 +1154,18 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             processReverbSample(dryL, dryR, revMode, colorMode,
                                 revDecay, revPreDelay, revSize, revModRate, revModDepth,
                                 freezeOn, revDiffusion, revShimmer, revShimmerPitch, revOutL, revOutR);
-            const double echoInL = dryL + revOutL * smoothRevLvl;
-            const double echoInR = dryR + revOutR * smoothRevLvl;
-            processEchoSample(echoInL, echoInR, echoMode, colorMode, delayMs, delayMsR,
-                              echoFeedback, echoSpread, echoDriveDetune,
+            const double echoInL = dryL + revOutL * smoothRevLvl * smoothCrossSend;
+            const double echoInR = dryR + revOutR * smoothRevLvl * smoothCrossSend;
+            processEchoSample(echoInL, echoInR, echoMode, colorMode, echoTimeMode, delayMs, delayMsR,
+                              echoFeedback, echoSpread, echoDriveDetune, echoHpf, echoLpf,
                               echoPingPong, echoFreeze,
                               echoOutL, echoOutR);
         }
         else
         {
             // PARALLEL
-            processEchoSample(dryL, dryR, echoMode, colorMode, delayMs, delayMsR,
-                              echoFeedback, echoSpread, echoDriveDetune,
+            processEchoSample(dryL, dryR, echoMode, colorMode, echoTimeMode, delayMs, delayMsR,
+                              echoFeedback, echoSpread, echoDriveDetune, echoHpf, echoLpf,
                               echoPingPong, echoFreeze,
                               echoOutL, echoOutR);
             processReverbSample(dryL, dryR, revMode, colorMode,
@@ -869,16 +1176,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         blockRevEnv = std::max(blockRevEnv, static_cast<float>(std::max(std::abs(revOutL), std::abs(revOutR))));
         blockEchoEnv = std::max(blockEchoEnv, static_cast<float>(std::max(std::abs(echoOutL), std::abs(echoOutR))));
 
-        double wetL = echoOutL * smoothEchoLvl + revOutL * smoothRevLvl;
-        double wetR = echoOutR * smoothEchoLvl + revOutR * smoothRevLvl;
-
-        // Stereo Width (-100%..+200%)
-        const double mid = 0.5 * (wetL + wetR);
-        const double side = 0.5 * (wetL - wetR) * smoothWidth;
-        wetL = mid + side;
-        wetR = mid - side;
-
-        // Self-Ducking (or External Sidechain)
+        // Self-Ducking (or External Sidechain) with Target (0=BOTH, 1=REV, 2=ECHO)
         const double det = hasSc
             ? std::max(std::abs(static_cast<double>(scL[i])), std::abs(static_cast<double>(scR[i])))
             : std::max(std::abs(dryL), std::abs(dryR));
@@ -888,8 +1186,17 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         const double duckGain = nbundle::dsp::dbToLin(-duckDb);
         maxDuckGrDb = std::max(maxDuckGrDb, static_cast<float>(duckDb));
 
-        wetL *= duckGain;
-        wetR *= duckGain;
+        const double revDuckGain  = (duckTarget == 2) ? 1.0 : duckGain;
+        const double echoDuckGain = (duckTarget == 1) ? 1.0 : duckGain;
+
+        double wetL = echoOutL * smoothEchoLvl * echoDuckGain + revOutL * smoothRevLvl * revDuckGain;
+        double wetR = echoOutR * smoothEchoLvl * echoDuckGain + revOutR * smoothRevLvl * revDuckGain;
+
+        // Stereo Width (-100%..+200%)
+        const double mid = 0.5 * (wetL + wetR);
+        const double side = 0.5 * (wetL - wetR) * smoothWidth;
+        wetL = mid + side;
+        wetR = mid - side;
 
         const double dryMix = killDry ? 0.0 : (1.0 - smoothMix);
         const double wetMix = killDry ? 1.0 : smoothMix;

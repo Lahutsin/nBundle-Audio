@@ -27,6 +27,11 @@ inline constexpr const char* width        = "width";
 inline constexpr const char* mix          = "mix";
 inline constexpr const char* freeze       = "freeze";
 inline constexpr const char* killDry      = "killDry";
+inline constexpr const char* extSc        = "extSc";
+inline constexpr const char* mixLock      = "mixLock";
+inline constexpr const char* outputGain   = "outputGain";
+inline constexpr const char* erLevel      = "erLevel";
+inline constexpr const char* bassMult     = "bassMult";
 
 inline constexpr int kModeCount = 5;
 inline constexpr std::array<const char*, kModeCount> kModeNames {
@@ -151,6 +156,24 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
 
     p.push_back(std::make_unique<juce::AudioParameterBool>(
         juce::ParameterID { killDry, 1 }, "Kill Dry", false));
+
+    p.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID { extSc, 1 }, "Ext Sidechain", false));
+
+    p.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID { mixLock, 1 }, "Mix Lock", false));
+
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { outputGain, 1 }, "Output Gain",
+        juce::NormalisableRange<float>(-12.0f, 12.0f, 0.1f), 0.0f));
+
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { erLevel, 1 }, "ER Level",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.5f), 50.0f));
+
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { bassMult, 1 }, "Bass Decay Mult",
+        makeLog(0.5f, 2.0f, 1.0f), 1.0f));
 
     return { p.begin(), p.end() };
 }

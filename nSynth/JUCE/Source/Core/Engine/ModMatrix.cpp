@@ -196,6 +196,8 @@ void ModMatrixData::updateDerived() noexcept
         activeSlots[(size_t) activeSlotCount++] = (uint8_t) i;
         modulated[(size_t) slot.destination] = true;
         sourceUsed[(size_t) slot.source] = true;
+        if (slot.viaSource >= 0 && slot.viaSource < sourceCount)
+            sourceUsed[(size_t) slot.viaSource] = true;
         slotOnLayer[(size_t) i] = ModMatrix::isLayerDestination (slot.destination);
         if (slotOnLayer[(size_t) i])
             anyLayerDestination = true;
@@ -235,17 +237,21 @@ ModSlot ModMatrix::getSlot (int index) const noexcept
     return index >= 0 && index < ModMatrixData::kMaxSlots ? data.slots[(size_t) index] : ModSlot {};
 }
 
-int ModMatrix::addRoute (ModSource source, int destination, float amount, bool bipolar, float curve)
+int ModMatrix::addRoute (ModSource source, int destination, float amount, bool bipolar, float curve,
+                         int viaSource, float viaAmount)
 {
     const std::lock_guard<std::recursive_mutex> edit (editLock);
-    if (! inRange (source, ModMatrixData::sourceCount) || ! isModulatable (destination) || ! std::isfinite (amount))
+    const bool viaOk = viaSource == -1 || inRange ((ModSource) viaSource, ModMatrixData::sourceCount);
+    if (! inRange (source, ModMatrixData::sourceCount) || ! isModulatable (destination)
+        || ! std::isfinite (amount) || ! viaOk || ! std::isfinite (viaAmount))
         return -1;
     for (int i = 0; i < ModMatrixData::kMaxSlots; ++i)
     {
         auto& slot = data.slots[(size_t) i];
-        if (slot.source == (int) source && slot.destination == destination)
+        if (slot.source == (int) source && slot.destination == destination && slot.viaSource == viaSource)
         {
             slot.amount = boundedAmount (amount);
+            slot.viaAmount = juce::jlimit (0.0f, 1.0f, viaAmount);
             publish();
             return i;
         }
@@ -255,7 +261,8 @@ int ModMatrix::addRoute (ModSource source, int destination, float amount, bool b
         auto& slot = data.slots[(size_t) i];
         if (slot.isEmpty())
         {
-            slot = { (int) source, destination, boundedAmount (amount), juce::jlimit (-1.0f, 1.0f, curve), bipolar };
+            slot = { (int) source, destination, boundedAmount (amount), juce::jlimit (-1.0f, 1.0f, curve), bipolar,
+                     viaSource, juce::jlimit (0.0f, 1.0f, viaAmount) };
             publish();
             return i;
         }
@@ -271,12 +278,15 @@ bool ModMatrix::setSlot (int index, const ModSlot& slot)
     // A slot may be half-filled while it is being edited (source chosen, destination not yet).
     const bool sourceOk = slot.source == -1 || inRange ((ModSource) slot.source, ModMatrixData::sourceCount);
     const bool destinationOk = slot.destination == -1 || isModulatable (slot.destination);
-    if (! sourceOk || ! destinationOk || ! std::isfinite (slot.amount) || ! std::isfinite (slot.curve))
+    const bool viaOk = slot.viaSource == -1 || inRange ((ModSource) slot.viaSource, ModMatrixData::sourceCount);
+    if (! sourceOk || ! destinationOk || ! viaOk || ! std::isfinite (slot.amount)
+        || ! std::isfinite (slot.curve) || ! std::isfinite (slot.viaAmount))
         return false;
     auto& target = data.slots[(size_t) index];
     target = slot;
     target.amount = boundedAmount (slot.amount);
     target.curve = juce::jlimit (-1.0f, 1.0f, slot.curve);
+    target.viaAmount = juce::jlimit (0.0f, 1.0f, slot.viaAmount);
     publish();
     return true;
 }
@@ -333,7 +343,8 @@ int ModMatrix::findRoute (int source, int destination) const noexcept
     for (int i = 0; i < ModMatrixData::kMaxSlots; ++i)
     {
         const auto& slot = data.slots[(size_t) i];
-        if (slot.source == source && slot.destination == destination && ! slot.bipolar && juce::exactlyEqual (slot.curve, 0.0f))
+        if (slot.source == source && slot.destination == destination && ! slot.bipolar
+            && juce::exactlyEqual (slot.curve, 0.0f) && slot.viaSource < 0)
             return i;
     }
     return -1;
@@ -499,6 +510,11 @@ bool ModMatrix::removeMseg (int index)
         auto moved = slot;
         if (mseg > index)
             moved.source = (int) msegSource (mseg - 1);
+        const int viaMseg = moved.viaSource >= 0 ? msegIndexOf ((ModSource) moved.viaSource) : -1;
+        if (viaMseg == index)
+            moved.viaSource = -1;
+        else if (viaMseg > index)
+            moved.viaSource = (int) msegSource (viaMseg - 1);
         data.slots[(size_t) kept++] = moved;
     }
     for (int i = kept; i < ModMatrixData::kMaxSlots; ++i)
@@ -569,6 +585,10 @@ juce::ValueTree ModMatrix::toValueTree (int layerIndex) const
             node.setProperty ("curve", slot.curve, nullptr);
         if (slot.bipolar)
             node.setProperty ("bipolar", true, nullptr);
+        if (slot.viaSource >= 0)
+            node.setProperty ("viaSource", slot.viaSource, nullptr);
+        if (! juce::exactlyEqual (slot.viaAmount, 1.0f))
+            node.setProperty ("viaAmount", slot.viaAmount, nullptr);
         tree.addChild (node, -1, nullptr);
     }
     for (int m = 0; m < ModMatrixData::kMacros; ++m)
@@ -666,12 +686,17 @@ bool ModMatrix::restoreFromValueTree (const juce::ValueTree& tree, juce::String*
                 const int destination = findLayerSpecIndex (node.getProperty ("dest").toString());
                 const float amount = (float) node.getProperty ("amount", 2.0f);
                 const float curve = (float) node.getProperty ("curve", 0.0f);
-                if (source < 0 || source >= ModMatrixData::sourceCount || ! std::isfinite (amount) || amount < -1.0f || amount > 1.0f
-                    || ! std::isfinite (curve) || curve < -1.0f || curve > 1.0f)
+                const int viaSource = (int) node.getProperty ("viaSource", -1);
+                const float viaAmount = (float) node.getProperty ("viaAmount", 1.0f);
+                const bool viaOk = viaSource == -1 || (viaSource >= 0 && viaSource < ModMatrixData::sourceCount);
+                if (source < 0 || source >= ModMatrixData::sourceCount || ! viaOk
+                    || ! std::isfinite (amount) || amount < -1.0f || amount > 1.0f
+                    || ! std::isfinite (curve) || curve < -1.0f || curve > 1.0f
+                    || ! std::isfinite (viaAmount) || viaAmount < 0.0f || viaAmount > 1.0f)
                     return fail ("Modulation matrix contains an invalid slot.");
                 if (! isModulatable (destination))
                     continue; // a destination of a newer version: skipped
-                if (! addSlot ({ source, destination, amount, curve, (bool) node.getProperty ("bipolar", false) }))
+                if (! addSlot ({ source, destination, amount, curve, (bool) node.getProperty ("bipolar", false), viaSource, viaAmount }))
                     return fail ("Modulation matrix contains more slots than supported.");
             }
             else if (node.hasType ("MACRO"))
@@ -744,8 +769,8 @@ struct DestinationTables
         {
             const auto& spec = specs[d];
             const juce::String suffix (spec.suffix);
-            // Read only when a note starts: modulating them would not be heard.
-            modulatable[d] = spec.kind == Kind::floatParam && spec.section != Section::macros
+            // Read only when a note starts (or layer-level arpeggiator timing): modulating them would not be heard per voice.
+            modulatable[d] = spec.kind == Kind::floatParam && spec.section != Section::macros && spec.section != Section::arp
                           && suffix != pid::stereoWidth && suffix != pid::velCurve;
             for (auto layerSection : { Section::fx, Section::delay, Section::reverb, Section::fxDistortion, Section::fxEq,
                                        Section::fxCompressor, Section::fxPhaser, Section::fxFlanger })

@@ -13,13 +13,16 @@ inline constexpr const char* lookahead    = "lookahead";
 inline constexpr const char* attack       = "attack";
 inline constexpr const char* release      = "release";
 inline constexpr const char* autoRelease  = "autoRelease";
-inline constexpr const char* channelLink  = "channelLink";
-inline constexpr const char* punch        = "punch";
-inline constexpr const char* truePeak     = "truePeak";
-inline constexpr const char* dither       = "dither";
-inline constexpr const char* unity        = "unity";
-inline constexpr const char* delta        = "delta";
-inline constexpr const char* oversampling = "oversampling";
+inline constexpr const char* channelLink   = "channelLink";
+inline constexpr const char* transientLink = "transientLink";
+inline constexpr const char* punch         = "punch";
+inline constexpr const char* truePeak      = "truePeak";
+inline constexpr const char* dither        = "dither";
+inline constexpr const char* ditherShape   = "ditherShape";
+inline constexpr const char* lufsTarget    = "lufsTarget";
+inline constexpr const char* unity         = "unity";
+inline constexpr const char* delta         = "delta";
+inline constexpr const char* oversampling  = "oversampling";
 
 inline constexpr int kAlgoCount = 5;
 inline constexpr std::array<const char*, kAlgoCount> kAlgoNames {
@@ -29,6 +32,19 @@ inline constexpr std::array<const char*, kAlgoCount> kAlgoNames {
 inline constexpr int kDitherCount = 3;
 inline constexpr std::array<const char*, kDitherCount> kDitherNames {
     "OFF", "16-BIT", "24-BIT"
+};
+
+inline constexpr int kDitherShapeCount = 3;
+inline constexpr std::array<const char*, kDitherShapeCount> kDitherShapeNames {
+    "FLAT", "MILD", "AGGR"
+};
+
+inline constexpr int kLufsTargetCount = 5;
+inline constexpr std::array<const char*, kLufsTargetCount> kLufsTargetNames {
+    "OFF", "-14", "-16", "-9", "-23"
+};
+inline constexpr std::array<float, kLufsTargetCount> kLufsTargetValues {
+    0.0f, -14.0f, -16.0f, -9.0f, -23.0f
 };
 
 inline constexpr int kOsCount = 4;
@@ -74,7 +90,11 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     p.push_back(std::make_unique<APB>(juce::ParameterID(autoRelease, 1), "Auto Release", true));
 
     p.push_back(std::make_unique<APF>(
-        juce::ParameterID(channelLink, 1), "Channel Link",
+        juce::ParameterID(channelLink, 1), "Release Link",
+        NR(0.0f, 100.0f, 1.0f, 1.0f), 100.0f));
+
+    p.push_back(std::make_unique<APF>(
+        juce::ParameterID(transientLink, 1), "Transient Link",
         NR(0.0f, 100.0f, 1.0f, 1.0f), 100.0f));
 
     p.push_back(std::make_unique<APF>(
@@ -86,6 +106,14 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     p.push_back(std::make_unique<APC>(
         juce::ParameterID(dither, 1), "Dither",
         juce::StringArray { "OFF", "16-BIT", "24-BIT" }, 0));
+
+    p.push_back(std::make_unique<APC>(
+        juce::ParameterID(ditherShape, 1), "Dither Shape",
+        juce::StringArray { "FLAT", "MILD", "AGGRESSIVE" }, 0));
+
+    p.push_back(std::make_unique<APC>(
+        juce::ParameterID(lufsTarget, 1), "LUFS Target",
+        juce::StringArray { "OFF", "-14 LUFS", "-16 LUFS", "-9 LUFS", "-23 LUFS" }, 0));
 
     p.push_back(std::make_unique<APB>(juce::ParameterID(unity, 1), "Unity Monitor", false));
     p.push_back(std::make_unique<APB>(juce::ParameterID(delta, 1), "Delta", false));

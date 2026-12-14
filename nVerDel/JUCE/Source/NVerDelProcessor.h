@@ -137,14 +137,17 @@ private:
                              double& outL, double& outR) noexcept;
 
     void processEchoSample(double inL, double inR,
-                           int echoMode, int colorMode,
+                           int echoMode, int colorMode, int echoTimeMode,
                            double delayMs, double delayMsR, double feedback01,
                            double spread01, double driveDetune01,
+                           double echoHpfHz, double echoLpfHz,
                            bool pingPong, bool echoFreeze,
                            double& outL, double& outR) noexcept;
 
     void updateReverbFilters(int colorMode, double hpfHz, double lpfHz) noexcept;
     void updateEchoFilters(int colorMode) noexcept;
+    void updateEchoToneFilters(int echoMode, double driveDetune01) noexcept;
+    void updateEchoFeedbackFilters(double hpfHz, double lpfHz) noexcept;
     static double hannWindow(double p) noexcept;
 
     double sr { 48000.0 };
@@ -162,6 +165,12 @@ private:
     double nonlinEnv { 0.0 };
     double nonlinPeak { 0.0 };
     double nonlinHold { 0.0 };
+    double smoothPreDelayMs { 18.0 };
+    double revFreezeMix { 0.0 };
+    double revFreezeRmsSq { 0.0 };
+    double revFreezeTargetRms { 0.0 };
+    double revFreezeCaptureTimer { 0.0 };
+    bool lastRevFreeze { false };
 
     nbundle::dsp::Biquad64 revHpfL, revHpfR, revLpfL, revLpfR;
     nbundle::dsp::Biquad64 revColorLowL, revColorLowR, revColorHighL, revColorHighR;
@@ -172,34 +181,57 @@ private:
     std::array<double, kEchoVoices> echoFeedbackState {};
     std::array<double, kEchoVoices> echoLfoPhase {};
     std::array<AllpassLine, 4> echoSpreadAp;
-    std::array<nbundle::dsp::AdaaTanh, 2> tapeSat;
-    std::array<nbundle::dsp::Biquad64, 2> echoToneLp;
-    std::array<nbundle::dsp::Biquad64, 2> echoToneHp;
+    std::array<nbundle::dsp::AdaaTanh, kEchoVoices> tapeSat;
+    std::array<nbundle::dsp::Biquad64, kEchoVoices> echoToneLp;
+    std::array<nbundle::dsp::Biquad64, kEchoVoices> echoToneHp;
+    std::array<nbundle::dsp::Biquad64, kEchoVoices> echoFbHpf;
+    std::array<nbundle::dsp::Biquad64, kEchoVoices> echoFbLpf;
     std::array<nbundle::dsp::Biquad64, 2> echoColorLow;
     std::array<nbundle::dsp::Biquad64, 2> echoColorHigh;
     nbundle::dsp::DcBlocker echoDcL, echoDcR;
 
-    // Reverse / Pitch / LoFi state
+    // Reverse / Pitch / LoFi / Freeze / Time-Fade state
     PitchGrainHead pitchL, pitchR;
     double revHeadPhaseA { 0.0 };
     double revHeadPhaseB { 0.5 };
-    double lofiHoldL { 0.0 }, lofiHoldR { 0.0 };
+    std::array<double, kEchoVoices> lofiHold {};
     double lofiCounter { 0.0 };
     double smoothDelayMs { 375.0 };
     double smoothDelayMsR { 375.0 };
+    double fadeCurMs { 375.0 };
+    double fadeCurMsR { 375.0 };
+    double fadeNextMs { 375.0 };
+    double fadeNextMsR { 375.0 };
+    double fadePos { 1.0 };
+    bool fadeActive { false };
+    double echoFreezeMix { 0.0 };
+    double echoFreezeRmsSq { 0.0 };
+    double echoFreezeTargetRms { 0.0 };
+    double echoFreezeCaptureTimer { 0.0 };
+    bool lastEchoFreeze { false };
 
-    // Global ducking & smoothing
+    // Global ducking & sample-rate-independent smoothing
     double duckEnv { 0.0 };
     double smoothMix { 0.42 };
     double smoothWidth { 1.0 };
     double smoothOutGain { 1.0 };
     double smoothRevLvl { 0.75 };
     double smoothEchoLvl { 0.65 };
+    double smoothCrossSend { 1.0 };
+    double delaySmoothCoeff { 0.0025 };
+    double preDelaySmoothCoeff { 0.002 };
+    double paramSmoothCoeff { 0.002 };
+    double freezeSmoothCoeff { 0.0014 };
+    double freezeRmsCoeff { 0.0002 };
 
     // Cached filter params
     int lastRevColor { -1 };
     double lastRevHpf { -1.0 }, lastRevLpf { -1.0 };
     int lastEchoColor { -1 };
+    int lastToneEchoMode { -1 };
+    double lastToneDriveDetune { -1.0 };
+    double lastEchoHpf { -1.0 }, lastEchoLpf { -1.0 };
+    bool echoFbHpfActive { false }, echoFbLpfActive { false };
 
     // Metering & history
     std::atomic<float> meterInL { -72.0f }, meterInR { -72.0f };

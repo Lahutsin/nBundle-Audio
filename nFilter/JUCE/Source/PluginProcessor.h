@@ -23,7 +23,7 @@ public:
     bool hasEditor() const override { return true; }
 
     const juce::String getName() const override { return "nFilter"; }
-    bool acceptsMidi() const override { return false; }
+    bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
     double getTailLengthSeconds() const override { return 0.25; }
@@ -69,6 +69,7 @@ private:
     juce::ValueTree slotAState;
     juce::ValueTree slotBState;
     nbundle::dsp::OutputSafetyGuard safetyGuard;
+    nbundle::dsp::AsyncLatencyReporter latencyReporter { *this };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NFilterAudioProcessor)
 };

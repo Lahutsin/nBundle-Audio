@@ -35,6 +35,9 @@ public:
         float morph { 0.0f };        // effective PWM/WAVE morph 0..1
         int altA { 0 }, altB { 1 };  // 0-based
         bool mirrorDetune { false }; // right channel of a binaural super voice
+        Dds1WaveScan waveScan { Dds1WaveScan::off };
+        Dds1WarpMode warpMode { Dds1WarpMode::bend };
+        float warp { 0.0f };         // phase warp -1..+1 (0 = bypass)
     };
 
     // Called at note-on: SUPER 1/2 resets the DDS1 phase. Otherwise free-running.
@@ -54,6 +57,8 @@ public:
 
 private:
     float readWave (Dds1Wave wave, const MipWavetable::Blend& blend, double phase, const Settings& s, float noiseSample) const noexcept;
+    static double warpPhase (double phase, Dds1WarpMode mode, float warp, float& windowGain) noexcept;
+    static double warpSlopeScale (Dds1WarpMode mode, float warp) noexcept;
     static void advance (double& phase, double inc, WrapEvent* wrap) noexcept;
     const MipWavetable::Blend& blendFor (int core, double increment) noexcept;
 

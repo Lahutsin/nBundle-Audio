@@ -56,6 +56,17 @@ enum class FxModule { distortion = 0, eq, compressor, chorus, phaser, flanger, d
 enum class KeyboardMode { single = 0, dual, split };
 enum class MidiRouting { keyboardMode = 0, channelPerLayer };
 
+// Version 5 additions: DDS1 wavetable scan, phase warp, mono note priority, per-layer arpeggiator.
+enum class Dds1WaveScan { off = 0, scan8, scan16 };
+enum class Dds1WarpMode { bend = 0, fold, sync };
+enum class MonoPriority { last = 0, low, high };
+enum class ArpMode { up = 0, down, upDown, random, played, chord };
+enum class ArpDivision
+{
+    d1_32 = 0, d1_16T, d1_32D, d1_16, d1_8T, d1_16D, d1_8,
+    d1_4T, d1_8D, d1_4, d1_2T, d1_4D, d1_2, d1_2D, d1_1
+};
+
 template <typename E>
 constexpr int toInt (E e) noexcept { return static_cast<int> (e); }
 } // namespace nsynth

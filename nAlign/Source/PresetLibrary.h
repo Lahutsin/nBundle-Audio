@@ -53,5 +53,9 @@ inline void applyPreset(juce::AudioProcessorValueTreeState& apvts, int index)
     nbundle::dsp::setParamPlain(apvts, params::kMix,         p.mix);
     nbundle::dsp::setParamPlain(apvts, params::kTrimDb,      p.trimDb);
     nbundle::dsp::setParamPlain(apvts, params::kAutoTrack,   0.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kDetectMode,  0.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kFocusHpf,    20.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kFocusLpf,    20000.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kMonitorMode, 0.0f);
 }
 } // namespace NAlign::presets

@@ -79,9 +79,70 @@ void Dds1::noteOn (SuperMode mode) noexcept
         resetPhases();
 }
 
+double Dds1::warpPhase (double phase, Dds1WarpMode mode, float warp, float& windowGain) noexcept
+{
+    windowGain = 1.0f;
+    if (std::abs (warp) <= 1.0e-5f)
+        return phase;
+
+    const double w = (double) juce::jlimit (-1.0f, 1.0f, warp);
+    switch (mode)
+    {
+        case Dds1WarpMode::bend:
+        {
+            const double a = w * 0.85;
+            const double k = (1.0 - a) / (1.0 + a);
+            const double denom = phase + (1.0 - phase) * k;
+            return denom > 0.0 ? phase / denom : phase;
+        }
+        case Dds1WarpMode::fold:
+        {
+            if (w >= 0.0)
+            {
+                const double scaled = phase * (1.0 + w * 2.5);
+                const double cycle = std::floor (scaled);
+                const double frac = scaled - cycle;
+                return (((int) cycle) & 1) != 0 ? (1.0 - frac) : frac;
+            }
+            double p = phase + w * 0.35 * std::sin (juce::MathConstants<double>::twoPi * phase);
+            return p - std::floor (p);
+        }
+        case Dds1WarpMode::sync:
+        {
+            const double ratio = 1.0 + std::abs (w) * 4.0;
+            double sp = phase * ratio;
+            sp -= std::floor (sp);
+            if (phase > 0.96)
+                windowGain = (float) (0.5 + 0.5 * std::cos (juce::MathConstants<double>::pi * (phase - 0.96) / 0.04));
+            return w < 0.0 ? (1.0 - sp) : sp;
+        }
+    }
+    return phase;
+}
+
+double Dds1::warpSlopeScale (Dds1WarpMode mode, float warp) noexcept
+{
+    const double absW = std::abs ((double) juce::jlimit (-1.0f, 1.0f, warp));
+    if (absW <= 1.0e-5)
+        return 1.0;
+    switch (mode)
+    {
+        case Dds1WarpMode::bend:
+        {
+            const double a = absW * 0.85;
+            return juce::jmin (4.0, (1.0 + a) / (1.0 - a));
+        }
+        case Dds1WarpMode::fold: return 1.0 + absW * 2.5;
+        case Dds1WarpMode::sync: return 1.0 + absW * 4.0;
+    }
+    return 1.0;
+}
+
 float Dds1::readWave (Dds1Wave wave, const MipWavetable::Blend& blend, double phase, const Settings& s, float noiseSample) const noexcept
 {
-    auto classic = [&] (int index) { return waveBank->classic (index).read (blend, phase); };
+    float windowGain = 1.0f;
+    const double p = warpPhase (phase, s.warpMode, s.warp, windowGain);
+    auto classic = [&] (int index) { return waveBank->classic (index).read (blend, p); };
 
     float a = 0.0f, b = 0.0f;
     switch (wave)
@@ -90,13 +151,26 @@ float Dds1::readWave (Dds1Wave wave, const MipWavetable::Blend& blend, double ph
         case Dds1Wave::saw:      a = classic (1); if (s.morph > 0.0f) b = classic (2); break;
         case Dds1Wave::square:   a = classic (2); if (s.morph > 0.0f) b = classic (3); break;
         case Dds1Wave::triangle: a = classic (3); b = noiseSample; break;
-        case Dds1Wave::noise:    a = noiseSample; if (s.morph > 0.0f) b = waveBank->alt (s.altA).read (blend, phase); break;
+        case Dds1Wave::noise:    a = noiseSample; if (s.morph > 0.0f) b = waveBank->alt (s.altA).read (blend, p); break;
         case Dds1Wave::alt:
-            a = waveBank->alt (s.altA).read (blend, phase);
-            if (s.morph > 0.0f) b = waveBank->alt (s.altB).read (blend, phase);
+            if (s.waveScan != Dds1WaveScan::off)
+            {
+                const int numFrames = s.waveScan == Dds1WaveScan::scan16 ? 16 : 8;
+                const float pos = juce::jlimit (0.0f, 1.0f, s.morph) * (float) (numFrames - 1);
+                const int i0 = (int) pos;
+                const int i1 = juce::jmin (numFrames - 1, i0 + 1);
+                const float frac = pos - (float) i0;
+                const int idx0 = (s.altA + i0) % WaveBank::kNumAltWaves;
+                const int idx1 = (s.altA + i1) % WaveBank::kNumAltWaves;
+                const float v0 = waveBank->alt (idx0).read (blend, p);
+                const float v1 = frac > 0.0f ? waveBank->alt (idx1).read (blend, p) : v0;
+                return (v0 + (v1 - v0) * frac) * windowGain;
+            }
+            a = waveBank->alt (s.altA).read (blend, p);
+            if (s.morph > 0.0f) b = waveBank->alt (s.altB).read (blend, p);
             break;
     }
-    return a + (b - a) * s.morph;
+    return (a + (b - a) * s.morph) * windowGain;
 }
 
 void Dds1::advance (double& phase, double inc, WrapEvent* wrap) noexcept
@@ -124,6 +198,7 @@ float Dds1::process (double frequencyHz, const Settings& s, juce::Random& noise,
     centroidWrap = {};
 
     const double centreInc = frequencyHz / sampleRate;
+    const double slopeScale = warpSlopeScale (s.warpMode, s.warp);
     const float spread = superDetuneCurve (s.detune);
     float centroidGain = 1.0f, sisterGain = 0.0f;
     coreGains (s.superMode, centroidGain, sisterGain);
@@ -139,7 +214,7 @@ float Dds1::process (double frequencyHz, const Settings& s, juce::Random& noise,
         if (s.wave == Dds1Wave::noise && s.morph <= 0.0f)
             return noiseSample;
 
-        return readWave (s.wave, blendFor (kCentroid, centreInc), phase, s, noiseSample);
+        return readWave (s.wave, blendFor (kCentroid, centreInc * slopeScale), phase, s, noiseSample);
     }
 
     alignas (16) float coreOut[8] {};
@@ -159,7 +234,7 @@ float Dds1::process (double frequencyHz, const Settings& s, juce::Random& noise,
         const float gain = isCentroid ? centroidGain : sisterGain;
         coreGain[core] = gain;
         if (gain > 0.0f)
-            coreOut[core] = readWave (s.wave, blendFor (core, inc), phase, s, noiseSample);
+            coreOut[core] = readWave (s.wave, blendFor (core, inc * slopeScale), phase, s, noiseSample);
     }
 
     if (s.wave == Dds1Wave::noise && s.morph <= 0.0f)

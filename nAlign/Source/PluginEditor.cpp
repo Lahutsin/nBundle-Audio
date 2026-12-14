@@ -57,6 +57,8 @@ void AlignOledDisplay::paint(juce::Graphics& g)
 
     auto& apvts = processor.getState();
     const int mode = nbundle::dsp::loadInt(apvts, NAlign::params::kMode, 0);
+    const int detectMode = nbundle::dsp::loadInt(apvts, NAlign::params::kDetectMode, 0);
+    const bool pdcOn = nbundle::dsp::loadBool(apvts, NAlign::params::kPdcMode, false);
     const double delayMs = static_cast<double>(nbundle::dsp::loadFloat(apvts, NAlign::params::kDelayMs, 0.0f));
     const double fineSamples = static_cast<double>(nbundle::dsp::loadFloat(apvts, NAlign::params::kFineSamples, 0.0f));
     const double totalDelayMs = delayMs + (fineSamples / std::max(8000.0, latestMeters.sampleRate)) * 1000.0;
@@ -64,11 +66,13 @@ void AlignOledDisplay::paint(juce::Graphics& g)
     // Top OLED status strip (y = 8..28)
     {
         const juce::String modeStr = (mode == 0)
-            ? "MODE: STEREO L/R (REF L -> TGT R)"
+            ? "MODE: STEREO L/R"
             : (latestMeters.extSidechainActive ? "MODE: EXT SIDECHAIN (ACTIVE)" : "MODE: EXT SIDECHAIN (NO SC)");
+        const juce::String statusStr = modeStr + "  |  " + (pdcOn ? "PDC +/-20ms" : "ZERO LAT")
+            + "  |  " + (detectMode == 0 ? "GCC-PHAT" : "BROADBAND");
         g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
         g.setColour(mode == 1 && !latestMeters.extSidechainActive ? kAmber : kGold);
-        g.drawText(modeStr, 14, 8, 320, 18, juce::Justification::centredLeft);
+        g.drawText(statusStr, 14, 8, 430, 18, juce::Justification::centredLeft);
 
         juce::String detStr = "DETECTOR: WAITING FOR SIGNAL";
         juce::Colour detCol = kTextMuted;
@@ -79,7 +83,7 @@ void AlignOledDisplay::paint(juce::Graphics& g)
             detCol = kEmerald;
         }
         g.setColour(detCol);
-        g.drawText(detStr, 340, 8, getWidth() - 354, 18, juce::Justification::centredRight);
+        g.drawText(detStr, 450, 8, getWidth() - 464, 18, juce::Justification::centredRight);
 
         g.setColour(kCardBorder.withAlpha(0.7f));
         g.drawHorizontalLine(30, 10.0f, b.getWidth() - 10.0f);
@@ -148,7 +152,10 @@ void AlignOledDisplay::paint(juce::Graphics& g)
 
         g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
         g.setColour(kTextMuted);
-        g.drawText("CROSS-CORRELATION (-20..+20 ms)", corrPlot.getX() + 10.0f, corrPlot.getY() + 3.0f,
+        const juce::String corrTitle = (detectMode == 0)
+            ? "FFT GCC-PHAT (-20..+20 ms)"
+            : "CROSS-CORRELATION (-20..+20 ms)";
+        g.drawText(corrTitle, corrPlot.getX() + 10.0f, corrPlot.getY() + 3.0f,
                    corrPlot.getWidth() - 20.0f, 14.0f, juce::Justification::centredLeft);
 
         g.setFont(juce::Font(juce::FontOptions(8.5f)));
@@ -217,7 +224,6 @@ void AlignOledDisplay::paint(juce::Graphics& g)
         g.drawText("WAVEFORM", waveZone.getX() + 8.0f, waveZone.getY() + 3.0f,
                    90.0f, 14.0f, juce::Justification::centredLeft);
 
-        // Legend: REF (Cyan) | TGT (Gold)
         g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
         g.setColour(kCyan);
         g.drawText("REF", waveZone.getRight() - 62.0f, waveZone.getY() + 3.0f, 26.0f, 14.0f, juce::Justification::centredRight);
@@ -288,7 +294,6 @@ void AlignOledDisplay::paint(juce::Graphics& g)
         g.drawLine(cx - rad, cy, cx + rad, cy, 0.8f);
         g.drawLine(cx, cy - rad, cx, cy + rad, 0.8f);
 
-        // Find peak to auto-scale scope cleanly
         float peak = 0.05f;
         for (int i = 0; i < NAlign::Processor::kScopeSize; ++i)
         {
@@ -302,7 +307,6 @@ void AlignOledDisplay::paint(juce::Graphics& g)
         {
             const float r = scopeRef[static_cast<size_t>(i)] * gain;
             const float t = scopeTgt[static_cast<size_t>(i)] * gain;
-            // 45 deg rotation: x = (r - t) * 0.707, y = (r + t) * 0.707 (vertical = in-phase)
             const float px = cx + (r - t) * 0.7071f * rad;
             const float py = cy - (r + t) * 0.7071f * rad;
             if (i == 0)
@@ -401,6 +405,10 @@ NAlignAudioProcessorEditor::NAlignAudioProcessorEditor(NAlignAudioProcessor& p)
     };
     addAndMakeVisible(redoBtn);
 
+    pdcModeBtn.getProperties().set("accent", "eab354");
+    pdcModeAtt = std::make_unique<ButtonAttachment>(apvts, NAlign::params::kPdcMode, pdcModeBtn);
+    addAndMakeVisible(pdcModeBtn);
+
     autoAlignBtn.getProperties().set("accent", "eab354");
     autoAlignBtn.getProperties().set("solidOn", true);
     autoAlignBtn.setToggleState(true, juce::dontSendNotification);
@@ -410,6 +418,16 @@ NAlignAudioProcessorEditor::NAlignAudioProcessorEditor(NAlignAudioProcessor& p)
         refreshControlStates();
     };
     addAndMakeVisible(autoAlignBtn);
+
+    autoPhaseBtn.getProperties().set("accent", "4ea8e8");
+    autoPhaseBtn.getProperties().set("solidOn", true);
+    autoPhaseBtn.setToggleState(true, juce::dontSendNotification);
+    autoPhaseBtn.onClick = [this]
+    {
+        processor.applyAutoPhase();
+        refreshControlStates();
+    };
+    addAndMakeVisible(autoPhaseBtn);
 
     autoTrackBtn.getProperties().set("accent", "42c288");
     autoTrackAtt = std::make_unique<ButtonAttachment>(apvts, NAlign::params::kAutoTrack, autoTrackBtn);
@@ -442,7 +460,7 @@ NAlignAudioProcessorEditor::NAlignAudioProcessorEditor(NAlignAudioProcessor& p)
         addAndMakeVisible(s);
     };
 
-    // Card 1: Time & Polarity
+    // Card 1: Time, Polarity & Detector
     for (int i = 0; i < NAlign::params::kModeCount; ++i)
     {
         auto& b = modeBtns[static_cast<size_t>(i)];
@@ -456,17 +474,43 @@ NAlignAudioProcessorEditor::NAlignAudioProcessorEditor(NAlignAudioProcessor& p)
         addAndMakeVisible(b);
     }
 
+    detectModeBtn.getProperties().set("accent", "42b8d4");
+    detectModeBtn.onClick = [this]
+    {
+        const int cur = nbundle::dsp::loadInt(processor.getState(), NAlign::params::kDetectMode, 0);
+        nbundle::dsp::setParamPlain(processor.getState(), NAlign::params::kDetectMode, static_cast<float>(1 - cur));
+        refreshControlStates();
+    };
+    addAndMakeVisible(detectModeBtn);
+
     invertBtn.getProperties().set("accent", "e87b4a");
     invertAtt = std::make_unique<ButtonAttachment>(apvts, NAlign::params::kInvert, invertBtn);
     addAndMakeVisible(invertBtn);
 
-    initKnob(delayMsSlider,     "eab354", 0.0, true);
-    initKnob(fineSamplesSlider, "4ea8e8", 0.0, true);
+    initKnob(delayMsSlider,     "eab354", 0.0,     true);
+    initKnob(fineSamplesSlider, "4ea8e8", 0.0,     true);
+    initKnob(focusHpfSlider,    "42b8d4", 20.0,    false);
+    initKnob(focusLpfSlider,    "c78cff", 20000.0, false);
 
     delayMsAtt     = std::make_unique<SliderAttachment>(apvts, NAlign::params::kDelayMs, delayMsSlider);
     fineSamplesAtt = std::make_unique<SliderAttachment>(apvts, NAlign::params::kFineSamples, fineSamplesSlider);
+    focusHpfAtt    = std::make_unique<SliderAttachment>(apvts, NAlign::params::kFocusHpf, focusHpfSlider);
+    focusLpfAtt    = std::make_unique<SliderAttachment>(apvts, NAlign::params::kFocusLpf, focusLpfSlider);
 
-    // Card 2: Phase Rotation & Output
+    // Card 2: Phase Rotation, Monitor & Output
+    for (int i = 0; i < NAlign::params::kMonitorModeCount; ++i)
+    {
+        auto& b = monitorBtns[static_cast<size_t>(i)];
+        b.setButtonText(NAlign::params::kMonitorModeNames[static_cast<size_t>(i)]);
+        b.getProperties().set("accent", i == 0 ? "eab354" : (i == 1 ? "42c288" : (i == 2 ? "4ea8e8" : "e87b4a")));
+        b.onClick = [this, i]
+        {
+            nbundle::dsp::setParamPlain(processor.getState(), NAlign::params::kMonitorMode, static_cast<float>(i));
+            refreshControlStates();
+        };
+        addAndMakeVisible(b);
+    }
+
     initKnob(phaseDegSlider,    "4ea8e8", 0.0,   false);
     initKnob(phaseFreqSlider,   "42b8d4", 250.0, false);
     initKnob(lowPhaseDegSlider, "e87b4a", 0.0,   true);
@@ -626,6 +670,17 @@ void NAlignAudioProcessorEditor::refreshControlStates()
     for (int i = 0; i < NAlign::params::kModeCount; ++i)
         modeBtns[static_cast<size_t>(i)].setToggleState(i == mode, juce::dontSendNotification);
 
+    const bool pdcOn = nbundle::dsp::loadBool(apvts, NAlign::params::kPdcMode, false);
+    pdcModeBtn.setButtonText(pdcOn ? "PDC +/-20ms" : "ZERO LAT");
+
+    const int detectMode = nbundle::dsp::loadInt(apvts, NAlign::params::kDetectMode, 0);
+    detectModeBtn.setButtonText(NAlign::params::kDetectModeNames[static_cast<size_t>(std::clamp(detectMode, 0, 1))]);
+    detectModeBtn.setToggleState(detectMode == 0, juce::dontSendNotification);
+
+    const int monMode = nbundle::dsp::loadInt(apvts, NAlign::params::kMonitorMode, 0);
+    for (int i = 0; i < NAlign::params::kMonitorModeCount; ++i)
+        monitorBtns[static_cast<size_t>(i)].setToggleState(i == monMode, juce::dontSendNotification);
+
     slotABtn.setToggleState(!processor.isSlotBActive(), juce::dontSendNotification);
     slotBBtn.setToggleState(processor.isSlotBActive(), juce::dontSendNotification);
     undoBtn.setEnabled(processor.getUndoManager().canUndo());
@@ -647,48 +702,58 @@ void NAlignAudioProcessorEditor::timerCallback()
 void NAlignAudioProcessorEditor::resized()
 {
     // Header Bar (y=0..48)
-    powerBtn.setBounds(134, 11, 26, 26);
-    prevPresetBtn.setBounds(166, 11, 24, 26);
-    presetDisplay.setBounds(192, 10, 206, 28);
-    nextPresetBtn.setBounds(400, 11, 24, 26);
-    savePresetBtn.setBounds(428, 11, 42, 26);
+    powerBtn.setBounds(124, 11, 24, 26);
+    prevPresetBtn.setBounds(152, 11, 20, 26);
+    presetDisplay.setBounds(174, 10, 152, 28);
+    nextPresetBtn.setBounds(328, 11, 20, 26);
+    savePresetBtn.setBounds(352, 11, 36, 26);
 
-    slotABtn.setBounds(478, 11, 22, 26);
-    copyABBtn.setBounds(502, 11, 20, 26);
-    slotBBtn.setBounds(524, 11, 22, 26);
-    undoBtn.setBounds(554, 11, 40, 26);
-    redoBtn.setBounds(596, 11, 40, 26);
+    slotABtn.setBounds(394, 11, 20, 26);
+    copyABBtn.setBounds(415, 11, 18, 26);
+    slotBBtn.setBounds(434, 11, 20, 26);
+    undoBtn.setBounds(460, 11, 34, 26);
+    redoBtn.setBounds(496, 11, 34, 26);
 
-    autoAlignBtn.setBounds(644, 11, 90, 26);
-    autoTrackBtn.setBounds(738, 11, 92, 26);
-    resetBtn.setBounds(838, 11, 50, 26);
-    scaleBtn.setBounds(894, 11, 52, 26);
+    pdcModeBtn.setBounds(536, 11, 82, 26);
+    autoAlignBtn.setBounds(624, 11, 78, 26);
+    autoPhaseBtn.setBounds(706, 11, 78, 26);
+    autoTrackBtn.setBounds(788, 11, 66, 26);
+    resetBtn.setBounds(858, 11, 44, 26);
+    scaleBtn.setBounds(906, 11, 42, 26);
 
     // Upper Deck (y=56..268)
     if (oledDisplay)
         oledDisplay->setBounds(12, 56, 850, 212);
     meterBridge.setBounds(870, 56, 78, 212);
 
-    auto placeKnob = [](juce::Slider& s, int cx, int y, int size = 58)
+    auto placeKnob = [](juce::Slider& s, int cx, int y, int size = 54)
     {
         s.setBounds(cx - size / 2, y, size, size);
     };
 
-    // Card 1: Time & Polarity (x=12..474, y=278..528)
-    modeBtns[0].setBounds(24, 312, 138, 26);
-    modeBtns[1].setBounds(168, 312, 138, 26);
-    invertBtn.setBounds(322, 312, 138, 26);
+    // Card 1: Time, Polarity & Detector (x=12..474, y=278..528)
+    modeBtns[0].setBounds(24, 308, 108, 24);
+    modeBtns[1].setBounds(136, 308, 116, 24);
+    detectModeBtn.setBounds(258, 308, 98, 24);
+    invertBtn.setBounds(362, 308, 100, 24);
 
-    placeKnob(delayMsSlider,     105, 372, 58);
-    placeKnob(fineSamplesSlider, 243, 372, 58);
+    placeKnob(delayMsSlider,     62,  352, 52);
+    placeKnob(fineSamplesSlider, 138, 352, 52);
+    placeKnob(focusHpfSlider,    214, 352, 50);
+    placeKnob(focusLpfSlider,    286, 352, 50);
 
-    // Card 2: Phase Rotation & Output (x=486..948, y=278..528)
-    placeKnob(phaseDegSlider,    530, 358, 52);
-    placeKnob(phaseFreqSlider,   604, 358, 52);
-    placeKnob(lowPhaseDegSlider, 678, 358, 52);
-    placeKnob(lowXoverHzSlider,  752, 358, 52);
-    placeKnob(mixSlider,         826, 358, 52);
-    placeKnob(trimDbSlider,      900, 358, 52);
+    // Card 2: Phase Rotation, Monitor & Output (x=486..948, y=278..528)
+    monitorBtns[0].setBounds(568, 308, 86, 24);
+    monitorBtns[1].setBounds(658, 308, 92, 24);
+    monitorBtns[2].setBounds(754, 308, 86, 24);
+    monitorBtns[3].setBounds(844, 308, 92, 24);
+
+    placeKnob(phaseDegSlider,    530, 352, 52);
+    placeKnob(phaseFreqSlider,   604, 352, 52);
+    placeKnob(lowPhaseDegSlider, 678, 352, 52);
+    placeKnob(lowXoverHzSlider,  752, 352, 52);
+    placeKnob(mixSlider,         826, 352, 52);
+    placeKnob(trimDbSlider,      900, 352, 52);
 
     if (presetBrowser)
         presetBrowser->setBounds(0, 0, kBaseW, kBaseH);
@@ -705,19 +770,21 @@ void NAlignAudioProcessorEditor::paint(juce::Graphics& g)
     g.setColour(kCardBorder);
     g.drawHorizontalLine(47, 0.0f, static_cast<float>(kBaseW));
 
-    drawBrandBadge(g, { 12, 4, 116, 40 }, "nAlign", "PHASE + TIME");
+    drawBrandBadge(g, { 12, 4, 108, 40 }, "nAlign", "PHASE + TIME");
 
     // Cards
-    nbundle::drawCard(g, { 12,  278, 462, 250 }, "TIME & POLARITY",          kGold);
-    nbundle::drawCard(g, { 486, 278, 462, 250 }, "PHASE ROTATION & OUTPUT",  kSky);
+    nbundle::drawCard(g, { 12,  278, 462, 250 }, "TIME, POLARITY & DETECTOR", kGold);
+    nbundle::drawCard(g, { 486, 278, 462, 250 }, "PHASE ROTATION & MONITOR",  kSky);
 
     // Card 1 Knob Readouts
-    nbundle::drawKnobReadout(g, delayMsSlider,     "DELAY",        fmtSignedMs(delayMsSlider.getValue()));
-    nbundle::drawKnobReadout(g, fineSamplesSlider, "FINE SAMPLES", fmtSignedSamples(fineSamplesSlider.getValue()));
+    nbundle::drawKnobReadout(g, delayMsSlider,     "DELAY",  fmtSignedMs(delayMsSlider.getValue()));
+    nbundle::drawKnobReadout(g, fineSamplesSlider, "FINE",   fmtSignedSamples(fineSamplesSlider.getValue()));
+    nbundle::drawKnobReadout(g, focusHpfSlider,    "HPF",    nbundle::fmtFreq(focusHpfSlider.getValue()));
+    nbundle::drawKnobReadout(g, focusLpfSlider,    "LPF",    nbundle::fmtFreq(focusLpfSlider.getValue()));
 
     // Card 1 Total Delay / Polarity Summary Well
     {
-        const juce::Rectangle<int> sumBox(322, 360, 138, 92);
+        const juce::Rectangle<int> sumBox(332, 348, 130, 96);
         g.setColour(kSurfaceWell);
         g.fillRoundedRectangle(sumBox.toFloat(), 5.0f);
         g.setColour(kCardBorder);
@@ -734,33 +801,40 @@ void NAlignAudioProcessorEditor::paint(juce::Graphics& g)
 
         g.setFont(juce::Font(juce::FontOptions(13.0f, juce::Font::bold)));
         g.setColour(kGold);
-        g.drawText(fmtSignedMs(totalMs), sumBox.getX() + 8, sumBox.getY() + 22, sumBox.getWidth() - 16, 18, juce::Justification::centredLeft);
+        g.drawText(fmtSignedMs(totalMs), sumBox.getX() + 8, sumBox.getY() + 23, sumBox.getWidth() - 16, 18, juce::Justification::centredLeft);
 
         g.setFont(juce::Font(juce::FontOptions(10.0f)));
         g.setColour(kSky);
-        g.drawText(fmtSignedSamples(totalSmpl), sumBox.getX() + 8, sumBox.getY() + 42, sumBox.getWidth() - 16, 14, juce::Justification::centredLeft);
+        g.drawText(fmtSignedSamples(totalSmpl), sumBox.getX() + 8, sumBox.getY() + 44, sumBox.getWidth() - 16, 14, juce::Justification::centredLeft);
 
         g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
         g.setColour(inv ? kCoral : kEmerald);
-        g.drawText(inv ? "POL: INVERTED 180" : "POL: NORMAL 0", sumBox.getX() + 8, sumBox.getY() + 66, sumBox.getWidth() - 16, 14, juce::Justification::centredLeft);
+        g.drawText(inv ? "POL: INVERT 180" : "POL: NORMAL 0", sumBox.getX() + 8, sumBox.getY() + 68, sumBox.getWidth() - 16, 14, juce::Justification::centredLeft);
     }
 
     // Card 1 Bottom Status Well
     {
-        const juce::Rectangle<int> infoBox(24, 476, 438, 38);
+        const juce::Rectangle<int> infoBox(24, 472, 438, 42);
         g.setColour(kSurfaceWell);
         g.fillRoundedRectangle(infoBox.toFloat(), 5.0f);
         g.setColour(kCardBorder);
         g.drawRoundedRectangle(infoBox.toFloat().reduced(0.5f), 5.0f, 1.0f);
 
         const int mode = nbundle::dsp::loadInt(processor.getState(), NAlign::params::kMode, 0);
+        const bool pdcOn = nbundle::dsp::loadBool(processor.getState(), NAlign::params::kPdcMode, false);
         const juce::String routeText = (mode == 0)
-            ? "ROUTING: REF = LEFT CH   |   ALIGNED = RIGHT CH"
-            : "ROUTING: REF = EXT SIDECHAIN   |   ALIGNED = MAIN L/R";
-        g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
-        g.setColour(kTextMuted);
+            ? "ROUTING: REF = LEFT CH  |  ALIGNED = RIGHT CH"
+            : (pdcOn ? "EXT SC + PDC +/-20ms: NEGATIVE DELAY ADVANCES TARGET"
+                     : "EXT SC (ZERO LAT): ENABLE PDC +/-20ms FOR NEGATIVE DELAY");
+        g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
+        g.setColour(mode == 1 && !pdcOn ? kAmber : kTextMuted);
         g.drawFittedText(routeText, infoBox.reduced(10, 2), juce::Justification::centredLeft, 1, 0.85f);
     }
+
+    // Card 2 Monitor Label
+    g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
+    g.setColour(kTextMuted);
+    g.drawText("MONITOR", 498, 308, 66, 24, juce::Justification::centredLeft);
 
     // Card 2 Knob Readouts
     nbundle::drawKnobReadout(g, phaseDegSlider,    "PHASE",  juce::String(phaseDegSlider.getValue(), 1) + " deg");
@@ -772,21 +846,25 @@ void NAlignAudioProcessorEditor::paint(juce::Graphics& g)
 
     // Card 2 Bottom Status Well
     {
-        const juce::Rectangle<int> apBox(498, 466, 438, 48);
+        const juce::Rectangle<int> apBox(498, 472, 438, 42);
         g.setColour(kSurfaceWell);
         g.fillRoundedRectangle(apBox.toFloat(), 5.0f);
         g.setColour(kCardBorder);
         g.drawRoundedRectangle(apBox.toFloat().reduced(0.5f), 5.0f, 1.0f);
 
-        g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
-        g.setColour(kSky);
-        g.drawText("MULTI-BAND ALL-PASS PHASE NETWORK (LR4 @ " + nbundle::fmtFreq(lowXoverHzSlider.getValue()) + ")",
-                   apBox.getX() + 10, apBox.getY() + 7, apBox.getWidth() - 20, 15, juce::Justification::centredLeft);
+        const int monMode = nbundle::dsp::loadInt(processor.getState(), NAlign::params::kMonitorMode, 0);
+        const juce::String monLabel = (monMode == 0)
+            ? "MONITOR: TARGET (NORMAL OUTPUT)"
+            : ("AUDITIONING: " + juce::String(NAlign::params::kMonitorModeNames[static_cast<size_t>(std::clamp(monMode, 0, 3))]) + " — SWITCH TO TARGET WHEN DONE");
+
+        g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
+        g.setColour(monMode == 0 ? kSky : kAmber);
+        g.drawText(monLabel, apBox.getX() + 10, apBox.getY() + 6, apBox.getWidth() - 20, 14, juce::Justification::centredLeft);
 
         const juce::String detail = "Full: -" + juce::String(phaseDegSlider.getValue(), 1) + " deg @ " + nbundle::fmtFreq(phaseFreqSlider.getValue())
             + "   |   Low: " + fmtSignedDeg(lowPhaseDegSlider.getValue()) + " < " + nbundle::fmtFreq(lowXoverHzSlider.getValue());
-        g.setFont(juce::Font(juce::FontOptions(9.5f)));
+        g.setFont(juce::Font(juce::FontOptions(9.0f)));
         g.setColour(kTextMuted);
-        g.drawText(detail, apBox.getX() + 10, apBox.getY() + 24, apBox.getWidth() - 20, 15, juce::Justification::centredLeft);
+        g.drawText(detail, apBox.getX() + 10, apBox.getY() + 22, apBox.getWidth() - 20, 14, juce::Justification::centredLeft);
     }
 }

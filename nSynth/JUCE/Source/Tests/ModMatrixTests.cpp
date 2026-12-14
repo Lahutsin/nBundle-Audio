@@ -249,6 +249,29 @@ public:
             expect (! matrix.setFxOrder (duplicate));
             expect (matrix.getFxOrder() == order);
         }
+
+        beginTest ("VIA auxiliary depth modifier scales evaluation and round-trips cleanly");
+        {
+            ModMatrix source, restored;
+            const int lpf = findLayerSpecIndex (pid::lpf);
+            const int idx = source.addRoute (ModSource::lfo1, lpf, 0.8f, false, 0.0f, (int) ModSource::modWheel, 0.5f);
+            expect (idx >= 0);
+            const auto slot = source.getSlot (idx);
+            expectEquals (slot.viaSource, (int) ModSource::modWheel);
+            expectWithinAbsoluteError (slot.viaAmount, 0.5f, 1.0e-6f);
+            expect (source.hasSource (ModSource::modWheel));
+
+            std::array<float, ModMatrixData::sourceCount> srcs {};
+            srcs[(size_t) ModSource::lfo1] = 1.0f;
+            srcs[(size_t) ModSource::modWheel] = 0.0f;
+            expectWithinAbsoluteError (slot.evaluate (srcs.data()), 0.0f, 1.0e-6f);
+            srcs[(size_t) ModSource::modWheel] = 1.0f;
+            expectWithinAbsoluteError (slot.evaluate (srcs.data()), 0.4f, 1.0e-6f); // 0.8 * (1.0 * 0.5)
+
+            juce::String error;
+            expect (restored.restoreFromValueTree (source.toValueTree (0), &error), error);
+            expect (restored.getSlot (idx) == slot);
+        }
     }
 };
 

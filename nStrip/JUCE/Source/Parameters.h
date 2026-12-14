@@ -17,6 +17,7 @@ static constexpr auto eqPreDyn      = "eqPreDyn";
 static constexpr auto filtToSc      = "filtToSc";
 static constexpr auto eqToSc        = "eqToSc";
 static constexpr auto extSc         = "extSc";
+static constexpr auto scListen      = "scListen";
 static constexpr auto analogMode    = "analogMode";
 static constexpr auto delta         = "delta";
 static constexpr auto softClip      = "softClip";
@@ -70,14 +71,17 @@ static constexpr auto compScHpf     = "compScHpf";      // 20 .. 300 Hz internal
 // ============================================================================
 // Module 4: Dynamics - Gate / Expander
 // ============================================================================
-static constexpr auto gateIn        = "gateIn";
-static constexpr auto gateExpMode   = "gateExpMode";    // false = GATE, true = EXPANDER (2:1)
-static constexpr auto gateInvert    = "gateInvert";     // Ducking / Inverse gate
-static constexpr auto gateThresh    = "gateThresh";     // -60 .. 0 dB
-static constexpr auto gateRange     = "gateRange";      // 0 .. 40 dB
-static constexpr auto gateAttack    = "gateAttack";     // 0.05 .. 50 ms
-static constexpr auto gateHold      = "gateHold";       // 0 .. 500 ms
-static constexpr auto gateRelease   = "gateRelease";    // 10 .. 4000 ms
+static constexpr auto gateIn         = "gateIn";
+static constexpr auto gateExpMode    = "gateExpMode";    // false = GATE, true = EXPANDER
+static constexpr auto gateExpRatio   = "gateExpRatio";   // 0=2:1, 1=4:1
+static constexpr auto gateInvert     = "gateInvert";     // Ducking / Inverse gate
+static constexpr auto gateThresh     = "gateThresh";     // -60 .. 0 dB
+static constexpr auto gateRange      = "gateRange";      // 0 .. 40 dB
+static constexpr auto gateAttack     = "gateAttack";     // 0.05 .. 50 ms
+static constexpr auto gateHold       = "gateHold";       // 0 .. 500 ms
+static constexpr auto gateRelease    = "gateRelease";    // 10 .. 4000 ms
+static constexpr auto gateHysteresis = "gateHysteresis"; // 0 .. 12 dB (default 3 dB)
+static constexpr auto gateLookahead  = "gateLookahead";  // 0 .. 5 ms (default 0 ms)
 
 // ============================================================================
 // Module 5: 4-Band Console Equalizer + Passive Air Shelf
@@ -89,12 +93,14 @@ static constexpr auto eqAir         = "eqAir";          // 0 .. +12 dB silky 18 
 
 static constexpr auto lfEnable      = "lfEnable";
 static constexpr auto lfBell        = "lfBell";
+static constexpr auto lfPlacement   = "lfPlacement";    // 0=ST, 1=M, 2=S
 static constexpr auto lfGain        = "lfGain";
 static constexpr auto lfFreq        = "lfFreq";
 static constexpr auto lfDynThresh   = "lfDynThresh";
 static constexpr auto lfDynRange    = "lfDynRange";
 
 static constexpr auto lmfEnable     = "lmfEnable";
+static constexpr auto lmfPlacement  = "lmfPlacement";   // 0=ST, 1=M, 2=S
 static constexpr auto lmfGain       = "lmfGain";
 static constexpr auto lmfFreq       = "lmfFreq";
 static constexpr auto lmfQ          = "lmfQ";
@@ -102,6 +108,7 @@ static constexpr auto lmfDynThresh  = "lmfDynThresh";
 static constexpr auto lmfDynRange   = "lmfDynRange";
 
 static constexpr auto hmfEnable     = "hmfEnable";
+static constexpr auto hmfPlacement  = "hmfPlacement";   // 0=ST, 1=M, 2=S
 static constexpr auto hmfGain       = "hmfGain";
 static constexpr auto hmfFreq       = "hmfFreq";
 static constexpr auto hmfQ          = "hmfQ";
@@ -110,6 +117,7 @@ static constexpr auto hmfDynRange   = "hmfDynRange";
 
 static constexpr auto hfEnable      = "hfEnable";
 static constexpr auto hfBell        = "hfBell";
+static constexpr auto hfPlacement   = "hfPlacement";    // 0=ST, 1=M, 2=S
 static constexpr auto hfGain        = "hfGain";
 static constexpr auto hfFreq        = "hfFreq";
 static constexpr auto hfDynThresh   = "hfDynThresh";
@@ -186,6 +194,23 @@ inline constexpr std::array<const char*, kSlopeCount> kSlopeNames {
     "6 dB", "12 dB", "18 dB", "24 dB"
 };
 
+enum EqPlacement
+{
+    eqPlaceStereo = 0,
+    eqPlaceMid    = 1,
+    eqPlaceSide   = 2
+};
+
+static constexpr int kEqPlacementCount = 3;
+inline constexpr std::array<const char*, kEqPlacementCount> kEqPlacementNames {
+    "ST", "M", "S"
+};
+
+static constexpr int kExpRatioCount = 2;
+inline constexpr std::array<const char*, kExpRatioCount> kExpRatioNames {
+    "2:1", "4:1"
+};
+
 static constexpr int bandCount = 4;
 
 inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
@@ -210,6 +235,7 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { filtToSc, 1 }, "Filters to SC", false));
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { eqToSc, 1 }, "EQ to SC", false));
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { extSc, 1 }, "External SC", false));
+    p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { scListen, 1 }, "SC Listen", false));
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { analogMode, 1 }, "Analog Console", false));
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { delta, 1 }, "Delta Audition", false));
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { softClip, 1 }, "Soft Clip", false));
@@ -290,6 +316,7 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     // Module 4: Gate / Expander
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { gateIn, 1 }, "Gate In", false));
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { gateExpMode, 1 }, "Expander Mode", true));
+    p.push_back(makeChoice(gateExpRatio, "Expander Ratio", kExpRatioNames, 0));
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { gateInvert, 1 }, "Gate Invert", false));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID { gateThresh, 1 }, "Gate Threshold",
@@ -306,6 +333,12 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     p.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID { gateRelease, 1 }, "Gate Release",
         juce::NormalisableRange<float>(10.0f, 4000.0f, 1.0f, 0.35f), 250.0f));
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { gateHysteresis, 1 }, "Gate Hysteresis",
+        juce::NormalisableRange<float>(0.0f, 12.0f, 0.1f), 3.0f));
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { gateLookahead, 1 }, "Gate Lookahead",
+        juce::NormalisableRange<float>(0.0f, 5.0f, 0.1f), 0.0f));
 
     // Module 5: 4-Band Console EQ + Passive Air Shelf
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { eqIn, 1 }, "EQ In", true));
@@ -320,6 +353,7 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     // LF Band
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { lfEnable, 1 }, "LF Enable", true));
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { lfBell, 1 }, "LF Bell", false));
+    p.push_back(makeChoice(lfPlacement, "LF Placement", kEqPlacementNames, 0));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID { lfGain, 1 }, "LF Gain",
         juce::NormalisableRange<float>(-18.0f, 18.0f, 0.1f), 0.0f));
@@ -335,6 +369,7 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
 
     // LMF Band
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { lmfEnable, 1 }, "LMF Enable", true));
+    p.push_back(makeChoice(lmfPlacement, "LMF Placement", kEqPlacementNames, 0));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID { lmfGain, 1 }, "LMF Gain",
         juce::NormalisableRange<float>(-18.0f, 18.0f, 0.1f), 0.0f));
@@ -353,6 +388,7 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
 
     // HMF Band
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { hmfEnable, 1 }, "HMF Enable", true));
+    p.push_back(makeChoice(hmfPlacement, "HMF Placement", kEqPlacementNames, 0));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID { hmfGain, 1 }, "HMF Gain",
         juce::NormalisableRange<float>(-18.0f, 18.0f, 0.1f), 0.0f));
@@ -372,6 +408,7 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     // HF Band
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { hfEnable, 1 }, "HF Enable", true));
     p.push_back(std::make_unique<juce::AudioParameterBool>(juce::ParameterID { hfBell, 1 }, "HF Bell", false));
+    p.push_back(makeChoice(hfPlacement, "HF Placement", kEqPlacementNames, 0));
     p.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID { hfGain, 1 }, "HF Gain",
         juce::NormalisableRange<float>(-18.0f, 18.0f, 0.1f), 0.0f));

@@ -22,8 +22,16 @@ inline constexpr const char* kDelta      = "delta";
 inline constexpr const char* kDynClose   = "dynClose";
 inline constexpr const char* kMix        = "mix";
 inline constexpr const char* kOutput     = "output";
+inline constexpr const char* kRatio      = "ratio";
+inline constexpr const char* kKnee       = "knee";
+inline constexpr const char* kScSlope    = "scSlope";
+inline constexpr const char* kStereoMode = "stereoMode";
+inline constexpr const char* kMidiTrigger = "midiTrigger";
+inline constexpr const char* kMidiOut    = "midiOut";
+inline constexpr const char* kMidiNote   = "midiNote";
 
 inline constexpr int kModeCount = 4;
+inline constexpr int kStereoModeCount = 3;
 
 enum Mode
 {
@@ -33,8 +41,19 @@ enum Mode
     kDuckGate = 3
 };
 
+enum StereoMode
+{
+    kLinked = 0,
+    kDualMono = 1,
+    kMidSide = 2
+};
+
 inline const std::array<const char*, kModeCount> kModeNames {
     "GATE", "EXPANDER", "UPWARD EXP", "DUCK GATE"
+};
+
+inline const std::array<const char*, kStereoModeCount> kStereoModeNames {
+    "LINKED", "DUAL-MONO", "M-S"
 };
 
 inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
@@ -83,6 +102,20 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
     addFloat(kDynClose,   "Dyn Close",    0.0f, 100.0f,   0.1f,  1.0f,    0.0f);
     addFloat(kMix,        "Mix",          0.0f, 100.0f,   0.1f,  1.0f,  100.0f);
     addFloat(kOutput,     "Output",     -12.0f, 12.0f,    0.1f,  1.0f,    0.0f);
+
+    addFloat(kRatio,      "Ratio",        1.2f, 10.0f,    0.1f,  0.60f,   3.0f);
+    addFloat(kKnee,       "Knee",         0.0f, 18.0f,    0.1f,  1.0f,    0.0f);
+    addChoice(kScSlope,   "SC Slope",     juce::StringArray { "12 dB/oct", "24 dB/oct" }, 1);
+    {
+        juce::StringArray stereoChoices;
+        for (auto* s : kStereoModeNames)
+            stereoChoices.add(s);
+        addChoice(kStereoMode, "Stereo Mode", stereoChoices, kLinked);
+    }
+    addBool(kMidiTrigger, "MIDI Trigger", false);
+    addBool(kMidiOut,     "MIDI Out",     false);
+    layout.push_back(std::make_unique<juce::AudioParameterInt>(
+        juce::ParameterID { kMidiNote, 1 }, "MIDI Note", 0, 127, 36));
 
     return { layout.begin(), layout.end() };
 }

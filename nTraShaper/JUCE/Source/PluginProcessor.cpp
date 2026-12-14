@@ -4,6 +4,7 @@
 NTraShaperAudioProcessor::NTraShaperAudioProcessor()
     : AudioProcessor(BusesProperties()
                          .withInput("Input", juce::AudioChannelSet::stereo(), true)
+                         .withInput("Sidechain", juce::AudioChannelSet::stereo(), false)
                          .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
       apvts(*this, &undoManager, "NTRASHAPER_STATE", NTraShaper::params::createParameterLayout())
 {
@@ -18,8 +19,9 @@ void NTraShaperAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBl
 {
     activeSampleRate = sampleRate;
     dsp.prepare(sampleRate, samplesPerBlock);
+    safetyGuard.prepare(sampleRate);
     const bool lookaheadOn = nbundle::dsp::loadBool(apvts, NTraShaper::params::lookahead, true);
-    setLatencySamples(dsp.computeLatencySamples(lookaheadOn));
+    latencyReporter.reportImmediate(dsp.computeLatencySamples(lookaheadOn));
 }
 
 void NTraShaperAudioProcessor::releaseResources()
@@ -33,22 +35,40 @@ bool NTraShaperAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts
     const auto& mainOut = layouts.getMainOutputChannelSet();
     if (mainIn != mainOut)
         return false;
-    return mainOut == juce::AudioChannelSet::mono() || mainOut == juce::AudioChannelSet::stereo();
+    if (mainOut != juce::AudioChannelSet::mono() && mainOut != juce::AudioChannelSet::stereo())
+        return false;
+
+    if (layouts.inputBuses.size() > 1)
+    {
+        const auto& sc = layouts.getChannelSet(true, 1);
+        if (!sc.isDisabled() && sc != juce::AudioChannelSet::mono() && sc != juce::AudioChannelSet::stereo())
+            return false;
+    }
+    return true;
 }
 
 void NTraShaperAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
     midiMessages.clear();
-    const int totalIn = getTotalNumInputChannels();
-    const int totalOut = getTotalNumOutputChannels();
-    for (int ch = totalIn; ch < totalOut; ++ch)
-        buffer.clear(ch, 0, buffer.getNumSamples());
 
-    dsp.process(buffer, apvts);
-    safetyGuard.process(buffer);
-    const int latency = dsp.getLatencySamples();
-    if (latency != getLatencySamples())
-        setLatencySamples(latency);
+    auto mainBus = getBusBuffer(buffer, true, 0);
+    const int mainIn = getMainBusNumInputChannels();
+    const int mainOut = getMainBusNumOutputChannels();
+    for (int ch = mainIn; ch < mainOut; ++ch)
+        mainBus.clear(ch, 0, mainBus.getNumSamples());
+
+    const juce::AudioBuffer<float>* scBusPtr = nullptr;
+    juce::AudioBuffer<float> scBus;
+    if (auto* bus = getBus(true, 1); bus != nullptr && bus->isEnabled())
+    {
+        scBus = getBusBuffer(buffer, true, 1);
+        if (scBus.getNumChannels() > 0 && scBus.getNumSamples() >= mainBus.getNumSamples())
+            scBusPtr = &scBus;
+    }
+
+    dsp.process(mainBus, apvts, scBusPtr);
+    safetyGuard.process(mainBus);
+    latencyReporter.report(dsp.getLatencySamples());
 }
 
 juce::AudioProcessorEditor* NTraShaperAudioProcessor::createEditor()

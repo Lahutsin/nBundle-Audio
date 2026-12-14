@@ -307,7 +307,13 @@ void VerDelOledDisplay::paint(juce::Graphics& g)
 
         g.setFont(juce::Font(juce::FontOptions(9.0f)));
         g.setColour(kTextMuted);
-        g.drawText(routing == 0 ? "Feeds -> Reverb" : "Fed by Reverb",
+        const float crossSend = nbundle::dsp::loadFloat(apvts, NVerDel::params::kCrossSend, 100.0f);
+        const juce::String routeLabel = (routing == 0)
+            ? ("Feeds -> Reverb (" + juce::String(juce::roundToInt(crossSend)) + "%)")
+            : (routing == 1
+                ? ("Fed by Reverb (" + juce::String(juce::roundToInt(crossSend)) + "%)")
+                : "Parallel Output");
+        g.drawText(routeLabel,
                    echoZone.getX(), echoZone.getBottom() - 12.0f, echoZone.getWidth(), 12.0f,
                    juce::Justification::centredLeft);
     }
@@ -643,6 +649,8 @@ NVerDelAudioProcessorEditor::NVerDelAudioProcessorEditor(NVerDelAudioProcessor& 
     initKnob(echoSpreadSlider,      "42b8d4", 30.0);
     initKnob(echoOffsetSlider,      "42b8d4", 0.0, true);
     initKnob(echoDriveDetuneSlider, "e87b4a", 20.0);
+    initKnob(echoHpfSlider,         "42c288", 20.0);
+    initKnob(echoLpfSlider,         "42c288", 20000.0);
     initKnob(echoLevelSlider,       "eab354", 65.0);
 
     echoDelayAtt       = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kEchoDelay, echoDelaySlider);
@@ -650,7 +658,23 @@ NVerDelAudioProcessorEditor::NVerDelAudioProcessorEditor(NVerDelAudioProcessor& 
     echoSpreadAtt      = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kEchoSpread, echoSpreadSlider);
     echoOffsetAtt      = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kEchoOffset, echoOffsetSlider);
     echoDriveDetuneAtt = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kEchoDriveDetune, echoDriveDetuneSlider);
+    echoHpfAtt         = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kEchoHpf, echoHpfSlider);
+    echoLpfAtt         = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kEchoLpf, echoLpfSlider);
     echoLevelAtt       = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kEchoLevel, echoLevelSlider);
+
+    echoTapBtn.getProperties().set("accent", "eab354");
+    echoTapBtn.onClick = [this] { handleTapTempo(); };
+    addAndMakeVisible(echoTapBtn);
+
+    echoTimeModeBtn.getProperties().set("accent", "42b8d4");
+    echoTimeModeBtn.onClick = [this]
+    {
+        auto& st = processor.getState();
+        const int cur = nbundle::dsp::loadInt(st, NVerDel::params::kEchoTimeMode, 0);
+        nbundle::dsp::setParamPlain(st, NVerDel::params::kEchoTimeMode, cur == 0 ? 1.0f : 0.0f);
+        refreshControlStates();
+    };
+    addAndMakeVisible(echoTimeModeBtn);
 
     echoSyncBtn.getProperties().set("accent", "eab354");
     echoSyncAtt = std::make_unique<ButtonAttachment>(apvts, NVerDel::params::kEchoSync, echoSyncBtn);
@@ -688,15 +712,32 @@ NVerDelAudioProcessorEditor::NVerDelAudioProcessorEditor(NVerDelAudioProcessor& 
         addAndMakeVisible(b);
     }
 
-    initKnob(widthSlider,  "42b8d4", 100.0);
-    initKnob(duckSlider,   "f0a038", 15.0);
-    initKnob(mixSlider,    "eab354", 42.0);
-    initKnob(outputSlider, "eab354", 0.0, true);
+    for (int i = 0; i < 3; ++i)
+    {
+        auto& b = duckTargetBtns[static_cast<size_t>(i)];
+        b.setButtonText(NVerDel::params::kDuckTargetNames[static_cast<size_t>(i)]);
+        b.getProperties().set("accent", "f0a038");
+        b.onClick = [this, i]
+        {
+            nbundle::dsp::setParamPlain(processor.getState(), NVerDel::params::kDuckTarget, static_cast<float>(i));
+            refreshControlStates();
+        };
+        addAndMakeVisible(b);
+    }
 
-    widthAtt  = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kWidth, widthSlider);
-    duckAtt   = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kDuck, duckSlider);
-    mixAtt    = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kMix, mixSlider);
-    outputAtt = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kOutput, outputSlider);
+    initKnob(widthSlider,       "42b8d4", 100.0);
+    initKnob(duckSlider,        "f0a038", 15.0);
+    initKnob(duckReleaseSlider, "f0a038", 140.0);
+    initKnob(crossSendSlider,   "eab354", 100.0);
+    initKnob(mixSlider,         "eab354", 42.0);
+    initKnob(outputSlider,      "eab354", 0.0, true);
+
+    widthAtt       = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kWidth, widthSlider);
+    duckAtt        = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kDuck, duckSlider);
+    duckReleaseAtt = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kDuckRelease, duckReleaseSlider);
+    crossSendAtt   = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kCrossSend, crossSendSlider);
+    mixAtt         = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kMix, mixSlider);
+    outputAtt      = std::make_unique<SliderAttachment>(apvts, NVerDel::params::kOutput, outputSlider);
 
     extScBtn.getProperties().set("accent", "f0a038");
     extScAtt = std::make_unique<ButtonAttachment>(apvts, NVerDel::params::kExtSc, extScBtn);
@@ -845,12 +886,46 @@ void NVerDelAudioProcessorEditor::updatePresetDisplay()
                              isUser ? nbundle::theme::kSky : nbundle::theme::kGold);
 }
 
+void NVerDelAudioProcessorEditor::handleTapTempo()
+{
+    auto& st = processor.getState();
+    if (nbundle::dsp::loadBool(st, NVerDel::params::kEchoSync, false))
+        return;
+
+    const double nowMs = juce::Time::getMillisecondCounterHiRes();
+    if (lastTapTimeMs > 0.0)
+    {
+        const double dt = nowMs - lastTapTimeMs;
+        if (dt >= 40.0 && dt <= 2500.0)
+        {
+            const int idx = tapCount % static_cast<int>(tapIntervalsMs.size());
+            tapIntervalsMs[static_cast<size_t>(idx)] = dt;
+            ++tapCount;
+
+            const int n = std::min(tapCount, static_cast<int>(tapIntervalsMs.size()));
+            double sum = 0.0;
+            for (int i = 0; i < n; ++i)
+                sum += tapIntervalsMs[static_cast<size_t>(i)];
+            const double avgMs = std::clamp(sum / static_cast<double>(n), 1.0, 2000.0);
+            nbundle::dsp::setParamPlain(st, NVerDel::params::kEchoDelay, static_cast<float>(avgMs));
+        }
+        else if (dt > 2500.0)
+        {
+            tapCount = 0;
+        }
+    }
+    lastTapTimeMs = nowMs;
+}
+
 void NVerDelAudioProcessorEditor::refreshControlStates()
 {
     auto& apvts = processor.getState();
+    const int routing = nbundle::dsp::loadInt(apvts, NVerDel::params::kRouting, 0);
     const int revMode = nbundle::dsp::loadInt(apvts, NVerDel::params::kRevMode, 3);
     const int echoMode = nbundle::dsp::loadInt(apvts, NVerDel::params::kEchoMode, 0);
     const int colorMode = nbundle::dsp::loadInt(apvts, NVerDel::params::kColorMode, 1);
+    const int echoTimeMode = nbundle::dsp::loadInt(apvts, NVerDel::params::kEchoTimeMode, 0);
+    const int duckTarget = nbundle::dsp::loadInt(apvts, NVerDel::params::kDuckTarget, 0);
     const bool syncOn = nbundle::dsp::loadBool(apvts, NVerDel::params::kEchoSync, false);
     const bool preSyncOn = nbundle::dsp::loadBool(apvts, NVerDel::params::kRevPreSync, false);
     const bool killDryOn = nbundle::dsp::loadBool(apvts, NVerDel::params::kKillDry, false);
@@ -864,11 +939,19 @@ void NVerDelAudioProcessorEditor::refreshControlStates()
     for (int i = 0; i < NVerDel::params::kColorModeCount; ++i)
         colorModeBtns[static_cast<size_t>(i)].setToggleState(i == colorMode, juce::dontSendNotification);
 
+    for (int i = 0; i < 3; ++i)
+        duckTargetBtns[static_cast<size_t>(i)].setToggleState(i == duckTarget, juce::dontSendNotification);
+
+    echoTimeModeBtn.setButtonText(echoTimeMode == 1 ? "FADE" : "GLIDE");
+    echoTimeModeBtn.setToggleState(echoTimeMode == 1, juce::dontSendNotification);
+
     revPreDelaySlider.setEnabled(!preSyncOn);
     revPreSyncDivBox.setEnabled(preSyncOn);
     echoDelaySlider.setEnabled(!syncOn);
+    echoTapBtn.setEnabled(!syncOn);
     echoSyncDivBox.setEnabled(syncOn);
     echoSyncDivRBox.setEnabled(syncOn);
+    crossSendSlider.setEnabled(routing != 2);
     mixSlider.setEnabled(!killDryOn);
 
     slotABtn.setToggleState(!processor.isSlotBActive(), juce::dontSendNotification);
@@ -947,26 +1030,32 @@ void NVerDelAudioProcessorEditor::resized()
     placeKnob(revLevelSlider,     revCx2[4], 486, 46);
 
     // Card 2: Echo Engine (x=442..872, y=266..588)
+    echoTapBtn.setBounds(678, 270, 44, 20);
+    echoTimeModeBtn.setBounds(726, 270, 54, 20);
+    echoFreezeBtn.setBounds(784, 270, 76, 20);
+
     for (int i = 0; i < NVerDel::params::kEchoModeCount; ++i)
     {
         const int col = i % 4;
         const int row = i / 4;
-        echoModeBtns[static_cast<size_t>(i)].setBounds(454 + col * 103, 296 + row * 26, 97, 22);
+        echoModeBtns[static_cast<size_t>(i)].setBounds(454 + col * 103, 296 + row * 25, 97, 21);
     }
 
-    const int echoCx[6] = { 477, 545, 613, 681, 749, 817 };
-    placeKnob(echoDelaySlider,       echoCx[0], 412, 44);
-    placeKnob(echoFeedbackSlider,    echoCx[1], 412, 44);
-    placeKnob(echoSpreadSlider,      echoCx[2], 412, 44);
-    placeKnob(echoOffsetSlider,      echoCx[3], 412, 44);
-    placeKnob(echoDriveDetuneSlider, echoCx[4], 412, 44);
-    placeKnob(echoLevelSlider,       echoCx[5], 412, 44);
+    const int echoCx[4] = { 496, 602, 708, 814 };
+    placeKnob(echoDelaySlider,       echoCx[0], 388, 42);
+    placeKnob(echoFeedbackSlider,    echoCx[1], 388, 42);
+    placeKnob(echoSpreadSlider,      echoCx[2], 388, 42);
+    placeKnob(echoOffsetSlider,      echoCx[3], 388, 42);
 
-    echoSyncBtn.setBounds(454, 498, 54, 24);
-    echoSyncDivBox.setBounds(512, 498, 76, 24);
-    echoSyncDivRBox.setBounds(592, 498, 76, 24);
-    echoPingPongBtn.setBounds(674, 498, 94, 24);
-    echoFreezeBtn.setBounds(774, 498, 86, 24);
+    placeKnob(echoDriveDetuneSlider, echoCx[0], 466, 42);
+    placeKnob(echoHpfSlider,         echoCx[1], 466, 42);
+    placeKnob(echoLpfSlider,         echoCx[2], 466, 42);
+    placeKnob(echoLevelSlider,       echoCx[3], 466, 42);
+
+    echoSyncBtn.setBounds(454, 546, 58, 24);
+    echoSyncDivBox.setBounds(518, 546, 88, 24);
+    echoSyncDivRBox.setBounds(612, 546, 88, 24);
+    echoPingPongBtn.setBounds(708, 546, 152, 24);
 
     // Card 3: Color & Master (x=882..1128, y=266..588)
     extScBtn.setBounds(1054, 270, 64, 20);
@@ -974,14 +1063,20 @@ void NVerDelAudioProcessorEditor::resized()
     {
         const int col = i % 2;
         const int row = i / 2;
-        colorModeBtns[static_cast<size_t>(i)].setBounds(894 + col * 114, 296 + row * 28, 108, 24);
+        colorModeBtns[static_cast<size_t>(i)].setBounds(894 + col * 114, 296 + row * 24, 108, 21);
     }
 
-    const int masterCx[2] = { 948, 1062 };
-    placeKnob(widthSlider,  masterCx[0], 374);
-    placeKnob(duckSlider,   masterCx[1], 374);
-    placeKnob(mixSlider,    masterCx[0], 486);
-    placeKnob(outputSlider, masterCx[1], 486);
+    const int masterCx[3] = { 926, 1005, 1084 };
+    placeKnob(widthSlider,       masterCx[0], 368, 42);
+    placeKnob(duckSlider,        masterCx[1], 368, 42);
+    placeKnob(duckReleaseSlider, masterCx[2], 368, 42);
+
+    placeKnob(crossSendSlider,   masterCx[0], 456, 42);
+    placeKnob(mixSlider,         masterCx[1], 456, 42);
+    placeKnob(outputSlider,      masterCx[2], 456, 42);
+
+    for (int i = 0; i < 3; ++i)
+        duckTargetBtns[static_cast<size_t>(i)].setBounds(894 + i * 76, 546, 72, 24);
 
     if (presetBrowser)
         presetBrowser->setBounds(0, 0, kBaseW, kBaseH);
@@ -1040,28 +1135,18 @@ void NVerDelAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawKnobReadout(g, echoSpreadSlider,      "SPREAD",   nbundle::fmtPct(echoSpreadSlider.getValue()));
     nbundle::drawKnobReadout(g, echoOffsetSlider,      "L/R OFF",  nbundle::fmtPct(echoOffsetSlider.getValue()));
     nbundle::drawKnobReadout(g, echoDriveDetuneSlider, driveLabel, nbundle::fmtPct(echoDriveDetuneSlider.getValue()));
+    nbundle::drawKnobReadout(g, echoHpfSlider,         "HPF",      echoHpfSlider.getValue() <= 20.5 ? "OFF" : nbundle::fmtFreq(echoHpfSlider.getValue()));
+    nbundle::drawKnobReadout(g, echoLpfSlider,         "LPF",      echoLpfSlider.getValue() >= 19950.0 ? "OFF" : nbundle::fmtFreq(echoLpfSlider.getValue()));
     nbundle::drawKnobReadout(g, echoLevelSlider,       "ECHO LVL", nbundle::fmtPct(echoLevelSlider.getValue()));
 
-    // Echo status pill in Card 2 lower well
-    {
-        const juce::Rectangle<int> infoBox(454, 536, 406, 38);
-        g.setColour(kSurfaceWell);
-        g.fillRoundedRectangle(infoBox.toFloat(), 5.0f);
-        g.setColour(kCardBorder);
-        g.drawRoundedRectangle(infoBox.toFloat().reduced(0.5f), 5.0f, 1.0f);
+    nbundle::drawKnobReadout(g, widthSlider,       "WIDTH",    nbundle::fmtPct(widthSlider.getValue()));
+    nbundle::drawKnobReadout(g, duckSlider,        "DUCK",     nbundle::fmtPct(duckSlider.getValue()));
+    nbundle::drawKnobReadout(g, duckReleaseSlider, "DUCK REL", nbundle::fmtMs(duckReleaseSlider.getValue()));
+    nbundle::drawKnobReadout(g, crossSendSlider,   "X-SEND",   nbundle::fmtPct(crossSendSlider.getValue()));
+    nbundle::drawKnobReadout(g, mixSlider,         "MIX",      nbundle::fmtPct(mixSlider.getValue()));
+    nbundle::drawKnobReadout(g, outputSlider,      "OUTPUT",   nbundle::fmtDb(outputSlider.getValue()));
 
-        const int routing = nbundle::dsp::loadInt(processor.getState(), NVerDel::params::kRouting, 0);
-        const juce::String routingName = (routing == 0) ? "ECHO > REV"
-                                       : (routing == 1) ? "REV > ECHO" : "PARALLEL";
-        const juce::String infoStr = "MODE: " + juce::String(NVerDel::params::kEchoModeNames[static_cast<size_t>(echoMode)])
-                                   + "   |   ROUTING: " + routingName;
-        g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
-        g.setColour(kTextMuted);
-        g.drawFittedText(infoStr, infoBox.reduced(10, 2), juce::Justification::centredLeft, 1, 0.85f);
-    }
-
-    nbundle::drawKnobReadout(g, widthSlider,  "WIDTH",  nbundle::fmtPct(widthSlider.getValue()));
-    nbundle::drawKnobReadout(g, duckSlider,   "DUCK",   nbundle::fmtPct(duckSlider.getValue()));
-    nbundle::drawKnobReadout(g, mixSlider,    "MIX",    nbundle::fmtPct(mixSlider.getValue()));
-    nbundle::drawKnobReadout(g, outputSlider, "OUTPUT", nbundle::fmtDb(outputSlider.getValue()));
+    g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
+    g.setColour(kTextMuted);
+    g.drawText("DUCK TARGET", 894, 531, 224, 13, juce::Justification::centred);
 }

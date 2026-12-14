@@ -138,10 +138,16 @@ private:
         double cachedOsSr { 0.0 };
         double tapeLpState { 0.0 };
         double xfmrFluxState { 0.0 };
+        double sagEnv { 0.0 };
+        double sagAtt { 0.002 };
+        double sagRel { 0.0001 };
 
         void prepare(double osSr) noexcept
         {
-            dcBlock.prepare(osSr, 5.0);
+            const double safeSr = std::max(8000.0, osSr);
+            dcBlock.prepare(safeSr, 5.0);
+            sagAtt = 1.0 - std::exp(-1.0 / (0.006 * safeSr));
+            sagRel = 1.0 - std::exp(-1.0 / (0.085 * safeSr));
             reset();
         }
 
@@ -158,6 +164,7 @@ private:
             cachedOsSr = 0.0;
             tapeLpState = 0.0;
             xfmrFluxState = 0.0;
+            sagEnv = 0.0;
         }
 
         void updateTapeFilters(int modelIdx, double osSr) noexcept
@@ -187,7 +194,7 @@ private:
         }
     };
 
-    double processShaper(BandShaper& sh, int modelIdx, double x, double drive01, double biasNorm, double osSr) noexcept;
+    double processShaper(BandShaper& sh, int modelIdx, double x, double drive01, double biasNorm, double sag01, double osSr) noexcept;
     void updateOversampledState(int osIdx);
 
     double baseSampleRate { 48000.0 };
@@ -220,6 +227,19 @@ private:
     int dryDelayWritePos { 0 };
     juce::AudioBuffer<float> dryAlignedBuffer;
 
+    // Allpass-matched LR4 phase reference for Multiband dry mix & DELTA (base sample rate)
+    std::array<nbundle::dsp::Biquad64, 2> dryApLow;
+    std::array<nbundle::dsp::Biquad64, 2> dryApHigh;
+    bool cachedMbOn { true };
+
+    // Pre HPF & Post LPF Tone Guard (base sample rate)
+    std::array<nbundle::dsp::Biquad64, 2> preHpfFilter;
+    std::array<nbundle::dsp::Biquad64, 2> postLpfFilter;
+    double cachedPreHpfHz { -1.0 };
+    double cachedPostLpfHz { -1.0 };
+    bool preHpfActive { false };
+    bool postLpfActive { false };
+
     // Tilt Tone EQ (base sample rate)
     std::array<nbundle::dsp::Biquad64, 2> toneLowShelf;
     std::array<nbundle::dsp::Biquad64, 2> toneHighShelf;
@@ -237,6 +257,7 @@ private:
     double smoothedOutGain { 1.0 };
     double smoothedMsBal { 0.0 };
     double smoothedBias { 0.0 };
+    double smoothedSag { 0.0 };
     std::array<double, 3> smoothedDrive { 0.32, 0.38, 0.25 };
     std::array<double, 3> smoothedBandGain { 1.0, 1.0, 1.0 };
 

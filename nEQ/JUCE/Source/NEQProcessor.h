@@ -8,6 +8,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_dsp/juce_dsp.h>
 #include "Parameters.h"
+#include "NBundleDsp.h"
 
 namespace NEQ
 {
@@ -29,6 +30,7 @@ struct BandSpec
     float q { 1.0f };
     float dynThreshDb { -18.0f };
     float dynRangeDb { 0.0f };
+    int placement { params::placeStereo }; // 0=ST, 1=M, 2=S
 };
 
 struct PathParams
@@ -59,6 +61,8 @@ struct GlobalParams
     bool delta { false };
     bool softClip { false };
     int soloBand { 0 }; // 0=Off, 1=LF, 2=LMF, 3=HMF, 4=HF
+    bool extSidechain { false };
+    int linPhaseRes { params::linResMed }; // 0=LOW(1025), 1=MED(2049), 2=HIGH(4097)
     std::array<PathParams, params::pathCount> path;
 };
 
@@ -82,7 +86,9 @@ public:
 
     void prepare(const juce::dsp::ProcessSpec& spec);
     void reset() noexcept;
-    void process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorValueTreeState& state) noexcept;
+    void process(juce::AudioBuffer<float>& buffer,
+                 juce::AudioProcessorValueTreeState& state,
+                 const juce::AudioBuffer<float>* sidechain = nullptr) noexcept;
 
     int getLatencySamples() const noexcept { return reportedLatencySamples.load(std::memory_order_relaxed); }
 
@@ -90,11 +96,13 @@ public:
     void copyRtaBuffers(std::array<float, kRtaFftSize>& preOut, std::array<float, kRtaFftSize>& postOut) const noexcept;
 
     // Analytical magnitude in dB for UI curve rendering & offline analysis
+    // placementFilter: 0 = all bands, 1 = ST + M only, 2 = ST + S only
     static double computePathMagnitudeDb(const PathParams& path,
                                          int eqModel,
                                          double frequencyHz,
                                          double sampleRate,
-                                         const std::array<float, params::bandCount>* dynOffsetsDb = nullptr) noexcept;
+                                         const std::array<float, params::bandCount>* dynOffsetsDb = nullptr,
+                                         int placementFilter = 0) noexcept;
 
     static double computeBandMagnitudeDb(const BandSpec& band,
                                          int bandIndex,
@@ -200,7 +208,7 @@ private:
         double smoothedDynGainDb { 0.0 };
         double attackCoeff { 0.99 };
         double releaseCoeff { 0.999 };
-        BiquadState dynamicDeltaFilter; // Used in LIN mode for zero-latency dynamic delta
+        nbundle::dsp::TptSvf64 dynamicDeltaFilter; // Zero-delay feedback SVF for zipper-free dynamic modulation
 
         void reset() noexcept
         {
@@ -208,18 +216,25 @@ private:
             envelope = 0.0;
             smoothedDynGainDb = 0.0;
             dynamicDeltaFilter.reset();
+            dynamicDeltaFilter.setUnity();
         }
     };
 
     struct LinearPhaseEngine
     {
-        int fftOrder { 11 };
-        int fftSize { 2048 };
-        int hopSize { 1024 };
-        int kernelSize { 1025 };
-        std::unique_ptr<juce::dsp::FFT> fft;
+        static constexpr int kMinFftOrder = 11; // 2048 FFT, 1025 taps (LOW)
+        static constexpr int kMaxFftOrder = 13; // 8192 FFT, 4097 taps (HIGH)
+        static constexpr int kMaxFftSize = 1 << kMaxFftOrder;
+        static constexpr int kMaxHopSize = kMaxFftSize / 2;
 
-        std::vector<float> kernelFreq;      // Active kernel spectrum (2 * fftSize for JUCE real-only FFT)
+        int activeResIndex { params::linResMed };
+        int fftOrder { 12 };
+        int fftSize { 4096 };
+        int hopSize { 2048 };
+        int kernelSize { 2049 };
+        std::array<std::unique_ptr<juce::dsp::FFT>, params::kLinPhaseResCount> ffts;
+
+        std::vector<float> kernelFreq;      // Active kernel spectrum (2 * kMaxFftSize)
         std::vector<float> prevKernelFreq;  // Previous kernel spectrum for click-free crossfade
         std::vector<float> inputBuf;
         std::vector<float> overlapBuf;
@@ -234,8 +249,9 @@ private:
         bool needsCrossfade { false };
 
         void prepare(double sampleRate);
+        bool setResolution(int resIndex) noexcept;
         void reset() noexcept;
-        void updateKernel(const PathParams& path, int eqModel, double sampleRate) noexcept;
+        void updateKernel(const PathParams& path, int eqModel, double sampleRate, int placementFilter = 0) noexcept;
         void processBlock(float* samples, int numSamples) noexcept;
         int getLatency() const noexcept { return kernelSize / 2 + hopSize; }
     };
@@ -257,6 +273,7 @@ private:
         LinearPhaseEngine linPhase;
         PathParams lastLinParams {};
         int lastLinModel { -1 };
+        int lastLinPlacementFilter { -1 };
         bool linKernelValid { false };
 
         void reset() noexcept;
@@ -275,6 +292,8 @@ private:
 
     static double effectiveBandQ(const BandSpec& band, int bandIndex, bool blackMode, int eqModel, double totalGainDb) noexcept;
     static BiquadCoeffs computeBandCoeffs(const BandSpec& band, int bandIndex, bool blackMode, int eqModel, double sampleRate, double totalGainDb) noexcept;
+    static void updateDynamicSvf(nbundle::dsp::TptSvf64& svf, const BandSpec& band, int bandIndex, bool blackMode, int eqModel,
+                                 double sampleRate, double staticGainDb, double dynGainDb) noexcept;
     static void computeSlopeFilters(bool isHpf, bool enabled, float freqHz, int slopeIndex, double sampleRate, std::array<BiquadCoeffs, 2>& out) noexcept;
     static double biquadMagnitudeSquared(const BiquadCoeffs& c, double omega) noexcept;
 
@@ -312,6 +331,7 @@ private:
     std::array<std::vector<float>, params::pathCount> dryDelayBuf;
     int dryDelayWritePos { 0 };
     juce::AudioBuffer<float> dryAlignedBuf;
+    juce::AudioBuffer<float> scWorkBuf;
 
     // Meters & RTA ring buffers
     std::atomic<float> meterInL { 0.0f };

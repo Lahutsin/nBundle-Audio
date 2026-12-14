@@ -6,14 +6,69 @@ namespace NAlign
 {
 namespace
 {
-constexpr double kMaxDelayMs = 25.0;
+constexpr double kMaxDelayMs = 50.0; // Covers +20 ms PDC bias + 20 ms user delay + 50 fine samples
 } // namespace
+
+//==============================================================================
+// AnalysisWorker (runs FFT GCC-PHAT completely off the audio thread)
+//==============================================================================
+void Processor::AnalysisWorker::run()
+{
+    while (!threadShouldExit())
+    {
+        const uint32_t w = owner.fifoWritePos.load(std::memory_order_acquire);
+        const uint32_t last = owner.lastAnalyzedPos.load(std::memory_order_relaxed);
+        if (static_cast<uint32_t>(w - last) >= 2048u)
+        {
+            std::lock_guard<std::mutex> lock(owner.analysisMutex);
+            const uint32_t latestW = owner.fifoWritePos.load(std::memory_order_acquire);
+            owner.runCrossCorrelationFromFifo(latestW);
+            owner.lastAnalyzedPos.store(latestW, std::memory_order_release);
+        }
+        else
+        {
+            wait(10);
+        }
+    }
+}
+
+//==============================================================================
+// Processor
+//==============================================================================
+Processor::Processor()
+    : analysisWorker(*this)
+{
+    fftInRef.assign(static_cast<size_t>(kFftSize), { 0.0f, 0.0f });
+    fftInTgt.assign(static_cast<size_t>(kFftSize), { 0.0f, 0.0f });
+    fftOutRef.assign(static_cast<size_t>(kFftSize), { 0.0f, 0.0f });
+    fftOutTgt.assign(static_cast<size_t>(kFftSize), { 0.0f, 0.0f });
+    fftProd.assign(static_cast<size_t>(kFftSize), { 0.0f, 0.0f });
+    fftCorr.assign(static_cast<size_t>(kFftSize), { 0.0f, 0.0f });
+    workRef.assign(static_cast<size_t>(kFftSize), 0.0f);
+    workTgt.assign(static_cast<size_t>(kFftSize), 0.0f);
+
+    hannWindow.resize(static_cast<size_t>(kCorrWin));
+    for (int n = 0; n < kCorrWin; ++n)
+    {
+        hannWindow[static_cast<size_t>(n)] = static_cast<float>(
+            0.5 * (1.0 - std::cos(nbundle::dsp::kTwoPi * static_cast<double>(n) / static_cast<double>(kCorrWin - 1))));
+    }
+}
+
+Processor::~Processor()
+{
+    analysisWorker.stopThread(500);
+}
 
 void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
 {
     sr = std::max(8000.0, sampleRate);
+    atomSampleRate.store(sr, std::memory_order_relaxed);
+
     const int minDelaySamples = static_cast<int>(std::ceil(sr * (kMaxDelayMs * 0.001))) + 128;
     for (auto& dl : delayLines)
+        dl.prepare(minDelaySamples);
+    for (auto& dl : scDelayLines)
         dl.prepare(minDelaySamples);
 
     delaySmoothCoeff = 1.0 - std::exp(-1.0 / (sr * 0.0015)); // 1.5 ms fast smooth
@@ -21,11 +76,16 @@ void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
     autoTrackIntervalSamples = std::max(512, static_cast<int>(std::round(sr * 0.200))); // ~200 ms
 
     reset();
+
+    if (!analysisWorker.isThreadRunning())
+        analysisWorker.startThread(juce::Thread::Priority::low);
 }
 
 void Processor::reset()
 {
     for (auto& dl : delayLines)
+        dl.reset();
+    for (auto& dl : scDelayLines)
         dl.reset();
     for (auto& chStages : allPass)
         for (auto& st : chStages)
@@ -40,17 +100,22 @@ void Processor::reset()
         for (auto& st : chStages)
             st.reset();
 
-    corrRefBuf.fill(0.0f);
-    corrTgtRawBuf.fill(0.0f);
-    corrTgtPostBuf.fill(0.0f);
-    corrWriteIdx = 0;
-    corrCounter = 0;
+    {
+        std::lock_guard<std::mutex> lock(analysisMutex);
+        fifoRefRaw.fill(0.0f);
+        fifoTgtRaw.fill(0.0f);
+        fifoRefPost.fill(0.0f);
+        fifoTgtPost.fill(0.0f);
+        fifoWritePos.store(0u, std::memory_order_release);
+        lastAnalyzedPos.store(0u, std::memory_order_release);
+    }
 
     scopeRefRing.fill(0.0f);
     scopeTgtRing.fill(0.0f);
     scopeIdx = 0;
 
     smoothedDelaySamples = 0.0;
+    smoothedPdcBias = 0.0;
     smoothedMix = 1.0;
     smoothedTrimLin = 1.0;
     smoothedPhaseWet = 0.0;
@@ -59,8 +124,13 @@ void Processor::reset()
     lastPhaseFreq = -1.0;
     lastLowPhaseDeg = -999.0;
     lastLowXoverHz = -1.0;
+
     autoTrackCounter = 0;
     autoTrackPeak = 0.0f;
+    autoTrackActive = false;
+    autoTrackDelayMs = 0.0f;
+    pendingAutoTrackDelayMs.store(0.0f, std::memory_order_relaxed);
+    autoTrackParamDirty.store(false, std::memory_order_release);
 
     atomCorrBefore.store(0.0f, std::memory_order_relaxed);
     atomCorrAfter.store(0.0f, std::memory_order_relaxed);
@@ -79,17 +149,12 @@ void Processor::reset()
         v.store(0.0f, std::memory_order_relaxed);
 }
 
-void Processor::updateAllPassCoeffs(double phaseDeg, double phaseFreqHz)
+void Processor::configureAllPassPair(AllPassStage& s0, AllPassStage& s1,
+                                     double phaseDeg, double phaseFreqHz, double sampleRate) noexcept
 {
-    if (std::abs(phaseDeg - lastPhaseDeg) < 1.0e-4 && std::abs(phaseFreqHz - lastPhaseFreq) < 1.0e-4)
-        return;
-
-    lastPhaseDeg = phaseDeg;
-    lastPhaseFreq = phaseFreqHz;
-
     const double theta = std::clamp(phaseDeg, 0.0, 360.0);
-    const double f0 = std::clamp(phaseFreqHz, 20.0, sr * 0.45);
-    const double omega0 = std::tan(nbundle::dsp::kPi * f0 / sr);
+    const double f0 = std::clamp(phaseFreqHz, 20.0, sampleRate * 0.45);
+    const double omega0 = std::tan(nbundle::dsp::kPi * f0 / sampleRate);
     constexpr double Q = 0.7071067811865476;
 
     // Two cascaded 2nd-order all-pass stages, each contributing theta / 2 in [0, 180] deg.
@@ -98,9 +163,8 @@ void Processor::updateAllPassCoeffs(double phaseDeg, double phaseFreqHz)
 
     if (theta1Deg <= 0.1)
     {
-        for (auto& chStages : allPass)
-            for (auto& st : chStages)
-                st.setUnity();
+        s0.setUnity();
+        s1.setUnity();
         return;
     }
     else if (theta1Deg >= 179.9)
@@ -115,9 +179,20 @@ void Processor::updateAllPassCoeffs(double phaseDeg, double phaseFreqHz)
         omegaC = omega0 / std::max(1.0e-5, r);
     }
 
+    s0.setFromOmegaC(omegaC, Q);
+    s1.setFromOmegaC(omegaC, Q);
+}
+
+void Processor::updateAllPassCoeffs(double phaseDeg, double phaseFreqHz)
+{
+    if (std::abs(phaseDeg - lastPhaseDeg) < 1.0e-4 && std::abs(phaseFreqHz - lastPhaseFreq) < 1.0e-4)
+        return;
+
+    lastPhaseDeg = phaseDeg;
+    lastPhaseFreq = phaseFreqHz;
+
     for (auto& chStages : allPass)
-        for (auto& st : chStages)
-            st.setFromOmegaC(omegaC, Q);
+        configureAllPassPair(chStages[0], chStages[1], phaseDeg, phaseFreqHz, sr);
 }
 
 void Processor::updateLowBandCoeffs(double lowPhaseDeg, double lowXoverHz)
@@ -148,22 +223,8 @@ void Processor::updateLowBandCoeffs(double lowPhaseDeg, double lowXoverHz)
     // Map [-180, +180] deg to [0, 360) deg lag at f0 = fc * 0.5
     const double theta = (clampedDeg < 0.0) ? -clampedDeg : (360.0 - clampedDeg);
     const double f0 = std::clamp(fc * 0.5, 20.0, sr * 0.45);
-    const double omega0 = std::tan(nbundle::dsp::kPi * f0 / sr);
-    constexpr double Q = 0.7071067811865476;
-
-    const double theta1Deg = theta * 0.5;
-    double omegaC = omega0;
-    if (theta1Deg < 179.9)
-    {
-        const double halfRad = (theta1Deg * 0.5) * (nbundle::dsp::kPi / 180.0);
-        const double k = Q * std::tan(halfRad);
-        const double r = (-1.0 + std::sqrt(1.0 + 4.0 * k * k)) / std::max(1.0e-9, 2.0 * k);
-        omegaC = omega0 / std::max(1.0e-5, r);
-    }
-
     for (auto& chStages : lowAllPass)
-        for (auto& st : chStages)
-            st.setFromOmegaC(omegaC, Q);
+        configureAllPassPair(chStages[0], chStages[1], theta, f0, sr);
 }
 
 inline double Processor::applyTargetPhase(int ch, double x) noexcept
@@ -179,6 +240,16 @@ inline double Processor::applyTargetPhase(int ch, double x) noexcept
     return full + smoothedLowPhaseWet * (multiBand - full);
 }
 
+bool Processor::consumeAutoTrackParamUpdate(float& outDelayMs) noexcept
+{
+    if (autoTrackParamDirty.exchange(false, std::memory_order_acq_rel))
+    {
+        outDelayMs = pendingAutoTrackDelayMs.load(std::memory_order_relaxed);
+        return true;
+    }
+    return false;
+}
+
 void Processor::process(juce::AudioBuffer<float>& mainBuffer,
                         juce::AudioProcessorValueTreeState& apvts,
                         const juce::AudioBuffer<float>* sidechainBuffer)
@@ -190,7 +261,7 @@ void Processor::process(juce::AudioBuffer<float>& mainBuffer,
 
     const bool powerOn = nbundle::dsp::loadBool(apvts, params::kPower, true);
     const int mode = nbundle::dsp::loadInt(apvts, params::kMode, 0); // 0=STEREO L/R, 1=EXT SIDECHAIN
-    const double delayMs = static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kDelayMs, 0.0f));
+    const double delayMsParam = static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kDelayMs, 0.0f));
     const double fineSamples = static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kFineSamples, 0.0f));
     const bool invertPol = nbundle::dsp::loadBool(apvts, params::kInvert, false);
     const double phaseDeg = static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kPhaseDeg, 0.0f));
@@ -201,27 +272,53 @@ void Processor::process(juce::AudioBuffer<float>& mainBuffer,
     const double trimDb = static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kTrimDb, 0.0f));
     const double trimTarget = nbundle::dsp::dbToLin(trimDb);
     const bool autoTrackOn = nbundle::dsp::loadBool(apvts, params::kAutoTrack, false);
+    const bool pdcModeOn = nbundle::dsp::loadBool(apvts, params::kPdcMode, false);
+    const int detectMode = nbundle::dsp::loadInt(apvts, params::kDetectMode, 0);
+    const float focusHpf = nbundle::dsp::loadFloat(apvts, params::kFocusHpf, 20.0f);
+    const float focusLpf = nbundle::dsp::loadFloat(apvts, params::kFocusLpf, 20000.0f);
+    const int monitorMode = nbundle::dsp::loadInt(apvts, params::kMonitorMode, 0); // 0=TARGET, 1=SUM, 2=REF, 3=DIFF
 
     const bool hasSidechain = (sidechainBuffer != nullptr && sidechainBuffer->getNumChannels() > 0
                                && sidechainBuffer->getNumSamples() == numSamples);
     const bool extScMode = (mode == 1) && hasSidechain;
     atomExtSc.store(extScMode, std::memory_order_relaxed);
+    atomPdcActive.store(pdcModeOn, std::memory_order_relaxed);
+    atomDetectMode.store(detectMode, std::memory_order_relaxed);
+    atomFocusHpf.store(focusHpf, std::memory_order_relaxed);
+    atomFocusLpf.store(focusLpf, std::memory_order_relaxed);
 
     updateAllPassCoeffs(phaseDeg, phaseFreq);
     updateLowBandCoeffs(lowPhaseDeg, lowXoverHz);
     const double phaseWetTarget = (phaseDeg <= 0.1) ? 0.0 : std::clamp((phaseDeg - 0.1) / 1.9, 0.0, 1.0);
     const double lowPhaseWetTarget = (std::abs(lowPhaseDeg) <= 0.1) ? 0.0 : std::clamp((std::abs(lowPhaseDeg) - 0.1) / 1.9, 0.0, 1.0);
 
-    const double totalDelaySamplesTarget = delayMs * (sr * 0.001) + fineSamples;
+    // RT-safe Auto-Track state management (uses internal smoothed offset, never mutates APVTS on audio thread)
+    if (!autoTrackOn)
+    {
+        autoTrackActive = false;
+    }
+    else if (!autoTrackActive)
+    {
+        autoTrackDelayMs = static_cast<float>(delayMsParam);
+        autoTrackActive = true;
+    }
+
+    const double pdcBiasTarget = pdcModeOn ? std::round(0.020 * sr) : 0.0;
     const double polSign = invertPol ? -1.0 : 1.0;
 
     float peakInL = 0.0f, peakInR = 0.0f;
     float peakOutL = 0.0f, peakOutR = 0.0f;
     float peakSc = 0.0f;
 
+    uint32_t localWritePos = fifoWritePos.load(std::memory_order_relaxed);
+
     for (int i = 0; i < numSamples; ++i)
     {
+        const double effectiveDelayMs = autoTrackActive ? static_cast<double>(autoTrackDelayMs) : delayMsParam;
+        const double totalDelaySamplesTarget = effectiveDelayMs * (sr * 0.001) + fineSamples;
+
         smoothedDelaySamples += delaySmoothCoeff * (totalDelaySamplesTarget - smoothedDelaySamples);
+        smoothedPdcBias += delaySmoothCoeff * (pdcBiasTarget - smoothedPdcBias);
         smoothedMix += paramSmoothCoeff * (mixTarget - smoothedMix);
         smoothedTrimLin += paramSmoothCoeff * (trimTarget - smoothedTrimLin);
         smoothedPhaseWet += paramSmoothCoeff * (phaseWetTarget - smoothedPhaseWet);
@@ -233,12 +330,14 @@ void Processor::process(juce::AudioBuffer<float>& mainBuffer,
         peakInL = std::max(peakInL, static_cast<float>(std::abs(inL)));
         peakInR = std::max(peakInR, static_cast<float>(std::abs(inR)));
 
+        double scL = 0.0;
+        double scR = 0.0;
         double scMono = 0.0;
         if (hasSidechain)
         {
             const int scCh = sidechainBuffer->getNumChannels();
-            const double scL = static_cast<double>(sidechainBuffer->getSample(0, i));
-            const double scR = (scCh > 1) ? static_cast<double>(sidechainBuffer->getSample(1, i)) : scL;
+            scL = static_cast<double>(sidechainBuffer->getSample(0, i));
+            scR = (scCh > 1) ? static_cast<double>(sidechainBuffer->getSample(1, i)) : scL;
             scMono = (scCh > 1) ? 0.5 * (scL + scR) : scL;
             peakSc = std::max(peakSc, static_cast<float>(std::abs(scMono)));
         }
@@ -246,23 +345,42 @@ void Processor::process(juce::AudioBuffer<float>& mainBuffer,
         delayLines[0].push(inL);
         if (numCh > 1)
             delayLines[1].push(inR);
+        scDelayLines[0].push(scL);
+        scDelayLines[1].push(scR);
 
-        double outL = inL;
-        double outR = inR;
+        const double dryL = (smoothedPdcBias > 0.001) ? delayLines[0].readFractional(smoothedPdcBias) : inL;
+        const double dryR = (numCh > 1)
+            ? ((smoothedPdcBias > 0.001) ? delayLines[1].readFractional(smoothedPdcBias) : inR)
+            : dryL;
 
-        // Reference & Target signals for correlation estimator
-        double refSample = inL;
-        double rawTgtSample = (numCh > 1) ? inR : inL;
-        double postTgtSample = rawTgtSample;
+        const double scDelL = hasSidechain
+            ? ((smoothedPdcBias > 0.001) ? scDelayLines[0].readFractional(smoothedPdcBias) : scL)
+            : dryL;
+        const double scDelR = hasSidechain
+            ? ((smoothedPdcBias > 0.001) ? scDelayLines[1].readFractional(smoothedPdcBias) : scR)
+            : dryR;
+        const double scDelMono = hasSidechain
+            ? ((sidechainBuffer->getNumChannels() > 1) ? 0.5 * (scDelL + scDelR) : scDelL)
+            : dryL;
+
+        double outL = dryL;
+        double outR = dryR;
+
+        // Reference & Target signals for off-thread correlation estimator
+        double refRawSample = inL;
+        double tgtRawSample = (numCh > 1) ? inR : inL;
+        double refPostSample = dryL;
+        double tgtPostSample = dryR;
 
         if (powerOn)
         {
-            if (mode == 0) // STEREO L/R: L is Reference, R is Target (if delay < 0, delay L instead)
+            if (mode == 0) // STEREO L/R: L is Reference, R is Target
             {
                 if (numCh > 1)
                 {
-                    const double delayL = (smoothedDelaySamples < 0.0) ? -smoothedDelaySamples : 0.0;
-                    const double delayR = (smoothedDelaySamples >= 0.0) ? smoothedDelaySamples : 0.0;
+                    const double rawDelayR = smoothedPdcBias + smoothedDelaySamples;
+                    const double delayL = (rawDelayR < 0.0) ? (smoothedPdcBias - rawDelayR) : smoothedPdcBias;
+                    const double delayR = (rawDelayR >= 0.0) ? rawDelayR : 0.0;
 
                     const double delL = delayLines[0].readFractional(delayL);
                     const double delR = delayLines[1].readFractional(delayR);
@@ -270,73 +388,112 @@ void Processor::process(juce::AudioBuffer<float>& mainBuffer,
                     // Apply polarity & multi-band all-pass phase rotation to Target (R)
                     const double wetR = applyTargetPhase(1, delR * polSign);
 
-                    outL = inL + smoothedMix * (delL - inL);
-                    outR = inR + smoothedMix * (wetR - inR);
+                    outL = (dryL + smoothedMix * (delL - dryL)) * smoothedTrimLin;
+                    outR = (dryR + smoothedMix * (wetR - dryR)) * smoothedTrimLin;
 
-                    outL *= smoothedTrimLin;
-                    outR *= smoothedTrimLin;
-
-                    refSample = outL;
-                    rawTgtSample = inR;
-                    postTgtSample = outR;
+                    refRawSample = inL;
+                    tgtRawSample = inR;
+                    refPostSample = outL;
+                    tgtPostSample = outR;
                 }
                 else
                 {
-                    const double delayM = std::max(0.0, smoothedDelaySamples);
+                    const double delayM = std::max(0.0, smoothedPdcBias + smoothedDelaySamples);
                     const double wetM = applyTargetPhase(0, delayLines[0].readFractional(delayM) * polSign);
 
-                    outL = (inL + smoothedMix * (wetM - inL)) * smoothedTrimLin;
+                    outL = (dryL + smoothedMix * (wetM - dryL)) * smoothedTrimLin;
                     outR = outL;
-                    refSample = inL;
-                    rawTgtSample = inL;
-                    postTgtSample = outL;
+                    refRawSample = inL;
+                    tgtRawSample = inL;
+                    refPostSample = dryL;
+                    tgtPostSample = outL;
                 }
             }
             else // EXT SIDECHAIN: Sidechain is Reference, Main L/R is Target
             {
-                const double delayMain = std::max(0.0, smoothedDelaySamples);
+                // With PDC +/-20ms enabled, smoothedPdcBias = +20 ms so negative delays genuinely advance Target!
+                const double delayMain = std::max(0.0, smoothedPdcBias + smoothedDelaySamples);
                 const double delL = delayLines[0].readFractional(delayMain);
                 const double delR = (numCh > 1) ? delayLines[1].readFractional(delayMain) : delL;
 
                 const double wetL = applyTargetPhase(0, delL * polSign);
                 const double wetR = (numCh > 1) ? applyTargetPhase(1, delR * polSign) : wetL;
 
-                outL = (inL + smoothedMix * (wetL - inL)) * smoothedTrimLin;
-                outR = (inR + smoothedMix * (wetR - inR)) * smoothedTrimLin;
+                outL = (dryL + smoothedMix * (wetL - dryL)) * smoothedTrimLin;
+                outR = (dryR + smoothedMix * (wetR - dryR)) * smoothedTrimLin;
 
-                refSample = hasSidechain ? scMono : inL;
-                rawTgtSample = (numCh > 1) ? 0.5 * (inL + inR) : inL;
-                postTgtSample = (numCh > 1) ? 0.5 * (outL + outR) : outL;
+                refRawSample = hasSidechain ? scMono : inL;
+                tgtRawSample = (numCh > 1) ? 0.5 * (inL + inR) : inL;
+                refPostSample = hasSidechain ? scDelMono : dryL;
+                tgtPostSample = (numCh > 1) ? 0.5 * (outL + outR) : outL;
             }
         }
         else
         {
-            refSample = (mode == 1 && hasSidechain) ? scMono : inL;
-            rawTgtSample = (numCh > 1 && mode == 0) ? inR : ((numCh > 1) ? 0.5 * (inL + inR) : inL);
-            postTgtSample = rawTgtSample;
+            refRawSample = (mode == 1 && hasSidechain) ? scMono : inL;
+            tgtRawSample = (numCh > 1 && mode == 0) ? inR : ((numCh > 1) ? 0.5 * (inL + inR) : inL);
+            refPostSample = (mode == 1 && hasSidechain) ? scDelMono : dryL;
+            tgtPostSample = (numCh > 1 && mode == 0) ? dryR : ((numCh > 1) ? 0.5 * (dryL + dryR) : dryL);
         }
 
-        mainBuffer.setSample(0, i, static_cast<float>(outL));
-        if (numCh > 1)
-            mainBuffer.setSample(1, i, static_cast<float>(outR));
-
-        peakOutL = std::max(peakOutL, static_cast<float>(std::abs(outL)));
-        peakOutR = std::max(peakOutR, static_cast<float>(std::abs(outR)));
-
-        corrRefBuf[static_cast<size_t>(corrWriteIdx)] = static_cast<float>(refSample);
-        corrTgtRawBuf[static_cast<size_t>(corrWriteIdx)] = static_cast<float>(rawTgtSample);
-        corrTgtPostBuf[static_cast<size_t>(corrWriteIdx)] = static_cast<float>(postTgtSample);
-        corrWriteIdx = (corrWriteIdx + 1) & kCorrMask;
-
-        scopeRefRing[static_cast<size_t>(scopeIdx)] = static_cast<float>(refSample);
-        scopeTgtRing[static_cast<size_t>(scopeIdx)] = static_cast<float>(postTgtSample);
-        scopeIdx = (scopeIdx + 1) % kScopeSize;
-
-        if (++corrCounter >= 2048)
+        // Reference Audition Monitor routing (TARGET / SUM (R+T) / REF / DIFF)
+        double finalL = outL;
+        double finalR = outR;
+        if (monitorMode != 0)
         {
-            corrCounter = 0;
-            runCrossCorrelation();
+            if (mode == 1 && hasSidechain)
+            {
+                if (monitorMode == 1) // SUM (Ref + Target)
+                {
+                    finalL = 0.5 * (scDelL + outL);
+                    finalR = 0.5 * (scDelR + outR);
+                }
+                else if (monitorMode == 2) // REF
+                {
+                    finalL = scDelL;
+                    finalR = scDelR;
+                }
+                else if (monitorMode == 3) // DIFF (Ref - Target)
+                {
+                    finalL = 0.5 * (scDelL - outL);
+                    finalR = 0.5 * (scDelR - outR);
+                }
+            }
+            else if (numCh > 1)
+            {
+                if (monitorMode == 1) // SUM (L + R mono)
+                {
+                    finalL = finalR = 0.5 * (outL + outR);
+                }
+                else if (monitorMode == 2) // REF (L mono)
+                {
+                    finalL = finalR = outL;
+                }
+                else if (monitorMode == 3) // DIFF (L - R mono)
+                {
+                    finalL = finalR = 0.5 * (outL - outR);
+                }
+            }
         }
+
+        mainBuffer.setSample(0, i, static_cast<float>(finalL));
+        if (numCh > 1)
+            mainBuffer.setSample(1, i, static_cast<float>(finalR));
+
+        peakOutL = std::max(peakOutL, static_cast<float>(std::abs(finalL)));
+        peakOutR = std::max(peakOutR, static_cast<float>(std::abs(finalR)));
+
+        // Lock-free push to SPSC ring buffer for off-audio-thread FFT GCC-PHAT
+        const size_t fIdx = static_cast<size_t>(localWritePos & kFifoMask);
+        fifoRefRaw[fIdx]  = static_cast<float>(refRawSample);
+        fifoTgtRaw[fIdx]  = static_cast<float>(tgtRawSample);
+        fifoRefPost[fIdx] = static_cast<float>(refPostSample);
+        fifoTgtPost[fIdx] = static_cast<float>(tgtPostSample);
+        ++localWritePos;
+
+        scopeRefRing[static_cast<size_t>(scopeIdx)] = static_cast<float>(refPostSample);
+        scopeTgtRing[static_cast<size_t>(scopeIdx)] = static_cast<float>(tgtPostSample);
+        scopeIdx = (scopeIdx + 1) % kScopeSize;
 
         autoTrackPeak = std::max(autoTrackPeak, static_cast<float>(std::max(std::abs(inL), std::abs(inR))));
         if (hasSidechain)
@@ -348,7 +505,7 @@ void Processor::process(juce::AudioBuffer<float>& mainBuffer,
             constexpr float kMinTrackAmp = 0.00316227766f; // -50 dBFS
             if (autoTrackOn && powerOn && atomDetValid.load(std::memory_order_relaxed) && autoTrackPeak > kMinTrackAmp)
             {
-                const float curDelay = nbundle::dsp::loadFloat(apvts, params::kDelayMs, 0.0f);
+                const float curDelay = autoTrackDelayMs;
                 const float sugDelay = atomSuggDelayMs.load(std::memory_order_relaxed);
                 const float diff = sugDelay - curDelay;
                 if (std::abs(diff) >= 0.005f)
@@ -356,12 +513,17 @@ void Processor::process(juce::AudioBuffer<float>& mainBuffer,
                     const float nextDelay = (std::abs(diff) < 0.015f)
                         ? sugDelay
                         : std::clamp(curDelay + 0.55f * diff, -20.0f, 20.0f);
-                    nbundle::dsp::setParamPlain(apvts, params::kDelayMs, nextDelay);
+                    autoTrackDelayMs = nextDelay;
+                    pendingAutoTrackDelayMs.store(nextDelay, std::memory_order_relaxed);
+                    autoTrackParamDirty.store(true, std::memory_order_release);
                 }
             }
             autoTrackPeak = 0.0f;
         }
     }
+
+    // Publish ring buffer write index once per block with release semantics
+    fifoWritePos.store(localWritePos, std::memory_order_release);
 
     meterInLDb.store(static_cast<float>(nbundle::dsp::linToDb(peakInL)), std::memory_order_relaxed);
     meterInRDb.store(static_cast<float>(nbundle::dsp::linToDb(peakInR)), std::memory_order_relaxed);
@@ -398,33 +560,43 @@ void Processor::process(juce::AudioBuffer<float>& mainBuffer,
     }
 }
 
-void Processor::runCrossCorrelation()
+void Processor::runAnalysisNow()
 {
-    constexpr int kWin = 1024;
-    const int maxLag = std::min(1920, static_cast<int>(std::round(0.020 * sr)));
-    const int baseEnd = (corrWriteIdx - 1 - maxLag) & kCorrMask;
-
-    // Compute energy of Reference, Raw Target, and Post Target over the window
-    double eRef = 0.0;
-    double eRaw = 0.0;
-    double ePost = 0.0;
-    double dotBefore = 0.0;
-    double dotAfter = 0.0;
-
-    for (int n = 0; n < kWin; ++n)
+    std::lock_guard<std::mutex> lock(analysisMutex);
+    const uint32_t w = fifoWritePos.load(std::memory_order_acquire);
+    if (w >= static_cast<uint32_t>(kCorrWin))
     {
-        const int idx = (baseEnd - n) & kCorrMask;
-        const double r = static_cast<double>(corrRefBuf[static_cast<size_t>(idx)]);
-        const double tRaw = static_cast<double>(corrTgtRawBuf[static_cast<size_t>(idx)]);
-        const double tPost = static_cast<double>(corrTgtPostBuf[static_cast<size_t>(idx)]);
+        runCrossCorrelationFromFifo(w);
+        lastAnalyzedPos.store(w, std::memory_order_release);
+    }
+}
+
+void Processor::runCrossCorrelationFromFifo(uint32_t writePos)
+{
+    const double curSr = std::max(8000.0, atomSampleRate.load(std::memory_order_relaxed));
+    const int maxLag = std::min(2800, static_cast<int>(std::round(0.020 * curSr)));
+    constexpr int kMeterWin = 2048;
+
+    // 1) Compute broadband before/after correlation over latest kMeterWin samples
+    double eRef = 0.0, eRaw = 0.0, eRefPost = 0.0, ePost = 0.0;
+    double dotBefore = 0.0, dotAfter = 0.0;
+
+    for (int n = 0; n < kMeterWin; ++n)
+    {
+        const size_t idx = static_cast<size_t>((writePos - 1u - static_cast<uint32_t>(n)) & kFifoMask);
+        const double r = static_cast<double>(fifoRefRaw[idx]);
+        const double tRaw = static_cast<double>(fifoTgtRaw[idx]);
+        const double rPost = static_cast<double>(fifoRefPost[idx]);
+        const double tPost = static_cast<double>(fifoTgtPost[idx]);
         eRef += r * r;
         eRaw += tRaw * tRaw;
+        eRefPost += rPost * rPost;
         ePost += tPost * tPost;
         dotBefore += r * tRaw;
-        dotAfter += r * tPost;
+        dotAfter += rPost * tPost;
     }
 
-    const double minEnergy = 1.0e-7 * static_cast<double>(kWin);
+    const double minEnergy = 1.0e-7 * static_cast<double>(kMeterWin);
     if (eRef < minEnergy || eRaw < minEnergy)
     {
         atomDetValid.store(false, std::memory_order_relaxed);
@@ -432,107 +604,317 @@ void Processor::runCrossCorrelation()
     }
 
     const float corrBefore = static_cast<float>(std::clamp(dotBefore / std::sqrt(eRef * eRaw), -1.0, 1.0));
-    const float corrAfter = (ePost >= minEnergy)
-        ? static_cast<float>(std::clamp(dotAfter / std::sqrt(eRef * ePost), -1.0, 1.0))
+    const float corrAfter = (eRefPost >= minEnergy && ePost >= minEnergy)
+        ? static_cast<float>(std::clamp(dotAfter / std::sqrt(eRefPost * ePost), -1.0, 1.0))
         : 0.0f;
 
     atomCorrBefore.store(corrBefore, std::memory_order_relaxed);
     atomCorrAfter.store(corrAfter, std::memory_order_relaxed);
 
-    auto evalCorrAtLag = [&](int lagSamples) -> double
+    // 2) Copy kCorrWin (4096) samples chronologically: oldest at [0], newest at [kCorrWin - 1]
+    const uint32_t startPos = writePos - static_cast<uint32_t>(kCorrWin);
+    for (int i = 0; i < kCorrWin; ++i)
     {
-        double dot = 0.0;
-        double eT = 0.0;
-        for (int n = 0; n < kWin; n += 2)
-        {
-            const int rIdx = (baseEnd - n) & kCorrMask;
-            const int tIdx = (baseEnd - n - lagSamples) & kCorrMask;
-            const double r = static_cast<double>(corrRefBuf[static_cast<size_t>(rIdx)]);
-            const double t = static_cast<double>(corrTgtRawBuf[static_cast<size_t>(tIdx)]);
-            dot += r * t;
-            eT += t * t;
-        }
-        const double eR = eRef * 0.5;
-        if (eT < minEnergy * 0.25 || eR < minEnergy * 0.25)
-            return 0.0;
-        return std::clamp(dot / std::sqrt(eR * eT), -1.0, 1.0);
-    };
-
-    // Populate 129-point correlation curve (-20 ms .. +20 ms)
-    for (int p = 0; p < kCorrCurvePoints; ++p)
-    {
-        const double frac = (static_cast<double>(p) / static_cast<double>(kCorrCurvePoints - 1)) * 2.0 - 1.0;
-        const int lag = static_cast<int>(std::lround(frac * static_cast<double>(maxLag)));
-        atomCorrCurve[static_cast<size_t>(p)].store(static_cast<float>(evalCorrAtLag(lag)), std::memory_order_relaxed);
+        const size_t idx = static_cast<size_t>((startPos + static_cast<uint32_t>(i)) & kFifoMask);
+        workRef[static_cast<size_t>(i)] = fifoRefRaw[idx];
+        workTgt[static_cast<size_t>(i)] = fifoTgtRaw[idx];
     }
 
-    // Coarse search (step 4 samples)
-    int bestCoarseLag = 0;
-    double bestAbsR = -1.0;
-    for (int lag = -maxLag; lag <= maxLag; lag += 4)
+    // 3) Optional Band-Focus HPF / LPF (applied identically to Ref & Tgt so relative phase/delay is preserved)
+    const double hpfHz = static_cast<double>(atomFocusHpf.load(std::memory_order_relaxed));
+    const double lpfHz = static_cast<double>(atomFocusLpf.load(std::memory_order_relaxed));
+    const bool useHpf = (hpfHz > 20.5);
+    const bool useLpf = (lpfHz < 19950.0 && lpfHz > hpfHz * 1.15);
+
+    if (useHpf || useLpf)
     {
-        const double r = evalCorrAtLag(lag);
-        if (std::abs(r) > bestAbsR)
+        BiquadFilter hpfRef, hpfTgt, lpfRef, lpfTgt;
+        if (useHpf)
         {
-            bestAbsR = std::abs(r);
-            bestCoarseLag = lag;
+            hpfRef.setButterworthHP(hpfHz, curSr);
+            hpfTgt.setButterworthHP(hpfHz, curSr);
+        }
+        if (useLpf)
+        {
+            lpfRef.setButterworthLP(lpfHz, curSr);
+            lpfTgt.setButterworthLP(lpfHz, curSr);
+        }
+        for (int i = 0; i < kCorrWin; ++i)
+        {
+            double r = static_cast<double>(workRef[static_cast<size_t>(i)]);
+            double t = static_cast<double>(workTgt[static_cast<size_t>(i)]);
+            if (useHpf) { r = hpfRef.process(r); t = hpfTgt.process(t); }
+            if (useLpf) { r = lpfRef.process(r); t = lpfTgt.process(t); }
+            workRef[static_cast<size_t>(i)] = static_cast<float>(r);
+            workTgt[static_cast<size_t>(i)] = static_cast<float>(t);
         }
     }
 
-    // Fine 1-sample search around bestCoarseLag using full window
-    auto evalCorrFull = [&](int lagSamples) -> double
+    // 4) Symmetric Hann-windowed, zero-padded FFT linear cross-correlation (O(N log N))
+    std::fill(fftInRef.begin(), fftInRef.end(), std::complex<float>(0.0f, 0.0f));
+    std::fill(fftInTgt.begin(), fftInTgt.end(), std::complex<float>(0.0f, 0.0f));
+
+    double eRefWin = 0.0;
+    double eTgtWin = 0.0;
+    for (int n = 0; n < kCorrWin; ++n)
     {
-        double dot = 0.0;
-        double eT = 0.0;
-        for (int n = 0; n < kWin; ++n)
+        const float w = hannWindow[static_cast<size_t>(n)];
+        const float r = workRef[static_cast<size_t>(n)] * w;
+        const float t = workTgt[static_cast<size_t>(n)] * w;
+        fftInRef[static_cast<size_t>(n)] = { r, 0.0f };
+        fftInTgt[static_cast<size_t>(n)] = { t, 0.0f };
+        eRefWin += static_cast<double>(r) * static_cast<double>(r);
+        eTgtWin += static_cast<double>(t) * static_cast<double>(t);
+    }
+
+    if (eRefWin < 1.0e-9 || eTgtWin < 1.0e-9)
+    {
+        atomDetValid.store(false, std::memory_order_relaxed);
+        return;
+    }
+
+    fft.perform(fftInRef.data(), fftOutRef.data(), false);
+    fft.perform(fftInTgt.data(), fftOutTgt.data(), false);
+
+    const bool useGccPhat = (atomDetectMode.load(std::memory_order_relaxed) == 0);
+
+    float maxCrossMag = 0.0f;
+    for (int k = 0; k < kFftSize; ++k)
+    {
+        const auto g = fftOutRef[static_cast<size_t>(k)] * std::conj(fftOutTgt[static_cast<size_t>(k)]);
+        fftProd[static_cast<size_t>(k)] = g;
+        if (useGccPhat)
         {
-            const int rIdx = (baseEnd - n) & kCorrMask;
-            const int tIdx = (baseEnd - n - lagSamples) & kCorrMask;
-            const double r = static_cast<double>(corrRefBuf[static_cast<size_t>(rIdx)]);
-            const double t = static_cast<double>(corrTgtRawBuf[static_cast<size_t>(tIdx)]);
-            dot += r * t;
-            eT += t * t;
+            const float mag = std::abs(g);
+            if (mag > maxCrossMag)
+                maxCrossMag = mag;
         }
-        if (eT < minEnergy)
-            return 0.0;
-        return std::clamp(dot / std::sqrt(eRef * eT), -1.0, 1.0);
+    }
+
+    if (useGccPhat)
+    {
+        const float eps = std::max(1.0e-12f, maxCrossMag * 1.0e-2f); // -40 dB regularization floor
+        for (int k = 0; k < kFftSize; ++k)
+        {
+            const auto g = fftProd[static_cast<size_t>(k)];
+            const float mag = std::abs(g);
+            fftProd[static_cast<size_t>(k)] = g / (mag + eps);
+        }
+    }
+
+    fft.perform(fftProd.data(), fftCorr.data(), true);
+
+    // IFFT(X * conj(Y))[lag] = sum_n x[n] * y[n - lag]
+    auto corrAtLag = [&](int lag) -> double
+    {
+        const int fftIdx = (lag >= 0) ? lag : (kFftSize + lag);
+        return static_cast<double>(fftCorr[static_cast<size_t>(fftIdx)].real());
     };
 
-    int bestLag = bestCoarseLag;
-    double bestSignedR = 0.0;
-    double bestFineAbs = -1.0;
-    const int lo = std::max(-maxLag, bestCoarseLag - 6);
-    const int hi = std::min(maxLag, bestCoarseLag + 6);
-    for (int lag = lo; lag <= hi; ++lag)
+    // 5) Peak search over [-maxLag, +maxLag]
+    int bestLag = 0;
+    double bestAbs = -1.0;
+    double bestSigned = 0.0;
+    for (int lag = -maxLag; lag <= maxLag; ++lag)
     {
-        const double r = evalCorrFull(lag);
-        if (std::abs(r) > bestFineAbs)
+        const double val = corrAtLag(lag);
+        const double av = std::abs(val);
+        if (av > bestAbs)
         {
-            bestFineAbs = std::abs(r);
+            bestAbs = av;
             bestLag = lag;
-            bestSignedR = r;
+            bestSigned = val;
         }
     }
 
-    // Parabolic sub-sample refinement
+    // 6) Parabolic sub-sample refinement
     double fracLag = static_cast<double>(bestLag);
     if (bestLag > -maxLag && bestLag < maxLag)
     {
-        const double yM1 = std::abs(evalCorrFull(bestLag - 1));
-        const double y0  = bestFineAbs;
-        const double yP1 = std::abs(evalCorrFull(bestLag + 1));
+        const double yM1 = std::abs(corrAtLag(bestLag - 1));
+        const double y0  = bestAbs;
+        const double yP1 = std::abs(corrAtLag(bestLag + 1));
         const double denom = 2.0 * (yM1 - 2.0 * y0 + yP1);
-        if (std::abs(denom) > 1.0e-9)
+        if (std::abs(denom) > 1.0e-12)
         {
             const double delta = std::clamp((yM1 - yP1) / denom, -0.5, 0.5);
             fracLag += delta;
         }
     }
 
-    const float delayMs = static_cast<float>((fracLag / sr) * 1000.0);
+    // 7) Compute normalized broadband correlation at bestLag for display scaling
+    double dotBest = 0.0, eRBest = 0.0, eTBest = 0.0;
+    const int nStart = std::max(0, bestLag);
+    const int nEnd = std::min(kCorrWin, kCorrWin + bestLag);
+    for (int n = nStart; n < nEnd; ++n)
+    {
+        const double r = static_cast<double>(workRef[static_cast<size_t>(n)]);
+        const double t = static_cast<double>(workTgt[static_cast<size_t>(n - bestLag)]);
+        dotBest += r * t;
+        eRBest += r * r;
+        eTBest += t * t;
+    }
+    const double normBroadbandAtPeak = (eRBest > 1.0e-9 && eTBest > 1.0e-9)
+        ? std::clamp(dotBest / std::sqrt(eRBest * eTBest), -1.0, 1.0)
+        : 0.0;
+
+    // 8) Populate 129-point correlation curve (-20 ms .. +20 ms)
+    const double curveScale = (bestAbs > 1.0e-12)
+        ? (std::max(0.25, std::abs(normBroadbandAtPeak)) / bestAbs)
+        : 0.0;
+
+    for (int p = 0; p < kCorrCurvePoints; ++p)
+    {
+        const double frac = (static_cast<double>(p) / static_cast<double>(kCorrCurvePoints - 1)) * 2.0 - 1.0;
+        const int lag = static_cast<int>(std::lround(frac * static_cast<double>(maxLag)));
+        const double val = std::clamp(corrAtLag(lag) * curveScale, -1.0, 1.0);
+        atomCorrCurve[static_cast<size_t>(p)].store(static_cast<float>(val), std::memory_order_relaxed);
+    }
+
+    const float delayMs = static_cast<float>((fracLag / curSr) * 1000.0);
     atomSuggDelayMs.store(std::clamp(delayMs, -20.0f, 20.0f), std::memory_order_relaxed);
-    atomSuggPol.store(bestSignedR < 0.0, std::memory_order_relaxed);
+    atomSuggPol.store(bestSigned < 0.0, std::memory_order_relaxed);
     atomDetValid.store(true, std::memory_order_relaxed);
+}
+
+bool Processor::computeOptimalPhase(double phaseFreqHz,
+                                    double currentDelayMs,
+                                    double currentFineSamples,
+                                    float& outPhaseDeg,
+                                    bool& outInvert) const
+{
+    const double curSr = std::max(8000.0, atomSampleRate.load(std::memory_order_relaxed));
+    const double delaySamples = currentDelayMs * (curSr * 0.001) + currentFineSamples;
+    const int margin = static_cast<int>(std::ceil(std::abs(delaySamples))) + 64;
+    constexpr int kPhaseWin = 2048;
+    constexpr int kSettle = 256;
+    const int totalNeeded = kPhaseWin + 2 * margin;
+    if (totalNeeded >= static_cast<int>(kFifoSize))
+        return false;
+
+    const uint32_t w = fifoWritePos.load(std::memory_order_acquire);
+    if (w < static_cast<uint32_t>(totalNeeded))
+        return false;
+
+    std::vector<double> refBuf(static_cast<size_t>(totalNeeded), 0.0);
+    std::vector<double> tgtBuf(static_cast<size_t>(totalNeeded), 0.0);
+    const uint32_t startPos = w - static_cast<uint32_t>(totalNeeded);
+
+    for (int i = 0; i < totalNeeded; ++i)
+    {
+        const size_t idx = static_cast<size_t>((startPos + static_cast<uint32_t>(i)) & kFifoMask);
+        refBuf[static_cast<size_t>(i)] = static_cast<double>(fifoRefRaw[idx]);
+        tgtBuf[static_cast<size_t>(i)] = static_cast<double>(fifoTgtRaw[idx]);
+    }
+
+    // Apply band-focus filters if active so AUTO PHASE honors Focus HPF/LPF
+    const double hpfHz = static_cast<double>(atomFocusHpf.load(std::memory_order_relaxed));
+    const double lpfHz = static_cast<double>(atomFocusLpf.load(std::memory_order_relaxed));
+    const bool useHpf = (hpfHz > 20.5);
+    const bool useLpf = (lpfHz < 19950.0 && lpfHz > hpfHz * 1.15);
+    if (useHpf || useLpf)
+    {
+        BiquadFilter hpfRef, hpfTgt, lpfRef, lpfTgt;
+        if (useHpf) { hpfRef.setButterworthHP(hpfHz, curSr); hpfTgt.setButterworthHP(hpfHz, curSr); }
+        if (useLpf) { lpfRef.setButterworthLP(lpfHz, curSr); lpfTgt.setButterworthLP(lpfHz, curSr); }
+        for (int i = 0; i < totalNeeded; ++i)
+        {
+            double r = refBuf[static_cast<size_t>(i)];
+            double t = tgtBuf[static_cast<size_t>(i)];
+            if (useHpf) { r = hpfRef.process(r); t = hpfTgt.process(t); }
+            if (useLpf) { r = lpfRef.process(r); t = lpfTgt.process(t); }
+            refBuf[static_cast<size_t>(i)] = r;
+            tgtBuf[static_cast<size_t>(i)] = t;
+        }
+    }
+
+    // Build delay-aligned Ref & Tgt arrays of length kPhaseWin
+    std::vector<double> alignedRef(static_cast<size_t>(kPhaseWin), 0.0);
+    std::vector<double> alignedTgt(static_cast<size_t>(kPhaseWin), 0.0);
+    double eRef = 0.0, eTgt = 0.0;
+
+    for (int n = 0; n < kPhaseWin; ++n)
+    {
+        const double r = refBuf[static_cast<size_t>(margin + n)];
+        const double tgtPos = static_cast<double>(margin + n) - delaySamples;
+        const int i0 = std::clamp(static_cast<int>(std::floor(tgtPos)), 0, totalNeeded - 2);
+        const double frac = std::clamp(tgtPos - static_cast<double>(i0), 0.0, 1.0);
+        const double t = tgtBuf[static_cast<size_t>(i0)] * (1.0 - frac)
+                       + tgtBuf[static_cast<size_t>(i0 + 1)] * frac;
+
+        alignedRef[static_cast<size_t>(n)] = r;
+        alignedTgt[static_cast<size_t>(n)] = t;
+        if (n >= kSettle)
+        {
+            eRef += r * r;
+            eTgt += t * t;
+        }
+    }
+
+    const double minEnergy = 1.0e-7 * static_cast<double>(kPhaseWin - kSettle);
+    if (eRef < minEnergy || eTgt < minEnergy)
+        return false;
+
+    auto evalSumEnergy = [&](double deg, bool inv) -> double
+    {
+        AllPassStage s0, s1;
+        configureAllPassPair(s0, s1, deg, phaseFreqHz, curSr);
+        const double pol = inv ? -1.0 : 1.0;
+        const double wet = (deg <= 0.1) ? 0.0 : std::clamp((deg - 0.1) / 1.9, 0.0, 1.0);
+        double sumE = 0.0;
+        for (int n = 0; n < kPhaseWin; ++n)
+        {
+            const double x = alignedTgt[static_cast<size_t>(n)] * pol;
+            const double ap = s1.process(s0.process(x));
+            const double y = x + wet * (ap - x);
+            if (n >= kSettle)
+            {
+                const double s = alignedRef[static_cast<size_t>(n)] + y;
+                sumE += s * s;
+            }
+        }
+        return sumE;
+    };
+
+    // Coarse sweep: 5 deg steps x {normal, invert}
+    double bestEnergy = -1.0;
+    double bestDeg = 0.0;
+    bool bestInv = false;
+
+    for (int invIdx = 0; invIdx < 2; ++invIdx)
+    {
+        const bool inv = (invIdx == 1);
+        for (int degInt = 0; degInt < 360; degInt += 5)
+        {
+            const double deg = static_cast<double>(degInt);
+            const double e = evalSumEnergy(deg, inv);
+            if (e > bestEnergy)
+            {
+                bestEnergy = e;
+                bestDeg = deg;
+                bestInv = inv;
+            }
+        }
+    }
+
+    // Fine sweep: 0.5 deg steps around bestDeg
+    const double centerDeg = bestDeg;
+    for (int step = -10; step <= 10; ++step)
+    {
+        double deg = centerDeg + static_cast<double>(step) * 0.5;
+        while (deg < 0.0) deg += 360.0;
+        while (deg >= 360.0) deg -= 360.0;
+        const double e = evalSumEnergy(deg, bestInv);
+        if (e > bestEnergy)
+        {
+            bestEnergy = e;
+            bestDeg = deg;
+        }
+    }
+
+    outPhaseDeg = static_cast<float>(std::clamp(bestDeg, 0.0, 360.0));
+    outInvert = bestInv;
+    return true;
 }
 
 MeterSnapshot Processor::getMeterSnapshot() const noexcept
@@ -549,6 +931,7 @@ MeterSnapshot Processor::getMeterSnapshot() const noexcept
     m.suggestedPolarity = atomSuggPol.load(std::memory_order_relaxed);
     m.detectorValid = atomDetValid.load(std::memory_order_relaxed);
     m.extSidechainActive = atomExtSc.load(std::memory_order_relaxed);
+    m.pdcActive = atomPdcActive.load(std::memory_order_relaxed);
     m.sampleRate = sr;
     return m;
 }

@@ -74,16 +74,19 @@ private:
     juce::TextButton slotBBtn { "B" };
     juce::TextButton undoBtn { "UNDO" };
     juce::TextButton redoBtn { "REDO" };
-    juce::ToggleButton deltaBtn { "DELTA" };
-    juce::ToggleButton autoBtn  { "AUTO" };
+    juce::ToggleButton extScBtn    { "EXT SC" };
+    juce::ToggleButton scListenBtn { "SC LISTEN" };
+    juce::ToggleButton deltaBtn    { "DELTA" };
+    juce::ToggleButton autoBtn     { "AUTO" };
     juce::TextButton scaleBtn { "100%" };
 
     // Upper Deck
     std::unique_ptr<DeEssOledDisplay> oledDisplay;
     nbundle::MeterBridge meterBridge;
 
-    // Lower Deck - Mode buttons
+    // Lower Deck - Mode & Channel Mode buttons
     std::array<juce::TextButton, NDeEss::params::kModeCount> modeBtns;
+    std::array<juce::TextButton, NDeEss::params::kChCount>   chModeBtns;
 
     // Lower Deck - Knobs
     juce::Slider freqSlider;

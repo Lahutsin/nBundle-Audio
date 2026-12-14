@@ -27,6 +27,16 @@ public:
     void process (juce::AudioBuffer<float>& mix, juce::AudioBuffer<float>* upperOut, juce::AudioBuffer<float>* lowerOut,
                   const juce::MidiBuffer& midi, double hostBpm);
 
+    static constexpr int kScopeSize = 256;
+    void copyScopeSamples (float* dest, int numSamples) const noexcept
+    {
+        const uint32_t w = scopeWritePos.load (std::memory_order_acquire);
+        const int count = juce::jmin (numSamples, kScopeSize);
+        const uint32_t start = (w - (uint32_t) count) & (uint32_t) (kScopeSize - 1);
+        for (int i = 0; i < count; ++i)
+            dest[i] = scopeRing[(start + (uint32_t) i) & (uint32_t) (kScopeSize - 1)].load (std::memory_order_relaxed);
+    }
+
     int getActiveVoices (Layer l) const noexcept { return layer (l).getActiveVoiceCount(); }
     void consumeOutputMeter (float& peakL, float& peakR, bool& limiting) noexcept
     {
@@ -107,6 +117,7 @@ public:
 
 private:
     void beginBlockState() noexcept;
+    void renderSegmentsWithArp (int hostStart, int hostNum) noexcept;
     void renderSegmentsCombined (int hostStart, int hostNum) noexcept;
     static void renderCombinedVoiceItem (void* context, int itemIndex, int lane) noexcept;
     void assignVoices (KeyboardMode mode, Layer singleLayer);
@@ -172,6 +183,9 @@ private:
     OutputLimiter limiter;
     std::atomic<float> outputPeakL { 0.0f }, outputPeakR { 0.0f };
     std::atomic<bool> limiterEngaged { false };
+    std::array<std::atomic<float>, kScopeSize> scopeRing {};
+    std::atomic<uint32_t> scopeWritePos { 0 };
+    int scopeDecimCounter { 0 };
     float lastMasterGain { -1.0f };
     std::vector<ParameterBinding> parameterBindings;
     std::array<std::atomic<int>, 128> learnedCCBinding;

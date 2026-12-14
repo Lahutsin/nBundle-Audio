@@ -42,7 +42,8 @@ public:
 
     void process(juce::AudioBuffer<float>& buffer,
                  juce::AudioProcessorValueTreeState& apvts,
-                 const juce::AudioBuffer<float>* sidechainBuffer = nullptr) noexcept;
+                 const juce::AudioBuffer<float>* sidechainBuffer = nullptr,
+                 juce::MidiBuffer* midiMessages = nullptr) noexcept;
 
     MeterSnapshot getMeterSnapshot() const noexcept;
     std::array<HistoryPoint, kHistorySize> getHistory() const noexcept;
@@ -91,11 +92,16 @@ private:
     std::array<DelayLine, 2> lookaheadDelay;
     double smoothedLookaheadSamples { 0.0 };
 
-    // Sidechain 2-pole HPF + LPF per channel
-    std::array<nbundle::dsp::Biquad64, 2> scHpfFilter;
-    std::array<nbundle::dsp::Biquad64, 2> scLpfFilter;
+    // Sidechain 2-pole / 4-pole (12 or 24 dB/oct Butterworth) HPF + LPF per channel
+    std::array<nbundle::dsp::Biquad64, 2> scHpfA;
+    std::array<nbundle::dsp::Biquad64, 2> scHpfB;
+    std::array<nbundle::dsp::Biquad64, 2> scLpfA;
+    std::array<nbundle::dsp::Biquad64, 2> scLpfB;
     double lastScHpfHz { -1.0 };
     double lastScLpfHz { -1.0 };
+    int lastScSlope { -1 };
+    bool wasHpfActive { false };
+    bool wasLpfActive { false };
 
     // Dynamic closing 1-pole LPF per channel
     struct OnePoleLpf
@@ -110,16 +116,39 @@ private:
     };
     std::array<OnePoleLpf, 2> dynCloseLpf;
 
-    // Detector & Gate envelope state
-    double detectorEnv { 0.0 };
+    // Per-channel Detector & Gate envelope state (supports LINKED, DUAL-MONO, M-S)
+    struct GateChannelState
+    {
+        double detectorEnv { 0.0 };
+        double currentGainDb { 0.0 };
+        int gateState { 0 }; // 0=CLOSED, 1=OPEN, 2=HOLD
+        int holdCounter { 0 };
+
+        void reset() noexcept
+        {
+            detectorEnv = 0.0;
+            currentGainDb = 0.0;
+            gateState = 0;
+            holdCounter = 0;
+        }
+    };
+    std::array<GateChannelState, 2> gateCh;
     double detAttCoeff { 0.5 };
     double detRelCoeff { 0.01 };
-    double currentGainDb { 0.0 };
-    int gateState { 0 }; // 0=CLOSED, 1=OPEN, 2=HOLD
-    int holdCounter { 0 };
 
-    // Bypass crossfade
+    // Per-sample smoothers (bypass, scListen, delta, mix, outGain)
     double bypassBlend { 1.0 };
+    double smoothedScListen { 0.0 };
+    double smoothedDelta { 0.0 };
+    double smoothedMix { 1.0 };
+    double smoothedOutGain { 1.0 };
+    bool smoothersInitialized { false };
+
+    // MIDI trigger input & note output state
+    int midiActiveNoteCount { 0 };
+    bool midiOutNoteActive { false };
+    int midiOutLastNote { 36 };
+    juce::MidiBuffer midiOutScratch;
 
     // Metering & lock-free history
     float meterInL { 0.0f }, meterInR { 0.0f };

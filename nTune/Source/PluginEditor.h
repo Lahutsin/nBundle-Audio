@@ -88,6 +88,7 @@ private:
     juce::TextButton slotBBtn { "B" };
     juce::TextButton undoBtn { "UNDO" };
     juce::TextButton redoBtn { "REDO" };
+    juce::TextButton liveModeBtn { "STUDIO" };
     juce::TextButton scaleBtn { "100%" };
 
     // Upper Deck
@@ -97,21 +98,27 @@ private:
     // Card 1: Pitch Correction
     std::array<juce::TextButton, NTune::params::kKeyCount> keyBtns;
     std::array<juce::TextButton, NTune::params::kScaleCount> scaleBtns;
+    std::array<juce::TextButton, NTune::params::kVoiceRangeCount> voiceRangeBtns;
+    juce::TextButton detectKeyBtn { "DETECT KEY" };
+    juce::TextButton midiTargetBtn { "MIDI TGT" };
     juce::TextButton unvoicedBypassBtn { "CONS BYPASS" };
     juce::Slider retuneSpeedSlider;
     juce::Slider humanizeSlider;
     juce::Slider vibratoSlider;
+    juce::String detectKeyFeedback;
+    int detectKeyFeedbackTicks { 0 };
 
     // Card 2: Formant & Tone
     juce::Slider formantSlider;
     juce::Slider detuneSlider;
+    juce::Slider refPitchSlider;
     juce::Slider mixSlider;
     juce::Slider outputSlider;
 
     // Attachments
-    std::unique_ptr<ButtonAttachment> powerAtt, unvoicedBypassAtt;
+    std::unique_ptr<ButtonAttachment> powerAtt, liveModeAtt, midiTargetAtt, unvoicedBypassAtt;
     std::unique_ptr<SliderAttachment> retuneSpeedAtt, humanizeAtt, vibratoAtt;
-    std::unique_ptr<SliderAttachment> formantAtt, detuneAtt, mixAtt, outputAtt;
+    std::unique_ptr<SliderAttachment> formantAtt, detuneAtt, refPitchAtt, mixAtt, outputAtt;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NTuneAudioProcessorEditor)
 };

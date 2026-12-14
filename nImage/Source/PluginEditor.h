@@ -80,7 +80,7 @@ private:
     juce::TextButton slotBBtn { "B" };
     juce::TextButton undoBtn { "UNDO" };
     juce::TextButton redoBtn { "REDO" };
-    juce::ToggleButton monoCheckBtn { "MONO" };
+    std::array<juce::TextButton, 6> monitorBtns;
     juce::TextButton scaleBtn { "100%" };
 
     // Upper Deck
@@ -92,6 +92,7 @@ private:
     juce::Slider xoverHighSlider;
     juce::ToggleButton monoMakerBtn { "MONO MAKER" };
     juce::Slider monoMakerFreqSlider;
+    juce::TextButton stereoizeModeBtn { "CLASSIC" };
     juce::Slider stereoizeSlider;
     juce::Slider dynWidthSlider;
 
@@ -105,12 +106,14 @@ private:
     juce::Slider highWidthSlider, highPanSlider;
     juce::ToggleButton highSoloBtn { "SOLO" };
 
+    juce::ToggleButton autoGainBtn { "AUTO GAIN" };
     juce::Slider outputSlider;
+    std::array<juce::TextButton, 4> corrGuardBtns;
 
     // Attachments
     std::unique_ptr<ButtonAttachment> powerAtt;
-    std::unique_ptr<ButtonAttachment> monoCheckAtt;
     std::unique_ptr<ButtonAttachment> monoMakerAtt;
+    std::unique_ptr<ButtonAttachment> autoGainAtt;
     std::unique_ptr<ButtonAttachment> lowSoloAtt, midSoloAtt, highSoloAtt;
 
     std::unique_ptr<SliderAttachment> xoverLowAtt, xoverHighAtt, monoMakerFreqAtt, stereoizeAtt, dynWidthAtt;

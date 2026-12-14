@@ -104,18 +104,24 @@ int main(int argc, char* argv[])
         proc.setCurrentProgram(static_cast<int>(NDelay::presets::kFactoryPresets.size()) - 1); // Init Clean Studio Delay
         setParam(state, NDelay::params::power, 1.0f);
         setParam(state, NDelay::params::mode, static_cast<float>(NDelay::params::kModeDigital));
+        setParam(state, NDelay::params::pingPong, 0.0f);
         setParam(state, NDelay::params::sync, 0.0f);
         setParam(state, NDelay::params::link, 1.0f);
         setParam(state, NDelay::params::freeze, 0.0f);
+        setParam(state, NDelay::params::timeMode, static_cast<float>(NDelay::params::kTimeModeRepitch));
         setParam(state, NDelay::params::offset, 0.0f);
+        setParam(state, NDelay::params::crossFb, 0.0f);
         setParam(state, NDelay::params::hpf, 20.0f);
         setParam(state, NDelay::params::lpf, 20000.0f);
         setParam(state, NDelay::params::drive, 0.0f);
+        setParam(state, NDelay::params::diffusion, 0.0f);
         setParam(state, NDelay::params::modDepth, 0.0f);
         setParam(state, NDelay::params::duck, 0.0f);
         setParam(state, NDelay::params::width, 100.0f);
         setParam(state, NDelay::params::mix, 100.0f);
         setParam(state, NDelay::params::output, 0.0f);
+        setParam(state, NDelay::params::killDry, 0.0f);
+        setParam(state, NDelay::params::mixLock, 0.0f);
     };
 
     // 1. Tap Timing Accuracy (250 ms = 12000 samples @ 48 kHz)
@@ -174,7 +180,7 @@ int main(int argc, char* argv[])
         juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
         dsp.prepare(spec);
         juce::AudioBuffer<float> buf(2, blockSize);
-        for (int b = 0; b < 40; ++b)
+        for (int b = 0; b < 140; ++b)
         {
             buf.clear();
             dsp.process(buf, state, 120.0);
@@ -271,7 +277,7 @@ int main(int argc, char* argv[])
         juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
         dsp.prepare(spec);
         juce::AudioBuffer<float> buf(2, blockSize);
-        for (int b = 0; b < 40; ++b)
+        for (int b = 0; b < 140; ++b)
         {
             buf.clear();
             dsp.process(buf, state, 120.0);
@@ -393,7 +399,7 @@ int main(int argc, char* argv[])
         double ph = 0.0;
         const double inc = 2.0 * juce::MathConstants<double>::pi * 330.0 / sr;
 
-        for (int b = 0; b < 30; ++b)
+        for (int b = 0; b < 80; ++b)
         {
             for (int i = 0; i < blockSize; ++i)
             {
@@ -432,7 +438,7 @@ int main(int argc, char* argv[])
         juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
         dsp.prepare(spec);
         juce::AudioBuffer<float> buf(2, blockSize);
-        for (int b = 0; b < 40; ++b)
+        for (int b = 0; b < 140; ++b)
         {
             buf.clear();
             dsp.process(buf, state, 120.0);
@@ -484,6 +490,212 @@ int main(int argc, char* argv[])
         const double cpuPct     = 100.0 * elapsedSec / audioSec;
         check("CPU Headroom (Tape Full FX @ 48kHz)", cpuPct < 10.0,
               "CPU=" + std::to_string(cpuPct).substr(0, 5) + "% of real-time");
+    }
+
+    // 9. Decoupled Tape Ping-Pong (Tape character + independent Ping-Pong toggle)
+    {
+        resetCleanDigital();
+        setParam(state, NDelay::params::mode, static_cast<float>(NDelay::params::kModeTape));
+        setParam(state, NDelay::params::pingPong, 1.0f);
+        setParam(state, NDelay::params::timeL, 100.0f);
+        setParam(state, NDelay::params::link, 1.0f);
+        setParam(state, NDelay::params::feedback, 60.0f);
+        setParam(state, NDelay::params::mix, 100.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        for (int b = 0; b < 140; ++b)
+        {
+            buf.clear();
+            dsp.process(buf, state, 120.0);
+        }
+
+        std::vector<float> outL, outR;
+        const int totalSmp = 19200;
+        outL.reserve(static_cast<size_t>(totalSmp));
+        outR.reserve(static_cast<size_t>(totalSmp));
+        for (int off = 0; off < totalSmp; off += blockSize)
+        {
+            buf.clear();
+            if (off == 0)
+            {
+                buf.setSample(0, 0, 0.8f);
+                buf.setSample(1, 0, 0.8f);
+            }
+            dsp.process(buf, state, 120.0);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                outL.push_back(std::abs(buf.getSample(0, i)));
+                outR.push_back(std::abs(buf.getSample(1, i)));
+            }
+        }
+
+        auto windowPeak = [](const std::vector<float>& v, int center, int halfW)
+        {
+            float m = 0.0f;
+            const int lo = std::max(0, center - halfW);
+            const int hi = std::min(static_cast<int>(v.size()) - 1, center + halfW);
+            for (int i = lo; i <= hi; ++i) m = std::max(m, v[static_cast<size_t>(i)]);
+            return m;
+        };
+
+        const float t1L = windowPeak(outL, 4800, 120);
+        const float t1R = windowPeak(outR, 4800, 120);
+        const float t2L = windowPeak(outL, 9600, 120);
+        const float t2R = windowPeak(outR, 9600, 120);
+        const bool ok = (t1L > 0.35f && t1R < 0.05f) && (t2R > 0.2f && t2L < 0.05f);
+        check("Decoupled Tape Ping-Pong Alternation", ok,
+              "T1(L=" + std::to_string(t1L).substr(0, 4) + ",R=" + std::to_string(t1R).substr(0, 4)
+              + ") T2(L=" + std::to_string(t2L).substr(0, 4) + ",R=" + std::to_string(t2R).substr(0, 4) + ")");
+    }
+
+    // 10. True Clean Freeze in Tape Mode with Heavy HPF/LPF/Drive (2.0s)
+    {
+        resetCleanDigital();
+        setParam(state, NDelay::params::mode, static_cast<float>(NDelay::params::kModeTape));
+        setParam(state, NDelay::params::timeL, 100.0f);
+        setParam(state, NDelay::params::feedback, 40.0f);
+        setParam(state, NDelay::params::hpf, 450.0f);
+        setParam(state, NDelay::params::lpf, 2200.0f);
+        setParam(state, NDelay::params::drive, 75.0f);
+        setParam(state, NDelay::params::mix, 100.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        double ph = 0.0;
+        const double inc = 2.0 * juce::MathConstants<double>::pi * 330.0 / sr;
+
+        for (int b = 0; b < 80; ++b)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float x = static_cast<float>(0.4 * std::sin(ph));
+                buf.setSample(0, i, x);
+                buf.setSample(1, i, x);
+                ph += inc;
+            }
+            dsp.process(buf, state, 120.0);
+        }
+
+        setParam(state, NDelay::params::freeze, 1.0f);
+        double earlySqSum = 0.0, lateSqSum = 0.0;
+        int earlyCount = 0, lateCount = 0;
+        bool allFinite = true;
+        const int silentBlocks = static_cast<int>((2.0 * sr) / blockSize);
+        for (int b = 0; b < silentBlocks; ++b)
+        {
+            buf.clear();
+            dsp.process(buf, state, 120.0);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float y = buf.getSample(0, i);
+                if (!std::isfinite(y)) allFinite = false;
+                if (b >= 20 && b < 40) { earlySqSum += static_cast<double>(y) * y; ++earlyCount; }
+                if (b >= silentBlocks - 20) { lateSqSum += static_cast<double>(y) * y; ++lateCount; }
+            }
+        }
+        const float earlyRms = static_cast<float>(std::sqrt(earlySqSum / std::max(1, earlyCount)));
+        const float lateRms  = static_cast<float>(std::sqrt(lateSqSum  / std::max(1, lateCount)));
+
+        const double driftDb = 20.0 * std::log10(std::max(1.0e-6f, lateRms) / std::max(1.0e-6f, earlyRms));
+        check("Clean Freeze Tape+Filter Sustain (2s)", allFinite && lateRms > 0.15f && std::abs(driftDb) < 2.0,
+              "EarlyRMS=" + std::to_string(earlyRms).substr(0, 5)
+              + ", LateRMS=" + std::to_string(lateRms).substr(0, 5)
+              + ", Drift=" + std::to_string(driftDb).substr(0, 5) + " dB");
+    }
+
+    // 11. Diffusion Smear & FADE Time-Change Stability
+    {
+        resetCleanDigital();
+        setParam(state, NDelay::params::timeL, 120.0f);
+        setParam(state, NDelay::params::feedback, 55.0f);
+        setParam(state, NDelay::params::diffusion, 80.0f);
+        setParam(state, NDelay::params::timeMode, static_cast<float>(NDelay::params::kTimeModeFade));
+        setParam(state, NDelay::params::mix, 100.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        bool allFinite = true;
+        float maxPeak = 0.0f;
+        int nonZeroSamples = 0;
+
+        for (int b = 0; b < 120; ++b)
+        {
+            if (b == 40) setParam(state, NDelay::params::timeL, 320.0f);
+            if (b == 70) setParam(state, NDelay::params::timeL, 85.0f);
+            buf.clear();
+            if (b == 5)
+            {
+                buf.setSample(0, 0, 0.9f);
+                buf.setSample(1, 0, 0.9f);
+            }
+            dsp.process(buf, state, 120.0);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float y = buf.getSample(0, i);
+                if (!std::isfinite(y)) allFinite = false;
+                maxPeak = std::max(maxPeak, std::abs(y));
+                if (std::abs(y) > 0.002f) ++nonZeroSamples;
+            }
+        }
+
+        check("Diffusion Smear + FADE Time Mode", allFinite && maxPeak <= 1.5f && nonZeroSamples > 2000,
+              "MaxPeak=" + std::to_string(maxPeak).substr(0, 5)
+              + ", SmearedSmp=" + std::to_string(nonZeroSamples)
+              + ", Finite=" + (allFinite ? "YES" : "NO"));
+    }
+
+    // 12. Kill Dry & Mix Lock on Preset Load
+    {
+        resetCleanDigital();
+        setParam(state, NDelay::params::timeL, 50.0f);
+        setParam(state, NDelay::params::feedback, 0.0f);
+        setParam(state, NDelay::params::mix, 0.0f);
+        setParam(state, NDelay::params::killDry, 1.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        for (int b = 0; b < 30; ++b)
+        {
+            buf.clear();
+            dsp.process(buf, state, 120.0);
+        }
+
+        // Send impulse at t=0: dry at sample 0 should be ~0, wet at sample 2400 should be ~1.0
+        float dryAtZero = 0.0f;
+        float wetAtDelay = 0.0f;
+        for (int off = 0; off < 4096; off += blockSize)
+        {
+            buf.clear();
+            if (off == 0)
+            {
+                buf.setSample(0, 0, 1.0f);
+                buf.setSample(1, 0, 1.0f);
+            }
+            dsp.process(buf, state, 120.0);
+            if (off == 0) dryAtZero = std::abs(buf.getSample(0, 0));
+            for (int i = 0; i < blockSize; ++i)
+                if (std::abs((off + i) - 2400) <= 2)
+                    wetAtDelay = std::max(wetAtDelay, std::abs(buf.getSample(0, i)));
+        }
+
+        // Mix Lock test: set Mix=77%, MixLock=ON, load preset 2, verify Mix stays 77%
+        setParam(state, NDelay::params::mix, 77.0f);
+        setParam(state, NDelay::params::mixLock, 1.0f);
+        proc.setCurrentProgram(2);
+        const float mixAfterPreset = nbundle::dsp::loadFloat(state, NDelay::params::mix, -1.0f);
+        const bool lockAfterPreset = nbundle::dsp::loadBool(state, NDelay::params::mixLock, false);
+
+        const bool ok = (dryAtZero < 0.005f && wetAtDelay > 0.9f
+                      && std::abs(mixAfterPreset - 77.0f) < 0.2f && lockAfterPreset);
+        check("Kill Dry + Mix Lock on Preset Load", ok,
+              "Dry0=" + std::to_string(dryAtZero).substr(0, 5)
+              + ", WetDel=" + std::to_string(wetAtDelay).substr(0, 4)
+              + ", LockedMix=" + std::to_string(mixAfterPreset).substr(0, 4) + "%");
     }
 
     std::cout << "\nSummary: " << (failures == 0 ? "ALL GATES PASSED" : (std::to_string(failures) + " FAILED")) << "\n";

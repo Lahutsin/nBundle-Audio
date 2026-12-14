@@ -145,11 +145,16 @@ inline void applyFactoryPreset(juce::AudioProcessorValueTreeState& state, int in
     const int safeIdx = std::clamp(index, 0, static_cast<int>(kFactoryPresets.size()) - 1);
     const auto& p = kFactoryPresets[static_cast<size_t>(safeIdx)];
 
-    nbundle::dsp::setParamPlain(state, params::power,      1.0f);
-    nbundle::dsp::setParamPlain(state, params::mode,       static_cast<float>(p.mode));
-    nbundle::dsp::setParamPlain(state, params::lowXover,   p.lowXover);
-    nbundle::dsp::setParamPlain(state, params::highXover,  p.highXover);
-    nbundle::dsp::setParamPlain(state, params::speed,      p.speed);
+    nbundle::dsp::setParamPlain(state, params::power,        1.0f);
+    nbundle::dsp::setParamPlain(state, params::mode,         static_cast<float>(p.mode));
+    nbundle::dsp::setParamPlain(state, params::channelMode,  0.0f);
+    nbundle::dsp::setParamPlain(state, params::lowXover,     p.lowXover);
+    nbundle::dsp::setParamPlain(state, params::highXover,    p.highXover);
+    nbundle::dsp::setParamPlain(state, params::speed,        p.speed);
+    nbundle::dsp::setParamPlain(state, params::sustainSpeed, p.speed);
+    nbundle::dsp::setParamPlain(state, params::extSc,        0.0f);
+    nbundle::dsp::setParamPlain(state, params::scHpf,        20.0f);
+    nbundle::dsp::setParamPlain(state, params::scLpf,        20000.0f);
 
     nbundle::dsp::setParamPlain(state, params::lowAttack,   p.lowAttack);
     nbundle::dsp::setParamPlain(state, params::lowSustain,  p.lowSustain);
@@ -169,10 +174,11 @@ inline void applyFactoryPreset(juce::AudioProcessorValueTreeState& state, int in
     nbundle::dsp::setParamPlain(state, params::highSolo,    0.0f);
     nbundle::dsp::setParamPlain(state, params::highMute,    0.0f);
 
-    nbundle::dsp::setParamPlain(state, params::softClip, p.softClip ? 1.0f : 0.0f);
-    nbundle::dsp::setParamPlain(state, params::autoGain, p.autoGain ? 1.0f : 0.0f);
-    nbundle::dsp::setParamPlain(state, params::delta,    0.0f);
-    nbundle::dsp::setParamPlain(state, params::mix,      p.mix);
-    nbundle::dsp::setParamPlain(state, params::output,   p.output);
+    nbundle::dsp::setParamPlain(state, params::softClip,    p.softClip ? 1.0f : 0.0f);
+    nbundle::dsp::setParamPlain(state, params::clipCeiling, -0.3f);
+    nbundle::dsp::setParamPlain(state, params::autoGain,    p.autoGain ? 1.0f : 0.0f);
+    nbundle::dsp::setParamPlain(state, params::delta,       0.0f);
+    nbundle::dsp::setParamPlain(state, params::mix,         p.mix);
+    nbundle::dsp::setParamPlain(state, params::output,      p.output);
 }
 } // namespace NTraShaper::presets

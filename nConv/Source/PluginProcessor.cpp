@@ -4,7 +4,8 @@
 NConvAudioProcessor::NConvAudioProcessor()
     : AudioProcessor(BusesProperties()
                          .withInput("Input", juce::AudioChannelSet::stereo(), true)
-                         .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
+                         .withOutput("Output", juce::AudioChannelSet::stereo(), true)
+                         .withInput("Sidechain", juce::AudioChannelSet::stereo(), false)),
       apvts(*this, &undoManager, "PARAMETERS", NConv::params::createParameterLayout())
 {
     NConv::presets::applyPreset(apvts, 0, false);
@@ -33,14 +34,46 @@ bool NConvAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) con
         return false;
     if (mainIn != mainOut && mainIn != juce::AudioChannelSet::mono())
         return false;
+
+    if (layouts.inputBuses.size() > 1)
+    {
+        const auto& scIn = layouts.inputBuses[1];
+        if (!scIn.isDisabled() && scIn != juce::AudioChannelSet::mono() && scIn != juce::AudioChannelSet::stereo())
+            return false;
+    }
     return true;
 }
 
 void NConvAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
     juce::ScopedNoDenormals noDenormals;
-    dsp.process(buffer, apvts);
-    safetyGuard.process(buffer);
+
+    double hostBpm = 120.0;
+    if (auto* ph = getPlayHead())
+    {
+        if (auto pos = ph->getPosition())
+        {
+            if (auto bpm = pos->getBpm())
+            {
+                if (*bpm > 1.0)
+                    hostBpm = *bpm;
+            }
+        }
+    }
+
+    auto mainBuf = getBusBuffer(buffer, true, 0);
+    juce::AudioBuffer<float> scBuf;
+    const juce::AudioBuffer<float>* scPtr = nullptr;
+
+    if (auto* scBus = getBus(true, 1); scBus != nullptr && scBus->isEnabled())
+    {
+        scBuf = getBusBuffer(buffer, true, 1);
+        if (scBuf.getNumChannels() > 0 && scBuf.getNumSamples() == mainBuf.getNumSamples())
+            scPtr = &scBuf;
+    }
+
+    dsp.process(mainBuf, scPtr, apvts, hostBpm);
+    safetyGuard.process(mainBuf);
 }
 
 double NConvAudioProcessor::getTailLengthSeconds() const
@@ -48,15 +81,16 @@ double NConvAudioProcessor::getTailLengthSeconds() const
     return static_cast<double>(dsp.getMeterSnapshot().irLengthMs) * 0.001 + 0.35;
 }
 
-bool NConvAudioProcessor::loadCustomIr(const juce::File& file, juce::String& errorOut)
+bool NConvAudioProcessor::loadCustomIr(const juce::File& file, juce::String& errorOut, bool slotB)
 {
-    return dsp.loadCustomIrFromFile(file, errorOut);
+    return dsp.loadCustomIrFromFile(file, errorOut, slotB);
 }
 
-void NConvAudioProcessor::selectBuiltInIr(int irBankIndex)
+void NConvAudioProcessor::selectBuiltInIr(int irBankIndex, bool slotB)
 {
-    dsp.clearCustomIr();
-    nbundle::dsp::setParamPlain(apvts, NConv::params::kIrBank, static_cast<float>(irBankIndex));
+    dsp.clearCustomIr(slotB);
+    nbundle::dsp::setParamPlain(apvts, slotB ? NConv::params::kIrBankB : NConv::params::kIrBank,
+                                static_cast<float>(irBankIndex));
 }
 
 void NConvAudioProcessor::setCurrentProgram(int index)
@@ -64,7 +98,8 @@ void NConvAudioProcessor::setCurrentProgram(int index)
     const int clamped = std::clamp(index, 0, getNumPrograms() - 1);
     currentPresetIndex = clamped;
     customPresetName.clear();
-    dsp.clearCustomIr();
+    dsp.clearCustomIr(false);
+    dsp.clearCustomIr(true);
     NConv::presets::applyPreset(apvts, clamped, true);
 }
 
@@ -98,8 +133,10 @@ juce::String NConvAudioProcessor::getCurrentPresetCategory() const
 bool NConvAudioProcessor::savePresetToFile(const juce::File& file)
 {
     auto state = apvts.copyState();
-    state.setProperty("customIrPath", dsp.getCustomIrPath(), nullptr);
-    state.setProperty("customIrActive", dsp.isCustomIrActive(), nullptr);
+    state.setProperty("customIrPath", dsp.getCustomIrPath(false), nullptr);
+    state.setProperty("customIrActive", dsp.isCustomIrActive(false), nullptr);
+    state.setProperty("customIrBPath", dsp.getCustomIrPath(true), nullptr);
+    state.setProperty("customIrBActive", dsp.isCustomIrActive(true), nullptr);
 
     std::unique_ptr<juce::XmlElement> xml(state.createXml());
     if (!xml)
@@ -122,19 +159,43 @@ bool NConvAudioProcessor::loadPresetFromFile(const juce::File& file)
     if (!vt.isValid() || vt.getType() != apvts.state.getType())
         return false;
 
-    const juce::String irPath = vt.getProperty("customIrPath", "").toString();
-    const bool irActive = static_cast<bool>(vt.getProperty("customIrActive", false));
+    const bool mixLocked = nbundle::dsp::loadBool(apvts, NConv::params::kMixLock, false);
+    const float prevMix = nbundle::dsp::loadFloat(apvts, NConv::params::kMix, 38.0f);
+    const bool prevKillDry = nbundle::dsp::loadBool(apvts, NConv::params::kKillDry, false);
+
+    const juce::String irPath  = vt.getProperty("customIrPath", "").toString();
+    const bool irActive        = static_cast<bool>(vt.getProperty("customIrActive", false));
+    const juce::String irBPath = vt.getProperty("customIrBPath", "").toString();
+    const bool irBActive       = static_cast<bool>(vt.getProperty("customIrBActive", false));
 
     apvts.replaceState(vt);
+    if (mixLocked)
+    {
+        nbundle::dsp::setParamPlain(apvts, NConv::params::kMixLock, 1.0f);
+        nbundle::dsp::setParamPlain(apvts, NConv::params::kMix, prevMix);
+        nbundle::dsp::setParamPlain(apvts, NConv::params::kKillDry, prevKillDry ? 1.0f : 0.0f);
+    }
+
     if (irActive && irPath.isNotEmpty())
     {
         juce::String err;
-        if (!dsp.loadCustomIrFromFile(juce::File(irPath), err))
-            dsp.clearCustomIr();
+        if (!dsp.loadCustomIrFromFile(juce::File(irPath), err, false))
+            dsp.clearCustomIr(false);
     }
     else
     {
-        dsp.clearCustomIr();
+        dsp.clearCustomIr(false);
+    }
+
+    if (irBActive && irBPath.isNotEmpty())
+    {
+        juce::String err;
+        if (!dsp.loadCustomIrFromFile(juce::File(irBPath), err, true))
+            dsp.clearCustomIr(true);
+    }
+    else
+    {
+        dsp.clearCustomIr(true);
     }
 
     customPresetName = file.getFileNameWithoutExtension();
@@ -173,8 +234,10 @@ void NConvAudioProcessor::copyActiveToInactive()
 void NConvAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
 {
     auto state = apvts.copyState();
-    state.setProperty("customIrPath", dsp.getCustomIrPath(), nullptr);
-    state.setProperty("customIrActive", dsp.isCustomIrActive(), nullptr);
+    state.setProperty("customIrPath", dsp.getCustomIrPath(false), nullptr);
+    state.setProperty("customIrActive", dsp.isCustomIrActive(false), nullptr);
+    state.setProperty("customIrBPath", dsp.getCustomIrPath(true), nullptr);
+    state.setProperty("customIrBActive", dsp.isCustomIrActive(true), nullptr);
 
     std::unique_ptr<juce::XmlElement> xml(state.createXml());
     if (xml)
@@ -195,18 +258,31 @@ void NConvAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
         auto vt = juce::ValueTree::fromXml(*xml);
         if (vt.isValid())
         {
-            const juce::String irPath = vt.getProperty("customIrPath", "").toString();
-            const bool irActive = static_cast<bool>(vt.getProperty("customIrActive", false));
+            const juce::String irPath  = vt.getProperty("customIrPath", "").toString();
+            const bool irActive        = static_cast<bool>(vt.getProperty("customIrActive", false));
+            const juce::String irBPath = vt.getProperty("customIrBPath", "").toString();
+            const bool irBActive       = static_cast<bool>(vt.getProperty("customIrBActive", false));
             apvts.replaceState(vt);
             if (irActive && irPath.isNotEmpty())
             {
                 juce::String err;
-                if (!dsp.loadCustomIrFromFile(juce::File(irPath), err))
-                    dsp.clearCustomIr();
+                if (!dsp.loadCustomIrFromFile(juce::File(irPath), err, false))
+                    dsp.clearCustomIr(false);
             }
             else
             {
-                dsp.clearCustomIr();
+                dsp.clearCustomIr(false);
+            }
+
+            if (irBActive && irBPath.isNotEmpty())
+            {
+                juce::String err;
+                if (!dsp.loadCustomIrFromFile(juce::File(irBPath), err, true))
+                    dsp.clearCustomIr(true);
+            }
+            else
+            {
+                dsp.clearCustomIr(true);
             }
         }
     }

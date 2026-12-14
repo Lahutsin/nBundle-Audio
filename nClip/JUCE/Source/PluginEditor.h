@@ -67,6 +67,7 @@ private:
     juce::TextButton redoBtn { "REDO" };
     juce::ToggleButton deltaBtn { "DELTA" };
     juce::ToggleButton autoGainBtn { "AUTO" };
+    juce::TextButton stereoModeBtn { "L/R" };
     juce::TextButton osBtn { "4x" };
     juce::TextButton scaleBtn { "100%" };
 
@@ -76,11 +77,19 @@ private:
 
     // Lower Deck: Clip Mode & Ceiling
     std::array<juce::TextButton, NClip::params::kModeCount> modeBtns;
+    juce::ToggleButton strictCeilingBtn { "STRICT" };
     juce::Slider inputDriveSlider;
     juce::Slider ceilingSlider;
     juce::Slider kneeSlider;
 
     // Lower Deck: Multiband Clip
+    juce::TextButton mbCurveBtn { "HARD" };
+    juce::ToggleButton lowSoloBtn { "S" };
+    juce::ToggleButton midSoloBtn { "S" };
+    juce::ToggleButton highSoloBtn { "S" };
+    juce::ToggleButton lowBypassBtn { "B" };
+    juce::ToggleButton midBypassBtn { "B" };
+    juce::ToggleButton highBypassBtn { "B" };
     juce::Slider lowDriveSlider;
     juce::Slider midDriveSlider;
     juce::Slider highDriveSlider;
@@ -88,6 +97,7 @@ private:
     juce::Slider highXoverSlider;
 
     // Lower Deck: Output & Mix
+    juce::ToggleButton gainLinkBtn { "LINK" };
     juce::Slider mixSlider;
     juce::Slider outputGainSlider;
 

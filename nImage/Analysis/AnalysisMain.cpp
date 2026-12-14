@@ -478,6 +478,272 @@ bool gateDynamicWidth()
     return ok;
 }
 
+bool gatePerBandDynWidthIndependence()
+{
+    NImageAudioProcessor proc;
+    proc.prepareToPlay(48000.0, 512);
+    auto& st = proc.getState();
+    setParam(st, NImage::params::kPower, 1.0f);
+    setParam(st, NImage::params::kXoverLow, 200.0f);
+    setParam(st, NImage::params::kXoverHigh, 2800.0f);
+    setParam(st, NImage::params::kMonoMaker, 0.0f);
+    setParam(st, NImage::params::kStereoize, 0.0f);
+    setParam(st, NImage::params::kLowWidth, 100.0f);
+    setParam(st, NImage::params::kMidWidth, 100.0f);
+    setParam(st, NImage::params::kHighWidth, 100.0f);
+    setParam(st, NImage::params::kDynWidth, 100.0f);
+    setParam(st, NImage::params::kOutput, 0.0f);
+
+    juce::AudioBuffer<float> buf(2, 512);
+    juce::MidiBuffer midi;
+    double ph = 0.0;
+
+    // 1. Settle steady wide 6 kHz stereo pad in High band (20 blocks)
+    double baseHighSide = 0.0;
+    for (int blk = 0; blk < 20; ++blk)
+    {
+        for (int i = 0; i < 512; ++i)
+        {
+            const double t = ph / 48000.0;
+            const float hi = 0.15f * static_cast<float>(std::sin(2.0 * juce::MathConstants<double>::pi * 6000.0 * t));
+            buf.setSample(0, i, hi);
+            buf.setSample(1, i, -hi); // pure Side in High band
+            ph += 1.0;
+        }
+        proc.processBlock(buf, midi);
+        if (!checkFinite(buf))
+            return false;
+        if (blk == 19)
+            baseHighSide = rmsSide(buf);
+    }
+
+    // 2. Inject huge 60 Hz mono kick transient in Low band (smooth 2ms onset, no broadband click)
+    //    while keeping 6 kHz stereo pad steady
+    double kickHighSide = 0.0;
+    for (int i = 0; i < 512; ++i)
+    {
+        const double t = ph / 48000.0;
+        const double kickT = static_cast<double>(i) / 48000.0;
+        const double kickEnv = 0.5 - 0.5 * std::cos(juce::MathConstants<double>::pi * std::min(1.0, kickT / 0.002));
+        const float kick = 0.70f * static_cast<float>(kickEnv * std::sin(2.0 * juce::MathConstants<double>::pi * 60.0 * kickT));
+        const float hi   = 0.15f * static_cast<float>(std::sin(2.0 * juce::MathConstants<double>::pi * 6000.0 * t));
+        buf.setSample(0, i, kick + hi);
+        buf.setSample(1, i, kick - hi);
+        ph += 1.0;
+    }
+    proc.processBlock(buf, midi);
+    if (!checkFinite(buf))
+        return false;
+    kickHighSide = rmsSide(buf, 48);
+
+    const double retention = kickHighSide / std::max(1.0e-9, baseHighSide);
+    const bool ok = retention > 0.90;
+    std::cout << "[GATE] Per-Band DynWidth Independence (kick leaves High intact): retention="
+              << std::fixed << std::setprecision(3) << retention << " -> " << (ok ? "PASS" : "FAIL") << "\n";
+    return ok;
+}
+
+bool gateMonitorModes()
+{
+    NImageAudioProcessor proc;
+    proc.prepareToPlay(48000.0, 512);
+    auto& st = proc.getState();
+    setParam(st, NImage::params::kPower, 1.0f);
+    setParam(st, NImage::params::kMonoCheck, 0.0f);
+    setParam(st, NImage::params::kLowWidth, 100.0f);
+    setParam(st, NImage::params::kMidWidth, 100.0f);
+    setParam(st, NImage::params::kHighWidth, 100.0f);
+
+    juce::AudioBuffer<float> buf(2, 512);
+    juce::MidiBuffer midi;
+    double ph = 0.0;
+
+    auto runMode = [&](int modeIdx, double& outL, double& outR, double& diffLR) -> bool
+    {
+        setParam(st, NImage::params::kMonitorMode, static_cast<float>(modeIdx));
+        for (int blk = 0; blk < 12; ++blk)
+        {
+            for (int i = 0; i < 512; ++i)
+            {
+                const double t = ph / 48000.0;
+                const float l = 0.40f * static_cast<float>(std::sin(2.0 * juce::MathConstants<double>::pi * 500.0 * t));
+                const float r = 0.10f * static_cast<float>(std::sin(2.0 * juce::MathConstants<double>::pi * 500.0 * t));
+                buf.setSample(0, i, l);
+                buf.setSample(1, i, r);
+                ph += 1.0;
+            }
+            proc.processBlock(buf, midi);
+            if (!checkFinite(buf))
+                return false;
+        }
+        outL = rmsChannel(buf, 0);
+        outR = rmsChannel(buf, 1);
+        double maxD = 0.0;
+        for (int i = 0; i < 512; ++i)
+            maxD = std::max(maxD, static_cast<double>(std::abs(buf.getSample(0, i) - buf.getSample(1, i))));
+        diffLR = maxD;
+        return true;
+    };
+
+    double lSide = 0, rSide = 0, dSide = 0;
+    double lLeft = 0, rLeft = 0, dLeft = 0;
+    double lRight = 0, rRight = 0, dRight = 0;
+    double lSwap = 0, rSwap = 0, dSwap = 0;
+
+    bool ok = runMode(2, lSide, rSide, dSide)
+           && runMode(3, lLeft, rLeft, dLeft)
+           && runMode(4, lRight, rRight, dRight)
+           && runMode(5, lSwap, rSwap, dSwap);
+
+    // L=0.4, R=0.1 -> SIDE=0.15, LEFT=0.4, RIGHT=0.1, SWAP=(0.1, 0.4)
+    ok &= (dSide < 1.0e-5) && (lSide > 0.08 && lSide < 0.14);
+    ok &= (dLeft < 1.0e-5) && (lLeft > lRight * 3.0);
+    ok &= (dRight < 1.0e-5) && (rRight > 0.05 && rRight < 0.10);
+    ok &= (rSwap > lSwap * 3.0);
+
+    std::cout << "[GATE] Monitor Audition Modes (SIDE/L/R/SWAP): sideRms=" << std::fixed << std::setprecision(3)
+              << lSide << ", swapR/L=" << (rSwap / std::max(1.0e-9, lSwap))
+              << " -> " << (ok ? "PASS" : "FAIL") << "\n";
+    return ok;
+}
+
+bool gateCorrGuard()
+{
+    NImageAudioProcessor proc;
+    proc.prepareToPlay(48000.0, 512);
+    auto& st = proc.getState();
+    setParam(st, NImage::params::kPower, 1.0f);
+    setParam(st, NImage::params::kCorrGuard, 2.0f); // +0.2 threshold
+    setParam(st, NImage::params::kLowWidth, 100.0f);
+    setParam(st, NImage::params::kMidWidth, 180.0f);
+    setParam(st, NImage::params::kHighWidth, 100.0f);
+
+    juce::AudioBuffer<float> buf(2, 512);
+    juce::MidiBuffer midi;
+    double ph = 0.0;
+    // Feed 1 kHz signal with strong out-of-phase component (M=0.2, S=0.4 -> negative correlation)
+    for (int blk = 0; blk < 40; ++blk)
+    {
+        for (int i = 0; i < 512; ++i)
+        {
+            const double t = ph / 48000.0;
+            const double m = 0.20 * std::sin(2.0 * juce::MathConstants<double>::pi * 1000.0 * t);
+            const double s = 0.35 * std::cos(2.0 * juce::MathConstants<double>::pi * 1000.0 * t);
+            buf.setSample(0, i, static_cast<float>(m + s));
+            buf.setSample(1, i, static_cast<float>(m - s));
+            ph += 1.0;
+        }
+        proc.processBlock(buf, midi);
+        if (!checkFinite(buf))
+            return false;
+    }
+
+    const auto snap = proc.getDsp().getMeterSnapshot();
+    const bool ok = snap.bandCorr[1] >= 0.14f;
+    std::cout << "[GATE] Per-Band Correlation Guard (+0.2): midBandCorr=" << std::fixed << std::setprecision(3)
+              << snap.bandCorr[1] << " -> " << (ok ? "PASS" : "FAIL") << "\n";
+    return ok;
+}
+
+bool gateStereoizeCleanMode()
+{
+    NImageAudioProcessor proc;
+    proc.prepareToPlay(48000.0, 512);
+    auto& st = proc.getState();
+    setParam(st, NImage::params::kPower, 1.0f);
+    setParam(st, NImage::params::kStereoize, 85.0f);
+    setParam(st, NImage::params::kStereoizeMode, 1.0f); // CLEAN all-pass
+
+    juce::AudioBuffer<float> buf(2, 512);
+    juce::MidiBuffer midi;
+    double ph = 0.0;
+    double inMidSq = 0.0, outMidSq = 0.0, outSideSq = 0.0;
+    long count = 0;
+
+    for (int blk = 0; blk < 40; ++blk)
+    {
+        for (int i = 0; i < 512; ++i)
+        {
+            const double t = ph / 48000.0;
+            const float m = 0.35f * static_cast<float>(std::sin(2.0 * juce::MathConstants<double>::pi * 1000.0 * t));
+            buf.setSample(0, i, m);
+            buf.setSample(1, i, m);
+            ph += 1.0;
+        }
+        if (blk >= 20)
+            for (int i = 0; i < 512; ++i)
+                inMidSq += static_cast<double>(buf.getSample(0, i)) * buf.getSample(0, i);
+
+        proc.processBlock(buf, midi);
+        if (!checkFinite(buf))
+            return false;
+
+        if (blk >= 20)
+        {
+            for (int i = 0; i < 512; ++i)
+            {
+                const double m = 0.5 * (buf.getSample(0, i) + buf.getSample(1, i));
+                const double s = 0.5 * (buf.getSample(0, i) - buf.getSample(1, i));
+                outMidSq += m * m;
+                outSideSq += s * s;
+            }
+            count += 512;
+        }
+    }
+
+    const double inMidRms = std::sqrt(inMidSq / std::max(1L, count));
+    const double outMidRms = std::sqrt(outMidSq / std::max(1L, count));
+    const double outSideRms = std::sqrt(outSideSq / std::max(1L, count));
+    const double midErrDb = std::abs(20.0 * std::log10(std::max(1.0e-9, outMidRms) / std::max(1.0e-9, inMidRms)));
+    const bool ok = (outSideRms > 0.08) && (midErrDb < 0.05);
+    std::cout << "[GATE] Stereoize CLEAN (comb-free all-pass): outSideRms=" << std::fixed << std::setprecision(4)
+              << outSideRms << ", midErrDb=" << midErrDb << " dB -> " << (ok ? "PASS" : "FAIL") << "\n";
+    return ok;
+}
+
+bool gateAutoGain()
+{
+    NImageAudioProcessor proc;
+    proc.prepareToPlay(48000.0, 512);
+    auto& st = proc.getState();
+    setParam(st, NImage::params::kPower, 1.0f);
+    setParam(st, NImage::params::kLowWidth, 180.0f);
+    setParam(st, NImage::params::kMidWidth, 200.0f);
+    setParam(st, NImage::params::kHighWidth, 200.0f);
+    setParam(st, NImage::params::kAutoGain, 1.0f);
+
+    juce::AudioBuffer<float> buf(2, 512);
+    juce::MidiBuffer midi;
+    double ph = 0.0;
+    double inRms = 0.0, outRms = 0.0;
+
+    for (int blk = 0; blk < 120; ++blk)
+    {
+        for (int i = 0; i < 512; ++i)
+        {
+            const double t = ph / 48000.0;
+            const double m = 0.25 * std::sin(2.0 * juce::MathConstants<double>::pi * 1000.0 * t);
+            const double s = 0.20 * std::cos(2.0 * juce::MathConstants<double>::pi * 1000.0 * t);
+            buf.setSample(0, i, static_cast<float>(m + s));
+            buf.setSample(1, i, static_cast<float>(m - s));
+            ph += 1.0;
+        }
+        if (blk == 119)
+            inRms = std::sqrt(0.5 * (rmsChannel(buf, 0) * rmsChannel(buf, 0) + rmsChannel(buf, 1) * rmsChannel(buf, 1)));
+        proc.processBlock(buf, midi);
+        if (!checkFinite(buf))
+            return false;
+        if (blk == 119)
+            outRms = std::sqrt(0.5 * (rmsChannel(buf, 0) * rmsChannel(buf, 0) + rmsChannel(buf, 1) * rmsChannel(buf, 1)));
+    }
+
+    const double errDb = std::abs(20.0 * std::log10(std::max(1.0e-9, outRms) / std::max(1.0e-9, inRms)));
+    const bool ok = errDb < 0.35;
+    std::cout << "[GATE] K-Weighted RMS Auto-Gain (200% width): loudnessErrDb=" << std::fixed << std::setprecision(3)
+              << errDb << " dB -> " << (ok ? "PASS" : "FAIL") << "\n";
+    return ok;
+}
+
 bool gateCpuHeadroom()
 {
     NImageAudioProcessor proc;
@@ -530,6 +796,11 @@ int main(int argc, char* argv[])
     allOk &= gatePerBandWidth();
     allOk &= gateMonoCheck();
     allOk &= gateDynamicWidth();
+    allOk &= gatePerBandDynWidthIndependence();
+    allOk &= gateMonitorModes();
+    allOk &= gateCorrGuard();
+    allOk &= gateStereoizeCleanMode();
+    allOk &= gateAutoGain();
     allOk &= gateCpuHeadroom();
 
     std::cout << (allOk ? "ALL GATES PASSED\n" : "SOME GATES FAILED\n");

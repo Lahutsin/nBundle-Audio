@@ -21,9 +21,9 @@ void NLimitAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
         static_cast<juce::uint32>(std::max(64, samplesPerBlock)),
         2
     };
+    safetyGuard.prepare(sampleRate);
     dsp.prepare(spec);
-    lastReportedLatency = dsp.getLatencySamples();
-    setLatencySamples(lastReportedLatency);
+    latencyReporter.reportImmediate(dsp.getLatencySamples());
 }
 
 void NLimitAudioProcessor::releaseResources()
@@ -49,13 +49,7 @@ void NLimitAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
 
     dsp.process(buffer, apvts);
     safetyGuard.process(buffer);
-
-    const int newLatency = dsp.getLatencySamples();
-    if (newLatency != lastReportedLatency)
-    {
-        lastReportedLatency = newLatency;
-        setLatencySamples(newLatency);
-    }
+    latencyReporter.report(dsp.getLatencySamples());
 }
 
 juce::AudioProcessorEditor* NLimitAudioProcessor::createEditor()

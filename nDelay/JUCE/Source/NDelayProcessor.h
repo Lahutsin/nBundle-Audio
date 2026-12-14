@@ -31,11 +31,16 @@ struct MeterSnapshot
     float wetLevelR        { 0.0f };
     float bpm              { 120.0f };
     int   mode             { params::kModeTape };
+    bool  pingPongActive   { false };
     bool  freezeActive     { false };
     bool  syncActive       { false };
     bool  powerActive      { true };
     bool  extScActive      { false };
+    bool  killDryActive    { false };
+    int   timeMode         { params::kTimeModeRepitch };
     float duckThrDb        { -24.0f };
+    float crossFbPct       { 0.0f };
+    float diffusionPct     { 0.0f };
 };
 
 // Power-of-two ring buffer with 4-point Hermite cubic interpolation (click-free modulation & pitch glide).
@@ -127,6 +132,57 @@ private:
     float ic1eq { 0.0f }, ic2eq { 0.0f };
 };
 
+// Cascaded 4-stage Schroeder allpass diffuser for feedback smearing.
+class AllpassDiffuser
+{
+public:
+    static constexpr int kStages = 4;
+
+    void prepare(double sampleRate, const std::array<double, kStages>& delayMs)
+    {
+        for (int s = 0; s < kStages; ++s)
+        {
+            const int len = std::max(8, static_cast<int>(std::lround(delayMs[static_cast<size_t>(s)] * 0.001 * sampleRate)));
+            stages[static_cast<size_t>(s)].buf.assign(static_cast<size_t>(len), 0.0f);
+            stages[static_cast<size_t>(s)].idx = 0;
+            stages[static_cast<size_t>(s)].len = len;
+        }
+    }
+
+    void reset() noexcept
+    {
+        for (auto& st : stages)
+        {
+            std::fill(st.buf.begin(), st.buf.end(), 0.0f);
+            st.idx = 0;
+        }
+    }
+
+    inline float process(float x, float g) noexcept
+    {
+        float y = x;
+        for (auto& st : stages)
+        {
+            const float d = st.buf[static_cast<size_t>(st.idx)];
+            const float v = y - g * d;
+            st.buf[static_cast<size_t>(st.idx)] = v;
+            if (++st.idx >= st.len)
+                st.idx = 0;
+            y = d + g * v;
+        }
+        return y;
+    }
+
+private:
+    struct Stage
+    {
+        std::vector<float> buf;
+        int idx { 0 };
+        int len { 8 };
+    };
+    std::array<Stage, kStages> stages;
+};
+
 class Processor
 {
 public:
@@ -160,18 +216,45 @@ private:
 
     nbundle::dsp::AdaaTanh satL, satR;
     nbundle::dsp::DcBlocker dcL, dcR;
+    AllpassDiffuser diffL, diffR;
+
+    // Dual-tap crossfade state for pitch-free FADE time-change mode
+    struct FadeTapState
+    {
+        double tapA { 18000.0 };
+        double tapB { 18000.0 };
+        float  fadePos { 0.0f };
+        bool   active { false };
+
+        void reset(double samples) noexcept
+        {
+            tapA = samples;
+            tapB = samples;
+            fadePos = 0.0f;
+            active = false;
+        }
+    };
+    FadeTapState fadeL, fadeR;
 
     // Smoothers
     double smoothDelaySamplesL { 18000.0 };
     double smoothDelaySamplesR { 18000.0 };
     float smoothFeedback      { 0.42f };
+    float smoothCrossFb       { 0.0f };
     float smoothDrive         { 0.18f };
+    float smoothDiffusion     { 0.0f };
     float smoothModDepthMs    { 1.0f };
     float smoothMix           { 0.32f };
     float smoothWidth         { 1.0f };
     float smoothOutputGain    { 1.0f };
     float smoothPower         { 1.0f };
     float smoothFreeze        { 0.0f };
+    float smoothKillDry       { 0.0f };
+
+    // Clean Freeze RMS stabilization state
+    float freezeRmsSq     { 0.0f };
+    float freezeTargetRms { 0.25f };
+    float freezeStabGain  { 1.0f };
 
     // LFO & Tape wow/flutter
     double lfoPhase     { 0.0 };
@@ -202,10 +285,15 @@ private:
     std::atomic<float> mWetLevelR   { 0.0f };
     std::atomic<float> mBpm         { 120.0f };
     std::atomic<int>   mMode        { params::kModeTape };
+    std::atomic<bool>  mPingPong    { false };
     std::atomic<bool>  mFreeze      { false };
     std::atomic<bool>  mSync        { false };
     std::atomic<bool>  mPower       { true };
     std::atomic<bool>  mExtSc       { false };
+    std::atomic<bool>  mKillDry     { false };
+    std::atomic<int>   mTimeMode    { params::kTimeModeRepitch };
     std::atomic<float> mDuckThrDb   { -24.0f };
+    std::atomic<float> mCrossFbPct  { 0.0f };
+    std::atomic<float> mDiffPct     { 0.0f };
 };
 } // namespace NDelay

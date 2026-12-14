@@ -34,6 +34,7 @@ private:
     float smoothHarmAct { 0.0f };
     float smoothSubDb { -60.0f };
     float smoothHarmDb { -60.0f };
+    float smoothPhaseCorr { 0.0f };
 
     juce::dsp::FFT fft { NSub::Processor::kFftOrder };
     juce::dsp::WindowingFunction<float> window { NSub::Processor::kFftSize, juce::dsp::WindowingFunction<float>::hann };
@@ -96,10 +97,14 @@ private:
     nbundle::MeterBridge meterBridge;
 
     // Lower Deck: SUB GENERATOR
+    juce::TextButton subModeDividerBtn { "DIVIDER" };
+    juce::TextButton subModePllBtn { "PLL SYNTH" };
+    juce::TextButton subModeResoBtn { "RESONATOR" };
     juce::Slider xoverSlider;
     juce::Slider subLevelSlider;
     juce::Slider subLpSlider;
     juce::Slider subPhaseSlider;
+    juce::TextButton autoPhaseBtn { "AUTO PHASE" };
 
     // Lower Deck: PSYCHOACOUSTIC HARMONICS
     juce::Slider harmonicsSlider;
@@ -108,6 +113,8 @@ private:
 
     // Lower Deck: LOW-END CONTROL
     juce::Slider punchSlider;
+    juce::Slider subTightSlider;
+    juce::Slider origBassSlider;
     juce::Slider hpfFreqSlider;
     juce::ToggleButton subMonoBtn { "SUB MONO" };
     juce::ToggleButton hpfOnBtn { "HPF 24dB" };

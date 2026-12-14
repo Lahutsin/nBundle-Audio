@@ -175,8 +175,13 @@ inline void applyPreset(juce::AudioProcessorValueTreeState& apvts, int index, bo
     nbundle::dsp::setParamPlain(apvts, params::kStepSync, p.stepSync ? 1.0f : 0.0f);
     nbundle::dsp::setParamPlain(apvts, params::kStepRate, p.stepRate);
     nbundle::dsp::setParamPlain(apvts, params::kStepSyncDiv, static_cast<float>(p.stepSyncDiv));
+    nbundle::dsp::setParamPlain(apvts, params::kStepSmooth, 10.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kStepLength, 8.0f);
     nbundle::dsp::setParamPlain(apvts, params::kTrigReset, 0.0f);
     nbundle::dsp::setParamPlain(apvts, params::kTrigThresh, -18.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kExtSc, 0.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kMidiTrack, 0.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kMidiRetrig, 0.0f);
 
     for (int i = 0; i < 8; ++i)
         nbundle::dsp::setParamPlain(apvts, params::kStepIds[static_cast<size_t>(i)], p.steps[static_cast<size_t>(i)]);

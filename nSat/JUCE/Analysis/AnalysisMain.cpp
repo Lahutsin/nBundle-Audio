@@ -253,6 +253,158 @@ int main(int argc, char* argv[])
               "CPU=" + std::to_string(cpuPct).substr(0, 5) + "% of real-time");
     }
 
+    // 5. Phase-Coherent Multiband LR4 DELTA Null at Crossover Frequencies (0% Drive)
+    {
+        proc.setCurrentProgram(0);
+        setParam(state, NSat::params::multiband, 1.0f);
+        setParam(state, NSat::params::lowXover, 220.0f);
+        setParam(state, NSat::params::highXover, 3200.0f);
+        setParam(state, NSat::params::lowDrive, 0.0f);
+        setParam(state, NSat::params::midDrive, 0.0f);
+        setParam(state, NSat::params::highDrive, 0.0f);
+        setParam(state, NSat::params::wowFlutter, 0.0f);
+        setParam(state, NSat::params::tone, 0.0f);
+        setParam(state, NSat::params::autoGain, 0.0f);
+        setParam(state, NSat::params::oversampling, 1.0f); // 2x
+        setParam(state, NSat::params::delta, 1.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        double ph1 = 0.0, ph2 = 0.0;
+        const double inc1 = nbundle::dsp::kTwoPi * 220.0 / sr;
+        const double inc2 = nbundle::dsp::kTwoPi * 3200.0 / sr;
+        double inPow = 0.0, resPow = 0.0;
+
+        for (int blk = 0; blk < 60; ++blk)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float x = static_cast<float>(0.25 * std::sin(ph1) + 0.25 * std::sin(ph2));
+                buf.setSample(0, i, x);
+                buf.setSample(1, i, x);
+                if (blk >= 20) inPow += static_cast<double>(x) * static_cast<double>(x);
+                ph1 += inc1;
+                ph2 += inc2;
+            }
+            dsp.process(buf, state);
+            if (blk >= 20)
+                for (int i = 0; i < blockSize; ++i)
+                    resPow += static_cast<double>(buf.getSample(0, i)) * static_cast<double>(buf.getSample(0, i));
+        }
+        const double nullDb = 10.0 * std::log10(std::max(1.0e-18, resPow / std::max(1.0e-18, inPow)));
+        check("Multiband LR4 Phase-Coherent DELTA Null", nullDb < -35.0,
+              "Xover 220Hz+3.2kHz residual=" + std::to_string(nullDb).substr(0, 6) + " dB");
+    }
+
+    // 6. TRIODE C1 Smoothness at Zero-Crossing (No u=0 derivative break)
+    {
+        constexpr double eps = 1.0e-5;
+        const double y0 = NSat::Processor::evalTransferCurve(2, 0.0, 0.7, 0.2);
+        const double yp = NSat::Processor::evalTransferCurve(2, eps, 0.7, 0.2);
+        const double ym = NSat::Processor::evalTransferCurve(2, -eps, 0.7, 0.2);
+        const double slopePos = (yp - y0) / eps;
+        const double slopeNeg = (y0 - ym) / eps;
+        const double slopeDiff = std::abs(slopePos - slopeNeg);
+        check("TRIODE C1 Zero-Crossing Smoothness", slopeDiff < 1.0e-3 && std::abs(y0) < 1.0e-9,
+              "slopeDiff=" + std::to_string(slopeDiff) + " y(0)=" + std::to_string(y0));
+    }
+
+    // 7. True Pre-Shaper M/S Matrix Zero Cross-Modulation
+    {
+        auto runSideTest = [&](double midAmp) -> double
+        {
+            proc.setCurrentProgram(0);
+            setParam(state, NSat::params::multiband, 0.0f);
+            setParam(state, NSat::params::model, 6.0f); // HARD CLIP
+            setParam(state, NSat::params::midDrive, 85.0f);
+            setParam(state, NSat::params::msBalance, 100.0f); // Side only
+            setParam(state, NSat::params::wowFlutter, 0.0f);
+            setParam(state, NSat::params::autoGain, 0.0f);
+            setParam(state, NSat::params::oversampling, 0.0f);
+            setParam(state, NSat::params::mix, 100.0f);
+
+            juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+            dsp.prepare(spec);
+            juce::AudioBuffer<float> buf(2, blockSize);
+            double phM = 0.0, phS = 0.0;
+            double sideRms = 0.0;
+            int cnt = 0;
+            for (int blk = 0; blk < 20; ++blk)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const double m = midAmp * std::sin(phM);
+                    const double s = 0.25 * std::sin(phS);
+                    buf.setSample(0, i, static_cast<float>(m + s));
+                    buf.setSample(1, i, static_cast<float>(m - s));
+                    phM += nbundle::dsp::kTwoPi * 180.0 / sr;
+                    phS += nbundle::dsp::kTwoPi * 1000.0 / sr;
+                }
+                dsp.process(buf, state);
+                if (blk >= 10)
+                {
+                    for (int i = 0; i < blockSize; ++i)
+                    {
+                        const double outS = 0.5 * (buf.getSample(0, i) - buf.getSample(1, i));
+                        sideRms += outS * outS;
+                        ++cnt;
+                    }
+                }
+            }
+            return std::sqrt(sideRms / std::max(1, cnt));
+        };
+        const double sideAlone = runSideTest(0.0);
+        const double sideWithLoudMid = runSideTest(0.95);
+        const double diff = std::abs(sideAlone - sideWithLoudMid);
+        check("True Pre-Shaper M/S Zero Cross-Mod", diff < 1.0e-4 && sideAlone > 0.05,
+              "SideRMS(M=0)=" + std::to_string(sideAlone).substr(0, 6) + " SideRMS(M=0.95)=" + std::to_string(sideWithLoudMid).substr(0, 6));
+    }
+
+    // 8. Per-Band Model Override + Sag + Pre HPF / Post LPF Tone Guard
+    {
+        proc.setCurrentProgram(0);
+        setParam(state, NSat::params::multiband, 1.0f);
+        setParam(state, NSat::params::lowModel, 5.0f);  // XFMR
+        setParam(state, NSat::params::midModel, 3.0f);  // TRIODE
+        setParam(state, NSat::params::highModel, 2.0f); // TAPE 30
+        setParam(state, NSat::params::sag, 75.0f);
+        setParam(state, NSat::params::preHpf, 180.0f);
+        setParam(state, NSat::params::postLpf, 4500.0f);
+        setParam(state, NSat::params::autoGain, 0.0f);
+        setParam(state, NSat::params::wowFlutter, 0.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        bool allFinite = true;
+        double phLow = 0.0, phHigh = 0.0;
+        double inLowPow = 0.0, outLowPow = 0.0;
+        for (int blk = 0; blk < 20; ++blk)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float x = static_cast<float>(0.4 * std::sin(phLow) + 0.2 * std::sin(phHigh));
+                buf.setSample(0, i, x);
+                buf.setSample(1, i, x);
+                if (blk >= 10) inLowPow += static_cast<double>(x) * static_cast<double>(x);
+                phLow  += nbundle::dsp::kTwoPi * 35.0 / sr;
+                phHigh += nbundle::dsp::kTwoPi * 14000.0 / sr;
+            }
+            dsp.process(buf, state);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float y0 = buf.getSample(0, i);
+                const float y1 = buf.getSample(1, i);
+                if (!std::isfinite(y0) || !std::isfinite(y1)) allFinite = false;
+                if (blk >= 10) outLowPow += static_cast<double>(y0) * static_cast<double>(y0);
+            }
+        }
+        const double attenDb = 10.0 * std::log10(std::max(1.0e-18, outLowPow / std::max(1.0e-18, inLowPow)));
+        check("Per-Band Models + Sag + HPF/LPF Guard", allFinite && attenDb < -10.0,
+              "Finite=" + std::string(allFinite ? "yes" : "no") + " 35Hz+14kHz atten=" + std::to_string(attenDb).substr(0, 6) + " dB");
+    }
+
     std::cout << "\nSummary: " << (failures == 0 ? "ALL GATES PASSED" : (std::to_string(failures) + " FAILED")) << "\n";
     return failures;
 }

@@ -280,6 +280,7 @@ void Processor::reset()
 
     dampLpState.fill(0.0f);
     dampHpState.fill(0.0f);
+    bassLpState.fill(0.0f);
     shimmerL.clear();
     shimmerR.clear();
     for (int c = 0; c < 2; ++c)
@@ -316,7 +317,8 @@ void Processor::reset()
 // ============================================================================
 void Processor::process(juce::AudioBuffer<float>& buffer,
                         juce::AudioProcessorValueTreeState& apvts,
-                        double hostBpm)
+                        double hostBpm,
+                        const juce::AudioBuffer<float>* sidechain)
 {
     const int numSamples = buffer.getNumSamples();
     const int numCh = buffer.getNumChannels();
@@ -348,6 +350,17 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     const float pMix         = juce::jlimit(0.0f, 1.0f, nbundle::dsp::loadFloat(apvts, params::mix, 32.0f) * 0.01f);
     const float pFreeze      = nbundle::dsp::loadBool(apvts, params::freeze, false) ? 1.0f : 0.0f;
     const float pKillDry     = nbundle::dsp::loadBool(apvts, params::killDry, false) ? 1.0f : 0.0f;
+    const bool  pExtSc       = nbundle::dsp::loadBool(apvts, params::extSc, false);
+    const float pOutputDb    = juce::jlimit(-12.0f, 12.0f, nbundle::dsp::loadFloat(apvts, params::outputGain, 0.0f));
+    const float pOutputGain  = std::pow(10.0f, pOutputDb * 0.05f);
+    const float pErLevel     = juce::jlimit(0.0f, 1.0f, nbundle::dsp::loadFloat(apvts, params::erLevel, 50.0f) * 0.01f);
+    const float pBassMult    = juce::jlimit(0.5f, 2.0f, nbundle::dsp::loadFloat(apvts, params::bassMult, 1.0f));
+
+    const bool useExtSc = pExtSc && (sidechain != nullptr)
+                       && (sidechain->getNumChannels() > 0)
+                       && (sidechain->getNumSamples() >= numSamples);
+    const float* scL = useExtSc ? sidechain->getReadPointer(0) : nullptr;
+    const float* scR = (useExtSc && sidechain->getNumChannels() > 1) ? sidechain->getReadPointer(1) : scL;
 
     // Update 64-bit Tail EQ biquads when parameters change
     if (std::abs(pHpfHz - lastHpfHz) > 0.25f)
@@ -403,7 +416,10 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     // Damping filter coefficients
     const float hfAlphaBase    = 1.0f - std::exp(-kTwoPi * pDampHz / sr);
     const float lfAlphaBase    = 1.0f - std::exp(-kTwoPi * modeLfDampHz / sr);
+    const float bassShelfAlpha = 1.0f - std::exp(-kTwoPi * 280.0f / sr);
     const float shimmerLpAlpha = 1.0f - std::exp(-kTwoPi * 6800.0f / sr);
+    const bool  hasBassMult    = std::abs(pBassMult - 1.0f) > 1.0e-4f;
+    const float bassDecaySec   = pDecaySec * pBassMult;
 
     // Ducking envelope coefficients
     const float duckAtkCoeff    = 1.0f - std::exp(-1.0f / (0.0025f * sr));
@@ -444,14 +460,18 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         smoothPreDelaySamp += delayAlpha * (targetPreDelaySamp - smoothPreDelaySamp);
         smoothSize         += delayAlpha * (pSize - smoothSize);
         smoothDiff         += ctrlAlpha  * (pDiff - smoothDiff);
+        smoothErLevel      += ctrlAlpha  * (pErLevel - smoothErLevel);
         smoothMix          += ctrlAlpha  * (pMix - smoothMix);
+        smoothOutputGain   += ctrlAlpha  * (pOutputGain - smoothOutputGain);
         smoothWidth        += ctrlAlpha  * (pWidth - smoothWidth);
         smoothPower        += ctrlAlpha  * (pPower - smoothPower);
         smoothFreeze       += ctrlAlpha  * (pFreeze - smoothFreeze);
         smoothKillDry      += ctrlAlpha  * (pKillDry - smoothKillDry);
 
-        // 1. Self-Ducking Detector (driven by dry input)
-        const float detIn = std::max(std::abs(dryL), std::abs(dryR));
+        // 1. Self-Ducking / External Sidechain Detector
+        const float detIn = useExtSc
+            ? std::max(std::abs(scL[n]), std::abs(scR[n]))
+            : std::max(std::abs(dryL), std::abs(dryR));
         const float envCoeff = (detIn > duckEnv) ? duckAtkCoeff : duckRelCoeff;
         duckEnv += envCoeff * (detIn - duckEnv);
 
@@ -500,8 +520,9 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                 erR += tapL * (g * 0.85f);
             }
         }
-        erL *= modeErMix * erInGain;
-        erR *= modeErMix * erInGain;
+        const float erBalanceGain = modeErMix * (smoothErLevel * 2.0f) * erInGain;
+        erL *= erBalanceGain;
+        erR *= erBalanceGain;
 
         // 3. Input Allpass Diffusers (4 cascaded stages per channel)
         const float diffG = juce::jlimit(0.0f, 0.68f, smoothDiff * 0.64f * modeDiffBoost);
@@ -547,11 +568,22 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             y = y - lfMix * 0.32f * dampHpState[idx];
 
             // Exact RT60 decay gain: 10^(-3 * delaySec / decaySec), blended to 1.0 in FREEZE
+            // Plus 1-pole low-shelf damping (~280 Hz) for independent LF RT60 (bassMult 0.5x..2.0x)
             const float delaySec = currentDelaySamples[idx] / sr;
-            const float decayGain = std::pow(10.0f, -3.0f * delaySec / pDecaySec);
-            const float g = decayGain + smoothFreeze * (1.0f - decayGain);
+            const float decayGainMid = std::pow(10.0f, -3.0f * delaySec / pDecaySec);
+            const float gMid = decayGainMid + smoothFreeze * (1.0f - decayGainMid);
 
-            fdnRead[idx] = y * g;
+            bassLpState[idx] += bassShelfAlpha * (y - bassLpState[idx]);
+            if (hasBassMult)
+            {
+                const float decayGainLow = std::pow(10.0f, -3.0f * delaySec / bassDecaySec);
+                const float gLow = decayGainLow + smoothFreeze * (1.0f - decayGainLow);
+                fdnRead[idx] = y * gMid + bassLpState[idx] * (gLow - gMid);
+            }
+            else
+            {
+                fdnRead[idx] = y * gMid;
+            }
             lineEnergySq += fdnRead[idx] * fdnRead[idx];
         }
 
@@ -644,12 +676,12 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             historyDuckMax = 0.0f;
         }
 
-        // 10. Wet/Dry Mix, Kill Dry, and Power Bypass
+        // 10. Wet/Dry Mix, Kill Dry, Output Gain, and Power Bypass
         const float dryGain = (1.0f - smoothKillDry) * std::cos(smoothMix * (0.5f * kPi));
         const float wetGain = smoothKillDry + (1.0f - smoothKillDry) * std::sin(smoothMix * (0.5f * kPi));
 
-        const float procL = dryL * dryGain + wetL * wetGain;
-        const float procR = dryR * dryGain + wetR * wetGain;
+        const float procL = (dryL * dryGain + wetL * wetGain) * smoothOutputGain;
+        const float procR = (dryR * dryGain + wetR * wetGain) * smoothOutputGain;
 
         const float outL = dryL + smoothPower * (procL - dryL);
         const float outR = dryR + smoothPower * (procR - dryR);

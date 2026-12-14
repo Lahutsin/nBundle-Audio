@@ -80,6 +80,7 @@ int renderScreenshot(const juce::String& outPath)
         }
         proc.processBlock(buf, midi);
     }
+    proc.runAnalysisNow();
 
     std::unique_ptr<juce::AudioProcessorEditor> editor(proc.createEditor());
     if (auto* e = dynamic_cast<NAlignAudioProcessorEditor*>(editor.get()))
@@ -336,6 +337,7 @@ bool gateCrossCorrelationDetector()
         }
         proc.processBlock(buf, midi);
     }
+    proc.runAnalysisNow();
 
     const auto mBefore = proc.getDsp().getMeterSnapshot();
     const bool detOk = mBefore.detectorValid
@@ -353,6 +355,7 @@ bool gateCrossCorrelationDetector()
         }
         proc.processBlock(buf, midi);
     }
+    proc.runAnalysisNow();
 
     const auto mAfter = proc.getDsp().getMeterSnapshot();
     const bool alignOk = mAfter.correlationAfter > 0.98f;
@@ -525,13 +528,139 @@ bool gateAutoTrack()
             ph += 1.0;
         }
         proc.processBlock(buf, midi);
+        if ((blk % 4) == 3)
+            proc.runAnalysisNow();
+        proc.flushPendingAutoTrackToState();
     }
+    proc.runAnalysisNow();
+    proc.flushPendingAutoTrackToState();
 
     const float trackedDelay = nbundle::dsp::loadFloat(st, NAlign::params::kDelayMs, 0.0f);
     const auto m = proc.getDsp().getMeterSnapshot();
     const bool ok = std::abs(trackedDelay - 5.0f) < 0.25f && m.correlationAfter > 0.95f;
     std::cout << "[Gate 7] AUTO TRACK slew (target 5.00 ms): tracked=" << std::setprecision(3) << trackedDelay
               << " ms, corrAfter=" << m.correlationAfter << " -> " << (ok ? "PASS" : "FAIL") << "\n";
+    return ok;
+}
+
+bool gatePdcNegativeDelay()
+{
+    NAlignAudioProcessor proc;
+    constexpr double sr = 48000.0;
+    auto& st = proc.getState();
+    setParam(st, NAlign::params::kPower, 1.0f);
+    setParam(st, NAlign::params::kMode, 1.0f);     // EXT SIDECHAIN
+    setParam(st, NAlign::params::kPdcMode, 1.0f);  // PDC +/-20 ms (960 samples @ 48 kHz)
+    setParam(st, NAlign::params::kDelayMs, -5.0f); // -240 samples -> net 720 samples in buffer
+    setParam(st, NAlign::params::kFineSamples, 0.0f);
+    setParam(st, NAlign::params::kMix, 100.0f);
+    proc.prepareToPlay(sr, 512);
+
+    const int reportedLat = proc.getLatencySamples();
+
+    juce::AudioBuffer<float> buf(2, 512);
+    juce::MidiBuffer midi;
+    for (int b = 0; b < 4; ++b)
+    {
+        buf.clear();
+        proc.processBlock(buf, midi);
+    }
+
+    // Send impulse at sample 64
+    buf.clear();
+    buf.setSample(0, 64, 1.0f);
+    buf.setSample(1, 64, 1.0f);
+    proc.processBlock(buf, midi);
+
+    std::vector<float> outL(1536, 0.0f);
+    for (int i = 0; i < 512; ++i)
+        outL[static_cast<size_t>(i)] = buf.getSample(0, i);
+
+    for (int blk = 1; blk < 3; ++blk)
+    {
+        buf.clear();
+        proc.processBlock(buf, midi);
+        for (int i = 0; i < 512; ++i)
+            outL[static_cast<size_t>(blk * 512 + i)] = buf.getSample(0, i);
+    }
+
+    // Expected position = 64 + (960 - 240) = 784
+    int peakIdx = 0;
+    float peakVal = 0.0f;
+    for (int i = 0; i < 1536; ++i)
+    {
+        if (std::abs(outL[static_cast<size_t>(i)]) > peakVal)
+        {
+            peakVal = std::abs(outL[static_cast<size_t>(i)]);
+            peakIdx = i;
+        }
+    }
+
+    const bool ok = (reportedLat == 960) && (std::abs(peakIdx - 784) <= 1) && (peakVal > 0.9f);
+    std::cout << "[Gate 8] PDC +/-20ms Negative Delay (-5 ms in EXT SC): lat=" << reportedLat
+              << " smpl, impulseIdx=" << peakIdx << " (expected 784) -> "
+              << (ok ? "PASS" : "FAIL") << "\n";
+    return ok;
+}
+
+bool gateAutoPhaseAndMonitor()
+{
+    NAlignAudioProcessor proc;
+    constexpr double sr = 48000.0;
+    proc.prepareToPlay(sr, 512);
+    auto& st = proc.getState();
+    setParam(st, NAlign::params::kPower, 1.0f);
+    setParam(st, NAlign::params::kMode, 0.0f);
+    setParam(st, NAlign::params::kDelayMs, 0.0f);
+    setParam(st, NAlign::params::kFineSamples, 0.0f);
+    setParam(st, NAlign::params::kInvert, 0.0f);
+    setParam(st, NAlign::params::kPhaseDeg, 0.0f);
+    setParam(st, NAlign::params::kPhaseFreq, 250.0f);
+    setParam(st, NAlign::params::kMix, 100.0f);
+
+    juce::AudioBuffer<float> buf(2, 512);
+    juce::MidiBuffer midi;
+    double ph = 0.0;
+
+    // Feed inverted 250 Hz + 500 Hz signal on R relative to L
+    for (int blk = 0; blk < 12; ++blk)
+    {
+        for (int i = 0; i < 512; ++i)
+        {
+            const double t = ph / sr;
+            const float s = static_cast<float>(0.35 * std::sin(2.0 * juce::MathConstants<double>::pi * 250.0 * t)
+                                             + 0.25 * std::sin(2.0 * juce::MathConstants<double>::pi * 500.0 * t));
+            buf.setSample(0, i, s);
+            buf.setSample(1, i, -s);
+            ph += 1.0;
+        }
+        proc.processBlock(buf, midi);
+    }
+
+    proc.applyAutoPhase();
+
+    // Verify DIFF monitor mode cancels when aligned
+    setParam(st, NAlign::params::kMonitorMode, 3.0f); // DIFF
+    for (int blk = 0; blk < 12; ++blk)
+    {
+        for (int i = 0; i < 512; ++i)
+        {
+            const double t = ph / sr;
+            const float s = static_cast<float>(0.35 * std::sin(2.0 * juce::MathConstants<double>::pi * 250.0 * t)
+                                             + 0.25 * std::sin(2.0 * juce::MathConstants<double>::pi * 500.0 * t));
+            buf.setSample(0, i, s);
+            buf.setSample(1, i, -s);
+            ph += 1.0;
+        }
+        proc.processBlock(buf, midi);
+    }
+    proc.runAnalysisNow();
+
+    const double diffRms = channelRms(buf, 0);
+    const auto m = proc.getDsp().getMeterSnapshot();
+    const bool ok = m.correlationAfter > 0.98f && diffRms < 0.02;
+    std::cout << "[Gate 9] AUTO PHASE + DIFF Monitor: corrAfter=" << std::setprecision(3) << m.correlationAfter
+              << ", diffRms=" << diffRms << " -> " << (ok ? "PASS" : "FAIL") << "\n";
     return ok;
 }
 } // namespace
@@ -552,6 +681,8 @@ int main(int argc, char* argv[])
     allPass &= gateCpuHeadroom();
     allPass &= gateMultiBandLowPhase();
     allPass &= gateAutoTrack();
+    allPass &= gatePdcNegativeDelay();
+    allPass &= gateAutoPhaseAndMonitor();
 
     std::cout << "\nOverall nAlign DSP Gates: " << (allPass ? "ALL PASSED" : "FAILED") << "\n";
     return allPass ? 0 : 1;

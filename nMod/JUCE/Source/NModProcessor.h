@@ -31,6 +31,10 @@ struct MeterSnapshot
     float envModPct       { 0.0f };
     float dynEnv          { 0.0f };
     bool  tzfActive       { true };
+    int   lfoShape        { 0 };
+    float centerFreqPct   { 50.0f };
+    bool  harmonicTrem    { false };
+    float driftPos        { 0.0f };
     float spreadDeg       { 110.0f };
     float warmthPct       { 42.0f };
     float hpfHz           { 95.0f };
@@ -48,7 +52,16 @@ public:
 
     void process(juce::AudioBuffer<float>& buffer,
                  juce::AudioProcessorValueTreeState& state,
-                 double hostBpm) noexcept;
+                 double hostBpm,
+                 bool hostIsPlaying = false,
+                 bool hasHostPpq = false,
+                 double hostPpqPosition = 0.0) noexcept;
+
+    int computeLatencySamples(juce::AudioProcessorValueTreeState& state) const noexcept;
+    int getCurrentLatencySamples() const noexcept { return aLatencySamples.load(std::memory_order_relaxed); }
+
+    static double evalLfoWave(double phaseRad, double driftCycles, int shapeIdx) noexcept;
+    static double evalTremoloWave(double phaseRad, int shapeIdx) noexcept;
 
     MeterSnapshot getMeters() const noexcept;
 
@@ -118,13 +131,12 @@ private:
         }
     };
 
-    static inline double evalTremoloWave(double phaseRad, int shapeIdx) noexcept;
-
     double sampleRate { 48000.0 };
 
-    // Delay lines for Chorus / Dimension / Flanger + TZ dry reference
+    // Delay lines for Chorus / Dimension / Flanger + TZ dry & sub reference
     std::array<FracDelayLine, 2> mainDelay;
     std::array<FracDelayLine, 2> dryRefDelay;
+    FracDelayLine subRefDelay;
 
     // 12-stage allpass phaser per channel
     std::array<std::array<Allpass1, 12>, 2> phaserStages;
@@ -144,14 +156,16 @@ private:
     std::array<nbundle::dsp::Biquad64, 2> subLpfA;
     std::array<nbundle::dsp::Biquad64, 2> subLpfB;
 
-    // Master LFO phase
+    // Master LFO phase & continuous drift clock (periodic mod 1024 cycles)
     double lfoPhase { 0.0 };
+    double driftPos { 0.0 };
 
     // Parameter smoothers
     juce::SmoothedValue<double, juce::ValueSmoothingTypes::Linear> smRate;
     juce::SmoothedValue<double, juce::ValueSmoothingTypes::Linear> smDepth;
     juce::SmoothedValue<double, juce::ValueSmoothingTypes::Linear> smFeedback;
     juce::SmoothedValue<double, juce::ValueSmoothingTypes::Linear> smEnvMod;
+    juce::SmoothedValue<double, juce::ValueSmoothingTypes::Linear> smManual;
     juce::SmoothedValue<double, juce::ValueSmoothingTypes::Linear> smSpread;
     juce::SmoothedValue<double, juce::ValueSmoothingTypes::Linear> smWarmth;
     juce::SmoothedValue<double, juce::ValueSmoothingTypes::Linear> smWidth;
@@ -159,9 +173,9 @@ private:
     juce::SmoothedValue<double, juce::ValueSmoothingTypes::Linear> smOutGain;
     juce::SmoothedValue<double, juce::ValueSmoothingTypes::Linear> smBypass;
 
-    double lastHpfHz   { -1.0 };
-    double lastWarmth  { -1.0 };
-    int    lastMode    { -1 };
+    double lastCrossoverHz { -1.0 };
+    double lastWarmth      { -1.0 };
+    int    lastMode        { -1 };
 
     // Metering state
     double envInL  { 1.0e-6 }, envInR  { 1.0e-6 };
@@ -187,6 +201,11 @@ private:
     std::atomic<float> aEnvModPct       { 0.0f };
     std::atomic<float> aDynEnv          { 0.0f };
     std::atomic<bool>  aTzfActive       { true };
+    std::atomic<int>   aLfoShape        { 0 };
+    std::atomic<float> aCenterFreqPct   { 50.0f };
+    std::atomic<bool>  aHarmonicTrem    { false };
+    std::atomic<float> aDriftPos        { 0.0f };
+    std::atomic<int>   aLatencySamples  { 0 };
     std::atomic<float> aSpreadDeg       { 110.0f };
     std::atomic<float> aWarmthPct       { 42.0f };
     std::atomic<float> aHpfHz           { 95.0f };

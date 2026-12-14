@@ -57,12 +57,19 @@ inline void applyPreset(juce::AudioProcessorValueTreeState& state, int index)
     nbundle::dsp::setParamPlain(state, params::kPreSyncDiv, 2.0f);
     nbundle::dsp::setParamPlain(state, params::kModulation, p.modulation);
     nbundle::dsp::setParamPlain(state, params::kFormantSpread, p.formantSpread);
+    nbundle::dsp::setParamPlain(state, params::kFormantLock, 0.0f);
     nbundle::dsp::setParamPlain(state, params::kWidth, p.width);
     nbundle::dsp::setParamPlain(state, params::kHpf, p.hpf);
     nbundle::dsp::setParamPlain(state, params::kLpf, p.lpf);
     nbundle::dsp::setParamPlain(state, params::kDuck, 0.0f);
+    nbundle::dsp::setParamPlain(state, params::kSibGuard, 0.0f);
     nbundle::dsp::setParamPlain(state, params::kMix, p.mix);
     nbundle::dsp::setParamPlain(state, params::kKillDry, p.killDry ? 1.0f : 0.0f);
     nbundle::dsp::setParamPlain(state, params::kOutput, p.output);
+    for (size_t v = 0; v < 4; ++v)
+    {
+        nbundle::dsp::setParamPlain(state, params::kVoicePan[v], 0.0f);
+        nbundle::dsp::setParamPlain(state, params::kVoiceTrim[v], 0.0f);
+    }
 }
 } // namespace NDouble::presets

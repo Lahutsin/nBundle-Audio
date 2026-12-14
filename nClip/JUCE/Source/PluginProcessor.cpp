@@ -22,13 +22,14 @@ void NClipAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
         2
     };
     dsp.prepare(spec);
-    lastReportedLatency = dsp.getLatencySamples();
-    setLatencySamples(lastReportedLatency);
+    safetyGuard.prepare(sampleRate);
+    latencyReporter.reportImmediate(dsp.getLatencySamples());
 }
 
 void NClipAudioProcessor::releaseResources()
 {
     dsp.reset();
+    safetyGuard.reset();
 }
 
 bool NClipAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
@@ -49,13 +50,7 @@ void NClipAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
 
     dsp.process(buffer, apvts);
     safetyGuard.process(buffer);
-
-    const int newLatency = dsp.getLatencySamples();
-    if (newLatency != lastReportedLatency)
-    {
-        lastReportedLatency = newLatency;
-        setLatencySamples(newLatency);
-    }
+    latencyReporter.report(dsp.getLatencySamples());
 }
 
 juce::AudioProcessorEditor* NClipAudioProcessor::createEditor()

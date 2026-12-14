@@ -374,6 +374,43 @@ std::vector<ParamSpec> buildLayerSpecsV4()
     return specs;
 }
 
+// Parameters added in version 5: DDS1 wave scan & phase warp, mono note priority, and per-layer arpeggiator.
+std::vector<ParamSpec> buildLayerSpecsV5()
+{
+    using S = Section;
+    static const juce::StringArray arpDivisions {
+        "1/32", "1/16 T", "1/32 D", "1/16", "1/8 T", "1/16 D", "1/8",
+        "1/4 T", "1/8 D", "1/4", "1/2 T", "1/4 D", "1/2", "1/2 D", "1/1"
+    };
+    std::vector<ParamSpec> specs {
+        C (pid::dds1WaveScan, "Wave Scan", S::dds1, { "Off", "8 Fr", "16 Fr" }, 0, -1, "-",
+           "Off: morphs between Alt A and Alt B. 8 Fr / 16 Fr: smoothly scans across 8 or 16 contiguous alt wavetable frames starting at Alt A."),
+        C (pid::dds1WarpMode, "Warp Mode", S::dds1, { "Bend", "Fold", "Sync" }, 0, -1, "-",
+           "Phase warp shape applied to DDS1 before wavetable lookup (Bend: smooth asymmetry, Fold: phase folder, Sync: windowed hard-sync)."),
+        F (pid::dds1Warp, "Phase Warp", S::dds1, -1.0f, 1.0f, 0.0f, Lin, 0, "", -1, "-",
+           "DDS1 phase warp amount (-100%..+100%). 0% = bypass."),
+        C (pid::monoPriority, "Mono Priority", S::voiceAssign, { "Last", "Low", "High" }, 0, -1, "-",
+           "Note priority in Solo and Legato mono modes."),
+        B (pid::arpEnabled, "Arp On", S::arp, false, -1, "-",
+           "Enable the per-layer tempo-synced arpeggiator."),
+        B (pid::arpLatch, "Arp Latch", S::arp, false, -1, "-",
+           "Hold arpeggiated notes after keys are released until a new chord is played."),
+        C (pid::arpMode, "Arp Mode", S::arp, { "Up", "Down", "Up-Down", "Random", "Played", "Chord" }, 0, -1, "-",
+           "Arpeggio playback order."),
+        I (pid::arpOctaves, "Arp Octaves", S::arp, 1, 4, 1, "oct", -1, "-",
+           "Number of octaves spanned by the arpeggio (1..4)."),
+        C (pid::arpDivision, "Arp Rate", S::arp, arpDivisions, toInt (ArpDivision::d1_8), -1, "-",
+           "Tempo-synced arpeggiator step division."),
+        F (pid::arpGate, "Arp Gate", S::arp, 0.10f, 1.0f, 0.70f, Lin, 0, "", -1, "-",
+           "Arpeggiated note length as a fraction of the step duration."),
+        F (pid::arpSwing, "Arp Swing", S::arp, 0.0f, 0.66f, 0.0f, Lin, 0, "", -1, "-",
+           "Delays every second arpeggiator step (0% = straight, 66% = heavy shuffle)."),
+    };
+    for (auto& spec : specs)
+        spec.version = 5;
+    return specs;
+}
+
 std::vector<ParamSpec> buildPerformanceSpecs()
 {
     using S = Section;
@@ -407,6 +444,8 @@ const std::vector<ParamSpec>& getLayerParamSpecs()
         for (auto& spec : buildLayerSpecsV3())
             all.push_back (std::move (spec));
         for (auto& spec : buildLayerSpecsV4())
+            all.push_back (std::move (spec));
+        for (auto& spec : buildLayerSpecsV5())
             all.push_back (std::move (spec));
         return all;
     }();
@@ -467,6 +506,7 @@ juce::String sectionName (Section s)
         case Section::fxCompressor: return "Compressor";
         case Section::fxPhaser:    return "Phaser";
         case Section::fxFlanger:   return "Flanger";
+        case Section::arp:         return "Arpeggiator";
     }
     return {};
 }

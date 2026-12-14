@@ -16,6 +16,7 @@ struct VoiceTelemetry
     float delayMs { 0.0f };     // live delay in ms
     float formant { 0.0f };     // -1.0 .. +1.0
     float level { 0.0f };       // 0.0 .. 1.0 smoothed envelope
+    float trimDb { 0.0f };      // -12.0 .. +6.0 dB per-voice stage trim
     bool active { true };
 };
 
@@ -27,8 +28,10 @@ struct MeterSnapshot
     float outRDb { -72.0f };
     float correlation { 1.0f };
     float duckGrDb { 0.0f };
+    float sibGrDb { 0.0f };
     float preDelayMs { 0.0f };
     int activeVoices { 4 };
+    bool vocalLockActive { false };
     std::array<VoiceTelemetry, 4> voices {};
 };
 
@@ -38,6 +41,7 @@ public:
     static constexpr int kNumVoices = 4;
     static constexpr int kAllpassStages = 3;
     static constexpr int kScopePoints = 64;
+    static constexpr std::array<double, kNumVoices> kVoicePanBase { -0.86, 0.86, -0.52, 0.52 };
 
     void prepare(double sampleRate, int maxBlockSize);
     void reset() noexcept;
@@ -75,6 +79,12 @@ private:
         {
             buf[static_cast<size_t>(writePos)] = x;
             writePos = (writePos + 1) & mask;
+        }
+
+        inline double readNearest(int delaySamples) const noexcept
+        {
+            const int d = std::clamp(delaySamples, 1, mask - 2);
+            return buf[static_cast<size_t>((writePos - 1 - d) & mask)];
         }
 
         inline double readCubic(double delaySamples) const noexcept
@@ -120,18 +130,90 @@ private:
         DelayLine dl;
         double phase { 0.0 };
         double windowSamples { 2048.0 };
+        int maxSearchSamples { 160 };
+        double baseDelay { 164.0 };
+        double offsetA { 0.0 };
+        double offsetB { 0.0 };
+        double prevPA { 0.0 };
+        double prevPB { 0.5 };
 
         void prepare(double sampleRate, double initialPhase)
         {
             windowSamples = std::max(512.0, std::round(0.042 * sampleRate));
-            dl.allocate(static_cast<int>(windowSamples) + 256);
-            phase = initialPhase;
+            maxSearchSamples = std::clamp(static_cast<int>(std::round(0.0035 * sampleRate)), 48, 320);
+            baseDelay = 4.0 + static_cast<double>(maxSearchSamples);
+            dl.allocate(static_cast<int>(windowSamples) + 2 * maxSearchSamples + 256);
+            reset(initialPhase);
         }
 
         void reset(double initialPhase) noexcept
         {
             dl.clear();
             phase = initialPhase;
+            offsetA = 0.0;
+            offsetB = 0.0;
+            prevPA = phase;
+            prevPB = phase + 0.5;
+            if (prevPB >= 1.0)
+                prevPB -= 1.0;
+        }
+
+        double findBestOffset(double nomDelay, double refDelay) const noexcept
+        {
+            constexpr int kCorrSamples = 64;
+            constexpr int kCorrStride = 2;
+            const int refStart = static_cast<int>(std::lround(refDelay));
+            const int nomStart = static_cast<int>(std::lround(nomDelay));
+
+            double refE = 0.0;
+            for (int k = 0; k < kCorrSamples; k += kCorrStride)
+            {
+                const double r = dl.readNearest(refStart + k);
+                refE += r * r;
+            }
+            if (refE < 1.0e-10)
+                return 0.0;
+
+            auto evalLag = [&](int delta) noexcept -> double
+            {
+                double dot = 0.0;
+                double candE = 0.0;
+                const int cBase = nomStart + delta;
+                for (int k = 0; k < kCorrSamples; k += kCorrStride)
+                {
+                    const double r = dl.readNearest(refStart + k);
+                    const double c = dl.readNearest(cBase + k);
+                    dot += r * c;
+                    candE += c * c;
+                }
+                return dot / std::sqrt(refE * candE + 1.0e-12);
+            };
+
+            // Coarse-to-fine WSOLA normalized cross-correlation search
+            int bestDelta = 0;
+            double bestScore = -2.0;
+            for (int delta = -maxSearchSamples; delta <= maxSearchSamples; delta += 4)
+            {
+                const double s = evalLag(delta);
+                if (s > bestScore)
+                {
+                    bestScore = s;
+                    bestDelta = delta;
+                }
+            }
+
+            const int lo = std::max(-maxSearchSamples, bestDelta - 3);
+            const int hi = std::min(maxSearchSamples, bestDelta + 3);
+            for (int delta = lo; delta <= hi; ++delta)
+            {
+                const double s = evalLag(delta);
+                if (s > bestScore)
+                {
+                    bestScore = s;
+                    bestDelta = delta;
+                }
+            }
+            return static_cast<double>(bestDelta);
         }
 
         inline double process(double x, double cents) noexcept
@@ -149,13 +231,173 @@ private:
             if (pB >= 1.0)
                 pB -= 1.0;
 
+            // WSOLA cross-correlation grain splice at zero-window wrap points
+            if (std::abs(phaseInc) > 1.0e-9)
+            {
+                if (std::abs(pA - prevPA) > 0.5)
+                {
+                    const double refB = baseDelay + pB * windowSamples + offsetB;
+                    const double nomA = baseDelay + pA * windowSamples;
+                    offsetA = findBestOffset(nomA, refB);
+                }
+                if (std::abs(pB - prevPB) > 0.5)
+                {
+                    const double refA = baseDelay + pA * windowSamples + offsetA;
+                    const double nomB = baseDelay + pB * windowSamples;
+                    offsetB = findBestOffset(nomB, refA);
+                }
+            }
+            prevPA = pA;
+            prevPB = pB;
+
             const double wA = 0.5 * (1.0 - std::cos(nbundle::dsp::kTwoPi * pA));
             const double wB = 0.5 * (1.0 - std::cos(nbundle::dsp::kTwoPi * pB));
 
-            const double dA = 4.0 + pA * windowSamples;
-            const double dB = 4.0 + pB * windowSamples;
+            const double dA = baseDelay + pA * windowSamples + offsetA;
+            const double dB = baseDelay + pB * windowSamples + offsetB;
 
             return wA * dl.readCubic(dA) + wB * dl.readCubic(dB);
+        }
+    };
+
+    struct PsolaPitchShifter
+    {
+        static constexpr int kRingSize = 16384;
+        static constexpr int kRingMask = kRingSize - 1;
+
+        std::vector<float> inRing;
+        std::vector<float> outRing;
+        std::vector<float> winRing;
+        int ringWritePos { 0 };
+        int inLookback { 1536 };
+        int outLookback { 768 };
+        double totalSamples { 0.0 };
+        double lastEpochSample { 0.0 };
+        double synthCountdown { 0.0 };
+        nbundle::dsp::DcBlocker dcBlocker;
+
+        void prepare(double sampleRate)
+        {
+            inRing.assign(kRingSize, 0.0f);
+            outRing.assign(kRingSize, 0.0f);
+            winRing.assign(kRingSize, 0.0f);
+            const double srScale = std::clamp(sampleRate / 48000.0, 0.5, 4.0);
+            inLookback = std::clamp(static_cast<int>(std::round(1536.0 * srScale)), 768, 5120);
+            outLookback = std::clamp(static_cast<int>(std::round(768.0 * srScale)), 384, 2560);
+            dcBlocker.prepare(sampleRate, 15.0);
+            reset();
+        }
+
+        void reset() noexcept
+        {
+            std::fill(inRing.begin(), inRing.end(), 0.0f);
+            std::fill(outRing.begin(), outRing.end(), 0.0f);
+            std::fill(winRing.begin(), winRing.end(), 0.0f);
+            ringWritePos = 0;
+            totalSamples = 0.0;
+            lastEpochSample = 0.0;
+            synthCountdown = 0.0;
+            dcBlocker.reset();
+        }
+
+        inline float readCubic(double pos) const noexcept
+        {
+            const double fl = std::floor(pos);
+            const int i1 = static_cast<int>(fl) & kRingMask;
+            const float t = static_cast<float>(pos - fl);
+
+            const int i0 = (i1 - 1) & kRingMask;
+            const int i2 = (i1 + 1) & kRingMask;
+            const int i3 = (i1 + 2) & kRingMask;
+
+            const float y0 = inRing[static_cast<size_t>(i0)];
+            const float y1 = inRing[static_cast<size_t>(i1)];
+            const float y2 = inRing[static_cast<size_t>(i2)];
+            const float y3 = inRing[static_cast<size_t>(i3)];
+
+            const float c0 = y1;
+            const float c1 = 0.5f * (y2 - y0);
+            const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+            const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+            return ((c3 * t + c2) * t + c1) * t + c0;
+        }
+
+        inline void writePassive(double x) noexcept
+        {
+            inRing[static_cast<size_t>(ringWritePos)] = static_cast<float>(x);
+            const int readOutIdx = (ringWritePos - outLookback) & kRingMask;
+            outRing[static_cast<size_t>(readOutIdx)] = 0.0f;
+            winRing[static_cast<size_t>(readOutIdx)] = 0.0f;
+            ringWritePos = (ringWritePos + 1) & kRingMask;
+            totalSamples += 1.0;
+            lastEpochSample = std::max(0.0, totalSamples - static_cast<double>(inLookback));
+            synthCountdown = 0.0;
+        }
+
+        inline double process(double x, double cents, double detectedHz, bool isVoiced, double sampleRate) noexcept
+        {
+            inRing[static_cast<size_t>(ringWritePos)] = static_cast<float>(x);
+
+            const double ratio = std::pow(2.0, std::clamp(cents, -1400.0, 1400.0) / 1200.0);
+
+            synthCountdown -= 1.0;
+            while (synthCountdown <= 0.0)
+            {
+                const double pIn = isVoiced
+                    ? std::clamp(sampleRate / std::max(65.0, detectedHz), sampleRate / 1000.0, sampleRate / 65.0)
+                    : (sampleRate / 150.0);
+                const double pOut = std::clamp(pIn / std::clamp(ratio, 0.45, 2.25), 16.0, static_cast<double>(outLookback - 16));
+                const double halfW = std::clamp(std::max(pIn, pOut), 32.0, static_cast<double>(outLookback - 16));
+                const int halfWi = static_cast<int>(std::floor(halfW));
+
+                const double nominalSample = totalSamples - static_cast<double>(inLookback);
+                double analysisCenter = static_cast<double>(ringWritePos - inLookback);
+                if (isVoiced)
+                {
+                    const double diff = nominalSample - lastEpochSample;
+                    const double periods = std::round(diff / pIn);
+                    lastEpochSample += periods * pIn;
+                    analysisCenter += (lastEpochSample - nominalSample);
+                }
+                else
+                {
+                    lastEpochSample = nominalSample;
+                }
+
+                const int outCenter = ringWritePos;
+                const double dTheta = nbundle::dsp::kPi / halfW;
+                const double twoCosD = 2.0 * std::cos(dTheta);
+                double cPrev2 = std::cos(static_cast<double>(-halfWi - 2) * dTheta);
+                double cPrev1 = std::cos(static_cast<double>(-halfWi - 1) * dTheta);
+
+                // Formant-preserving 1:1 grain extraction, re-spaced at synthesis pitch period pOut
+                for (int k = -halfWi; k <= halfWi; ++k)
+                {
+                    const double cCurr = twoCosD * cPrev1 - cPrev2;
+                    cPrev2 = cPrev1;
+                    cPrev1 = cCurr;
+
+                    const float w = 0.5f * (1.0f + static_cast<float>(cCurr));
+                    const double readPos = analysisCenter + static_cast<double>(k);
+                    const int outIdx = (outCenter + k) & kRingMask;
+
+                    winRing[static_cast<size_t>(outIdx)] += w;
+                    outRing[static_cast<size_t>(outIdx)] += w * readCubic(readPos);
+                }
+
+                synthCountdown += pOut;
+            }
+
+            const int readOutIdx = (ringWritePos - outLookback) & kRingMask;
+            const float wNorm = 1.0f / std::max(1.0e-4f, winRing[static_cast<size_t>(readOutIdx)]);
+            const float wet = outRing[static_cast<size_t>(readOutIdx)] * wNorm;
+            outRing[static_cast<size_t>(readOutIdx)] = 0.0f;
+            winRing[static_cast<size_t>(readOutIdx)] = 0.0f;
+
+            ringWritePos = (ringWritePos + 1) & kRingMask;
+            totalSamples += 1.0;
+
+            return dcBlocker.process(static_cast<double>(wet));
         }
     };
 
@@ -163,6 +405,7 @@ private:
     {
         DelayLine microDelay;
         GranularPitchShifter shifter;
+        PsolaPitchShifter psola;
         std::array<AllpassStage, kAllpassStages> allpass;
         nbundle::dsp::Biquad64 formantLow;
         nbundle::dsp::Biquad64 formantHigh;
@@ -170,14 +413,48 @@ private:
         double lfoRateHz { 0.25 };
         double smoothedDelaySamples { 48.0 };
         double smoothedCents { 0.0 };
+        double smoothedPan { 0.0 };
+        double smoothedTrimLin { 1.0 };
+        double psolaBlend { 0.0 };
         double env { 0.0 };
     };
+
+    void runYinDetection() noexcept;
 
     double sr { 48000.0 };
     DelayLine preDelayLineL, preDelayLineR;
     double smoothedPreDelaySamples { 0.0 };
     double duckEnv { 0.0 };
     double smoothedDuckNorm { 0.0 };
+
+    // Shared 2x-decimated YIN pitch tracker for VOCAL LOCK formant-preserving harmony
+    static constexpr int kYinRingSize = 4096;
+    static constexpr int kYinRingMask = kYinRingSize - 1;
+    std::vector<float> yinInputBuf;
+    std::vector<float> yinWorkBuf;
+    std::vector<float> yinDiffBuf;
+    std::vector<float> yinCmndfBuf;
+    int yinWritePos { 0 };
+    int yinHopSize { 256 };
+    int yinHopCounter { 0 };
+    int yinWindowSize { 384 };
+    int yinMinTau { 20 };
+    int yinMaxTau { 400 };
+    double yinSr { 24000.0 };
+    float yinPrevMono { 0.0f };
+    int yinDecimPhase { 0 };
+    double detectedHz { 180.0 };
+    bool isVoiced { false };
+
+    // Wet Sibilance Guard (5-10 kHz HF + ZCR consonant detector)
+    nbundle::dsp::Biquad64 sibBandpass;
+    double sibFullEnv { 0.0 };
+    double sibHfEnv { 0.0 };
+    double sibZcrEnv { 0.0 };
+    double sibPrevMono { 0.0 };
+    double sibDuckState { 0.0 };
+    double smoothedSibGuardNorm { 0.0 };
+
     std::array<VoiceEngine, kNumVoices> voices;
 
     nbundle::dsp::Biquad64 wetHpfL, wetHpfR;
@@ -202,8 +479,10 @@ private:
     std::atomic<float> mOutRDb { -72.0f };
     std::atomic<float> mCorrelation { 1.0f };
     std::atomic<float> mDuckGrDb { 0.0f };
+    std::atomic<float> mSibGrDb { 0.0f };
     std::atomic<float> mPreDelayMs { 0.0f };
     std::atomic<int> mActiveVoices { 4 };
+    std::atomic<bool> mVocalLockActive { false };
 
     struct AtomicVoiceTelemetry
     {
@@ -212,6 +491,7 @@ private:
         std::atomic<float> delayMs { 0.0f };
         std::atomic<float> formant { 0.0f };
         std::atomic<float> level { 0.0f };
+        std::atomic<float> trimDb { 0.0f };
         std::atomic<bool> active { true };
     };
     std::array<AtomicVoiceTelemetry, kNumVoices> mVoices;

@@ -125,6 +125,8 @@ NSynthAudioProcessorEditor::NSynthAudioProcessorEditor (NSynthAudioProcessor& p)
     voiceMeter.setJustificationType (juce::Justification::centredRight);
     voiceMeter.setColour (juce::Label::textColourId, kTextDim);
     content.addAndMakeVisible (voiceMeter);
+    oscilloscope.setTooltip ("Live main output oscilloscope");
+    content.addAndMakeVisible (oscilloscope);
     outputMeter.setTooltip ("Main stereo output peak meter (-60..0 dBFS; red pip = safety limiter active)");
     content.addAndMakeVisible (outputMeter);
 
@@ -133,10 +135,10 @@ NSynthAudioProcessorEditor::NSynthAudioProcessorEditor (NSynthAudioProcessor& p)
     // wave menus need more room than a knob).
     struct RowEntry { Section section; int columns; float weight; };
     const std::vector<RowEntry> rowLayout[3] = {
-        { { Section::dds1, 2, 2.4f }, { Section::dds2, 2, 2.4f }, { Section::mixer, 1, 1.1f }, { Section::ddsMod, 6, 5.8f },
-          { Section::vcf, 5, 5.6f }, { Section::vca, 2, 2.2f } },
+        { { Section::dds1, 4, 3.6f }, { Section::dds2, 2, 2.2f }, { Section::mixer, 1, 1.0f }, { Section::ddsMod, 6, 5.5f },
+          { Section::vcf, 5, 5.1f }, { Section::vca, 2, 2.0f } },
         { { Section::env1, 4, 4.0f }, { Section::env2, 3, 3.0f }, { Section::lfo1, 3, 3.0f }, { Section::perfControl, 7, 7.0f } },
-        { { Section::voiceAssign, 5, 5.0f }, { Section::filter2, 5, 5.0f }, { Section::macros, 4, 4.0f } } };
+        { { Section::voiceAssign, 6, 5.2f }, { Section::arp, 4, 3.6f }, { Section::filter2, 5, 4.4f }, { Section::macros, 4, 3.4f } } };
 
     const SwitchedCellRegistrar registerSwitched = [this] (ParamControl* whenOff, ParamControl* whenOn, const char* selector)
     {
@@ -453,6 +455,8 @@ void NSynthAudioProcessorEditor::updateModulationDisplay()
             summary << ", ";
         summary << sourceName (matrix, slot.source) << " "
                 << (slot.amount > 0.0f ? "+" : "") << juce::roundToInt (slot.amount * 100.0f) << "%";
+        if (slot.viaSource >= 0)
+            summary << " via " << sourceName (matrix, slot.viaSource);
     }
     for (auto* control : layerUi.pageControls[(size_t) page])
     {
@@ -498,7 +502,9 @@ void NSynthAudioProcessorEditor::layoutContent()
     header.removeFromRight (8);
     outputMeter.setBounds (header.removeFromRight (64).withSizeKeepingCentre (64, 24));
     header.removeFromRight (6);
-    voiceMeter.setBounds (header.removeFromRight (116));
+    oscilloscope.setBounds (header.removeFromRight (104).withSizeKeepingCentre (104, 24));
+    header.removeFromRight (6);
+    voiceMeter.setBounds (header.removeFromRight (96));
     auto bar = header.withSizeKeepingCentre (juce::jmin (kPresetBarMaxWidth, header.getWidth() - 16), 30);
     prevPreset.setBounds (bar.removeFromLeft (30));
     savePreset.setBounds (bar.removeFromRight (62));
@@ -841,14 +847,79 @@ void NSynthAudioProcessorEditor::StereoMeter::paint (juce::Graphics& g)
     drawBar (inner.removeFromTop (barH), levelR, holdR);
 }
 
+void NSynthAudioProcessorEditor::LiveOscilloscope::pull (const SynthEngine& engine) noexcept
+{
+    engine.copyScopeSamples (samples.data(), (int) samples.size());
+    float peak = 0.0f;
+    for (float s : samples)
+        peak = juce::jmax (peak, std::abs (s));
+    const bool nowActive = peak > 1.0e-4f;
+    if (nowActive || active)
+    {
+        active = nowActive;
+        repaint();
+    }
+}
+
+void NSynthAudioProcessorEditor::LiveOscilloscope::paint (juce::Graphics& g)
+{
+    const auto r = getLocalBounds().toFloat().reduced (0.5f);
+    g.setColour (kSurfaceWell);
+    g.fillRoundedRectangle (r, 4.0f);
+    g.setColour (kOutline);
+    g.drawRoundedRectangle (r, 4.0f, 1.0f);
+
+    const auto inner = r.reduced (3.0f, 3.0f);
+    const float midY = inner.getCentreY();
+    const float halfH = inner.getHeight() * 0.46f;
+
+    // Subtle centre zero-crossing line
+    g.setColour (kOutline.withAlpha (0.55f));
+    g.drawHorizontalLine (juce::roundToInt (midY), inner.getX(), inner.getRight());
+
+    if (! active)
+        return;
+
+    // Rising zero-crossing trigger in the first half so steady waveforms lock smoothly.
+    constexpr int kTotal = SynthEngine::kScopeSize;
+    constexpr int kWindow = kTotal / 2;
+    int trigger = 0;
+    for (int i = 1; i < kWindow; ++i)
+    {
+        if (samples[(size_t) (i - 1)] <= 0.0f && samples[(size_t) i] > 0.0f)
+        {
+            trigger = i;
+            break;
+        }
+    }
+
+    juce::Path trace;
+    const float dx = inner.getWidth() / (float) (kWindow - 1);
+    for (int i = 0; i < kWindow; ++i)
+    {
+        const float v = juce::jlimit (-1.0f, 1.0f, samples[(size_t) (trigger + i)]);
+        const float x = inner.getX() + (float) i * dx;
+        const float y = midY - v * halfH;
+        if (i == 0) trace.startNewSubPath (x, y);
+        else        trace.lineTo (x, y);
+    }
+
+    // Champagne Gold soft glow + crisp trace
+    g.setColour (kUpperAccent.withAlpha (0.28f));
+    g.strokePath (trace, juce::PathStrokeType (2.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    g.setColour (kUpperAccent);
+    g.strokePath (trace, juce::PathStrokeType (1.25f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+}
+
 void NSynthAudioProcessorEditor::timerCallback()
 {
-    // Modulation rings and output peak meter at the full timer rate, everything else at 10 Hz.
+    // Modulation rings, oscilloscope and output peak meter at the full timer rate, everything else at 10 Hz.
     updateModulationDisplay();
     float peakL = 0.0f, peakR = 0.0f;
     bool limiting = false;
     synth.getEngine().consumeOutputMeter (peakL, peakR, limiting);
     outputMeter.push (peakL, peakR, limiting);
+    oscilloscope.pull (synth.getEngine());
     ++timerTicks;
     if (timerTicks % kUndoCaptureDivider == 0)
     {

@@ -4,10 +4,27 @@
 
 namespace NFilter
 {
-void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
+void Processor::prepare(double sampleRate, int maxBlockSize)
 {
     sr = std::max(8000.0, sampleRate);
-    const int maxCombSamples = static_cast<int>(std::ceil(sr / 18.0)) + 16;
+    srOs = sr * 2.0;
+
+    const int safeBlock = std::max(64, maxBlockSize);
+    oversampler.initProcessing(static_cast<size_t>(safeBlock));
+    latencySamples = static_cast<int>(std::lround(oversampler.getLatencyInSamples()));
+
+    osWorkBuffer.setSize(2, safeBlock, false, true, true);
+    modFcL.assign(static_cast<size_t>(safeBlock), 1200.0);
+    modFcR.assign(static_cast<size_t>(safeBlock), 1200.0);
+    modFcBL.assign(static_cast<size_t>(safeBlock), 1200.0);
+    modFcBR.assign(static_cast<size_t>(safeBlock), 1200.0);
+    modRes.assign(static_cast<size_t>(safeBlock), 0.25);
+    modDrive.assign(static_cast<size_t>(safeBlock), 0.12);
+    modMix.assign(static_cast<size_t>(safeBlock), 1.0);
+    modOutGain.assign(static_cast<size_t>(safeBlock), 1.0);
+    modPower.assign(static_cast<size_t>(safeBlock), 1.0);
+
+    const int maxCombSamples = static_cast<int>(std::ceil(srOs / 18.0)) + 16;
     filterA.prepare(maxCombSamples);
     filterB.prepare(maxCombSamples);
     reset();
@@ -15,6 +32,7 @@ void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
 
 void Processor::reset()
 {
+    oversampler.reset();
     filterA.reset();
     filterB.reset();
     lfoPhase = 0.0;
@@ -24,6 +42,12 @@ void Processor::reset()
     shHoldR = 0.0;
     envFollower = 0.0;
     stepPhase = 0.0;
+    lfoPpqOffset = 0.0;
+    stepPpqOffset = 0.0;
+    wasPlaying = false;
+    lastMidiNote = 60.0;
+    hasMidiNote = false;
+    smMidiOct = 0.0;
     trigEnv = 0.0;
     trigWasAbove = false;
     trigHoldoff = 0;
@@ -39,64 +63,98 @@ double Processor::processFilterUnit(FilterUnit& unit,
                                     double fc,
                                     double drive,
                                     double res,
-                                    double maxFreq) noexcept
+                                    double maxFreq,
+                                    double effSr) noexcept
 {
-    const double inDriven = (drive > 1.0e-4)
-        ? std::tanh(x * (1.0 + drive * 2.5)) / (1.0 + drive * 0.85)
-        : x;
+    const size_t c = static_cast<size_t>(ch);
+
+    // Antialiased ADAA1 input drive stage
+    double inDriven = x;
+    if (drive > 1.0e-4)
+    {
+        const double drvGain = 1.0 + drive * 2.5;
+        inDriven = unit.driveSat[c].process(x * drvGain) / (1.0 + drive * 0.85);
+    }
+    else
+    {
+        unit.driveSat[c].xPrev = x;
+    }
 
     double lp = 0.0, bp = 0.0, hp = 0.0, notch = 0.0;
-    if (mode == 0) // LP 24dB
+    if (mode == 0) // LP 24dB: Nonlinear 4-Pole ZDF Transistor Ladder
     {
-        unit.stage1[static_cast<size_t>(ch)].process(inDriven, g, kSvf, drive, lp, bp, hp, notch);
-        unit.stage2[static_cast<size_t>(ch)].process(lp,       g, kSvf, drive * 0.5, lp, bp, hp, notch);
-        return lp;
+        return unit.ladder[c].process(inDriven, g, res, drive);
     }
     if (mode == 1) // LP 12dB
     {
-        unit.stage1[static_cast<size_t>(ch)].process(inDriven, g, kSvf, drive, lp, bp, hp, notch);
+        unit.stage1[c].process(inDriven, g, kSvf, drive, lp, bp, hp, notch);
         return lp;
     }
-    if (mode == 2) // HP 24dB
+    if (mode == 2) // HP 24dB: Staggered-Q 4-Pole (Butterworth -> Resonant Self-Oscillation)
     {
-        unit.stage1[static_cast<size_t>(ch)].process(inDriven, g, kSvf, drive, lp, bp, hp, notch);
-        unit.stage2[static_cast<size_t>(ch)].process(hp,       g, kSvf, drive * 0.5, lp, bp, hp, notch);
+        const double kHp1 = 1.847759 - res * 1.25;
+        const double kHp2 = std::max(0.008, 0.765367 * (1.0 - res * 0.992));
+        unit.stage1[c].process(inDriven, g, kHp1, drive * 0.65, lp, bp, hp, notch);
+        unit.stage2[c].process(hp,       g, kHp2, drive * 0.50, lp, bp, hp, notch);
         return hp;
     }
     if (mode == 3) // BP 12dB
     {
-        unit.stage1[static_cast<size_t>(ch)].process(inDriven, g, kSvf, drive, lp, bp, hp, notch);
+        unit.stage1[c].process(inDriven, g, kSvf, drive, lp, bp, hp, notch);
         return bp * (1.0 + res * 0.65);
     }
     if (mode == 4) // NOTCH
     {
-        unit.stage1[static_cast<size_t>(ch)].process(inDriven, g, kSvf, drive, lp, bp, hp, notch);
+        unit.stage1[c].process(inDriven, g, kSvf, drive, lp, bp, hp, notch);
         return notch;
     }
 
-    // Mode 5: COMB / FORMANT
-    auto& cb = unit.comb[static_cast<size_t>(ch)];
+    // Mode 5: COMB / FORMANT with 4-point Hermite cubic interpolation
+    auto& cb = unit.comb[c];
     const int bufLen = static_cast<int>(cb.delayBuf.size());
-    const double delaySamples = std::clamp(sr / std::max(20.0, fc), 2.0, static_cast<double>(bufLen - 3));
-    const double readPos = static_cast<double>(cb.writeIdx) - delaySamples;
-    const double wrappedPos = (readPos < 0.0) ? (readPos + bufLen) : readPos;
-    const int idx0 = static_cast<int>(wrappedPos) % bufLen;
-    const int idx1 = (idx0 + 1) % bufLen;
-    const double frac = wrappedPos - std::floor(wrappedPos);
-    const double delayed = cb.delayBuf[static_cast<size_t>(idx0)] * (1.0 - frac)
-                         + cb.delayBuf[static_cast<size_t>(idx1)] * frac;
+    const double delaySamples = std::clamp(effSr / std::max(20.0, fc), 2.0, static_cast<double>(bufLen - 4));
+    double readPos = static_cast<double>(cb.writeIdx) - delaySamples;
+    while (readPos < 0.0)
+        readPos += static_cast<double>(bufLen);
 
-    cb.lpState = 0.65 * delayed + 0.35 * cb.lpState;
-    const double fb = std::clamp(0.18 + res * 0.76, 0.0, 0.94);
+    const double baseFloor = std::floor(readPos);
+    const int i0  = static_cast<int>(baseFloor) % bufLen;
+    const int im1 = (i0 - 1 + bufLen) % bufLen;
+    const int i1  = (i0 + 1) % bufLen;
+    const int i2  = (i0 + 2) % bufLen;
+    const double t = readPos - baseFloor;
+
+    const double ym1 = cb.delayBuf[static_cast<size_t>(im1)];
+    const double y0  = cb.delayBuf[static_cast<size_t>(i0)];
+    const double y1  = cb.delayBuf[static_cast<size_t>(i1)];
+    const double y2  = cb.delayBuf[static_cast<size_t>(i2)];
+
+    const double c0 = y0;
+    const double c1 = 0.5 * (y1 - ym1);
+    const double c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
+    const double c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1);
+    const double delayed = ((c3 * t + c2) * t + c1) * t + c0;
+
+    // Gentle damping filter scaled for oversampled rate
+    const double dampAlpha = 0.45;
+    cb.lpState = dampAlpha * delayed + (1.0 - dampAlpha) * cb.lpState;
+    const double fb = std::clamp(0.18 + res * 0.78, 0.0, 0.96);
     double combNext = inDriven + fb * cb.lpState;
-    if (drive > 1.0e-4)
-        combNext = std::tanh(combNext * (1.0 + drive * 1.8));
+    if (drive > 1.0e-4 || fb > 0.90)
+    {
+        const double combDrv = 1.0 + drive * 1.8;
+        combNext = unit.combSat[c].process(combNext * combDrv);
+    }
+    else
+    {
+        unit.combSat[c].xPrev = combNext;
+    }
 
     cb.delayBuf[static_cast<size_t>(cb.writeIdx)] = combNext;
     cb.writeIdx = (cb.writeIdx + 1) % bufLen;
 
-    const double gF1 = std::tan(nbundle::dsp::kPi * std::clamp(fc * 0.9, 40.0, maxFreq) / sr);
-    const double gF2 = std::tan(nbundle::dsp::kPi * std::clamp(fc * 2.35, 80.0, maxFreq) / sr);
+    const double gF1 = std::tan(nbundle::dsp::kPi * std::clamp(fc * 0.9, 40.0, maxFreq) / effSr);
+    const double gF2 = std::tan(nbundle::dsp::kPi * std::clamp(fc * 2.35, 80.0, maxFreq) / effSr);
     double fLp1, fBp1, fHp1, fN1;
     double fLp2, fBp2, fHp2, fN2;
     cb.formantBp1.process(inDriven, gF1, 0.35, drive * 0.5, fLp1, fBp1, fHp1, fN1);
@@ -130,94 +188,151 @@ double Processor::evalLfoWave(int shape, double phase01, double& shHold, double 
 }
 
 void Processor::process(juce::AudioBuffer<float>& buffer,
+                        const juce::AudioBuffer<float>* sidechainBuffer,
+                        const juce::MidiBuffer& midiMessages,
                         juce::AudioProcessorValueTreeState& apvts,
-                        double hostBpm)
+                        const TransportInfo& transport)
 {
     const int numChannels = buffer.getNumChannels();
     const int numSamples  = buffer.getNumSamples();
     if (numChannels <= 0 || numSamples <= 0)
         return;
 
+    // Ensure scratch buffers can handle dynamic host block sizes
+    if (osWorkBuffer.getNumSamples() < numSamples)
+    {
+        osWorkBuffer.setSize(2, numSamples, false, false, true);
+        oversampler.initProcessing(static_cast<size_t>(numSamples));
+        latencySamples = static_cast<int>(std::lround(oversampler.getLatencyInSamples()));
+    }
+    if (static_cast<int>(modFcL.size()) < numSamples)
+    {
+        const size_t n = static_cast<size_t>(numSamples);
+        modFcL.resize(n);
+        modFcR.resize(n);
+        modFcBL.resize(n);
+        modFcBR.resize(n);
+        modRes.resize(n);
+        modDrive.resize(n);
+        modMix.resize(n);
+        modOutGain.resize(n);
+        modPower.resize(n);
+    }
+
     const bool powerOn = nbundle::dsp::loadBool(apvts, params::kPower, true);
     meterPower.store(powerOn, std::memory_order_relaxed);
 
-    // Measure input peak for meters even when bypassed
-    double inPeakL = 0.0;
-    double inPeakR = 0.0;
-    {
-        const float* inL = buffer.getReadPointer(0);
-        const float* inR = (numChannels > 1) ? buffer.getReadPointer(1) : inL;
-        for (int i = 0; i < numSamples; ++i)
-        {
-            inPeakL = std::max(inPeakL, static_cast<double>(std::abs(inL[i])));
-            inPeakR = std::max(inPeakR, static_cast<double>(std::abs(inR[i])));
-        }
-    }
-
-    if (!powerOn)
-    {
-        meterInL.store(static_cast<float>(nbundle::dsp::linToDb(inPeakL)), std::memory_order_relaxed);
-        meterInR.store(static_cast<float>(nbundle::dsp::linToDb(inPeakR)), std::memory_order_relaxed);
-        meterOutL.store(static_cast<float>(nbundle::dsp::linToDb(inPeakL)), std::memory_order_relaxed);
-        meterOutR.store(static_cast<float>(nbundle::dsp::linToDb(inPeakR)), std::memory_order_relaxed);
-        return;
-    }
+    const double hostBpm = std::clamp(transport.bpm, 30.0, 300.0);
 
     const int    filterMode    = std::clamp(nbundle::dsp::loadInt(apvts, params::kFilterMode, 0), 0, params::kFilterModeCount - 1);
     const int    filterRouting = std::clamp(nbundle::dsp::loadInt(apvts, params::kFilterRouting, 0), 0, params::kFilterRoutingCount - 1);
     const int    filterBMode   = std::clamp(nbundle::dsp::loadInt(apvts, params::kFilterBMode, 2), 0, params::kFilterModeCount - 1);
     const double tgtBMorph     = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kFilterBMorph, 0.0f)), -36.0, 36.0);
     const double tgtCutoff     = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kCutoff, 1200.0f)), 20.0, 20000.0);
-    const double tgtRes     = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kResonance, 25.0f)) * 0.01, 0.0, 0.95);
-    const double tgtDrive   = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kDrive, 12.0f)) * 0.01, 0.0, 1.0);
-    const double tgtSpread  = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kSpread, 0.0f)) * 0.01, -1.0, 1.0);
-    const double tgtMix     = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kMix, 100.0f)) * 0.01, 0.0, 1.0);
-    const double outDb      = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kOutput, 0.0f)), -12.0, 12.0);
-    const double tgtOutGain = nbundle::dsp::dbToLin(outDb);
+    const double tgtRes        = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kResonance, 25.0f)) * 0.01, 0.0, 1.0);
+    const double tgtDrive      = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kDrive, 12.0f)) * 0.01, 0.0, 1.0);
+    const double tgtSpread     = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kSpread, 0.0f)) * 0.01, -1.0, 1.0);
+    const double tgtMix        = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kMix, 100.0f)) * 0.01, 0.0, 1.0);
+    const double outDb         = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kOutput, 0.0f)), -12.0, 12.0);
+    const double tgtOutGain    = nbundle::dsp::dbToLin(outDb);
 
-    const int    lfoShape   = std::clamp(nbundle::dsp::loadInt(apvts, params::kLfoShape, 0), 0, params::kLfoShapeCount - 1);
-    const bool   lfoSync    = nbundle::dsp::loadBool(apvts, params::kLfoSync, false);
-    const double lfoRateHz  = lfoSync
-        ? (1000.0 / std::max(10.0, nbundle::dsp::syncDivisionToMs(nbundle::dsp::loadInt(apvts, params::kLfoSyncDiv, 5), hostBpm)))
+    const int    lfoShape      = std::clamp(nbundle::dsp::loadInt(apvts, params::kLfoShape, 0), 0, params::kLfoShapeCount - 1);
+    const bool   lfoSync       = nbundle::dsp::loadBool(apvts, params::kLfoSync, false);
+    const int    lfoSyncDiv    = std::clamp(nbundle::dsp::loadInt(apvts, params::kLfoSyncDiv, 5), 0, static_cast<int>(nbundle::dsp::kSyncDivBeats.size()) - 1);
+    const double lfoRateHz     = lfoSync
+        ? (1000.0 / std::max(10.0, nbundle::dsp::syncDivisionToMs(lfoSyncDiv, hostBpm)))
         : std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kLfoRate, 1.2f)), 0.05, 20.0);
-    const double lfoDepth   = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kLfoDepth, 30.0f)) * 0.01, -1.0, 1.0);
-    const double lfoStereo  = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kLfoStereo, 0.0f)) / 360.0, 0.0, 0.5);
+    const double lfoDepth      = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kLfoDepth, 30.0f)) * 0.01, -1.0, 1.0);
+    const double lfoStereo     = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kLfoStereo, 0.0f)) / 360.0, 0.0, 0.5);
 
-    const double envDepth   = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kEnvDepth, 0.0f)) * 0.01, -1.0, 1.0);
-    const double envAtkMs   = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kEnvAttack, 10.0f)), 1.0, 100.0);
-    const double envRelMs   = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kEnvRelease, 150.0f)), 10.0, 1000.0);
-    const double atkCoeff   = std::exp(-1.0 / (0.001 * envAtkMs * sr));
-    const double relCoeff   = std::exp(-1.0 / (0.001 * envRelMs * sr));
+    const double envDepth      = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kEnvDepth, 0.0f)) * 0.01, -1.0, 1.0);
+    const double envAtkMs      = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kEnvAttack, 10.0f)), 1.0, 100.0);
+    const double envRelMs      = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kEnvRelease, 150.0f)), 10.0, 1000.0);
+    const double atkCoeff      = std::exp(-1.0 / (0.001 * envAtkMs * sr));
+    const double relCoeff      = std::exp(-1.0 / (0.001 * envRelMs * sr));
 
-    const double stepDepth  = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kStepDepth, 0.0f)) * 0.01, -1.0, 1.0);
-    const bool   stepSync   = nbundle::dsp::loadBool(apvts, params::kStepSync, true);
-    const double stepRateHz = stepSync
-        ? (1000.0 / std::max(10.0, nbundle::dsp::syncDivisionToMs(nbundle::dsp::loadInt(apvts, params::kStepSyncDiv, 2), hostBpm)))
+    const double stepDepth     = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kStepDepth, 0.0f)) * 0.01, -1.0, 1.0);
+    const bool   stepSync      = nbundle::dsp::loadBool(apvts, params::kStepSync, true);
+    const int    stepSyncDiv   = std::clamp(nbundle::dsp::loadInt(apvts, params::kStepSyncDiv, 2), 0, static_cast<int>(nbundle::dsp::kSyncDivBeats.size()) - 1);
+    const double stepRateHz    = stepSync
+        ? (1000.0 / std::max(10.0, nbundle::dsp::syncDivisionToMs(stepSyncDiv, hostBpm)))
         : std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kStepRate, 4.0f)), 0.25, 20.0);
+    const double stepSmoothPct = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kStepSmooth, 10.0f)), 0.0, 100.0);
+    const int    stepLen       = std::clamp(nbundle::dsp::loadInt(apvts, params::kStepLength, 8), 2, 8);
+    const double stepLenD      = static_cast<double>(stepLen);
 
-    const bool   trigReset    = nbundle::dsp::loadBool(apvts, params::kTrigReset, false);
-    const double trigThreshDb = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kTrigThresh, -18.0f)), -48.0, 0.0);
+    const bool   trigReset     = nbundle::dsp::loadBool(apvts, params::kTrigReset, false);
+    const double trigThreshDb  = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kTrigThresh, -18.0f)), -48.0, 0.0);
     const double trigThreshLin = nbundle::dsp::dbToLin(trigThreshDb);
-    const double trigRelCoeff = std::exp(-1.0 / (0.030 * sr));
-    const int    trigHoldoffSamples = static_cast<int>(0.025 * sr);
+    const double trigRelCoeff  = std::exp(-1.0 / (0.030 * sr));
+    const int    trigHoldoffSamples  = static_cast<int>(0.025 * sr);
     const int    trigFlashMaxSamples = static_cast<int>(0.085 * sr);
+
+    const bool   extSc         = nbundle::dsp::loadBool(apvts, params::kExtSc, false);
+    const double midiTrack     = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kMidiTrack, 0.0f)) * 0.01, 0.0, 1.0);
+    const bool   midiRetrig    = nbundle::dsp::loadBool(apvts, params::kMidiRetrig, false);
 
     std::array<double, 8> stepLevels {};
     for (int s = 0; s < 8; ++s)
         stepLevels[static_cast<size_t>(s)] = std::clamp(
             static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kStepIds[static_cast<size_t>(s)], 0.5f)), 0.0, 1.0);
 
-    const double smoothAlpha = 1.0 - std::exp(-1.0 / (0.004 * sr));
-    const double stepSlewAlpha = 1.0 - std::exp(-1.0 / (0.0025 * sr));
-    const double lfoInc = lfoRateHz / sr;
-    const double stepInc = stepRateHz / sr;
-    const double maxFreq = std::min(20000.0, sr * 0.45);
+    // Host ppqPosition phase lock when DAW transport is playing
+    const double ppqPerSample = hostBpm / (60.0 * sr);
+    if (transport.isPlaying && transport.hasPpq)
+    {
+        if (!wasPlaying)
+        {
+            lfoPpqOffset = 0.0;
+            stepPpqOffset = 0.0;
+        }
+        if (lfoSync)
+        {
+            const double lfoDivBeats = nbundle::dsp::kSyncDivBeats[static_cast<size_t>(lfoSyncDiv)];
+            const double relPpq = transport.ppqPosition - (trigReset || midiRetrig ? lfoPpqOffset : 0.0);
+            double locked = std::fmod(relPpq / lfoDivBeats, 1.0);
+            if (locked < 0.0) locked += 1.0;
+            lfoPhase = locked;
+        }
+        if (stepSync)
+        {
+            const double stepDivBeats = nbundle::dsp::kSyncDivBeats[static_cast<size_t>(stepSyncDiv)];
+            const double relPpq = transport.ppqPosition - (trigReset || midiRetrig ? stepPpqOffset : 0.0);
+            double locked = std::fmod(relPpq / stepDivBeats, stepLenD);
+            if (locked < 0.0) locked += stepLenD;
+            stepPhase = locked;
+        }
+    }
+    wasPlaying = transport.isPlaying;
+
+    const double smoothAlpha   = 1.0 - std::exp(-1.0 / (0.004 * sr));
+    const double midiAlpha     = 1.0 - std::exp(-1.0 / (0.0015 * sr));
+    const double powerRampStep = 1.0 / std::max(1.0, 0.010 * sr); // ~10 ms click-free bypass crossfade
+
+    // Step smooth: 0% -> 0.2ms, 10% (default) -> 2.5ms, 100% -> 131ms liquid glide
+    const double smoothNorm = stepSmoothPct * 0.01;
+    const double stepSlewSec = 0.0002 + 0.011 * smoothNorm + 0.12 * smoothNorm * smoothNorm;
+    const double stepSlewAlpha = 1.0 - std::exp(-1.0 / (stepSlewSec * sr));
+
+    const double lfoInc   = lfoRateHz / sr;
+    const double stepInc  = stepRateHz / sr;
+    const double maxFreq  = std::min(20000.0, sr * 0.45);
+    const double maxFreqOs = std::min(20000.0, srOs * 0.45);
 
     float* chL = buffer.getWritePointer(0);
     float* chR = (numChannels > 1) ? buffer.getWritePointer(1) : nullptr;
 
-    double outPeakL = 0.0;
-    double outPeakR = 0.0;
+    const bool useSc = extSc && sidechainBuffer != nullptr
+                    && sidechainBuffer->getNumChannels() > 0
+                    && sidechainBuffer->getNumSamples() >= numSamples;
+    const float* scL = useSc ? sidechainBuffer->getReadPointer(0) : nullptr;
+    const float* scR = (useSc && sidechainBuffer->getNumChannels() > 1) ? sidechainBuffer->getReadPointer(1) : scL;
+
+    double* workL = osWorkBuffer.getWritePointer(0);
+    double* workR = osWorkBuffer.getWritePointer(1);
+
+    double inPeakL = 0.0;
+    double inPeakR = 0.0;
     double lastFcL = tgtCutoff;
     double lastFcR = tgtCutoff;
     double lastFcBL = tgtCutoff;
@@ -225,10 +340,50 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     double lastLfo = 0.0;
     double lastEnv = 0.0;
     double lastStepV = 0.0;
-    int lastStepIdx = 0;
+    int    lastStepIdx = 0;
+    bool   anyActive = false;
 
+    auto midiIt = midiMessages.cbegin();
+    const auto midiEnd = midiMessages.cend();
+
+    // Pass 1 (1x rate): MIDI, parameter smoothing, modulation, sidechain detection, & copy to OS buffer
     for (int i = 0; i < numSamples; ++i)
     {
+        // Sample-accurate MIDI Note-On handling (Key-Tracking & Retrigger)
+        while (midiIt != midiEnd && (*midiIt).samplePosition <= i)
+        {
+            const auto msg = (*midiIt).getMessage();
+            if (msg.isNoteOn())
+            {
+                lastMidiNote = static_cast<double>(msg.getNoteNumber());
+                hasMidiNote = true;
+                if (midiRetrig)
+                {
+                    lfoPhase = 0.0;
+                    prevLfoPhaseL = 0.0;
+                    prevLfoPhaseR = 0.0;
+                    stepPhase = 0.0;
+                    trigFlashSamples = trigFlashMaxSamples;
+                    if (transport.isPlaying && transport.hasPpq)
+                    {
+                        const double curPpq = transport.ppqPosition + static_cast<double>(i) * ppqPerSample;
+                        lfoPpqOffset = curPpq;
+                        stepPpqOffset = curPpq;
+                    }
+                }
+            }
+            ++midiIt;
+        }
+
+        // Click-free 10ms power crossfade
+        if (powerOn)
+            smPower = std::min(1.0, smPower + powerRampStep);
+        else
+            smPower = std::max(0.0, smPower - powerRampStep);
+
+        if (smPower > 1.0e-6)
+            anyActive = true;
+
         smCutoff  += (tgtCutoff  - smCutoff)  * smoothAlpha;
         smRes     += (tgtRes     - smRes)     * smoothAlpha;
         smDrive   += (tgtDrive   - smDrive)   * smoothAlpha;
@@ -237,11 +392,38 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         smOutGain += (tgtOutGain - smOutGain) * smoothAlpha;
         smBMorph  += (tgtBMorph  - smBMorph)  * smoothAlpha;
 
+        const double tgtMidiOct = (hasMidiNote && midiTrack > 1.0e-4)
+            ? (((lastMidiNote - 60.0) / 12.0) * midiTrack)
+            : 0.0;
+        smMidiOct += (tgtMidiOct - smMidiOct) * midiAlpha;
+
         const double dryL = static_cast<double>(chL[i]);
         const double dryR = chR ? static_cast<double>(chR[i]) : dryL;
+        workL[i] = dryL;
+        workR[i] = dryR;
+
+        inPeakL = std::max(inPeakL, std::abs(dryL));
+        inPeakR = std::max(inPeakR, std::abs(dryR));
+
+        // Detection signal: External Sidechain if extSc enabled, otherwise main input
+        double detL = dryL;
+        double detR = dryR;
+        if (extSc)
+        {
+            if (useSc)
+            {
+                detL = static_cast<double>(scL[i]);
+                detR = static_cast<double>(scR[i]);
+            }
+            else
+            {
+                detL = 0.0;
+                detR = 0.0;
+            }
+        }
+        const double rect = std::max(std::abs(detL), std::abs(detR));
 
         // 0. Transient Trigger Reset (rising edge above trigThreshLin with holdoff & hysteresis)
-        const double rect = std::max(std::abs(dryL), std::abs(dryR));
         trigEnv = (rect > trigEnv) ? rect : (trigRelCoeff * trigEnv + (1.0 - trigRelCoeff) * rect);
         if (trigHoldoff > 0)
             --trigHoldoff;
@@ -259,6 +441,12 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                 trigWasAbove = true;
                 trigHoldoff = trigHoldoffSamples;
                 trigFlashSamples = trigFlashMaxSamples;
+                if (transport.isPlaying && transport.hasPpq)
+                {
+                    const double curPpq = transport.ppqPosition + static_cast<double>(i) * ppqPerSample;
+                    lfoPpqOffset = curPpq;
+                    stepPpqOffset = curPpq;
+                }
             }
             else if (trigWasAbove && trigEnv < trigThreshLin * 0.65)
             {
@@ -286,15 +474,17 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         if (lfoPhase >= 1.0)
             lfoPhase -= std::floor(lfoPhase);
 
-        // 3. 8-Step Sequencer
-        const int curStep = std::clamp(static_cast<int>(std::floor(stepPhase)), 0, 7);
+        // 3. Polymetric Step Sequencer (2..8 steps + variable glide/smooth)
+        if (stepPhase >= stepLenD)
+            stepPhase -= stepLenD * std::floor(stepPhase / stepLenD);
+        const int curStep = std::clamp(static_cast<int>(std::floor(stepPhase)), 0, stepLen - 1);
         const double tgtStep = stepLevels[static_cast<size_t>(curStep)];
         smStepVal += (tgtStep - smStepVal) * stepSlewAlpha;
         stepPhase += stepInc;
-        if (stepPhase >= 8.0)
-            stepPhase -= 8.0 * std::floor(stepPhase / 8.0);
+        if (stepPhase >= stepLenD)
+            stepPhase -= stepLenD * std::floor(stepPhase / stepLenD);
 
-        // Sum modulation in octaves (up to +/- 4 octaves per source)
+        // Sum modulation in octaves
         constexpr double kModOctRange = 3.8;
         const double envOct  = envNorm   * envDepth  * kModOctRange;
         const double stepOct = smStepVal * stepDepth * kModOctRange;
@@ -302,48 +492,22 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         const double lfoOctR = lfoR      * lfoDepth  * kModOctRange;
         const double sprOct  = smSpread  * 1.25;
 
-        const double fcL = std::clamp(smCutoff * std::pow(2.0, lfoOctL + envOct + stepOct - sprOct), 20.0, maxFreq);
-        const double fcR = std::clamp(smCutoff * std::pow(2.0, lfoOctR + envOct + stepOct + sprOct), 20.0, maxFreq);
+        const double fcL = std::clamp(smCutoff * std::pow(2.0, lfoOctL + envOct + stepOct + smMidiOct - sprOct), 20.0, maxFreq);
+        const double fcR = std::clamp(smCutoff * std::pow(2.0, lfoOctR + envOct + stepOct + smMidiOct + sprOct), 20.0, maxFreq);
         const double morphRatio = std::pow(2.0, smBMorph / 12.0);
         const double fcBL = std::clamp(fcL * morphRatio, 20.0, maxFreq);
         const double fcBR = std::clamp(fcR * morphRatio, 20.0, maxFreq);
 
-        // Process L and R through selected filter topology & routing
-        const double kSvf = std::max(0.05, 2.0 * (1.0 - smRes * 0.96));
-        const double gL   = std::tan(nbundle::dsp::kPi * fcL / sr);
-        const double gR   = std::tan(nbundle::dsp::kPi * fcR / sr);
-        const double gBL  = std::tan(nbundle::dsp::kPi * fcBL / sr);
-        const double gBR  = std::tan(nbundle::dsp::kPi * fcBR / sr);
-
-        auto processRouted = [&](int ch, double dry, double gA, double fcA, double gB, double fcB) -> double
-        {
-            const double outA = processFilterUnit(filterA, ch, filterMode, dry, gA, kSvf, fcA, smDrive, smRes, maxFreq);
-            if (filterRouting == 1) // SERIAL: A -> B
-                return processFilterUnit(filterB, ch, filterBMode, outA, gB, kSvf, fcB, smDrive * 0.35, smRes, maxFreq);
-            if (filterRouting == 2) // PARALLEL: 0.5 * (A + B)
-            {
-                const double outB = processFilterUnit(filterB, ch, filterBMode, dry, gB, kSvf, fcB, smDrive, smRes, maxFreq);
-                return 0.5 * (outA + outB);
-            }
-            return outA; // SINGLE
-        };
-
-        const double wetL = processRouted(0, dryL, gL, fcL, gBL, fcBL);
-        const double outL = (dryL * (1.0 - smMix) + wetL * smMix) * smOutGain;
-        chL[i] = static_cast<float>(outL);
-        outPeakL = std::max(outPeakL, std::abs(outL));
-
-        if (chR)
-        {
-            const double wetR = processRouted(1, dryR, gR, fcR, gBR, fcBR);
-            const double outR = (dryR * (1.0 - smMix) + wetR * smMix) * smOutGain;
-            chR[i] = static_cast<float>(outR);
-            outPeakR = std::max(outPeakR, std::abs(outR));
-        }
-        else
-        {
-            outPeakR = outPeakL;
-        }
+        const size_t idx = static_cast<size_t>(i);
+        modFcL[idx]     = fcL;
+        modFcR[idx]     = fcR;
+        modFcBL[idx]    = fcBL;
+        modFcBR[idx]    = fcBR;
+        modRes[idx]     = smRes;
+        modDrive[idx]   = smDrive;
+        modMix[idx]     = smMix;
+        modOutGain[idx] = smOutGain;
+        modPower[idx]   = smPower;
 
         lastFcL = fcL;
         lastFcR = fcR;
@@ -353,6 +517,96 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         lastEnv = envNorm;
         lastStepV = smStepVal;
         lastStepIdx = curStep;
+    }
+
+    // Pass 2 (2x oversampled rate): Drive + Nonlinear Filter Core + Phase-Coherent Dry/Wet & Power Crossfade
+    juce::dsp::AudioBlock<double> fullBlock(osWorkBuffer);
+    auto baseBlock = fullBlock.getSubBlock(0, static_cast<size_t>(numSamples));
+    auto osBlock   = oversampler.processSamplesUp(baseBlock);
+
+    if (anyActive)
+    {
+        const size_t osSamples = osBlock.getNumSamples();
+        double* osL = osBlock.getChannelPointer(0);
+        double* osR = osBlock.getChannelPointer(1);
+        const bool isStereo = (chR != nullptr);
+
+        auto processRouted = [&](int ch, double dry, double gA, double fcA, double gB, double fcB,
+                                 double kSvf, double drive, double res) -> double
+        {
+            const double outA = processFilterUnit(filterA, ch, filterMode, dry, gA, kSvf, fcA, drive, res, maxFreqOs, srOs);
+            if (filterRouting == 1) // SERIAL: A -> B
+                return processFilterUnit(filterB, ch, filterBMode, outA, gB, kSvf, fcB, drive * 0.35, res, maxFreqOs, srOs);
+            if (filterRouting == 2) // PARALLEL: 0.5 * (A + B)
+            {
+                const double outB = processFilterUnit(filterB, ch, filterBMode, dry, gB, kSvf, fcB, drive, res, maxFreqOs, srOs);
+                return 0.5 * (outA + outB);
+            }
+            return outA; // SINGLE
+        };
+
+        for (size_t j = 0; j < osSamples; ++j)
+        {
+            const size_t i = std::min(j >> 1, static_cast<size_t>(numSamples - 1));
+            const double pw = modPower[i];
+            if (pw <= 1.0e-6)
+                continue;
+
+            const double res     = modRes[i];
+            const double drive   = modDrive[i];
+            const double mix     = modMix[i];
+            const double outGain = modOutGain[i];
+            const double kSvf    = std::max(0.010, 2.0 * (1.0 - res * 0.995));
+
+            const double fcL  = modFcL[i];
+            const double fcBL = modFcBL[i];
+            const double gL   = std::tan(nbundle::dsp::kPi * fcL  / srOs);
+            const double gBL  = std::tan(nbundle::dsp::kPi * fcBL / srOs);
+
+            const double dry2L = osL[j];
+            const double wet2L = processRouted(0, dry2L, gL, fcL, gBL, fcBL, kSvf, drive, res);
+            const double out2L = (dry2L * (1.0 - mix) + wet2L * mix) * outGain;
+            osL[j] = dry2L * (1.0 - pw) + out2L * pw;
+
+            if (isStereo)
+            {
+                const double fcR  = modFcR[i];
+                const double fcBR = modFcBR[i];
+                const double gR   = std::tan(nbundle::dsp::kPi * fcR  / srOs);
+                const double gBR  = std::tan(nbundle::dsp::kPi * fcBR / srOs);
+
+                const double dry2R = osR[j];
+                const double wet2R = processRouted(1, dry2R, gR, fcR, gBR, fcBR, kSvf, drive, res);
+                const double out2R = (dry2R * (1.0 - mix) + wet2R * mix) * outGain;
+                osR[j] = dry2R * (1.0 - pw) + out2R * pw;
+            }
+            else
+            {
+                osR[j] = osL[j];
+            }
+        }
+    }
+
+    oversampler.processSamplesDown(baseBlock);
+
+    double outPeakL = 0.0;
+    double outPeakR = 0.0;
+    for (int i = 0; i < numSamples; ++i)
+    {
+        const double outL = workL[i];
+        chL[i] = static_cast<float>(outL);
+        outPeakL = std::max(outPeakL, std::abs(outL));
+
+        if (chR)
+        {
+            const double outR = workR[i];
+            chR[i] = static_cast<float>(outR);
+            outPeakR = std::max(outPeakR, std::abs(outR));
+        }
+        else
+        {
+            outPeakR = outPeakL;
+        }
     }
 
     meterInL.store(static_cast<float>(nbundle::dsp::linToDb(inPeakL)), std::memory_order_relaxed);
@@ -399,18 +653,18 @@ double Processor::evaluateResponseDb(int mode,
     const double fs = std::max(8000.0, sampleRate);
     const double fc = std::clamp(cutoffHz, 20.0, fs * 0.45);
     const double f  = std::clamp(freqHz, 10.0, fs * 0.48);
-    const double res = std::clamp(resonancePct * 0.01, 0.0, 0.95);
-    const double q = 0.5 / std::max(0.05, 1.0 - res * 0.96);
+    const double res = std::clamp(resonancePct * 0.01, 0.0, 1.0);
+    const double kSvfPlot = std::max(0.04, 2.0 * (1.0 - res * 0.98));
+    const double q = 1.0 / kSvfPlot;
 
     if (mode == 5) // COMB / FORMANT
     {
         const double delaySamples = std::clamp(fs / fc, 2.0, fs / 18.0);
         const double w = nbundle::dsp::kTwoPi * f / fs;
-        const double fb = std::clamp(0.18 + res * 0.76, 0.0, 0.94);
+        const double fb = std::clamp(0.18 + res * 0.78, 0.0, 0.96);
         const double cosWd = std::cos(w * delaySamples);
         const double combMagSq = 1.0 / std::max(0.02, 1.0 + fb * fb - 2.0 * fb * cosWd);
         const double combDb = 10.0 * std::log10(combMagSq);
-        // Subtle formant envelope accent
         const double r1 = f / std::max(40.0, fc * 0.9);
         const double r2 = f / std::max(80.0, fc * 2.35);
         const double fBump = 4.5 / (1.0 + 3.0 * (r1 - 1.0 / r1) * (r1 - 1.0 / r1))
@@ -420,26 +674,45 @@ double Processor::evaluateResponseDb(int mode,
 
     const double ratio = f / fc;
     const double r2 = ratio * ratio;
-    const double denom = std::sqrt(std::max(1.0e-8, (1.0 - r2) * (1.0 - r2) + (ratio / q) * (ratio / q)));
 
     double mag = 1.0;
     switch (mode)
     {
-        case 0: // LP 24dB
-            mag = 1.0 / (denom * denom);
+        case 0: // LP 24dB: 4-Pole ZDF Ladder
+        {
+            const double kPlot = std::min(3.92, res * 4.0);
+            const double re = (1.0 - 6.0 * r2 + r2 * r2) + kPlot;
+            const double im = 4.0 * ratio * (1.0 - r2);
+            mag = (1.0 + kPlot * 0.95) / std::sqrt(std::max(1.0e-8, re * re + im * im));
             break;
+        }
         case 1: // LP 12dB
+        {
+            const double denom = std::sqrt(std::max(1.0e-8, (1.0 - r2) * (1.0 - r2) + (ratio / q) * (ratio / q)));
             mag = 1.0 / denom;
             break;
-        case 2: // HP 24dB
-            mag = (r2 * r2) / (denom * denom);
+        }
+        case 2: // HP 24dB: Staggered-Q 4-Pole
+        {
+            const double k1 = 1.847759 - res * 1.25;
+            const double k2 = std::max(0.03, 0.765367 * (1.0 - res * 0.96));
+            const double d1 = std::sqrt(std::max(1.0e-8, (1.0 - r2) * (1.0 - r2) + (ratio * k1) * (ratio * k1)));
+            const double d2 = std::sqrt(std::max(1.0e-8, (1.0 - r2) * (1.0 - r2) + (ratio * k2) * (ratio * k2)));
+            mag = (r2 * r2) / (d1 * d2);
             break;
+        }
         case 3: // BP 12dB
+        {
+            const double denom = std::sqrt(std::max(1.0e-8, (1.0 - r2) * (1.0 - r2) + (ratio / q) * (ratio / q)));
             mag = ((ratio / q) / denom) * (1.0 + res * 0.65);
             break;
+        }
         case 4: // NOTCH
+        {
+            const double denom = std::sqrt(std::max(1.0e-8, (1.0 - r2) * (1.0 - r2) + (ratio / q) * (ratio / q)));
             mag = std::abs(1.0 - r2) / denom;
             break;
+        }
         default:
             break;
     }

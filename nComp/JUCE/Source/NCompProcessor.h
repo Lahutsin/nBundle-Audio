@@ -111,8 +111,10 @@ private:
     public:
         void setSampleRate(double sr) noexcept;
         void setHighPass(double hz) noexcept;
+        void setLowPass(double hz) noexcept;
         void setTilt(double db) noexcept;
         void setFocus(double db) noexcept;
+        void setFocusFreq(double hz) noexcept;
         void reset() noexcept;
         double processSample(double in) noexcept;
 
@@ -120,12 +122,14 @@ private:
         void updateCoefficients() noexcept;
 
         static constexpr double tiltPivotHz = 1200.0;
-        static constexpr double focusCenterHz = 2500.0;
         double sampleRate { 44100.0 };
         double highPassHz { 80.0 };
+        double lowPassHz { 20000.0 };
         double tiltDb { 0.0 };
         double focusDb { 0.0 };
+        double focusCenterHz { 2500.0 };
         bool hpfBypassed { false };
+        bool lpfBypassed { true };
         bool focusBypassed { true };
 
         // 2nd-order SVF HPF (12 dB/oct Butterworth)
@@ -134,13 +138,19 @@ private:
         double hpfA1 { 0.0 }, hpfA2 { 0.0 }, hpfA3 { 0.0 };
         double hpfIc1 { 0.0 }, hpfIc2 { 0.0 };
 
+        // 2nd-order SVF LPF (12 dB/oct Butterworth)
+        double lpfG { 0.0 };
+        double lpfK { 1.4142135623730951 };
+        double lpfA1 { 0.0 }, lpfA2 { 0.0 }, lpfA3 { 0.0 };
+        double lpfIc1 { 0.0 }, lpfIc2 { 0.0 };
+
         // 1st-order Tilt crossover
         double tiltCoef { 0.0 };
         double tiltState { 0.0 };
         double lowBandGain { 1.0 };
         double highBandGain { 1.0 };
 
-        // 2nd-order Bell Focus filter at 2.5 kHz
+        // 2nd-order Bell Focus filter (sweepable 200 Hz - 10 kHz)
         double fB0 { 1.0 }, fB1 { 0.0 }, fB2 { 0.0 }, fA1 { 0.0 }, fA2 { 0.0 };
         double fZ1 { 0.0 }, fZ2 { 0.0 };
     };
@@ -175,8 +185,11 @@ private:
         void setKnee(double kneeDbIn);
         void setRange(double rangeDbIn);
         void setDetectorHighPass(double hz);
+        void setDetectorLowPass(double hz);
         void setDetectorTilt(double db);
         void setDetectorFocus(double db);
+        void setDetectorFocusFreq(double hz);
+        void setAutoRelease(bool enabled) noexcept;
         void initRuntime() noexcept;
         double detectKeyLevel(double sideIn, bool allowFeedback) noexcept;
         double applyGainFromKeyLevel(double& in, double keyLin) noexcept;
@@ -233,8 +246,10 @@ private:
         double sCurveCoef { 0.0 };
         double gainLin { 1.0 };
         double attackCoef { 0.0 };
+        double releaseManualCoef { 0.0 };
         double releaseFastMs { 20.0 };
         double releaseSlowMs { 200.0 };
+        bool autoReleaseEnabled { true };
         double antiZipperCoef { 0.0 };
         int releaseHoldSamples { 0 };
         int releaseHoldCounter { 0 };
@@ -294,21 +309,30 @@ private:
         int getLatencySamples(int modeIndex) const noexcept;
         int getMaxLatencySamples() const noexcept;
         int getOversamplingFactor(int modeIndex) const noexcept;
-        void processBlock(double* output,
-                          const double* input,
-                          const double* compGainEnvelope,
+        void processBlock(double* outputL,
+                          double* outputR,
+                          const double* inputL,
+                          const double* inputR,
+                          const double* compGainL,
+                          const double* compGainR,
                           const double* driveEnvelope,
+                          const double* mixEnvelope,
+                          const double* postGainL,
+                          const double* postGainR,
                           int numSamples,
+                          bool isMono,
+                          bool msMode,
+                          bool softClipActive,
                           AnalogStage& saturator,
-                          int channel,
+                          SoftClipper& clipper,
                           int characterMode,
                           int osModeIndex);
 
     private:
         int maxBlockSize { 0 };
-        juce::dsp::Oversampling<double> os2x { 1, 1, juce::dsp::Oversampling<double>::filterHalfBandPolyphaseIIR, true, true };
-        juce::dsp::Oversampling<double> os4x { 1, 2, juce::dsp::Oversampling<double>::filterHalfBandPolyphaseIIR, true, true };
-        juce::dsp::Oversampling<double> os8x { 1, 3, juce::dsp::Oversampling<double>::filterHalfBandPolyphaseIIR, true, true };
+        juce::dsp::Oversampling<double> os2x { 2, 1, juce::dsp::Oversampling<double>::filterHalfBandPolyphaseIIR, true, true };
+        juce::dsp::Oversampling<double> os4x { 2, 2, juce::dsp::Oversampling<double>::filterHalfBandPolyphaseIIR, true, true };
+        juce::dsp::Oversampling<double> os8x { 2, 3, juce::dsp::Oversampling<double>::filterHalfBandPolyphaseIIR, true, true };
     };
 
     double sampleRate { 44100.0 };
@@ -339,6 +363,9 @@ private:
 
     int maxLookaheadSamples { 1 };
     int currentLookaheadSamples { 1 };
+    int prevLookaheadSamples { 1 };
+    int lookaheadCrossfadeRemaining { 0 };
+    int lookaheadCrossfadeTotal { 1 };
     int lookaheadWritePos { 0 };
     std::vector<double> lookaheadL;
     std::vector<double> lookaheadR;
@@ -363,6 +390,9 @@ private:
     std::vector<double> mixBlock;
     std::vector<double> outputGainBlockL;
     std::vector<double> outputGainBlockR;
+    std::vector<double> postGainBlockL;
+    std::vector<double> postGainBlockR;
+    std::vector<double> autoGainBlendBlock;
     std::vector<double> compGainBlockL;
     std::vector<double> compGainBlockR;
 
@@ -370,8 +400,7 @@ private:
     SimpleComp comp2;
     AnalogStage analogStage;
     SoftClipper softClipper;
-    MultiRateOversampler overSampler1;
-    MultiRateOversampler overSampler2;
+    MultiRateOversampler overSampler;
     DetectorEq detectorMonitorL;
     DetectorEq detectorMonitorR;
     KWeightFilter kWeightRefL;
@@ -396,6 +425,7 @@ private:
     bool modeStateInitialised { false };
     bool wasMsMode { false };
     bool wasSidechainListening { false };
+    bool wasSoftClipActive { false };
     int activeOsMode { 1 };
     int msCrossfadeSamplesRemaining { 0 };
     int msCrossfadeTotalSamples { 1 };

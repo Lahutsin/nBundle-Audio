@@ -2,8 +2,11 @@
 
 #include <array>
 #include <atomic>
+#include <complex>
+#include <mutex>
 #include <vector>
 #include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_dsp/juce_dsp.h>
 #include "NBundleDsp.h"
 #include "Parameters.h"
 
@@ -23,6 +26,7 @@ struct MeterSnapshot
     bool  suggestedPolarity { false };
     bool  detectorValid     { false };
     bool  extSidechainActive { false };
+    bool  pdcActive         { false };
     double sampleRate       { 48000.0 };
 };
 
@@ -33,12 +37,28 @@ public:
     static constexpr int kScopeSize       = 256;
     static constexpr int kWaveformSize    = 128;
 
+    Processor();
+    ~Processor();
+
     void prepare(double sampleRate, int maxBlockSize);
     void reset();
 
     void process(juce::AudioBuffer<float>& mainBuffer,
                  juce::AudioProcessorValueTreeState& apvts,
                  const juce::AudioBuffer<float>* sidechainBuffer);
+
+    // Off-audio-thread analysis trigger (used by worker thread and offline tests)
+    void runAnalysisNow();
+
+    // Consumes any pending Auto-Track delayMs update for safe message-thread APVTS sync
+    bool consumeAutoTrackParamUpdate(float& outDelayMs) noexcept;
+
+    // 1-click AUTO PHASE solver (message thread): sweeps phaseDeg + invert on captured Ref/Tgt
+    bool computeOptimalPhase(double phaseFreqHz,
+                             double currentDelayMs,
+                             double currentFineSamples,
+                             float& outPhaseDeg,
+                             bool& outInvert) const;
 
     MeterSnapshot getMeterSnapshot() const noexcept;
     std::array<float, kCorrCurvePoints> getCorrelationCurve() const noexcept;
@@ -48,6 +68,18 @@ public:
                              std::array<float, kWaveformSize>& tgtOut) const noexcept;
 
 private:
+    class AnalysisWorker : public juce::Thread
+    {
+    public:
+        explicit AnalysisWorker(Processor& ownerIn)
+            : juce::Thread("nAlignAnalysisWorker"), owner(ownerIn) {}
+
+        void run() override;
+
+    private:
+        Processor& owner;
+    };
+
     struct FractionalDelayLine
     {
         std::vector<double> buffer;
@@ -188,20 +220,24 @@ private:
         }
     };
 
+    static void configureAllPassPair(AllPassStage& s0, AllPassStage& s1,
+                                     double phaseDeg, double phaseFreqHz, double sampleRate) noexcept;
     void updateAllPassCoeffs(double phaseDeg, double phaseFreqHz);
     void updateLowBandCoeffs(double lowPhaseDeg, double lowXoverHz);
     inline double applyTargetPhase(int ch, double x) noexcept;
-    void runCrossCorrelation();
+    void runCrossCorrelationFromFifo(uint32_t writePos);
 
     double sr { 48000.0 };
     std::array<FractionalDelayLine, 2> delayLines;
-    std::array<std::array<AllPassStage, 2>, 2> allPass; // [channel][stage]
-    std::array<std::array<BiquadFilter, 2>, 2> xoverLP; // [channel][stage] (LR4)
-    std::array<std::array<BiquadFilter, 2>, 2> xoverHP; // [channel][stage] (LR4)
+    std::array<FractionalDelayLine, 2> scDelayLines;
+    std::array<std::array<AllPassStage, 2>, 2> allPass;    // [channel][stage]
+    std::array<std::array<BiquadFilter, 2>, 2> xoverLP;    // [channel][stage] (LR4)
+    std::array<std::array<BiquadFilter, 2>, 2> xoverHP;    // [channel][stage] (LR4)
     std::array<std::array<AllPassStage, 2>, 2> lowAllPass; // [channel][stage]
 
     // Smoothed parameters
     double smoothedDelaySamples { 0.0 };
+    double smoothedPdcBias { 0.0 };
     double smoothedMix { 1.0 };
     double smoothedTrimLin { 1.0 };
     double smoothedPhaseWet { 0.0 };
@@ -213,26 +249,54 @@ private:
     double lastLowPhaseDeg { -999.0 };
     double lastLowXoverHz { -1.0 };
 
-    // Auto-Track state
+    // RT-safe Auto-Track state (no APVTS mutation on audio thread)
     int autoTrackIntervalSamples { 9600 }; // ~200 ms at 48 kHz
     int autoTrackCounter { 0 };
     float autoTrackPeak { 0.0f };
+    bool autoTrackActive { false };
+    float autoTrackDelayMs { 0.0f };
+    std::atomic<float> pendingAutoTrackDelayMs { 0.0f };
+    std::atomic<bool>  autoTrackParamDirty { false };
 
-    // Cross-correlation ring buffers
-    static constexpr int kCorrBufSize = 8192;
-    static constexpr int kCorrMask = kCorrBufSize - 1;
-    std::array<float, kCorrBufSize> corrRefBuf {};
-    std::array<float, kCorrBufSize> corrTgtRawBuf {};
-    std::array<float, kCorrBufSize> corrTgtPostBuf {};
-    int corrWriteIdx { 0 };
-    int corrCounter { 0 };
+    // Lock-free SPSC ring buffer (Audio thread writes, AnalysisWorker / AutoPhase reads)
+    static constexpr uint32_t kFifoSize = 16384;
+    static constexpr uint32_t kFifoMask = kFifoSize - 1u;
+    std::array<float, kFifoSize> fifoRefRaw {};
+    std::array<float, kFifoSize> fifoTgtRaw {};
+    std::array<float, kFifoSize> fifoRefPost {};
+    std::array<float, kFifoSize> fifoTgtPost {};
+    std::atomic<uint32_t> fifoWritePos { 0 };
+    std::atomic<uint32_t> lastAnalyzedPos { 0 };
+
+    // Detector parameters published from audio thread to worker thread
+    std::atomic<int>    atomDetectMode { 0 };
+    std::atomic<float>  atomFocusHpf { 20.0f };
+    std::atomic<float>  atomFocusLpf { 20000.0f };
+    std::atomic<double> atomSampleRate { 48000.0 };
+
+    // Off-audio-thread FFT GCC-PHAT workspace (only touched under analysisMutex, NEVER on audio thread)
+    static constexpr int kFftOrder = 13;
+    static constexpr int kFftSize  = 1 << kFftOrder; // 8192
+    static constexpr int kCorrWin  = 4096;           // Symmetric Hann-windowed block zero-padded to 8192
+    juce::dsp::FFT fft { kFftOrder };
+    std::vector<std::complex<float>> fftInRef;
+    std::vector<std::complex<float>> fftInTgt;
+    std::vector<std::complex<float>> fftOutRef;
+    std::vector<std::complex<float>> fftOutTgt;
+    std::vector<std::complex<float>> fftProd;
+    std::vector<std::complex<float>> fftCorr;
+    std::vector<float> workRef;
+    std::vector<float> workTgt;
+    std::vector<float> hannWindow;
+    mutable std::mutex analysisMutex;
+    AnalysisWorker analysisWorker;
 
     // Scope ring buffers
     std::array<float, kScopeSize> scopeRefRing {};
     std::array<float, kScopeSize> scopeTgtRing {};
     int scopeIdx { 0 };
 
-    // Snapshot data for UI (protected by atomic seq / simple copy)
+    // Snapshot data for UI
     std::atomic<float> meterInLDb { -60.0f };
     std::atomic<float> meterInRDb { -60.0f };
     std::atomic<float> meterOutLDb { -60.0f };
@@ -245,11 +309,14 @@ private:
     std::atomic<bool>  atomSuggPol { false };
     std::atomic<bool>  atomDetValid { false };
     std::atomic<bool>  atomExtSc { false };
+    std::atomic<bool>  atomPdcActive { false };
 
     std::array<std::atomic<float>, kCorrCurvePoints> atomCorrCurve {};
     std::array<std::atomic<float>, kScopeSize> atomScopeRef {};
     std::array<std::atomic<float>, kScopeSize> atomScopeTgt {};
     std::array<std::atomic<float>, kWaveformSize> atomWaveRef {};
     std::array<std::atomic<float>, kWaveformSize> atomWaveTgt {};
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(Processor)
 };
 } // namespace NAlign

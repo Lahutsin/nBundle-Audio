@@ -752,6 +752,61 @@ public:
             expect (allFinite (out.l) && allFinite (out.r), juce::String (sr));
             expectGreaterThan (rms (out.l), 1.0e-4);
         }
+
+        beginTest ("mono priority: Low holds lowest note, High holds highest note");
+        {
+            Rig low;
+            low.setLayer (Layer::upper, pid::voiceMode, (float) toInt (VoiceMode::legato));
+            low.setLayer (Layer::upper, pid::monoPriority, (float) toInt (MonoPriority::low));
+            low.render (1024, { { 0, on (60) }, { 256, on (67) } });
+            expectEquals (low.layer (Layer::upper).getVoices().front()->getNote(), 60);
+            low.render (512, { { 0, off (60) } });
+            expectEquals (low.layer (Layer::upper).getVoices().front()->getNote(), 67);
+
+            Rig high;
+            high.setLayer (Layer::upper, pid::voiceMode, (float) toInt (VoiceMode::legato));
+            high.setLayer (Layer::upper, pid::monoPriority, (float) toInt (MonoPriority::high));
+            high.render (1024, { { 0, on (67) }, { 256, on (60) } });
+            expectEquals (high.layer (Layer::upper).getVoices().front()->getNote(), 67);
+            high.render (512, { { 0, off (67) } });
+            expectEquals (high.layer (Layer::upper).getVoices().front()->getNote(), 60);
+        }
+
+        beginTest ("per-layer arpeggiator steps through held notes and sustains when latched");
+        {
+            Rig rig;
+            rig.setLayer (Layer::upper, pid::binaural, 0.0f);
+            rig.setLayer (Layer::upper, pid::arpEnabled, 1.0f);
+            rig.setLayer (Layer::upper, pid::arpLatch, 1.0f);
+            rig.setLayer (Layer::upper, pid::arpMode, (float) toInt (ArpMode::up));
+            rig.setLayer (Layer::upper, pid::arpOctaves, 2.0f);
+            rig.setLayer (Layer::upper, pid::arpDivision, (float) toInt (ArpDivision::d1_16)); // 125 ms at 120 BPM = 6000 samples
+            rig.setLayer (Layer::upper, pid::arpGate, 0.5f);
+            rig.setLayer (Layer::upper, pid::env2Release, 0.005f);
+
+            // Press C4 + G4, then release immediately (latch holds them).
+            const auto out = rig.render (24000, { { 0, on (60) }, { 0, on (67) }, { 512, off (60) }, { 512, off (67) } });
+            expect (allFinite (out.l) && allFinite (out.r));
+            expectGreaterThan (rms (out.l), 1.0e-3);
+
+            // Live oscilloscope ring buffer captures finite non-zero samples.
+            std::array<float, SynthEngine::kScopeSize> scope {};
+            rig.proc.getEngine().copyScopeSamples (scope.data(), (int) scope.size());
+            float scopePeak = 0.0f;
+            bool scopeFinite = true;
+            for (float v : scope)
+            {
+                scopeFinite = scopeFinite && std::isfinite (v);
+                scopePeak = juce::jmax (scopePeak, std::abs (v));
+            }
+            expect (scopeFinite);
+            expectGreaterThan (scopePeak, 1.0e-4f);
+
+            // Turning latch off with no keys held stops the arp cleanly.
+            rig.setLayer (Layer::upper, pid::arpLatch, 0.0f);
+            rig.render (4800);
+            expectEquals (rig.voices (Layer::upper), 0);
+        }
     }
 };
 

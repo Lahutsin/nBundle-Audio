@@ -31,6 +31,12 @@ inline constexpr const char* kOutput        = "output";
 inline constexpr const char* kMonoCheck     = "monoCheck";
 inline constexpr const char* kDynWidth      = "dynWidth";
 
+// Pro Mastering & Phase-Safety Extensions (100% preset-compatible defaults)
+inline constexpr const char* kMonitorMode   = "monitorMode";   // 0=STEREO, 1=MONO, 2=SIDE, 3=LEFT, 4=RIGHT, 5=SWAP
+inline constexpr const char* kCorrGuard     = "corrGuard";     // 0=OFF, 1=0.0, 2=+0.2, 3=+0.4
+inline constexpr const char* kStereoizeMode = "stereoizeMode"; // 0=CLASSIC, 1=CLEAN
+inline constexpr const char* kAutoGain      = "autoGain";      // false=OFF, true=ON
+
 inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
 {
     std::vector<std::unique_ptr<juce::RangedAudioParameter>> layout;
@@ -46,6 +52,12 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
         juce::NormalisableRange<float> range(minV, maxV, step, skew);
         layout.push_back(std::make_unique<juce::AudioParameterFloat>(
             juce::ParameterID { id, 1 }, name, range, defV));
+    };
+
+    auto addChoice = [&](const char* id, const char* name, const juce::StringArray& choices, int defIdx)
+    {
+        layout.push_back(std::make_unique<juce::AudioParameterChoice>(
+            juce::ParameterID { id, 1 }, name, choices, defIdx));
     };
 
     addBool(kPower, "Power", true);
@@ -71,6 +83,11 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
     addFloat(kOutput,        "Output",          -12.0f,  12.0f,   0.1f, 1.0f,  0.0f);
     addBool(kMonoCheck,      "Mono Check",      false);
     addFloat(kDynWidth,      "Dynamic Width",   0.0f,    100.0f,  0.1f, 1.0f,  0.0f);
+
+    addChoice(kMonitorMode,   "Monitor Mode",      { "STEREO", "MONO", "SIDE", "LEFT", "RIGHT", "SWAP" }, 0);
+    addChoice(kCorrGuard,     "Correlation Guard", { "OFF", "0.0", "+0.2", "+0.4" }, 0);
+    addChoice(kStereoizeMode, "Stereoize Mode",    { "CLASSIC", "CLEAN" }, 0);
+    addBool(kAutoGain,        "Auto Gain",         false);
 
     return { layout.begin(), layout.end() };
 }

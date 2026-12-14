@@ -375,18 +375,19 @@ void StripOledDisplay::paintEqRta(juce::Graphics& g, juce::Rectangle<float> plot
     g.strokePath(curve, juce::PathStrokeType(2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
     // Draggable 4 Band Nodes
-    struct BandNode { const char* enId; const char* fId; const char* gId; juce::Colour col; const char* tag; };
+    struct BandNode { const char* enId; const char* fId; const char* gId; const char* plId; juce::Colour col; const char* tag; };
     const std::array<BandNode, 4> nodes {{
-        { NStrip::params::lfEnable,  NStrip::params::lfFreq,  NStrip::params::lfGain,  kCoral,   "1" },
-        { NStrip::params::lmfEnable, NStrip::params::lmfFreq, NStrip::params::lmfGain, kSky,     "2" },
-        { NStrip::params::hmfEnable, NStrip::params::hmfFreq, NStrip::params::hmfGain, kEmerald, "3" },
-        { NStrip::params::hfEnable,  NStrip::params::hfFreq,  NStrip::params::hfGain,  kGold,    "4" }
+        { NStrip::params::lfEnable,  NStrip::params::lfFreq,  NStrip::params::lfGain,  NStrip::params::lfPlacement,  kCoral,   "1" },
+        { NStrip::params::lmfEnable, NStrip::params::lmfFreq, NStrip::params::lmfGain, NStrip::params::lmfPlacement, kSky,     "2" },
+        { NStrip::params::hmfEnable, NStrip::params::hmfFreq, NStrip::params::hmfGain, NStrip::params::hmfPlacement, kEmerald, "3" },
+        { NStrip::params::hfEnable,  NStrip::params::hfFreq,  NStrip::params::hfGain,  NStrip::params::hfPlacement,  kGold,    "4" }
     }};
 
     const float eqScale = getParamPlain(state, NStrip::params::eqScale, 100.0f) * 0.01f;
     for (int i = 0; i < 4; ++i)
     {
         const bool en = getParamPlain(state, nodes[i].enId, 1.0f) > 0.5f;
+        const int pl  = std::clamp(static_cast<int>(std::lround(getParamPlain(state, nodes[i].plId, 0.0f))), 0, 2);
         const float fx = freqToX(getParamPlain(state, nodes[i].fId, 500.0f), plot);
         const float gy = dbToY(getParamPlain(state, nodes[i].gId, 0.0f) * eqScale, plot);
         const float r = (draggedBand == i) ? 8.5f : 7.0f;
@@ -394,9 +395,11 @@ void StripOledDisplay::paintEqRta(juce::Graphics& g, juce::Rectangle<float> plot
         g.fillEllipse(fx - r, gy - r, r * 2.0f, r * 2.0f);
         g.setColour(en ? nodes[i].col : kTextMuted);
         g.drawEllipse(fx - r, gy - r, r * 2.0f, r * 2.0f, 1.6f);
-        g.setFont(juce::FontOptions(9.0f, juce::Font::bold));
+        g.setFont(juce::FontOptions(pl == 0 ? 9.0f : 7.8f, juce::Font::bold));
         g.setColour(kTextMain);
-        g.drawText(nodes[i].tag, static_cast<int>(fx - 6), static_cast<int>(gy - 6), 12, 12, juce::Justification::centred);
+        const juce::String tagTxt = (pl == 0) ? juce::String(nodes[i].tag)
+                                              : (juce::String(nodes[i].tag) + (pl == 1 ? "M" : "S"));
+        g.drawText(tagTxt, static_cast<int>(fx - 9), static_cast<int>(gy - 6), 18, 12, juce::Justification::centred);
     }
 
     // Top-left status tag + live AUTO gain readout (matches nEQ / nComp)
@@ -721,6 +724,7 @@ NStripAudioProcessorEditor::NStripAudioProcessorEditor(NStripAudioProcessor& p)
     undoBtn.onClick   = [this] { processor.getUndoManager().undo(); };
     redoBtn.onClick   = [this] { processor.getUndoManager().redo(); };
 
+    attachToggle(scListenBtn, NStrip::params::scListen, "f0a038", false);
     attachToggle(deltaBtn,    NStrip::params::delta,    "4ea8e8", false);
     attachToggle(clipBtn,     NStrip::params::softClip, "e05252", false);
     attachToggle(autoGainBtn, NStrip::params::autoGain, "42c288", false);
@@ -823,12 +827,20 @@ NStripAudioProcessorEditor::NStripAudioProcessorEditor(NStripAudioProcessor& p)
     // Module 4: Gate / Expander
     attachToggle(gateInBtn,  NStrip::params::gateIn,      "42b8d4", false);
     attachToggle(gateExpBtn, NStrip::params::gateExpMode, "4ea8e8", false);
+    gateExpRatioBtn.getProperties().set("accent", "4ea8e8");
+    gateExpRatioBtn.onClick = [this] {
+        const int cur = static_cast<int>(std::lround(getParamPlain(processor.getState(), NStrip::params::gateExpRatio, 0.0f)));
+        setParamNormalized(processor.getState(), NStrip::params::gateExpRatio, static_cast<float>((cur + 1) % NStrip::params::kExpRatioCount));
+    };
+    addAndMakeVisible(gateExpRatioBtn);
     attachToggle(gateInvBtn, NStrip::params::gateInvert,  "e87b4a", false);
-    attachSlider(gateThreshSlider,  NStrip::params::gateThresh,  "42b8d4", false, -42.0);
-    attachSlider(gateRangeSlider,   NStrip::params::gateRange,   "42b8d4", false, 20.0);
-    attachSlider(gateAttackSlider,  NStrip::params::gateAttack,  "42b8d4", false, 0.5);
-    attachSlider(gateHoldSlider,    NStrip::params::gateHold,    "42b8d4", false, 40.0);
-    attachSlider(gateReleaseSlider, NStrip::params::gateRelease, "42b8d4", false, 250.0);
+    attachSlider(gateThreshSlider,     NStrip::params::gateThresh,     "42b8d4", false, -42.0);
+    attachSlider(gateRangeSlider,      NStrip::params::gateRange,      "42b8d4", false, 20.0);
+    attachSlider(gateAttackSlider,     NStrip::params::gateAttack,     "42b8d4", false, 0.5);
+    attachSlider(gateLookaheadSlider,  NStrip::params::gateLookahead,  "eab354", false, 0.0);
+    attachSlider(gateHoldSlider,       NStrip::params::gateHold,       "42b8d4", false, 40.0);
+    attachSlider(gateReleaseSlider,    NStrip::params::gateRelease,    "42b8d4", false, 250.0);
+    attachSlider(gateHysteresisSlider, NStrip::params::gateHysteresis, "4ea8e8", false, 3.0);
 
     // Module 5: 4-Band Console EQ
     attachToggle(eqInBtn, NStrip::params::eqIn, "eab354", false);
@@ -841,14 +853,24 @@ NStripAudioProcessorEditor::NStripAudioProcessorEditor(NStripAudioProcessor& p)
     attachSlider(eqScaleSlider, NStrip::params::eqScale, "eab354", true,  100.0);
     attachSlider(eqAirSlider,   NStrip::params::eqAir,   "4ea8e8", false, 0.0);
 
+    auto wirePlaceBtn = [&](juce::TextButton& btn, const char* id) {
+        btn.onClick = [this, id] {
+            const int cur = static_cast<int>(std::lround(getParamPlain(processor.getState(), id, 0.0f)));
+            setParamNormalized(processor.getState(), id, static_cast<float>((cur + 1) % NStrip::params::kEqPlacementCount));
+        };
+        addAndMakeVisible(btn);
+    };
+
     attachToggle(lfEnableBtn, NStrip::params::lfEnable, "e87b4a", false);
     attachToggle(lfBellBtn,   NStrip::params::lfBell,   "e87b4a", false);
+    wirePlaceBtn(lfPlaceBtn,  NStrip::params::lfPlacement);
     attachSlider(lfGainSlider,      NStrip::params::lfGain,      "e87b4a", true,  0.0);
     attachSlider(lfFreqSlider,      NStrip::params::lfFreq,      "e87b4a", false, 80.0);
     attachSlider(lfDynThreshSlider, NStrip::params::lfDynThresh, "f0a038", false, -18.0);
     attachSlider(lfDynRangeSlider,  NStrip::params::lfDynRange,  "42c288", true,  0.0);
 
     attachToggle(lmfEnableBtn, NStrip::params::lmfEnable, "4ea8e8", false);
+    wirePlaceBtn(lmfPlaceBtn,  NStrip::params::lmfPlacement);
     attachSlider(lmfGainSlider,      NStrip::params::lmfGain,      "4ea8e8", true,  0.0);
     attachSlider(lmfFreqSlider,      NStrip::params::lmfFreq,      "4ea8e8", false, 500.0);
     attachSlider(lmfQSlider,         NStrip::params::lmfQ,         "4ea8e8", false, 1.0);
@@ -856,6 +878,7 @@ NStripAudioProcessorEditor::NStripAudioProcessorEditor(NStripAudioProcessor& p)
     attachSlider(lmfDynRangeSlider,  NStrip::params::lmfDynRange,  "42c288", true,  0.0);
 
     attachToggle(hmfEnableBtn, NStrip::params::hmfEnable, "42c288", false);
+    wirePlaceBtn(hmfPlaceBtn,  NStrip::params::hmfPlacement);
     attachSlider(hmfGainSlider,      NStrip::params::hmfGain,      "42c288", true,  0.0);
     attachSlider(hmfFreqSlider,      NStrip::params::hmfFreq,      "42c288", false, 2500.0);
     attachSlider(hmfQSlider,         NStrip::params::hmfQ,         "42c288", false, 1.0);
@@ -864,6 +887,7 @@ NStripAudioProcessorEditor::NStripAudioProcessorEditor(NStripAudioProcessor& p)
 
     attachToggle(hfEnableBtn, NStrip::params::hfEnable, "eab354", false);
     attachToggle(hfBellBtn,   NStrip::params::hfBell,   "eab354", false);
+    wirePlaceBtn(hfPlaceBtn,  NStrip::params::hfPlacement);
     attachSlider(hfGainSlider,      NStrip::params::hfGain,      "eab354", true,  0.0);
     attachSlider(hfFreqSlider,      NStrip::params::hfFreq,      "eab354", false, 8000.0);
     attachSlider(hfDynThreshSlider, NStrip::params::hfDynThresh, "f0a038", false, -18.0);
@@ -1068,11 +1092,27 @@ void NStripAudioProcessorEditor::refreshControlStates()
     compScTiltBtn.setButtonText(NStrip::params::kScTiltNames[static_cast<size_t>(scTilt)]);
     compScTiltBtn.setToggleState(scTilt > 0, juce::dontSendNotification);
 
-    gateExpBtn.setButtonText(gateExpBtn.getToggleState() ? "EXP 2:1" : "GATE");
+    const bool expOn = gateExpBtn.getToggleState();
+    gateExpBtn.setButtonText(expOn ? "EXP" : "GATE");
+    const int expRat = std::clamp(static_cast<int>(std::lround(getParamPlain(state, NStrip::params::gateExpRatio, 0.0f))), 0, NStrip::params::kExpRatioCount - 1);
+    gateExpRatioBtn.setButtonText(NStrip::params::kExpRatioNames[static_cast<size_t>(expRat)]);
+    gateExpRatioBtn.setToggleState(expOn && expRat > 0, juce::dontSendNotification);
+    gateExpRatioBtn.setAlpha(expOn ? 1.0f : 0.45f);
 
     const int eqV = std::clamp(static_cast<int>(std::lround(getParamPlain(state, NStrip::params::eqVoicing, 0.0f))), 0, NStrip::params::kEqVoicingCount - 1);
     for (int i = 0; i < NStrip::params::kEqVoicingCount; ++i)
         eqVoicingBtns[i].setToggleState(i == eqV, juce::dontSendNotification);
+
+    auto refreshPlace = [&](juce::TextButton& btn, const char* id) {
+        const int pl = std::clamp(static_cast<int>(std::lround(getParamPlain(state, id, 0.0f))), 0, NStrip::params::kEqPlacementCount - 1);
+        btn.setButtonText(NStrip::params::kEqPlacementNames[static_cast<size_t>(pl)]);
+        btn.getProperties().set("accent", pl == 1 ? "eab354" : "4ea8e8");
+        btn.setToggleState(pl > 0, juce::dontSendNotification);
+    };
+    refreshPlace(lfPlaceBtn,  NStrip::params::lfPlacement);
+    refreshPlace(lmfPlaceBtn, NStrip::params::lmfPlacement);
+    refreshPlace(hmfPlaceBtn, NStrip::params::hmfPlacement);
+    refreshPlace(hfPlaceBtn,  NStrip::params::hfPlacement);
 
     const auto vm = oledDisplay->getViewMode();
     oledEqBtn.setToggleState(vm == StripOledDisplay::viewEqRta, juce::dontSendNotification);
@@ -1106,6 +1146,7 @@ void NStripAudioProcessorEditor::resized()
     undoBtn.setBounds(636, 11, 48, 26);
     redoBtn.setBounds(688, 11, 48, 26);
 
+    scListenBtn.setBounds(752, 11, 74, 26);
     deltaBtn.setBounds(832, 11, 56, 26);
     clipBtn.setBounds(894, 11, 52, 26);
     autoGainBtn.setBounds(952, 11, 54, 26);
@@ -1218,24 +1259,27 @@ void NStripAudioProcessorEditor::resized()
     }
 
     // Gate / Expander Card internals (w: 404, h: 192)
-    gateInBtn.setBounds(gateCard.getX() + 144, gateCard.getY() + 7, 36, 20);
-    gateExpBtn.setBounds(gateCard.getRight() - 118, gateCard.getY() + 7, 56, 20);
-    gateInvBtn.setBounds(gateCard.getRight() - 56, gateCard.getY() + 7, 48, 20);
+    gateInBtn.setBounds(gateCard.getX() + 104, gateCard.getY() + 7, 34, 20);
+    gateExpBtn.setBounds(gateCard.getRight() - 160, gateCard.getY() + 7, 48, 20);
+    gateExpRatioBtn.setBounds(gateCard.getRight() - 108, gateCard.getY() + 7, 44, 20);
+    gateInvBtn.setBounds(gateCard.getRight() - 60, gateCard.getY() + 7, 50, 20);
 
     {
-        const int colW = gateCard.getWidth() / 3;
+        const int colW = gateCard.getWidth() / 4;
         const int r1y = gateCard.getY() + 44;
         const int r2y = gateCard.getY() + 122;
-        const int ks = 50;
+        const int ks = 48;
         auto place = [&](juce::Slider& s, int col, int y) {
             const int cx = gateCard.getX() + col * colW + colW / 2;
             s.setBounds(cx - ks / 2, y, ks, ks);
         };
-        place(gateThreshSlider,  0, r1y);
-        place(gateRangeSlider,   1, r1y);
-        place(gateAttackSlider,  2, r1y);
-        place(gateHoldSlider,    0, r2y);
-        place(gateReleaseSlider, 1, r2y);
+        place(gateThreshSlider,     0, r1y);
+        place(gateRangeSlider,      1, r1y);
+        place(gateAttackSlider,     2, r1y);
+        place(gateLookaheadSlider,  3, r1y);
+        place(gateHoldSlider,       0, r2y);
+        place(gateReleaseSlider,    1, r2y);
+        place(gateHysteresisSlider, 2, r2y);
     }
 
     // Bottom Deck (y: 486..708, h: 222) — 4-Band Console EQ
@@ -1260,6 +1304,7 @@ void NStripAudioProcessorEditor::resized()
     eqAirSlider.setBounds(eqMasterCard.getRight() - 60, eqMasterCard.getY() + 138, 48, 48);
 
     // LF Band Card
+    lfPlaceBtn.setBounds(eqBandCards[0].getRight() - 134, eqBandCards[0].getY() + 8, 34, 20);
     lfEnableBtn.setBounds(eqBandCards[0].getRight() - 94, eqBandCards[0].getY() + 8, 38, 20);
     lfBellBtn.setBounds(eqBandCards[0].getRight() - 50, eqBandCards[0].getY() + 8, 42, 20);
     lfGainSlider.setBounds(eqBandCards[0].getX() + 42, eqBandCards[0].getY() + 46, 56, 56);
@@ -1268,6 +1313,7 @@ void NStripAudioProcessorEditor::resized()
     lfDynRangeSlider.setBounds(eqBandCards[0].getRight() - 92, eqBandCards[0].getY() + 154, 42, 42);
 
     // LMF Band Card
+    lmfPlaceBtn.setBounds(eqBandCards[1].getRight() - 88, eqBandCards[1].getY() + 8, 34, 20);
     lmfEnableBtn.setBounds(eqBandCards[1].getRight() - 48, eqBandCards[1].getY() + 8, 40, 20);
     lmfGainSlider.setBounds(eqBandCards[1].getX() + 18, eqBandCards[1].getY() + 48, 54, 54);
     lmfFreqSlider.setBounds(eqBandCards[1].getCentreX() - 27, eqBandCards[1].getY() + 48, 54, 54);
@@ -1276,6 +1322,7 @@ void NStripAudioProcessorEditor::resized()
     lmfDynRangeSlider.setBounds(eqBandCards[1].getRight() - 92, eqBandCards[1].getY() + 154, 42, 42);
 
     // HMF Band Card
+    hmfPlaceBtn.setBounds(eqBandCards[2].getRight() - 88, eqBandCards[2].getY() + 8, 34, 20);
     hmfEnableBtn.setBounds(eqBandCards[2].getRight() - 48, eqBandCards[2].getY() + 8, 40, 20);
     hmfGainSlider.setBounds(eqBandCards[2].getX() + 18, eqBandCards[2].getY() + 48, 54, 54);
     hmfFreqSlider.setBounds(eqBandCards[2].getCentreX() - 27, eqBandCards[2].getY() + 48, 54, 54);
@@ -1284,6 +1331,7 @@ void NStripAudioProcessorEditor::resized()
     hmfDynRangeSlider.setBounds(eqBandCards[2].getRight() - 92, eqBandCards[2].getY() + 154, 42, 42);
 
     // HF Band Card
+    hfPlaceBtn.setBounds(eqBandCards[3].getRight() - 134, eqBandCards[3].getY() + 8, 34, 20);
     hfEnableBtn.setBounds(eqBandCards[3].getRight() - 94, eqBandCards[3].getY() + 8, 38, 20);
     hfBellBtn.setBounds(eqBandCards[3].getRight() - 50, eqBandCards[3].getY() + 8, 42, 20);
     hfGainSlider.setBounds(eqBandCards[3].getX() + 42, eqBandCards[3].getY() + 46, 56, 56);
@@ -1350,7 +1398,7 @@ void NStripAudioProcessorEditor::paint(juce::Graphics& g)
     drawCard(g, meterCard,   "");
     drawCard(g, filterCard,  "INPUT FILTERS");
     drawCard(g, compCard,    "COMP", kAmber);
-    drawCard(g, gateCard,    "GATE / EXPANDER", kCyan);
+    drawCard(g, gateCard,    "GATE / EXP", kCyan);
     drawCard(g, eqMasterCard, "EQ STAGE");
 
     drawCard(g, eqBandCards[0], "LF",  kCoral);
@@ -1418,12 +1466,12 @@ void NStripAudioProcessorEditor::paint(juce::Graphics& g)
         }
     }
 
-    // Gate GR Mini-Meter in the 6th slot of Gate Card (bottom-right)
+    // Gate GR Mini-Meter in the 8th slot of Gate Card (bottom-right)
     {
-        const int colW = gateCard.getWidth() / 3;
-        const int gx = gateCard.getX() + 2 * colW + 14;
+        const int colW = gateCard.getWidth() / 4;
+        const int gx = gateCard.getX() + 3 * colW + 10;
         const int gy = gateCard.getY() + 122;
-        const int gw = colW - 28;
+        const int gw = colW - 20;
         g.setFont(juce::FontOptions(9.0f, juce::Font::bold));
         g.setColour(kTextMuted);
         g.drawText("GATE ATTEN", gx, gy - 14, gw, 13, juce::Justification::centred);
@@ -1468,11 +1516,13 @@ void NStripAudioProcessorEditor::paint(juce::Graphics& g)
     drawKnobReadout(g, compScHpfSlider,   "SC HPF",  fmtFreq(compScHpfSlider.getValue()));
     drawKnobReadout(g, compMixSlider,     "MIX",     fmtPct(compMixSlider.getValue()));
 
-    drawKnobReadout(g, gateThreshSlider,  "THRESH",  fmtDb(gateThreshSlider.getValue(), false));
-    drawKnobReadout(g, gateRangeSlider,   "RANGE",   fmtDb(gateRangeSlider.getValue(), false));
-    drawKnobReadout(g, gateAttackSlider,  "ATTACK",  fmtMs(gateAttackSlider.getValue()));
-    drawKnobReadout(g, gateHoldSlider,    "HOLD",    fmtMs(gateHoldSlider.getValue()));
-    drawKnobReadout(g, gateReleaseSlider, "RELEASE", fmtMs(gateReleaseSlider.getValue()));
+    drawKnobReadout(g, gateThreshSlider,     "THRESH",  fmtDb(gateThreshSlider.getValue(), false));
+    drawKnobReadout(g, gateRangeSlider,      "RANGE",   fmtDb(gateRangeSlider.getValue(), false));
+    drawKnobReadout(g, gateAttackSlider,     "ATTACK",  fmtMs(gateAttackSlider.getValue()));
+    drawKnobReadout(g, gateLookaheadSlider,  "LOOKAH",  fmtMs(gateLookaheadSlider.getValue()));
+    drawKnobReadout(g, gateHoldSlider,       "HOLD",    fmtMs(gateHoldSlider.getValue()));
+    drawKnobReadout(g, gateReleaseSlider,    "RELEASE", fmtMs(gateReleaseSlider.getValue()));
+    drawKnobReadout(g, gateHysteresisSlider, "HYST",    fmtDb(gateHysteresisSlider.getValue(), false));
 
     drawKnobReadout(g, eqScaleSlider, "SCALE", fmtPct(eqScaleSlider.getValue()));
     drawKnobReadout(g, eqAirSlider,   "AIR",   fmtDb(eqAirSlider.getValue()));

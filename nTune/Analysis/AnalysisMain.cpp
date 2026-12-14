@@ -465,6 +465,159 @@ int main(int argc, char* argv[])
                   << "Hz, outEst=" << outFreq << "Hz\n";
     }
 
+    // Gate 8: Live Mode Low-Latency (~10-15 ms @ 48 kHz) + Clean Pitch Shifting
+    {
+        NTuneAudioProcessor proc;
+        proc.prepareToPlay(sr, blockSize);
+        setParam(proc.getState(), NTune::params::kPower, 1.0f);
+        setParam(proc.getState(), NTune::params::kLiveMode, 1.0f);
+        setParam(proc.getState(), NTune::params::kKey, 0.0f);
+        setParam(proc.getState(), NTune::params::kScale, 1.0f); // C Major
+        setParam(proc.getState(), NTune::params::kRetuneSpeed, 0.0f);
+        setParam(proc.getState(), NTune::params::kHumanize, 0.0f);
+        setParam(proc.getState(), NTune::params::kVibrato, 0.0f);
+        setParam(proc.getState(), NTune::params::kMix, 100.0f);
+
+        juce::AudioBuffer<float> buf(2, blockSize);
+        juce::AudioBuffer<float> capture(2, blockSize * 8);
+        juce::MidiBuffer midi;
+        double ph = 0.0;
+        for (int blk = 0; blk < 40; ++blk)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float s = 0.5f * static_cast<float>(std::sin(ph));
+                ph += 2.0 * juce::MathConstants<double>::pi * 453.0 / sr;
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            proc.processBlock(buf, midi);
+            if (blk >= 32)
+            {
+                const int off = (blk - 32) * blockSize;
+                capture.copyFrom(0, off, buf, 0, 0, blockSize);
+                capture.copyFrom(1, off, buf, 1, 0, blockSize);
+            }
+        }
+        const int liveLat = proc.getDsp().getLatencySamples();
+        const double outFreq = estimateDominantFreq(capture, sr);
+        const bool pass8 = checkFinite(capture)
+                        && liveLat >= 512 && liveLat <= 768
+                        && std::abs(outFreq - 440.0) < 8.0;
+        allPassed &= pass8;
+        std::cout << "[Gate 8] Live Mode Low-Latency: " << (pass8 ? "PASS" : "FAIL")
+                  << " | latency=" << liveLat << " smp (" << std::setprecision(2) << (liveLat * 1000.0 / sr)
+                  << " ms), outEst=" << outFreq << "Hz\n";
+    }
+
+    // Gate 9: MIDI Input Target Mode (Monophonic Last-Note Priority)
+    {
+        NTuneAudioProcessor proc;
+        proc.prepareToPlay(sr, blockSize);
+        setParam(proc.getState(), NTune::params::kPower, 1.0f);
+        setParam(proc.getState(), NTune::params::kMidiTarget, 1.0f);
+        setParam(proc.getState(), NTune::params::kRetuneSpeed, 0.0f);
+        setParam(proc.getState(), NTune::params::kHumanize, 0.0f);
+        setParam(proc.getState(), NTune::params::kVibrato, 0.0f);
+        setParam(proc.getState(), NTune::params::kMix, 100.0f);
+
+        juce::AudioBuffer<float> buf(2, blockSize);
+        juce::MidiBuffer midi;
+        double ph = 0.0;
+        for (int blk = 0; blk < 30; ++blk)
+        {
+            midi.clear();
+            if (blk == 0)
+            {
+                midi.addEvent(juce::MidiMessage::noteOn(1, 64, 0.8f), 0); // E4
+                midi.addEvent(juce::MidiMessage::noteOn(1, 72, 0.9f), 4); // C5 (last-note wins)
+            }
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float s = 0.5f * static_cast<float>(std::sin(ph));
+                ph += 2.0 * juce::MathConstants<double>::pi * 440.0 / sr;
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            proc.processBlock(buf, midi);
+        }
+        const auto m = proc.getDsp().getMeterSnapshot();
+        const bool pass9 = checkFinite(buf)
+                        && m.midiActive && m.midiNote == 72
+                        && std::abs(m.targetHz - 523.25) < 2.0;
+        allPassed &= pass9;
+        std::cout << "[Gate 9] MIDI Target Override: " << (pass9 ? "PASS" : "FAIL")
+                  << " | midiNote=" << m.midiNote << ", targetHz=" << std::setprecision(2) << m.targetHz << "Hz\n";
+    }
+
+    // Gate 10: Auto Key Detect (C Major phrase -> Key=0, Scale=1)
+    {
+        NTuneAudioProcessor proc;
+        proc.prepareToPlay(sr, blockSize);
+        setParam(proc.getState(), NTune::params::kPower, 1.0f);
+
+        const std::array<double, 6> phraseHz { 261.63, 329.63, 392.00, 261.63, 293.66, 392.00 }; // C4 E4 G4 C4 D4 G4
+        juce::AudioBuffer<float> buf(2, blockSize);
+        juce::MidiBuffer midi;
+        double ph = 0.0;
+        for (size_t n = 0; n < phraseHz.size(); ++n)
+        {
+            for (int blk = 0; blk < 16; ++blk)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float s = 0.45f * static_cast<float>(std::sin(ph));
+                    ph += 2.0 * juce::MathConstants<double>::pi * phraseHz[n] / sr;
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                }
+                proc.processBlock(buf, midi);
+            }
+        }
+        int detKey = -1, detScale = -1;
+        const bool ok = proc.getDsp().detectKeyAndScale(detKey, detScale);
+        const bool pass10 = ok && detKey == 0 && detScale == 1;
+        allPassed &= pass10;
+        std::cout << "[Gate 10] Auto Key Detect: " << (pass10 ? "PASS" : "FAIL")
+                  << " | detected=" << (ok ? NTune::params::kKeyNames[static_cast<size_t>(detKey)] : "--")
+                  << " " << (ok ? NTune::params::kScaleNames[static_cast<size_t>(detScale)] : "--") << "\n";
+    }
+
+    // Gate 11: A4 Reference Calibration (432 Hz)
+    {
+        NTuneAudioProcessor proc;
+        proc.prepareToPlay(sr, blockSize);
+        setParam(proc.getState(), NTune::params::kPower, 1.0f);
+        setParam(proc.getState(), NTune::params::kRefPitch, 432.0f);
+        setParam(proc.getState(), NTune::params::kScale, 0.0f); // Chromatic
+        setParam(proc.getState(), NTune::params::kRetuneSpeed, 0.0f);
+        setParam(proc.getState(), NTune::params::kHumanize, 0.0f);
+        setParam(proc.getState(), NTune::params::kVibrato, 0.0f);
+
+        juce::AudioBuffer<float> buf(2, blockSize);
+        juce::MidiBuffer midi;
+        double ph = 0.0;
+        for (int blk = 0; blk < 30; ++blk)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float s = 0.5f * static_cast<float>(std::sin(ph));
+                ph += 2.0 * juce::MathConstants<double>::pi * 432.0 / sr;
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            proc.processBlock(buf, midi);
+        }
+        const auto m = proc.getDsp().getMeterSnapshot();
+        const bool pass11 = checkFinite(buf)
+                         && std::abs(m.targetHz - 432.0) < 2.0
+                         && std::abs(m.centsError) < 5.0f;
+        allPassed &= pass11;
+        std::cout << "[Gate 11] A4 Ref Calibration (432 Hz): " << (pass11 ? "PASS" : "FAIL")
+                  << " | targetHz=" << std::setprecision(2) << m.targetHz
+                  << "Hz, centsErr=" << m.centsError << "ct\n";
+    }
+
     std::cout << "======================================\n";
     std::cout << "OVERALL: " << (allPassed ? "ALL GATES PASSED" : "FAILED") << "\n";
     return allPassed ? 0 : 1;

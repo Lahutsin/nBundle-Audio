@@ -223,32 +223,133 @@ int runSelfTests()
         }
     }
 
-    // Test 3: Reference Player A/B crossfade & loudness match
+    // Test 3: Reference Player A/B isolation (must NOT pollute Live Integrated LUFS or Max True Peak!)
     {
-        juce::AudioBuffer<float> refBuf(2, static_cast<int>(sr * 2.0));
-        for (int i = 0; i < refBuf.getNumSamples(); ++i)
-        {
-            const float s = 0.5f * std::sin(2.0f * juce::MathConstants<float>::pi * 500.0f * static_cast<float>(i) / static_cast<float>(sr));
-            refBuf.setSample(0, i, s);
-            refBuf.setSample(1, i, s);
-        }
-        proc.getDspMutable().loadReferenceBuffer("TestRef.wav", refBuf, sr);
-        setParam(proc.getState(), NMeter::params::refAb, 1.0f);
+        proc.getDspMutable().reset();
+        setParam(proc.getState(), NMeter::params::refAb, 0.0f);
         setParam(proc.getState(), NMeter::params::refMatch, 0.0f);
 
         juce::AudioBuffer<float> buf(2, blockSize);
         juce::MidiBuffer midi;
-        buf.clear();
+        const float liveAmp = static_cast<float>(std::pow(10.0, -14.0 / 20.0));
+        int64_t idx = 0;
+        for (int b = 0; b < 320; ++b) // ~3.4 s live -14 dBFS
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float s = liveAmp * std::sin(2.0f * juce::MathConstants<float>::pi * 1000.0f * static_cast<float>(idx++) / static_cast<float>(sr));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            proc.processBlock(buf, midi);
+        }
+        const auto liveBefore = proc.getDsp().getMeterSnapshot();
+
+        // Load a much louder (-1 dBFS) reference track and audition it via REF A/B
+        juce::AudioBuffer<float> refBuf(2, static_cast<int>(sr * 4.0));
+        const float refAmp = static_cast<float>(std::pow(10.0, -1.0 / 20.0));
+        for (int i = 0; i < refBuf.getNumSamples(); ++i)
+        {
+            const float s = refAmp * std::sin(2.0f * juce::MathConstants<float>::pi * 500.0f * static_cast<float>(i) / static_cast<float>(sr));
+            refBuf.setSample(0, i, s);
+            refBuf.setSample(1, i, s);
+        }
+        proc.getDspMutable().loadReferenceBuffer("LoudRef.wav", refBuf, sr);
+        // Reload a second time to exercise retiredRefTracks memory cleanup
+        proc.getDspMutable().loadReferenceBuffer("LoudRef2.wav", refBuf, sr);
+
+        setParam(proc.getState(), NMeter::params::refAb, 1.0f);
+        float refOutPeak = 0.0f;
+        for (int b = 0; b < 80; ++b)
+        {
+            buf.clear();
+            proc.processBlock(buf, midi);
+            refOutPeak = std::max(refOutPeak, buf.getMagnitude(0, blockSize));
+        }
+        const auto duringRef = proc.getDsp().getMeterSnapshot();
+
+        // Switch back to LIVE MIX and verify Live Integrated LUFS & Max TP were NOT polluted
+        setParam(proc.getState(), NMeter::params::refAb, 0.0f);
         for (int b = 0; b < 10; ++b)
         {
             buf.clear();
             proc.processBlock(buf, midi);
         }
-        float peak = buf.getMagnitude(0, blockSize);
-        std::cout << "[Test 3: Reference A/B Output] Peak=" << peak << "\n";
-        if (peak < 0.4f)
+        const auto liveAfter = proc.getDsp().getMeterSnapshot();
+
+        std::cout << "[Test 3: REF A/B Isolation] RefOutPeak=" << refOutPeak
+                  << " LiveI_Before=" << liveBefore.integratedLufs
+                  << " LiveI_After=" << liveAfter.integratedLufs
+                  << " LiveTP_Before=" << liveBefore.maxTruePeakDb
+                  << " LiveTP_After=" << liveAfter.maxTruePeakDb
+                  << " RefTP=" << duringRef.maxTruePeakDb << "\n";
+
+        if (refOutPeak < 0.75f || !duringRef.monitoringRef)
         {
             std::cerr << "FAIL: Reference A/B did not output reference audio!\n";
+            return 1;
+        }
+        if (std::abs(liveAfter.integratedLufs - liveBefore.integratedLufs) > 0.25f
+            || std::abs(liveAfter.maxTruePeakDb - liveBefore.maxTruePeakDb) > 0.25f)
+        {
+            std::cerr << "FAIL: REF A/B polluted Live Mix Integrated LUFS or Max True Peak!\n";
+            return 1;
+        }
+    }
+
+    // Test 4: EBU R128 LRA + True Peak Ceiling Over Counter + 4096-pt M/S FFT + History + Seek/Loop
+    {
+        proc.getDspMutable().reset();
+        setParam(proc.getState(), NMeter::params::refAb, 0.0f);
+        setParam(proc.getState(), NMeter::params::tpCeiling, 0.0f); // -1.0 dBTP
+
+        juce::AudioBuffer<float> buf(2, blockSize);
+        juce::MidiBuffer midi;
+        int64_t idx = 0;
+        // 4 seconds quiet (-22 dBFS) followed by 4 seconds loud (-0.2 dBFS, exceeding -1.0 dBTP ceiling)
+        const int blocksPerSeg = static_cast<int>((4.0 * sr) / blockSize);
+        for (int seg = 0; seg < 2; ++seg)
+        {
+            const float amp = (seg == 0) ? static_cast<float>(std::pow(10.0, -22.0 / 20.0))
+                                         : static_cast<float>(std::pow(10.0, -0.2 / 20.0));
+            for (int b = 0; b < blocksPerSeg; ++b)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float t = static_cast<float>(idx++) / static_cast<float>(sr);
+                    const float l = amp * std::sin(2.0f * juce::MathConstants<float>::pi * 800.0f * t);
+                    const float r = amp * 0.7f * std::sin(2.0f * juce::MathConstants<float>::pi * 800.0f * t + 0.4f);
+                    buf.setSample(0, i, l);
+                    buf.setSample(1, i, r);
+                }
+                proc.processBlock(buf, midi);
+                for (int ch = 0; ch < 2; ++ch)
+                    for (int i = 0; i < blockSize; ++i)
+                        if (!std::isfinite(buf.getSample(ch, i)))
+                        {
+                            std::cerr << "FAIL: NaN/Inf detected in output!\n";
+                            return 1;
+                        }
+            }
+        }
+
+        const auto m = proc.getDsp().getMeterSnapshot();
+        NMeter::VisualSnapshot vis;
+        proc.getDspMutable().pullVisualData(vis, 4.5f, 1, true, true);
+
+        // Exercise seek & loop A/B
+        proc.getDspMutable().setRefLoopA(0.25f);
+        proc.getDspMutable().setRefLoopB(0.50f);
+        proc.getDspMutable().seekReference(0.30f);
+
+        std::cout << "[Test 4: LRA / Overs / 4096 M/S FFT / History] LRA=" << m.lraLu
+                  << " LU, Overs=" << m.tpOverCount
+                  << ", HistoryPts=" << vis.historyCount
+                  << ", HasSide=" << (vis.hasSideSpectrum ? 1 : 0) << "\n";
+
+        if (m.lraLu < 2.0f || m.tpOverCount == 0 || vis.historyCount < 20 || !vis.hasSideSpectrum)
+        {
+            std::cerr << "FAIL: LRA, Over Counter, History, or M/S FFT check failed!\n";
             return 1;
         }
     }

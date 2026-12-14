@@ -205,6 +205,18 @@ void LayerParamReader::read (LayerSnapshot& o) const noexcept
         o.msegTime[m] = f();
         o.msegDivision[m] = (MsegDivision) e();
     }
+
+    o.dds1WaveScan = (Dds1WaveScan) e();
+    o.dds1WarpMode = (Dds1WarpMode) e();
+    o.dds1Warp = f();
+    o.monoPriority = (MonoPriority) e();
+    o.arpEnabled = b();
+    o.arpLatch = b();
+    o.arpMode = (ArpMode) e();
+    o.arpOctaves = e();
+    o.arpDivision = (ArpDivision) e();
+    o.arpGate = f();
+    o.arpSwing = f();
     jassert (idx == values.size());
 }
 
@@ -273,6 +285,8 @@ float* LayerSnapshot::floatField (int specIndex) noexcept
             { pid::flangerRate, offsetof (S, flangerRate) }, { pid::flangerDepth, offsetof (S, flangerDepth) },
             { pid::flangerFeedback, offsetof (S, flangerFeedback) }, { pid::flangerMix, offsetof (S, flangerMix) },
             { pid::eqLowQ, offsetof (S, eqLowQ) }, { pid::eqHighQ, offsetof (S, eqHighQ) },
+            { pid::dds1Warp, offsetof (S, dds1Warp) },
+            { pid::arpGate, offsetof (S, arpGate) }, { pid::arpSwing, offsetof (S, arpSwing) },
         };
         for (const auto& [suffix, offset] : fields)
         {

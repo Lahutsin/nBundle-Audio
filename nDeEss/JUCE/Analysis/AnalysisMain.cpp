@@ -188,10 +188,138 @@ int main(int argc, char* argv[])
     std::cout << "[Relative Auto] Quiet GR: " << (quietRef - quietOut)
               << " dB | Loud GR: " << (loudRef - loudOut) << " dB\n";
 
-    // 4. Latency check
+    // 4. Latency check (constant on bypass)
     setParam(state, NDeEss::params::lookahead, 2.0f);
-    processTone(1000.0, 0.1, 2);
-    std::cout << "[Lookahead] 2.0 ms -> Latency: " << proc.getLatencySamples() << " samples\n";
+    setParam(state, NDeEss::params::bypass, 0.0f);
+    processTone(1000.0, 0.1, 4);
+    const int activeLat = proc.getDsp().getLatencySamples();
+    setParam(state, NDeEss::params::bypass, 1.0f);
+    processTone(1000.0, 0.1, 4);
+    const int bypassLat = proc.getDsp().getLatencySamples();
+    setParam(state, NDeEss::params::bypass, 0.0f);
+    std::cout << "[Lookahead] 2.0 ms -> Active Latency: " << activeLat
+              << " smp | Bypass Latency: " << bypassLat << " smp\n";
+
+    // 5. Overlap-Normalized 16-Band Resonance Bank cap check
+    proc.setCurrentProgram(6); // Resonance 16-Band
+    setParam(state, NDeEss::params::freq, 5000.0f);
+    setParam(state, NDeEss::params::width, 1.5f);
+    setParam(state, NDeEss::params::threshold, -36.0f);
+    setParam(state, NDeEss::params::range, 8.0f);
+    setParam(state, NDeEss::params::relative, 0.0f);
+    {
+        juce::AudioBuffer<float> buf(2, blockSize);
+        double inSum = 0.0, outSum = 0.0;
+        int64_t idx = 0;
+        const std::array<double, 5> freqs { 3600.0, 4300.0, 5000.0, 5800.0, 6700.0 };
+        for (int b = 0; b < 32; ++b)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                double s = 0.0;
+                const double t = static_cast<double>(idx++) / sr;
+                for (double f : freqs)
+                    s += 0.08 * std::sin(juce::MathConstants<double>::twoPi * f * t);
+                buf.setSample(0, i, static_cast<float>(s));
+                buf.setSample(1, i, static_cast<float>(s));
+                if (b >= 24) inSum += s * s;
+            }
+            proc.processBlock(buf, midi);
+            if (b >= 24)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const double y = buf.getSample(0, i);
+                    outSum += y * y;
+                }
+            }
+        }
+        const double totalAttenDb = 10.0 * std::log10(std::max(1.0e-12, inSum) / std::max(1.0e-12, outSum));
+        std::cout << "[Resonance Overlap-Norm] 5-Tone Cluster Atten: " << totalAttenDb
+                  << " dB (Max Range: 8.00 dB)\n";
+    }
+
+    // 6. Mid/Side Channel Mode (MID tames center vocal, preserves wide side)
+    proc.setCurrentProgram(12); // Master Bus Air Polish
+    setParam(state, NDeEss::params::channelMode, static_cast<float>(NDeEss::params::kChMid));
+    setParam(state, NDeEss::params::freq, 6500.0f);
+    setParam(state, NDeEss::params::threshold, -28.0f);
+    setParam(state, NDeEss::params::range, 10.0f);
+    setParam(state, NDeEss::params::relative, 0.0f);
+    {
+        juce::AudioBuffer<float> buf(2, blockSize);
+        double midInSq = 0.0, midOutSq = 0.0, sideInSq = 0.0, sideOutSq = 0.0;
+        int64_t idx = 0;
+        for (int b = 0; b < 28; ++b)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const double t = static_cast<double>(idx++) / sr;
+                const double mSig = 0.25 * std::sin(juce::MathConstants<double>::twoPi * 6500.0 * t);
+                const double sSig = 0.20 * std::sin(juce::MathConstants<double>::twoPi * 8200.0 * t);
+                buf.setSample(0, i, static_cast<float>(mSig + sSig));
+                buf.setSample(1, i, static_cast<float>(mSig - sSig));
+                if (b >= 20) { midInSq += mSig * mSig; sideInSq += sSig * sSig; }
+            }
+            proc.processBlock(buf, midi);
+            if (b >= 20)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const double yL = buf.getSample(0, i);
+                    const double yR = buf.getSample(1, i);
+                    const double mOut = 0.5 * (yL + yR);
+                    const double sOut = 0.5 * (yL - yR);
+                    midOutSq += mOut * mOut;
+                    sideOutSq += sOut * sOut;
+                }
+            }
+        }
+        const double midAtten  = 10.0 * std::log10(std::max(1.0e-12, midInSq) / std::max(1.0e-12, midOutSq));
+        const double sideAtten = 10.0 * std::log10(std::max(1.0e-12, sideInSq) / std::max(1.0e-12, sideOutSq));
+        std::cout << "[M/S MID Mode] Center Atten: " << midAtten << " dB | Side Atten: " << sideAtten << " dB\n";
+    }
+
+    // 7. Voiced / Sibilance Discriminator in VOCAL Relative mode
+    proc.setCurrentProgram(0); // Vocal
+    setParam(state, NDeEss::params::channelMode, static_cast<float>(NDeEss::params::kChStereo));
+    setParam(state, NDeEss::params::freq, 6500.0f);
+    setParam(state, NDeEss::params::threshold, -20.0f);
+    setParam(state, NDeEss::params::range, 12.0f);
+    setParam(state, NDeEss::params::relative, 1.0f);
+    {
+        // Bright sung vowel (strong 250/500/900 Hz formants + moderate 6.5 kHz upper harmonic)
+        juce::AudioBuffer<float> buf(2, blockSize);
+        int64_t idx = 0;
+        float vowelGr = 0.0f;
+        for (int b = 0; b < 24; ++b)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const double t = static_cast<double>(idx++) / sr;
+                const double s = 0.22 * std::sin(juce::MathConstants<double>::twoPi * 260.0 * t)
+                               + 0.16 * std::sin(juce::MathConstants<double>::twoPi * 520.0 * t)
+                               + 0.12 * std::sin(juce::MathConstants<double>::twoPi * 900.0 * t)
+                               + 0.08 * std::sin(juce::MathConstants<double>::twoPi * 6500.0 * t);
+                buf.setSample(0, i, static_cast<float>(s));
+                buf.setSample(1, i, static_cast<float>(s));
+            }
+            proc.processBlock(buf, midi);
+            vowelGr = proc.getDsp().getMeters().currentGrDb;
+        }
+        // Unvoiced sibilant (6.5 kHz focus, no low-mid formants)
+        processTone(6500.0, 0.20, 24);
+        const float sibGr = proc.getDsp().getMeters().currentGrDb;
+        std::cout << "[Vocal Voiced Guard] Sung Vowel GR: " << vowelGr
+                  << " dB | Unvoiced Sibilant GR: " << sibGr << " dB\n";
+    }
+
+    // 8. SC Listen check & NaN/Inf sweep
+    setParam(state, NDeEss::params::scListen, 1.0f);
+    const double scLowDb  = processTone(200.0, 0.25, 12);
+    const double scBandDb = processTone(6500.0, 0.25, 12);
+    setParam(state, NDeEss::params::scListen, 0.0f);
+    std::cout << "[SC Listen] 200 Hz: " << scLowDb << " dBFS | 6.5 kHz: " << scBandDb << " dBFS\n";
 
     std::cout << "\nAll nDeEss DSP checks complete.\n";
     return 0;

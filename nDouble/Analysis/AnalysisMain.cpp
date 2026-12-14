@@ -419,5 +419,224 @@ int main(int argc, char* argv[])
              + " preDelayMs=" + std::to_string(snap.preDelayMs));
     }
 
+    // Gate 9: Harmony Mode in 2 VOICES mode (+12 ST & OCT +/-)
+    {
+        auto run2VHarmony = [](int harmonyIdx, NDouble::MeterSnapshot& snapOut)
+        {
+            NDoubleAudioProcessor proc;
+            proc.prepareToPlay(48000.0, 512);
+            auto& st = proc.getState();
+            setParam(st, NDouble::params::kPower, 1.0f);
+            setParam(st, NDouble::params::kVoices, 0.0f); // 2 VOICES
+            setParam(st, NDouble::params::kHarmonyMode, static_cast<float>(harmonyIdx));
+            setParam(st, NDouble::params::kDetune, 0.0f);
+            setParam(st, NDouble::params::kModulation, 0.0f);
+            setParam(st, NDouble::params::kKillDry, 1.0f);
+            setParam(st, NDouble::params::kMix, 100.0f);
+
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            std::vector<float> out;
+            out.reserve(24 * 512);
+            double ph = 0.0;
+            for (int b = 0; b < 24; ++b)
+            {
+                for (int i = 0; i < 512; ++i)
+                {
+                    const float s = 0.35f * std::sin(2.0f * juce::MathConstants<float>::pi * 220.0f * static_cast<float>(ph++) / 48000.0f);
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                }
+                proc.processBlock(buf, midi);
+                if (!checkFinite(buf))
+                    return std::vector<float>{};
+                for (int i = 0; i < 512; ++i)
+                    out.push_back(buf.getSample(0, i));
+            }
+            snapOut = proc.getDsp().getMeterSnapshot();
+            return out;
+        };
+
+        NDouble::MeterSnapshot snapUni, snapOctUp, snapOctSplit;
+        const auto yUni = run2VHarmony(0, snapUni);
+        const auto yOctUp = run2VHarmony(1, snapOctUp);
+        const auto yOctSplit = run2VHarmony(3, snapOctSplit);
+
+        double diff = 0.0;
+        if (yUni.size() == yOctUp.size() && yUni.size() > 4096)
+        {
+            for (size_t i = 4096; i < yUni.size(); ++i)
+                diff += std::abs(yUni[i] - yOctUp[i]);
+            diff /= static_cast<double>(yUni.size() - 4096);
+        }
+        const bool ok = !yUni.empty() && !yOctUp.empty() && !yOctSplit.empty()
+                     && diff > 0.02
+                     && snapOctUp.voices[0].cents > 1100.0f && snapOctUp.voices[1].cents > 1100.0f
+                     && snapOctSplit.voices[0].cents > 1100.0f && snapOctSplit.voices[1].cents < -1100.0f;
+        gate("2-Voice Harmony Mode", ok,
+             "diff=" + std::to_string(diff)
+             + " L1=" + std::to_string(snapOctSplit.voices[0].cents) + "c"
+             + " R1=" + std::to_string(snapOctSplit.voices[1].cents) + "c");
+    }
+
+    // Gate 10: VOCAL LOCK (PSOLA Formant-Preserving Harmony)
+    {
+        auto runVocalLock = [](bool lockOn, NDouble::MeterSnapshot& snapOut)
+        {
+            NDoubleAudioProcessor proc;
+            proc.prepareToPlay(48000.0, 512);
+            auto& st = proc.getState();
+            setParam(st, NDouble::params::kPower, 1.0f);
+            setParam(st, NDouble::params::kVoices, 0.0f); // 2 VOICES
+            setParam(st, NDouble::params::kHarmonyMode, 1.0f); // +12 ST
+            setParam(st, NDouble::params::kFormantLock, lockOn ? 1.0f : 0.0f);
+            setParam(st, NDouble::params::kDetune, 0.0f);
+            setParam(st, NDouble::params::kModulation, 0.0f);
+            setParam(st, NDouble::params::kKillDry, 1.0f);
+            setParam(st, NDouble::params::kMix, 100.0f);
+
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            std::vector<float> out;
+            out.reserve(32 * 512);
+            double ph = 0.0;
+            for (int b = 0; b < 32; ++b)
+            {
+                for (int i = 0; i < 512; ++i)
+                {
+                    const double t = ph++ / 48000.0;
+                    // Harmonic vocal-like signal (F0 = 200 Hz + formants)
+                    const float s = static_cast<float>(
+                        0.28 * std::sin(2.0 * juce::MathConstants<double>::pi * 200.0 * t)
+                      + 0.16 * std::sin(2.0 * juce::MathConstants<double>::pi * 600.0 * t)
+                      + 0.10 * std::sin(2.0 * juce::MathConstants<double>::pi * 1200.0 * t));
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                }
+                proc.processBlock(buf, midi);
+                if (!checkFinite(buf))
+                    return std::vector<float>{};
+                for (int i = 0; i < 512; ++i)
+                    out.push_back(buf.getSample(0, i));
+            }
+            snapOut = proc.getDsp().getMeterSnapshot();
+            return out;
+        };
+
+        NDouble::MeterSnapshot snapOff, snapOn;
+        const auto yOff = runVocalLock(false, snapOff);
+        const auto yOn = runVocalLock(true, snapOn);
+        double diff = 0.0;
+        double rmsOn = 0.0;
+        if (yOff.size() == yOn.size() && yOn.size() > 8192)
+        {
+            for (size_t i = 8192; i < yOn.size(); ++i)
+            {
+                diff += std::abs(yOff[i] - yOn[i]);
+                rmsOn += static_cast<double>(yOn[i]) * static_cast<double>(yOn[i]);
+            }
+            diff /= static_cast<double>(yOn.size() - 8192);
+            rmsOn = std::sqrt(rmsOn / static_cast<double>(yOn.size() - 8192));
+        }
+        const bool ok = !yOn.empty() && rmsOn > 0.05 && diff > 0.01 && snapOn.vocalLockActive;
+        gate("Vocal Lock PSOLA Harmony", ok,
+             "rmsOn=" + std::to_string(rmsOn) + " diff=" + std::to_string(diff)
+             + " lockActive=" + std::to_string(snapOn.vocalLockActive));
+    }
+
+    // Gate 11: Wet Sibilance Guard (ducks 7.2 kHz sibilant on wet, spares 220 Hz vowel)
+    {
+        auto runSibProbe = [](float freqHz, float sibPct, float& grOut)
+        {
+            NDoubleAudioProcessor proc;
+            proc.prepareToPlay(48000.0, 512);
+            auto& st = proc.getState();
+            setParam(st, NDouble::params::kPower, 1.0f);
+            setParam(st, NDouble::params::kVoices, 1.0f);
+            setParam(st, NDouble::params::kSibGuard, sibPct);
+            setParam(st, NDouble::params::kLpf, 18000.0f);
+            setParam(st, NDouble::params::kKillDry, 1.0f);
+            setParam(st, NDouble::params::kMix, 100.0f);
+
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            double ph = 0.0;
+            double rmsSum = 0.0;
+            for (int b = 0; b < 24; ++b)
+            {
+                for (int i = 0; i < 512; ++i)
+                {
+                    const float s = 0.35f * std::sin(2.0f * juce::MathConstants<float>::pi * freqHz * static_cast<float>(ph++) / 48000.0f);
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                }
+                proc.processBlock(buf, midi);
+                if (!checkFinite(buf))
+                    return -1.0;
+                if (b >= 12)
+                    rmsSum += bufferRms(buf);
+            }
+            grOut = proc.getDsp().getMeterSnapshot().sibGrDb;
+            return rmsSum / 12.0;
+        };
+
+        float grSibOff = 0.0f, grSibOn = 0.0f, grVowelOn = 0.0f;
+        const double rmsSibOff = runSibProbe(7200.0f, 0.0f, grSibOff);
+        const double rmsSibOn  = runSibProbe(7200.0f, 100.0f, grSibOn);
+        const double rmsVowelOff = runSibProbe(220.0f, 0.0f, grSibOff);
+        const double rmsVowelOn  = runSibProbe(220.0f, 100.0f, grVowelOn);
+
+        const bool ok = (rmsSibOn > 0.0) && (rmsSibOn < rmsSibOff * 0.50) && (grSibOn > 5.0f)
+                     && (grVowelOn < 0.5f) && (std::abs(rmsVowelOn - rmsVowelOff) < rmsVowelOff * 0.05);
+        gate("Wet Sibilance Guard", ok,
+             "sibRms0=" + std::to_string(rmsSibOff) + " sibRms100=" + std::to_string(rmsSibOn)
+             + " sibGr=" + std::to_string(grSibOn) + "dB vowelGr=" + std::to_string(grVowelOn) + "dB");
+    }
+
+    // Gate 12: Per-Voice Stage Pan & Trim Offsets
+    {
+        NDoubleAudioProcessor proc;
+        proc.prepareToPlay(48000.0, 512);
+        auto& st = proc.getState();
+        setParam(st, NDouble::params::kPower, 1.0f);
+        setParam(st, NDouble::params::kVoices, 0.0f); // 2 VOICES (L1, R1)
+        setParam(st, NDouble::params::kWidth, 100.0f);
+        setParam(st, NDouble::params::kKillDry, 1.0f);
+        setParam(st, NDouble::params::kMix, 100.0f);
+        // Push both voices right and boost R1 while attenuating L1
+        setParam(st, NDouble::params::kVoicePan[0], 1.0f);
+        setParam(st, NDouble::params::kVoicePan[1], 0.14f);
+        setParam(st, NDouble::params::kVoiceTrim[0], -12.0f);
+        setParam(st, NDouble::params::kVoiceTrim[1], 6.0f);
+
+        juce::AudioBuffer<float> buf(2, 512);
+        juce::MidiBuffer midi;
+        double ph = 0.0;
+        double lEnergy = 0.0, rEnergy = 0.0;
+        bool finiteOk = true;
+        for (int b = 0; b < 24; ++b)
+        {
+            for (int i = 0; i < 512; ++i)
+            {
+                const float s = 0.3f * std::sin(2.0f * juce::MathConstants<float>::pi * 330.0f * static_cast<float>(ph++) / 48000.0f);
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            proc.processBlock(buf, midi);
+            finiteOk = finiteOk && checkFinite(buf);
+            if (b >= 12)
+            {
+                for (int i = 0; i < 512; ++i)
+                {
+                    lEnergy += static_cast<double>(buf.getSample(0, i)) * static_cast<double>(buf.getSample(0, i));
+                    rEnergy += static_cast<double>(buf.getSample(1, i)) * static_cast<double>(buf.getSample(1, i));
+                }
+            }
+        }
+        const bool ok = finiteOk && (rEnergy > lEnergy * 4.0);
+        gate("Per-Voice Stage Pan & Trim", ok,
+             "lE=" + std::to_string(lEnergy) + " rE=" + std::to_string(rEnergy));
+    }
+
     return failures == 0 ? 0 : 1;
 }

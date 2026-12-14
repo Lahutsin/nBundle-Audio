@@ -47,6 +47,8 @@ public:
 
     void noteOn (int note, float velocity, int midiChannel = 1);
     void noteOff (int note, int midiChannel = 1);
+    int nextArpEventSamples (int maxSamples) const noexcept;
+    void advanceArp (int numSamples);
     void setSustain (bool on);
     void polyAftertouch (int note, float value, int midiChannel = 0);
     void setMidiExpression (int midiChannel, float bend, float bendSensitivity, float tuning,
@@ -87,8 +89,15 @@ private:
     bool unitGateOn (int unit) const noexcept;
     int unitNote (int unit) const noexcept;
     uint64_t unitAge (int unit) const noexcept;
+    float unitAmpLevel (int unit) const noexcept;
     int pickUnit() noexcept;
+    int pickMonoNoteIndex() const noexcept;
     int findUnitPlaying (int note, int midiChannel) const noexcept;
+    void noteOnInternal (int note, float velocity, int midiChannel);
+    void noteOffInternal (int note, int midiChannel);
+    void arpReset (bool releaseSounding);
+    void arpTriggerStep();
+    void arpReleaseSounding();
     void startUnit (int unit, int note, float velocity, float pitchOffset, int stackIndex, int stackSize,
                     bool retrigger, int midiChannel = 1);
     void releaseUnit (int unit) noexcept;
@@ -135,6 +144,39 @@ private:
     BinauralMode lastBinaural { BinauralMode::x2 };
     VoiceMode lastVoiceMode { VoiceMode::poly1 };
     int monoUnits { 0 };
+
+    // Per-layer sample-accurate tempo-synced arpeggiator (+ latch/hold), zero heap allocation.
+    struct Arpeggiator
+    {
+        static constexpr int kMaxHeld = 32;
+        static constexpr int kMaxPattern = 128;
+        struct NoteEntry { int note { 60 }; float velocity { 1.0f }; int channel { 1 }; };
+
+        std::array<NoteEntry, kMaxHeld> physical {};
+        int physicalCount { 0 };
+        std::array<NoteEntry, kMaxHeld> latched {};
+        int latchedCount { 0 };
+        std::array<NoteEntry, kMaxPattern> sounding {};
+        int soundingCount { 0 };
+
+        int stepIndex { 0 };
+        int stepParity { 0 };
+        int samplesUntilStep { 0 };
+        int samplesUntilGateOff { -1 };
+        bool running { false };
+        bool wasEnabled { false };
+        bool wasLatch { false };
+        bool latchWaitForNewChord { false };
+
+        void clear() noexcept
+        {
+            physicalCount = latchedCount = soundingCount = 0;
+            stepIndex = stepParity = samplesUntilStep = 0;
+            samplesUntilGateOff = -1;
+            running = latchWaitForNewChord = false;
+        }
+    };
+    Arpeggiator arp;
 
     double hostRate { 44100.0 };
     int maxBlock { 512 };

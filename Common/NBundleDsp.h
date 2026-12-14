@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_events/juce_events.h>
 
 namespace nbundle::dsp
 {
@@ -165,13 +167,13 @@ struct LinkwitzRiley3Band
 {
     Biquad64 lp1a, lp1b, hp1a, hp1b;
     Biquad64 lp2a, lp2b, hp2a, hp2b;
-    Biquad64 apLowA, apLowB; // Allpass phase-match for Low band at fHigh
+    Biquad64 apLowA; // Allpass phase-match for Low band at fHigh
 
     void reset() noexcept
     {
         lp1a.reset(); lp1b.reset(); hp1a.reset(); hp1b.reset();
         lp2a.reset(); lp2b.reset(); hp2a.reset(); hp2b.reset();
-        apLowA.reset(); apLowB.reset();
+        apLowA.reset();
     }
 
     void setCrossovers(double sr, double lowHz, double highHz) noexcept
@@ -198,8 +200,6 @@ struct LinkwitzRiley3Band
         apLowA.b2 = (1.0 + alpha) * inv;
         apLowA.a1 = apLowA.b1;
         apLowA.a2 = apLowA.b0;
-        apLowB.b0 = apLowA.b0; apLowB.b1 = apLowA.b1; apLowB.b2 = apLowA.b2;
-        apLowB.a1 = apLowA.a1; apLowB.a2 = apLowA.a2;
     }
 
     inline void process(double x, double& low, double& mid, double& high) noexcept
@@ -398,5 +398,191 @@ private:
     float gain { 1.0f };
     int holdSamples { 0 };
     std::atomic<uint64_t> trippedCount { 0 };
+};
+
+// Lock-free async latency reporter: call report(samples) from processBlock() safely.
+// Dispatches setLatencySamples() on the JUCE message thread only when latency changes.
+class AsyncLatencyReporter : private juce::AsyncUpdater
+{
+public:
+    explicit AsyncLatencyReporter(juce::AudioProcessor& ownerIn) noexcept
+        : owner(ownerIn) {}
+
+    ~AsyncLatencyReporter() override { cancelPendingUpdate(); }
+
+    void report(int samples) noexcept
+    {
+        const int clamped = std::max(0, samples);
+        const int prev = pendingLatency.exchange(clamped, std::memory_order_acq_rel);
+        if (prev != clamped)
+            triggerAsyncUpdate();
+    }
+
+    void reportImmediate(int samples)
+    {
+        const int clamped = std::max(0, samples);
+        pendingLatency.store(clamped, std::memory_order_release);
+        reportedLatency = clamped;
+        owner.setLatencySamples(clamped);
+    }
+
+private:
+    void handleAsyncUpdate() override
+    {
+        const int target = pendingLatency.load(std::memory_order_acquire);
+        if (target >= 0 && target != reportedLatency)
+        {
+            reportedLatency = target;
+            owner.setLatencySamples(target);
+        }
+    }
+
+    juce::AudioProcessor& owner;
+    std::atomic<int> pendingLatency { -1 };
+    int reportedLatency { -1 };
+};
+
+// 64-bit Zero-Delay Feedback (TPT) State Variable Filter for artifact-free audio-rate modulation.
+struct TptSvf64
+{
+    double ic1eq { 0.0 }, ic2eq { 0.0 };
+    double g { 0.0 }, k { 1.41421356 }, a1 { 0.0 }, a2 { 0.0 }, a3 { 0.0 };
+    double m0 { 1.0 }, m1 { 0.0 }, m2 { 0.0 };
+
+    void reset() noexcept { ic1eq = 0.0; ic2eq = 0.0; }
+
+    void setUnity() noexcept
+    {
+        m0 = 1.0; m1 = 0.0; m2 = 0.0;
+    }
+
+    void setPeak(double sr, double freqHz, double q, double gainDb) noexcept
+    {
+        if (std::abs(gainDb) < 1.0e-4) { setUnity(); return; }
+        const double fs = std::max(8000.0, sr);
+        const double fc = std::clamp(freqHz, 15.0, fs * 0.47);
+        const double A = std::pow(10.0, gainDb * 0.025);
+        g = std::tan(kPi * fc / fs);
+        k = 1.0 / (std::clamp(q, 0.25, 16.0) * A);
+        a1 = 1.0 / (1.0 + g * (g + k));
+        a2 = g * a1;
+        a3 = g * a2;
+        m0 = 1.0;
+        m1 = k * (A * A - 1.0);
+        m2 = 0.0;
+    }
+
+    void setShelf(double sr, double freqHz, double q, double gainDb, bool isHigh) noexcept
+    {
+        if (std::abs(gainDb) < 1.0e-4) { setUnity(); return; }
+        const double fs = std::max(8000.0, sr);
+        const double fc = std::clamp(freqHz, 15.0, fs * 0.47);
+        const double A = std::pow(10.0, gainDb * 0.025);
+        const double gBase = std::tan(kPi * fc / fs);
+        k = 1.0 / std::clamp(q, 0.3, 12.0);
+        if (!isHigh)
+        {
+            g = gBase / std::sqrt(A);
+            a1 = 1.0 / (1.0 + g * (g + k));
+            a2 = g * a1;
+            a3 = g * a2;
+            m0 = 1.0;
+            m1 = k * (A - 1.0);
+            m2 = A * A - 1.0;
+        }
+        else
+        {
+            g = gBase * std::sqrt(A);
+            a1 = 1.0 / (1.0 + g * (g + k));
+            a2 = g * a1;
+            a3 = g * a2;
+            m0 = A * A;
+            m1 = k * (1.0 - A) * A;
+            m2 = 1.0 - A * A;
+        }
+    }
+
+    void setLowpass(double sr, double freqHz, double q = 0.70710678) noexcept
+    {
+        const double fs = std::max(8000.0, sr);
+        const double fc = std::clamp(freqHz, 10.0, fs * 0.47);
+        g = std::tan(kPi * fc / fs);
+        k = 1.0 / std::max(0.2, q);
+        a1 = 1.0 / (1.0 + g * (g + k));
+        a2 = g * a1;
+        a3 = g * a2;
+        m0 = 0.0; m1 = 0.0; m2 = 1.0;
+    }
+
+    void setHighpass(double sr, double freqHz, double q = 0.70710678) noexcept
+    {
+        const double fs = std::max(8000.0, sr);
+        const double fc = std::clamp(freqHz, 10.0, fs * 0.47);
+        g = std::tan(kPi * fc / fs);
+        k = 1.0 / std::max(0.2, q);
+        a1 = 1.0 / (1.0 + g * (g + k));
+        a2 = g * a1;
+        a3 = g * a2;
+        m0 = 1.0; m1 = -k; m2 = -1.0;
+    }
+
+    inline double process(double v0) noexcept
+    {
+        const double v3 = v0 - ic2eq;
+        const double v1 = a1 * ic1eq + a2 * v3;
+        const double v2 = ic2eq + a2 * ic1eq + a3 * v3;
+        ic1eq = 2.0 * v1 - ic1eq;
+        ic2eq = 2.0 * v2 - ic2eq;
+        return m0 * v0 + m1 * v1 + m2 * v2;
+    }
+};
+
+// ITU-R BS.1770-4 compliant 48-tap 4x polyphase Kaiser-sinc True Peak detector.
+struct TruePeak4xFir
+{
+    static constexpr int kTapsPerPhase = 12;
+    std::array<double, kTapsPerPhase> hist {};
+    int writeIdx { 0 };
+
+    // 3 fractional polyphase branches (0.25, 0.50, 0.75 sample), exact unity DC gain per branch
+    static constexpr double kCoeffs[3][kTapsPerPhase] = {
+        { -0.001080650588,  0.006400370919, -0.021625123437,  0.057746434066,
+          -0.150654100012,  0.889746490163,  0.289680368340, -0.100073661456,
+           0.041548952948, -0.015340150743,  0.004188653754, -0.000537583953 },
+        { -0.000794791870,  0.006252555020, -0.023243140904,  0.064633062316,
+          -0.165108162372,  0.614486416969,  0.629126895832, -0.177542231286,
+           0.073497005473, -0.028397223270,  0.008548374179, -0.001458760087 },
+        { -0.000232527645,  0.002935167345, -0.012277150314,  0.035964198590,
+          -0.091863200555,  0.279612455567,  0.900341722485, -0.159973344094,
+           0.064695017638, -0.025892573436,  0.008450661158, -0.001760426738 }
+    };
+
+    void reset() noexcept
+    {
+        hist.fill(0.0);
+        writeIdx = 0;
+    }
+
+    inline double processSample(double x) noexcept
+    {
+        hist[static_cast<size_t>(writeIdx)] = x;
+        double maxAbs = std::abs(x);
+
+        for (int p = 0; p < 3; ++p)
+        {
+            double acc = 0.0;
+            int idx = writeIdx;
+            for (int k = 0; k < kTapsPerPhase; ++k)
+            {
+                acc += kCoeffs[p][k] * hist[static_cast<size_t>(idx)];
+                if (--idx < 0) idx = kTapsPerPhase - 1;
+            }
+            const double a = std::abs(acc);
+            if (a > maxAbs) maxAbs = a;
+        }
+
+        if (++writeIdx >= kTapsPerPhase) writeIdx = 0;
+        return maxAbs;
+    }
 };
 } // namespace nbundle::dsp

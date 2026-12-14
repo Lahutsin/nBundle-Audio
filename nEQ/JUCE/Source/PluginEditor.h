@@ -104,9 +104,10 @@ private:
         juce::ToggleButton enableButton;
         juce::ToggleButton bellButton; // Used on LF & HF
         juce::TextButton soloButton { "S" };
+        juce::TextButton placeButton { "ST" };
         juce::Slider gainSlider;
         juce::Slider freqSlider;
-        juce::Slider qSlider;          // Used on LMF & HMF
+        juce::Slider qSlider;          // Used on all 4 bands (LF, LMF, HMF, HF)
         juce::Slider dynThreshSlider;
         juce::Slider dynRangeSlider;
     };
@@ -148,9 +149,11 @@ private:
     juce::TextButton slotBBtn { "B" };
     juce::TextButton undoBtn { "UNDO" };
     juce::TextButton redoBtn { "REDO" };
+    juce::ToggleButton extScBtn { "EXT SC" };
     juce::ToggleButton deltaBtn { "DELTA" };
     juce::ToggleButton clipBtn { "CLIP" };
     juce::TextButton phaseBtn { "MIN" };
+    juce::TextButton linResBtn { "MED" };
     juce::TextButton osBtn { "2x" };
     juce::TextButton scaleBtn { "100%" };
 

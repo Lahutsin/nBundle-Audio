@@ -11,11 +11,39 @@ constexpr double kTzRefDelayMs  = 2.6; // Constant dry reference delay in Throug
 
 inline double wrapTwoPi(double ph) noexcept
 {
-    while (ph >= nbundle::dsp::kTwoPi)
-        ph -= nbundle::dsp::kTwoPi;
-    while (ph < 0.0)
+    ph = std::fmod(ph, nbundle::dsp::kTwoPi);
+    if (ph < 0.0)
         ph += nbundle::dsp::kTwoPi;
     return ph;
+}
+
+inline double driftKnot(int idx) noexcept
+{
+    uint32_t x = static_cast<uint32_t>(idx & 1023);
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return (static_cast<double>(x & 0xFFFFu) / 32767.5) - 1.0;
+}
+
+inline double evalDriftOctave(double u) noexcept
+{
+    const double f = std::floor(u);
+    const int i1 = static_cast<int>(f);
+    const double t = u - f;
+
+    const double y0 = driftKnot(i1 - 1);
+    const double y1 = driftKnot(i1);
+    const double y2 = driftKnot(i1 + 1);
+    const double y3 = driftKnot(i1 + 2);
+
+    const double c0 = y1;
+    const double c1 = 0.5 * (y2 - y0);
+    const double c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    const double c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+    return std::clamp(((c3 * t + c2) * t + c1) * t + c0, -1.0, 1.0);
 }
 } // namespace
 
@@ -32,11 +60,13 @@ void Processor::prepare(const juce::dsp::ProcessSpec& spec)
         dryRefDelay[static_cast<size_t>(ch)].allocate(refSamples);
         dcBlock[static_cast<size_t>(ch)].prepare(sampleRate, 5.0);
     }
+    subRefDelay.allocate(refSamples);
 
     smRate.reset(sampleRate, 0.025);
     smDepth.reset(sampleRate, 0.020);
     smFeedback.reset(sampleRate, 0.020);
     smEnvMod.reset(sampleRate, 0.020);
+    smManual.reset(sampleRate, 0.020);
     smSpread.reset(sampleRate, 0.025);
     smWarmth.reset(sampleRate, 0.025);
     smWidth.reset(sampleRate, 0.020);
@@ -48,6 +78,7 @@ void Processor::prepare(const juce::dsp::ProcessSpec& spec)
     smDepth.setCurrentAndTargetValue(0.62);
     smFeedback.setCurrentAndTargetValue(0.14);
     smEnvMod.setCurrentAndTargetValue(0.0);
+    smManual.setCurrentAndTargetValue(0.50);
     smSpread.setCurrentAndTargetValue(110.0 * nbundle::dsp::kPi / 180.0);
     smWarmth.setCurrentAndTargetValue(0.42);
     smWidth.setCurrentAndTargetValue(1.20);
@@ -79,17 +110,55 @@ void Processor::reset() noexcept
         subLpfA[c].reset();
         subLpfB[c].reset();
     }
+    subRefDelay.reset();
 
-    lfoPhase   = 0.0;
-    lastHpfHz  = -1.0;
-    lastWarmth = -1.0;
-    lastMode   = -1;
+    lfoPhase        = 0.0;
+    driftPos        = 0.0;
+    lastCrossoverHz = -1.0;
+    lastWarmth      = -1.0;
+    lastMode        = -1;
 
     envInL = envInR = envOutL = envOutR = 1.0e-6;
     dynEnv = 0.0;
 }
 
-inline double Processor::evalTremoloWave(double phaseRad, int shapeIdx) noexcept
+int Processor::computeLatencySamples(juce::AudioProcessorValueTreeState& state) const noexcept
+{
+    const bool powered = nbundle::dsp::loadBool(state, params::power, true);
+    const int  mode    = std::clamp(nbundle::dsp::loadInt(state, params::mode, 0), 0, params::kModeCount - 1);
+    const bool tzfOn   = nbundle::dsp::loadBool(state, params::tzf, true);
+    return (powered && mode == params::kModeFlanger && tzfOn)
+        ? static_cast<int>(std::lround(kTzRefDelayMs * 0.001 * sampleRate))
+        : 0;
+}
+
+double Processor::evalLfoWave(double phaseRad, double driftCycles, int shapeIdx) noexcept
+{
+    switch (shapeIdx)
+    {
+        case params::kLfoTriangle:
+        {
+            const double p = wrapTwoPi(phaseRad);
+            const double norm = p / nbundle::dsp::kTwoPi; // 0..1
+            return (norm < 0.25) ? (norm * 4.0)
+                 : (norm < 0.75) ? (2.0 - norm * 4.0)
+                                 : (norm * 4.0 - 4.0);
+        }
+
+        case params::kLfoDrift:
+        {
+            const double n1 = evalDriftOctave(driftCycles * 1.5);
+            const double n2 = evalDriftOctave(driftCycles * 3.17 + 19.7);
+            return std::clamp(0.72 * n1 + 0.28 * n2, -1.0, 1.0);
+        }
+
+        case params::kLfoSine:
+        default:
+            return std::sin(phaseRad);
+    }
+}
+
+double Processor::evalTremoloWave(double phaseRad, int shapeIdx) noexcept
 {
     const double p = wrapTwoPi(phaseRad);
     const double s = std::sin(p);
@@ -122,29 +191,43 @@ inline double Processor::evalTremoloWave(double phaseRad, int shapeIdx) noexcept
 
 void Processor::process(juce::AudioBuffer<float>& buffer,
                         juce::AudioProcessorValueTreeState& state,
-                        double hostBpm) noexcept
+                        double hostBpm,
+                        bool hostIsPlaying,
+                        bool hasHostPpq,
+                        double hostPpqPosition) noexcept
 {
     const int numSamples  = buffer.getNumSamples();
     const int numChannels = buffer.getNumChannels();
     if (numSamples <= 0 || numChannels <= 0)
         return;
 
-    const bool   powered     = nbundle::dsp::loadBool(state, params::power, true);
-    const int    mode        = std::clamp(nbundle::dsp::loadInt(state, params::mode, 0), 0, params::kModeCount - 1);
-    const bool   syncOn      = nbundle::dsp::loadBool(state, params::sync, false);
-    const double rateParam   = static_cast<double>(nbundle::dsp::loadFloat(state, params::rate, 0.55f));
-    const int    divIdx      = std::clamp(nbundle::dsp::loadInt(state, params::syncDiv, 8), 0, 11);
-    const double depthPct    = static_cast<double>(nbundle::dsp::loadFloat(state, params::depth, 62.0f));
-    const double fbPct       = static_cast<double>(nbundle::dsp::loadFloat(state, params::feedback, 14.0f));
-    const double envModPct   = static_cast<double>(nbundle::dsp::loadFloat(state, params::envMod, 0.0f));
-    const bool   tzfOn       = nbundle::dsp::loadBool(state, params::tzf, true);
-    const int    voicesIdx   = std::clamp(nbundle::dsp::loadInt(state, params::voices, 1), 0, params::kVoicesCount - 1);
-    const double spreadDeg   = static_cast<double>(nbundle::dsp::loadFloat(state, params::spread, 110.0f));
-    const double warmthPct   = static_cast<double>(nbundle::dsp::loadFloat(state, params::warmth, 42.0f));
-    const double hpfHz       = static_cast<double>(nbundle::dsp::loadFloat(state, params::hpf, 95.0f));
-    const double widthPct    = static_cast<double>(nbundle::dsp::loadFloat(state, params::width, 120.0f));
-    const double mixPct      = static_cast<double>(nbundle::dsp::loadFloat(state, params::mix, 50.0f));
-    const double outDb       = static_cast<double>(nbundle::dsp::loadFloat(state, params::output, 0.0f));
+    const bool   powered        = nbundle::dsp::loadBool(state, params::power, true);
+    const int    mode           = std::clamp(nbundle::dsp::loadInt(state, params::mode, 0), 0, params::kModeCount - 1);
+    const bool   syncOn         = nbundle::dsp::loadBool(state, params::sync, false);
+    const double rateParam      = static_cast<double>(nbundle::dsp::loadFloat(state, params::rate, 0.55f));
+    const int    divIdx         = std::clamp(nbundle::dsp::loadInt(state, params::syncDiv, 8), 0, 11);
+    const double depthPct       = static_cast<double>(nbundle::dsp::loadFloat(state, params::depth, 62.0f));
+    const double fbPct          = static_cast<double>(nbundle::dsp::loadFloat(state, params::feedback, 14.0f));
+    const double envModPct      = static_cast<double>(nbundle::dsp::loadFloat(state, params::envMod, 0.0f));
+    const bool   tzfOn          = nbundle::dsp::loadBool(state, params::tzf, true);
+    const int    voicesIdx      = std::clamp(nbundle::dsp::loadInt(state, params::voices, 1), 0, params::kVoicesCount - 1);
+    const int    lfoShapeIdx    = std::clamp(nbundle::dsp::loadInt(state, params::lfoShape, params::kLfoSine), 0, params::kLfoShapeCount - 1);
+    const double centerFreqPct  = static_cast<double>(nbundle::dsp::loadFloat(state, params::centerFreq, 50.0f));
+    const bool   harmonicTremOn = nbundle::dsp::loadBool(state, params::harmonicTrem, false);
+    const double spreadDeg      = static_cast<double>(nbundle::dsp::loadFloat(state, params::spread, 110.0f));
+    const double warmthPct      = static_cast<double>(nbundle::dsp::loadFloat(state, params::warmth, 42.0f));
+    const double hpfHz          = static_cast<double>(nbundle::dsp::loadFloat(state, params::hpf, 95.0f));
+    const double widthPct       = static_cast<double>(nbundle::dsp::loadFloat(state, params::width, 120.0f));
+    const double mixPct         = static_cast<double>(nbundle::dsp::loadFloat(state, params::mix, 50.0f));
+    const double outDb          = static_cast<double>(nbundle::dsp::loadFloat(state, params::output, 0.0f));
+
+    const bool tzfLatencyActive   = (mode == params::kModeFlanger && tzfOn);
+    const bool harmonicTremActive = (mode == params::kModeTremolo && harmonicTremOn);
+
+    const int targetLatency = (powered && tzfLatencyActive)
+        ? static_cast<int>(std::lround(kTzRefDelayMs * 0.001 * sampleRate))
+        : 0;
+    aLatencySamples.store(targetLatency, std::memory_order_relaxed);
 
     const double safeBpm = std::clamp(hostBpm > 10.0 ? hostBpm : 120.0, 30.0, 300.0);
     double targetRateHz = rateParam;
@@ -154,10 +237,26 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         targetRateHz = std::clamp(1000.0 / std::max(25.0, periodMs), 0.05, 16.0);
     }
 
+    // Lock synced LFO phase to host ppqPosition when transport is playing so rhythmic
+    // modulation never drifts across loops or seeks.
+    const bool ppqLocked = syncOn && hostIsPlaying && hasHostPpq
+                        && std::isfinite(hostPpqPosition) && envModPct < 0.5;
+    if (ppqLocked)
+    {
+        const double divBeats = nbundle::dsp::kSyncDivBeats[static_cast<size_t>(divIdx)];
+        const double exactCycles = hostPpqPosition / std::max(1.0e-6, divBeats);
+        lfoPhase = wrapTwoPi(std::fmod(exactCycles, 1.0) * nbundle::dsp::kTwoPi);
+        double dMod = std::fmod(exactCycles, 1024.0);
+        if (dMod < 0.0)
+            dMod += 1024.0;
+        driftPos = dMod;
+    }
+
     smRate.setTargetValue(targetRateHz);
     smDepth.setTargetValue(std::clamp(depthPct * 0.01, 0.0, 1.0));
     smFeedback.setTargetValue(std::clamp(fbPct * 0.01, -0.95, 0.95));
     smEnvMod.setTargetValue(std::clamp(envModPct * 0.01, 0.0, 1.0));
+    smManual.setTargetValue(std::clamp(centerFreqPct * 0.01, 0.0, 1.0));
     smSpread.setTargetValue(std::clamp(spreadDeg, 0.0, 180.0) * nbundle::dsp::kPi / 180.0);
     smWarmth.setTargetValue(std::clamp(warmthPct * 0.01, 0.0, 1.0));
     smWidth.setTargetValue(std::clamp(widthPct * 0.01, 0.0, 2.0));
@@ -165,16 +264,20 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     smOutGain.setTargetValue(nbundle::dsp::dbToLin(outDb));
     smBypass.setTargetValue(powered ? 1.0 : 0.0);
 
-    // Update HPF/LPF sub-bass crossover when changed
-    const bool useSubSplit = (hpfHz > 21.0);
-    if (std::abs(hpfHz - lastHpfHz) > 0.25)
+    // Update LR4 crossover (sub-bass protection OR Harmonic Tremolo low/high band split)
+    const bool useSubSplit = (hpfHz > 21.0) || harmonicTremActive;
+    const double crossoverTargetHz = harmonicTremActive
+        ? (150.0 * std::pow(1200.0 / 150.0, std::clamp(centerFreqPct * 0.01, 0.0, 1.0)))
+        : std::clamp(hpfHz, 20.0, 600.0);
+
+    if (std::abs(crossoverTargetHz - lastCrossoverHz) > 0.25)
     {
-        lastHpfHz = hpfHz;
-        const double fc = std::clamp(hpfHz, 20.0, 600.0);
+        lastCrossoverHz = crossoverTargetHz;
+        const double fc = std::clamp(crossoverTargetHz, 20.0, 2000.0);
         for (int ch = 0; ch < 2; ++ch)
         {
             const auto c = static_cast<size_t>(ch);
-            // 2nd-order Linkwitz-Riley (two cascaded 1st/2nd-order Butterworth? LR4 uses two 2nd-order Butterworth with Q=0.7071)
+            // LR4 crossover: two cascaded 2nd-order Butterworth filters (Q = 0.70710678)
             subHpfA[c].setHighpass(sampleRate, fc, 0.70710678);
             subHpfB[c].setHighpass(sampleRate, fc, 0.70710678);
             subLpfA[c].setLowpass(sampleRate, fc, 0.70710678);
@@ -230,12 +333,15 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         const double depth    = smDepth.getNextValue();
         const double fb       = smFeedback.getNextValue();
         const double envMod   = smEnvMod.getNextValue();
+        const double manual   = smManual.getNextValue();
         const double spread   = smSpread.getNextValue();
         const double warmth   = smWarmth.getNextValue();
         const double width    = smWidth.getNextValue();
         const double mix      = smMix.getNextValue();
         const double outGain  = smOutGain.getNextValue();
         const double bypassW  = smBypass.getNextValue();
+
+        const double manualOff = (manual - 0.5) * 2.0; // -1 .. +1 (0 at default 50%)
 
         // Envelope follower (fast 8 ms attack, smooth 120 ms release)
         const double absIn    = std::max(std::abs(inL), std::abs(inR));
@@ -244,33 +350,45 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         const double envNorm  = std::clamp(dynEnv * 1.8, 0.0, 1.0);
 
         const double effDepth  = std::clamp(depth * (1.0 - 0.55 * envMod) + envNorm * envMod * 0.65, 0.0, 1.0);
-        const double effRateHz = std::clamp(rateHz * (1.0 + envMod * envNorm * 1.25), 0.05, 16.0);
+        const double effRateHz = ppqLocked
+            ? targetRateHz
+            : std::clamp(rateHz * (1.0 + envMod * envNorm * 1.25), 0.05, 16.0);
 
-        // Advance master LFO
-        lfoPhase = wrapTwoPi(lfoPhase + nbundle::dsp::kTwoPi * effRateHz / sampleRate);
+        // Advance master LFO & continuous drift clock
+        const double cycleInc = effRateHz / sampleRate;
+        lfoPhase = wrapTwoPi(lfoPhase + nbundle::dsp::kTwoPi * cycleInc);
+        driftPos += cycleInc;
+        if (driftPos >= 1024.0)
+            driftPos -= 1024.0;
+
         const double phaseL = lfoPhase;
         const double phaseR = wrapTwoPi(lfoPhase + spread);
+        const double driftL = driftPos;
+        const double driftR = driftPos + (spread / nbundle::dsp::kTwoPi) * 2.5;
 
         lastPhaseL = phaseL;
         lastPhaseR = phaseR;
 
-        // Sub-bass mono protection split
+        // LR4 crossover split (sub-bass mono protection OR Harmonic Tremolo low/high bands)
         double modInL = inL;
         double modInR = inR;
+        double lowL = 0.0;
+        double lowR = 0.0;
         double subMono = 0.0;
         if (useSubSplit)
         {
-            const double lowL = subLpfB[0].process(subLpfA[0].process(inL));
-            const double lowR = subLpfB[1].process(subLpfA[1].process(inR));
+            lowL = subLpfB[0].process(subLpfA[0].process(inL));
+            lowR = subLpfB[1].process(subLpfA[1].process(inR));
             subMono = 0.5 * (lowL + lowR);
 
             modInL = subHpfB[0].process(subHpfA[0].process(inL));
             modInR = subHpfB[1].process(subHpfA[1].process(inR));
         }
 
-        // Push dry reference for Through-Zero Flanger coherence
+        // Push dry & sub references for Through-Zero Flanger phase coherence
         dryRefDelay[0].push(inL);
         dryRefDelay[1].push(inR);
+        subRefDelay.push(subMono);
 
         double wetL = modInL;
         double wetR = modInR;
@@ -292,12 +410,13 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             {
                 const double vNorm = static_cast<double>(v) / static_cast<double>(numVoices);
                 const double vPhaseOffset = vNorm * nbundle::dsp::kTwoPi;
-                const double lfoL = std::sin(phaseL + vPhaseOffset);
-                const double lfoR = std::sin(phaseR + vPhaseOffset);
+                const double vDriftOffset = static_cast<double>(v) * 3.73;
+                const double lfoL = evalLfoWave(phaseL + vPhaseOffset, driftL + vDriftOffset, lfoShapeIdx);
+                const double lfoR = evalLfoWave(phaseR + vPhaseOffset, driftR + vDriftOffset, lfoShapeIdx);
 
-                // Slightly staggered base delays (5.5 .. 13.5 ms) so voices never stack identically
-                const double baseMs = 6.2 + vNorm * 6.8;
-                const double modMs  = (0.35 + effDepth * 4.4) * (0.85 + 0.3 * (v & 1));
+                // Slightly staggered base delays shifted by Manual control
+                const double baseMs = std::clamp(6.2 + vNorm * 6.8 + manualOff * 4.5, 1.2, 24.0);
+                const double modMs  = (effDepth * 4.4) * (0.85 + 0.3 * (v & 1));
 
                 const double tapL = mainDelay[0].read((baseMs + lfoL * modMs) * msToSamps);
                 const double tapR = mainDelay[1].read((baseMs + lfoR * modMs) * msToSamps);
@@ -313,14 +432,12 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             delayFbState[0] = wetL;
             delayFbState[1] = wetR;
 
-            lastLfoValL = std::sin(phaseL);
-            lastLfoValR = std::sin(phaseR);
+            lastLfoValL = evalLfoWave(phaseL, driftL, lfoShapeIdx);
+            lastLfoValR = evalLfoWave(phaseR, driftR, lfoShapeIdx);
         }
         else if (mode == params::kModeDimension)
         {
             // Classic Roland Dimension D-style cross-coupled stereo widener with ultra-clean mono sum.
-            // Complementary voice pairs move in opposite directions (+lfo / -lfo) and cross-couple
-            // with anti-phase Side injection so L+R sums smoothly without hollow comb notches.
             const double fbAmt = fb * 0.30;
             mainDelay[0].push(modInL + fbSat[0].process(delayFbState[1] * fbAmt));
             mainDelay[1].push(modInR + fbSat[1].process(delayFbState[0] * fbAmt));
@@ -335,11 +452,12 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             {
                 const double pNorm = static_cast<double>(p) / static_cast<double>(pairs);
                 const double pOff  = pNorm * nbundle::dsp::kPi;
-                const double lfoA  = std::sin(phaseL + pOff);
-                const double lfoB  = std::sin(phaseR + pOff);
+                const double pDriftOff = static_cast<double>(p) * 4.19;
+                const double lfoA  = evalLfoWave(phaseL + pOff, driftL + pDriftOff, lfoShapeIdx);
+                const double lfoB  = evalLfoWave(phaseR + pOff, driftR + pDriftOff, lfoShapeIdx);
 
-                const double baseA = 4.6 + pNorm * 5.2;
-                const double baseB = 5.4 + pNorm * 5.2;
+                const double baseA = std::clamp(4.6 + pNorm * 5.2 + manualOff * 3.0, 1.2, 18.0);
+                const double baseB = std::clamp(5.4 + pNorm * 5.2 + manualOff * 3.0, 1.5, 19.0);
                 const double exc   = 0.25 + effDepth * 3.1;
 
                 const double tapL1 = mainDelay[0].read((baseA + lfoA * exc) * msToSamps);
@@ -347,7 +465,6 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                 const double tapR1 = mainDelay[1].read((baseA + lfoB * exc) * msToSamps);
                 const double tapR2 = mainDelay[1].read((baseB - lfoB * exc) * msToSamps);
 
-                // Complementary pairs: sum preserves clean mid, anti-phase cross-coupled side yields lush Dimension width
                 midAcc  += 0.5 * ((tapL1 + tapL2) + (tapR1 + tapR2)) * 0.5;
                 sideAcc += 0.5 * ((tapL1 - tapL2) + (tapR1 - tapR2)) * 0.72;
             }
@@ -360,40 +477,44 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             delayFbState[0] = wetL;
             delayFbState[1] = wetR;
 
-            lastLfoValL = std::sin(phaseL);
-            lastLfoValR = std::sin(phaseR);
+            lastLfoValL = evalLfoWave(phaseL, driftL, lfoShapeIdx);
+            lastLfoValR = evalLfoWave(phaseR, driftR, lfoShapeIdx);
         }
         else if (mode == params::kModeFlanger)
         {
-            // Through-Zero / Classic Jet Flanger with positive & negative feedback
+            // Through-Zero / Classic Jet Flanger with smooth bipolar feedback (zero click through 0%)
             const double fbGain = fb * 0.92;
             const double writeL = modInL + fbSat[0].process(delayFbState[0] * fbGain);
             const double writeR = modInR + fbSat[1].process(delayFbState[1] * fbGain);
             mainDelay[0].push(writeL);
             mainDelay[1].push(writeR);
 
-            // Exponential-feel jet sweep around kTzRefDelayMs (2.6 ms), crossing right through zero!
-            const double lfoL = std::sin(phaseL);
-            const double lfoR = std::sin(phaseR);
+            const double lfoL = evalLfoWave(phaseL, driftL, lfoShapeIdx);
+            const double lfoR = evalLfoWave(phaseR, driftR, lfoShapeIdx);
 
             // Multi-voice flanging adds subtle dual/quad harmonic thickening when voices > 2
             const int flgTaps = (numVoices <= 2) ? 1 : (numVoices / 2);
             double sumL = 0.0;
             double sumR = 0.0;
 
+            const double tzfBaseMs     = kTzRefDelayMs + manualOff * 2.1;
+            const double classicBaseMs = 0.25 + manual * 4.8;
+
             for (int v = 0; v < flgTaps; ++v)
             {
                 const double vOff = static_cast<double>(v) * (0.45 / static_cast<double>(flgTaps));
-                const double mL = std::sin(phaseL + vOff * nbundle::dsp::kTwoPi);
-                const double mR = std::sin(phaseR + vOff * nbundle::dsp::kTwoPi);
+                const double vDriftOff = static_cast<double>(v) * 3.11;
+                const double mL = evalLfoWave(phaseL + vOff * nbundle::dsp::kTwoPi, driftL + vDriftOff, lfoShapeIdx);
+                const double mR = evalLfoWave(phaseR + vOff * nbundle::dsp::kTwoPi, driftR + vDriftOff, lfoShapeIdx);
 
-                // In TZF mode, sweep symmetrically around kTzRefDelayMs (2.6 ms) so m=0 crosses exact 0 ms relative to delayed dry!
+                // In TZF mode, sweep symmetrically around kTzRefDelayMs (2.6 ms) at 50% Manual.
+                // At 0% depth, Manual sweeps a parked comb filter cleanly across the full range.
                 const double dMsL = tzfOn
-                    ? std::clamp(kTzRefDelayMs + mL * (0.15 + effDepth * 2.35), 0.20, 12.0)
-                    : std::clamp(0.25 + (0.5 + 0.5 * mL) * (0.40 + effDepth * 5.20), 0.20, 12.0);
+                    ? std::clamp(tzfBaseMs + mL * (effDepth * 2.35), 0.20, 12.0)
+                    : std::clamp(classicBaseMs + mL * (effDepth * 2.40), 0.20, 12.0);
                 const double dMsR = tzfOn
-                    ? std::clamp(kTzRefDelayMs + mR * (0.15 + effDepth * 2.35), 0.20, 12.0)
-                    : std::clamp(0.25 + (0.5 + 0.5 * mR) * (0.40 + effDepth * 5.20), 0.20, 12.0);
+                    ? std::clamp(tzfBaseMs + mR * (effDepth * 2.35), 0.20, 12.0)
+                    : std::clamp(classicBaseMs + mR * (effDepth * 2.40), 0.20, 12.0);
 
                 sumL += mainDelay[0].read(dMsL * msToSamps);
                 sumR += mainDelay[1].read(dMsR * msToSamps);
@@ -403,12 +524,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             wetL = sumL * invT;
             wetR = sumR * invT;
 
-            // Invert polarity slightly for negative feedback through-zero hollow nulling
-            const double wetPol = (fb < -0.02) ? -1.0 : 1.0;
             delayFbState[0] = wetL;
             delayFbState[1] = wetR;
-            wetL *= wetPol;
-            wetR *= wetPol;
 
             lastLfoValL = lfoL;
             lastLfoValR = lfoR;
@@ -416,12 +533,15 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         else if (mode == params::kModePhaser)
         {
             // 4 / 6 / 8 / 12-stage optical allpass phaser with warm resonance
-            const double lfoL = std::sin(phaseL);
-            const double lfoR = std::sin(phaseR);
+            const double lfoL = evalLfoWave(phaseL, driftL, lfoShapeIdx);
+            const double lfoR = evalLfoWave(phaseR, driftR, lfoShapeIdx);
 
-            // Logarithmic sweep 150 Hz .. 4400 Hz
-            const double centerLog = std::log(780.0);
-            const double spanLog   = (0.15 + effDepth * 1.65);
+            // Logarithmic center frequency: 150 Hz .. 4056 Hz (exact 780 Hz at default 50%)
+            // Plus direct envelope sweep so Depth=0% + Env>0% gives a pure Envelope-Phaser!
+            const double centerHz  = 150.0 * std::pow(4056.0 / 150.0, manual);
+            const double envSweep  = envNorm * envMod * 1.65;
+            const double centerLog = std::log(centerHz) + envSweep;
+            const double spanLog   = depth * 1.75;
             const double fL = std::clamp(std::exp(centerLog + lfoL * spanLog), 90.0, sampleRate * 0.36);
             const double fR = std::clamp(std::exp(centerLog + lfoR * spanLog), 90.0, sampleRate * 0.36);
 
@@ -453,23 +573,41 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         }
         else // params::kModeTremolo
         {
-            // Optical / Bias Tremolo & Stereo Auto-Pan
+            // Optical / Bias / Harmonic Tremolo & Stereo Auto-Pan
             const double wL = evalTremoloWave(phaseL, voicesIdx);
             const double wR = evalTremoloWave(phaseR, voicesIdx);
 
-            // Convert -1..+1 wave to smooth optical gain 1.0 down to (1 - depth)
-            const double modL = 0.5 * (1.0 - wL); // 0..1 attenuation
-            const double modR = 0.5 * (1.0 - wR);
-
             // Feedback acts as subtle optical pulse accent / harmonic shimmer in Tremolo mode
             const double accent = 1.0 + std::abs(fb) * 0.25;
-            const double gainL = std::clamp(1.0 - effDepth * std::pow(modL, 1.0 / accent), 0.0, 1.25);
-            const double gainR = std::clamp(1.0 - effDepth * std::pow(modR, 1.0 / accent), 0.0, 1.25);
-
-            // Make-up gain so tremolo stays perceptually level-matched
             const double makeup = 1.0 + effDepth * 0.32;
-            wetL = modInL * gainL * makeup;
-            wetR = modInR * gainR * makeup;
+
+            if (harmonicTremActive)
+            {
+                // Fender brownface Harmonic Tremolo: opposite-phase modulation of highs (+w) vs lows (-w)
+                const double modHiL = 0.5 * (1.0 - wL);
+                const double modHiR = 0.5 * (1.0 - wR);
+                const double modLoL = 0.5 * (1.0 + wL);
+                const double modLoR = 0.5 * (1.0 + wR);
+
+                const double gHiL = std::clamp(1.0 - effDepth * std::pow(modHiL, 1.0 / accent), 0.0, 1.25);
+                const double gHiR = std::clamp(1.0 - effDepth * std::pow(modHiR, 1.0 / accent), 0.0, 1.25);
+                const double gLoL = std::clamp(1.0 - effDepth * std::pow(modLoL, 1.0 / accent), 0.0, 1.25);
+                const double gLoR = std::clamp(1.0 - effDepth * std::pow(modLoR, 1.0 / accent), 0.0, 1.25);
+
+                wetL = (lowL * gLoL + modInL * gHiL) * makeup;
+                wetR = (lowR * gLoR + modInR * gHiR) * makeup;
+            }
+            else
+            {
+                const double modL = 0.5 * (1.0 - wL);
+                const double modR = 0.5 * (1.0 - wR);
+
+                const double gainL = std::clamp(1.0 - effDepth * std::pow(modL, 1.0 / accent), 0.0, 1.25);
+                const double gainR = std::clamp(1.0 - effDepth * std::pow(modR, 1.0 / accent), 0.0, 1.25);
+
+                wetL = modInL * gainL * makeup;
+                wetR = modInR * gainR * makeup;
+            }
 
             lastLfoValL = wL;
             lastLfoValR = wR;
@@ -504,16 +642,17 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             wetR = mid - side;
         }
 
-        // Recombine clean mono sub-bass below HPF into the wet path
-        if (useSubSplit)
+        // Recombine clean mono sub-bass below HPF into the wet path (time-aligned in TZF mode)
+        if (useSubSplit && !harmonicTremActive)
         {
-            wetL += subMono;
-            wetR += subMono;
+            const double alignedSub = tzfLatencyActive ? subRefDelay.read(tzRefSamps) : subMono;
+            wetL += alignedSub;
+            wetR += alignedSub;
         }
 
         // Dry reference (time-aligned in TZF Flanger mode for true Through-Zero cancellation)
-        const double dryL = (mode == params::kModeFlanger && tzfOn) ? dryRefDelay[0].read(tzRefSamps) : inL;
-        const double dryR = (mode == params::kModeFlanger && tzfOn) ? dryRefDelay[1].read(tzRefSamps) : inR;
+        const double dryL = tzfLatencyActive ? dryRefDelay[0].read(tzRefSamps) : inL;
+        const double dryR = tzfLatencyActive ? dryRefDelay[1].read(tzRefSamps) : inR;
 
         // Wet/Dry mix + output gain + smooth bypass crossfade
         const double procL = (dryL * (1.0 - mix) + wetL * mix) * outGain;
@@ -557,6 +696,10 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     aEnvModPct.store(static_cast<float>(envModPct), std::memory_order_relaxed);
     aDynEnv.store(static_cast<float>(std::clamp(dynEnv * 1.8, 0.0, 1.0)), std::memory_order_relaxed);
     aTzfActive.store(tzfOn, std::memory_order_relaxed);
+    aLfoShape.store(lfoShapeIdx, std::memory_order_relaxed);
+    aCenterFreqPct.store(static_cast<float>(centerFreqPct), std::memory_order_relaxed);
+    aHarmonicTrem.store(harmonicTremOn, std::memory_order_relaxed);
+    aDriftPos.store(static_cast<float>(driftPos), std::memory_order_relaxed);
     aSpreadDeg.store(static_cast<float>(spreadDeg), std::memory_order_relaxed);
     aWarmthPct.store(static_cast<float>(warmthPct), std::memory_order_relaxed);
     aHpfHz.store(static_cast<float>(hpfHz), std::memory_order_relaxed);
@@ -586,6 +729,10 @@ MeterSnapshot Processor::getMeters() const noexcept
     m.envModPct       = aEnvModPct.load(std::memory_order_relaxed);
     m.dynEnv          = aDynEnv.load(std::memory_order_relaxed);
     m.tzfActive       = aTzfActive.load(std::memory_order_relaxed);
+    m.lfoShape        = aLfoShape.load(std::memory_order_relaxed);
+    m.centerFreqPct   = aCenterFreqPct.load(std::memory_order_relaxed);
+    m.harmonicTrem    = aHarmonicTrem.load(std::memory_order_relaxed);
+    m.driftPos        = aDriftPos.load(std::memory_order_relaxed);
     m.spreadDeg       = aSpreadDeg.load(std::memory_order_relaxed);
     m.warmthPct       = aWarmthPct.load(std::memory_order_relaxed);
     m.hpfHz           = aHpfHz.load(std::memory_order_relaxed);

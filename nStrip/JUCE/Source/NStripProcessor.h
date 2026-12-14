@@ -239,18 +239,27 @@ private:
                                 bool enabled, bool bell, double freqHz, double q, double totalGainDb) noexcept;
 
     void updatePreampVoicing(double osRate, int model, bool isLine, int impIdx, bool analogTol) noexcept;
-    void updateFiltersAndEq(double osRate, juce::AudioProcessorValueTreeState& state, bool analogTol) noexcept;
+    void updateFiltersAndEq(double osRate, juce::AudioProcessorValueTreeState& state, bool analogTol, int numChannels) noexcept;
 
     double processPreampSample(int ch, double x, int model, bool isLine,
                                double driveLinear, double biasAmount,
                                double fluxAmount, double stage2Drive,
                                double harmMorphNorm, double trimScale) noexcept;
 
+    void processChunk(juce::AudioBuffer<float>& buffer,
+                      const juce::AudioBuffer<float>* externalSidechain,
+                      int startSample,
+                      int numSamples,
+                      int numChannels,
+                      juce::AudioProcessorValueTreeState& state);
+
     void processOversampledBlock(float* const* data,
                                  const float* const* scData,
                                  int numChannels,
                                  int numSamples,
                                  double osRate,
+                                 int osIdx,
+                                 int gateLookaheadOsSamples,
                                  juce::AudioProcessorValueTreeState& state);
 
     double sampleRate { 44100.0 };
@@ -263,9 +272,15 @@ private:
     // Latency-aligned dry delay buffer for GLOBAL MIX & DELTA
     juce::AudioBuffer<float> dryDelayBuf;
     int dryDelayWritePos { 0 };
-    int dryDelayCapacity { 4096 };
+    int dryDelayCapacity { 8192 };
     juce::AudioBuffer<float> dryScratch;
     juce::AudioBuffer<float> scScratch;
+    int scratchCapacity { 4096 };
+
+    // Gate lookahead delay buffer (4 ch: 0=audioL, 1=audioR, 2=scL, 3=scR)
+    juce::AudioBuffer<float> gateDelayBuf;
+    int gateDelayWritePos { 0 };
+    int gateDelayCapacity { 16384 };
 
     // DSP states
     std::array<PreampChannelState, 2> preampCh;
@@ -277,16 +292,16 @@ private:
     std::array<KWeightFilter, 2> kWeightIn;
     std::array<KWeightFilter, 2> kWeightOut;
 
-    // Dynamics detector states (stereo-linked)
-    double compEnvFast { 0.0 };
-    double compEnvSlow { 0.0 };
-    double compRmsPower { 0.0 };
-    double compGainSmooth { 1.0 };
-    double compFbGain { 1.0 };       // Feedback VCA previous gain
-    double gateEnv { 0.0 };
-    double gateGainSmooth { 1.0 };
-    int gateHoldCounter { 0 };
-    bool gateIsOpen { false };
+    // Dynamics detector states (ch 0 = L or Mid, ch 1 = R or Side; linked in Stereo, unlinked in M/S)
+    std::array<double, 2> compEnvFast { 0.0, 0.0 };
+    std::array<double, 2> compEnvSlow { 0.0, 0.0 };
+    std::array<double, 2> compRmsPower { 0.0, 0.0 };
+    std::array<double, 2> compGainSmooth { 1.0, 1.0 };
+    std::array<double, 2> compFbGain { 1.0, 1.0 };       // Feedback VCA previous gain
+    std::array<double, 2> gateEnv { 0.0, 0.0 };
+    std::array<double, 2> gateGainSmooth { 1.0, 1.0 };
+    std::array<int, 2> gateHoldCounter { 0, 0 };
+    std::array<bool, 2> gateIsOpen { false, false };
 
     // Per-band Dynamic EQ states (stereo-linked)
     std::array<double, 4> eqDynEnv { 0.0, 0.0, 0.0, 0.0 };

@@ -4,7 +4,8 @@
 NDeEssAudioProcessor::NDeEssAudioProcessor()
     : AudioProcessor(BusesProperties()
                          .withInput("Input", juce::AudioChannelSet::stereo(), true)
-                         .withOutput("Output", juce::AudioChannelSet::stereo(), true))
+                         .withOutput("Output", juce::AudioChannelSet::stereo(), true)
+                         .withInput("Sidechain", juce::AudioChannelSet::stereo(), false))
     , apvts(*this, &undoManager, "ndeess_params", NDeEss::params::createLayout())
 {
     slotAState = apvts.copyState();
@@ -21,14 +22,16 @@ void NDeEssAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
         static_cast<juce::uint32>(std::max(64, samplesPerBlock)),
         2
     };
-    dsp.prepare(spec);
-    lastReportedLatency = dsp.getLatencySamples();
-    setLatencySamples(lastReportedLatency);
+    const double initLookMs = static_cast<double>(nbundle::dsp::loadFloat(apvts, NDeEss::params::lookahead, 1.5f));
+    dsp.prepare(spec, initLookMs);
+    safetyGuard.prepare(sampleRate);
+    latencyReporter.reportImmediate(dsp.getLatencySamples());
 }
 
 void NDeEssAudioProcessor::releaseResources()
 {
     dsp.reset();
+    safetyGuard.reset();
 }
 
 bool NDeEssAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
@@ -39,7 +42,19 @@ bool NDeEssAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) co
     if (mainIn != mainOut)
         return false;
 
-    return mainIn == juce::AudioChannelSet::mono() || mainIn == juce::AudioChannelSet::stereo();
+    if (mainIn != juce::AudioChannelSet::mono() && mainIn != juce::AudioChannelSet::stereo())
+        return false;
+
+    if (layouts.inputBuses.size() > 1)
+    {
+        const auto scIn = layouts.getChannelSet(true, 1);
+        if (!scIn.isDisabled()
+            && scIn != juce::AudioChannelSet::mono()
+            && scIn != juce::AudioChannelSet::stereo())
+            return false;
+    }
+
+    return true;
 }
 
 void NDeEssAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
@@ -47,15 +62,20 @@ void NDeEssAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     juce::ignoreUnused(midiMessages);
     juce::ScopedNoDenormals noDenormals;
 
-    dsp.process(buffer, apvts);
-    safetyGuard.process(buffer);
+    auto mainBuf = getBusBuffer(buffer, true, 0);
+    juce::AudioBuffer<float> scBusBuf;
+    const juce::AudioBuffer<float>* scPtr = nullptr;
 
-    const int newLatency = dsp.getLatencySamples();
-    if (newLatency != lastReportedLatency)
+    if (auto* scBus = getBus(true, 1); scBus != nullptr && scBus->isEnabled())
     {
-        lastReportedLatency = newLatency;
-        setLatencySamples(newLatency);
+        scBusBuf = getBusBuffer(buffer, true, 1);
+        if (scBusBuf.getNumChannels() > 0 && scBusBuf.getNumSamples() == mainBuf.getNumSamples())
+            scPtr = &scBusBuf;
     }
+
+    dsp.process(mainBuf, apvts, scPtr);
+    safetyGuard.process(mainBuf);
+    latencyReporter.report(dsp.getLatencySamples());
 }
 
 juce::AudioProcessorEditor* NDeEssAudioProcessor::createEditor()

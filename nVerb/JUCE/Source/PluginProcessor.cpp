@@ -4,7 +4,8 @@
 NVerbAudioProcessor::NVerbAudioProcessor()
     : AudioProcessor(BusesProperties()
                          .withInput("Input", juce::AudioChannelSet::stereo(), true)
-                         .withOutput("Output", juce::AudioChannelSet::stereo(), true))
+                         .withOutput("Output", juce::AudioChannelSet::stereo(), true)
+                         .withInput("Sidechain", juce::AudioChannelSet::stereo(), false))
     , apvts(*this, &undoManager, "nverb_params", NVerb::params::createLayout())
 {
     slotAState = apvts.copyState();
@@ -15,31 +16,44 @@ NVerbAudioProcessor::NVerbAudioProcessor()
 
 void NVerbAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
-    activeSampleRate = sampleRate;
+    activeSampleRate = std::max(8000.0, sampleRate);
+    const int blockCapacity = std::max(64, samplesPerBlock);
     juce::dsp::ProcessSpec spec {
-        sampleRate,
-        static_cast<juce::uint32>(std::max(64, samplesPerBlock)),
+        activeSampleRate,
+        static_cast<juce::uint32>(blockCapacity),
         2
     };
     dsp.prepare(spec);
+    safetyGuard.prepare(activeSampleRate);
+    scScratch.setSize(2, blockCapacity, false, true, true);
     setLatencySamples(0);
 }
 
 void NVerbAudioProcessor::releaseResources()
 {
     dsp.reset();
+    safetyGuard.reset();
 }
 
 bool NVerbAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
 {
-    const auto mainIn  = layouts.getMainInputChannelSet();
-    const auto mainOut = layouts.getMainOutputChannelSet();
+    const auto& mainIn  = layouts.getMainInputChannelSet();
+    const auto& mainOut = layouts.getMainOutputChannelSet();
 
-    if (mainIn != mainOut)
+    if (mainOut != juce::AudioChannelSet::stereo() && mainOut != juce::AudioChannelSet::mono())
         return false;
 
-    return mainIn == juce::AudioChannelSet::mono()
-        || mainIn == juce::AudioChannelSet::stereo();
+    if (mainIn != mainOut && mainIn != juce::AudioChannelSet::mono())
+        return false;
+
+    if (layouts.inputBuses.size() > 1)
+    {
+        const auto& sc = layouts.getChannelSet(true, 1);
+        if (!sc.isDisabled() && sc != juce::AudioChannelSet::mono() && sc != juce::AudioChannelSet::stereo())
+            return false;
+    }
+
+    return true;
 }
 
 double NVerbAudioProcessor::getTailLengthSeconds() const
@@ -68,8 +82,35 @@ void NVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     }
     lastHostBpm.store(bpm, std::memory_order_relaxed);
 
-    dsp.process(buffer, apvts, bpm);
-    safetyGuard.process(buffer);
+    const int numSamples = buffer.getNumSamples();
+    if (numSamples <= 0)
+        return;
+
+    // Copy optional external sidechain before Mono-to-Stereo duplication to avoid any bus channel aliasing
+    const juce::AudioBuffer<float>* scPtr = nullptr;
+    if (getBusCount(true) > 1)
+    {
+        if (const auto* scBus = getBus(true, 1); scBus != nullptr && scBus->isEnabled())
+        {
+            const auto scBusBuf = getBusBuffer(buffer, true, 1);
+            const int scCh = scBusBuf.getNumChannels();
+            if (scCh > 0 && scBusBuf.getNumSamples() == numSamples)
+            {
+                if (scScratch.getNumSamples() < numSamples)
+                    scScratch.setSize(2, numSamples, false, false, true);
+                scScratch.copyFrom(0, 0, scBusBuf, 0, 0, numSamples);
+                scScratch.copyFrom(1, 0, scBusBuf, scCh > 1 ? 1 : 0, 0, numSamples);
+                scPtr = &scScratch;
+            }
+        }
+    }
+
+    auto mainOut = getBusBuffer(buffer, false, 0);
+    if (getMainBusNumInputChannels() == 1 && mainOut.getNumChannels() >= 2)
+        mainOut.copyFrom(1, 0, mainOut, 0, 0, numSamples);
+
+    dsp.process(mainOut, apvts, bpm, scPtr);
+    safetyGuard.process(mainOut);
 }
 
 juce::AudioProcessorEditor* NVerbAudioProcessor::createEditor()
@@ -87,7 +128,7 @@ void NVerbAudioProcessor::setCurrentProgram(int index)
     customPresetName.clear();
 
     undoManager.beginNewTransaction("Load Preset");
-    NVerb::presets::applyPreset(apvts, NVerb::presets::kFactoryPresets[static_cast<size_t>(currentPresetIndex)]);
+    NVerb::presets::applyPreset(apvts, NVerb::presets::kFactoryPresets[static_cast<size_t>(currentPresetIndex)], true);
 }
 
 const juce::String NVerbAudioProcessor::getProgramName(int index)
@@ -159,7 +200,15 @@ bool NVerbAudioProcessor::loadPresetFromFile(const juce::File& file)
         auto tree = juce::ValueTree::fromXml(*xml);
         if (tree.isValid() && tree.hasType(apvts.state.getType()))
         {
+            const bool mixLocked = nbundle::dsp::loadBool(apvts, NVerb::params::mixLock, false);
+            const float savedMix = nbundle::dsp::loadFloat(apvts, NVerb::params::mix, 32.0f);
+
             apvts.replaceState(tree);
+            if (mixLocked)
+            {
+                nbundle::dsp::setParamPlain(apvts, NVerb::params::mixLock, 1.0f);
+                nbundle::dsp::setParamPlain(apvts, NVerb::params::mix, savedMix);
+            }
             customPresetName = file.getFileNameWithoutExtension();
             return true;
         }

@@ -28,8 +28,11 @@ static constexpr auto ab = "ab";
 static constexpr auto sidechain = "sidechain";
 static constexpr auto sidechainListen = "sidechainListen";
 static constexpr auto sidechainHpf = "sidechainHpf";
+static constexpr auto sidechainLpf = "sidechainLpf";
 static constexpr auto sidechainTilt = "sidechainTilt";
 static constexpr auto sidechainFocus = "sidechainFocus";
+static constexpr auto sidechainFocusFreq = "sidechainFocusFreq";
+static constexpr auto autoRelease = "autoRelease";
 static constexpr auto knee = "knee";
 static constexpr auto range = "range";
 static constexpr auto drive = "drive";
@@ -220,8 +223,10 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     params.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ character, 1 }, "Character", NormalisableRange<float>{ 0.0f, 6.0f, 1.0f }, 0.0f));
     params.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ linkAmount, 1 }, "Link Amount", NormalisableRange<float>{ 0.0f, 100.0f, 0.1f }, 100.0f, AudioParameterFloatAttributes{}.withLabel("%")));
     params.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ sidechainHpf, 1 }, "SC HPF", NormalisableRange<float>{ 20.0f, 300.0f, 0.1f, 0.45f }, 80.0f, AudioParameterFloatAttributes{}.withLabel("Hz")));
+    params.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ sidechainLpf, 1 }, "SC LPF", NormalisableRange<float>{ 1000.0f, 20000.0f, 1.0f, 0.40f }, 20000.0f, AudioParameterFloatAttributes{}.withLabel("Hz")));
     params.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ sidechainTilt, 1 }, "SC Tilt", NormalisableRange<float>{ -6.0f, 6.0f, 0.01f }, 0.0f, AudioParameterFloatAttributes{}.withLabel("dB")));
     params.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ sidechainFocus, 1 }, "SC Focus", NormalisableRange<float>{ -6.0f, 6.0f, 0.01f }, 0.0f, AudioParameterFloatAttributes{}.withLabel("dB")));
+    params.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ sidechainFocusFreq, 1 }, "SC Focus Freq", NormalisableRange<float>{ 200.0f, 10000.0f, 1.0f, 0.38f }, 2500.0f, AudioParameterFloatAttributes{}.withLabel("Hz")));
 
     params.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ knee, 1 }, "Knee", NormalisableRange<float>{ 0.0f, 24.0f, 0.1f }, 6.0f, AudioParameterFloatAttributes{}.withLabel("dB")));
     params.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ range, 1 }, "Range", NormalisableRange<float>{ 0.0f, 36.0f, 0.1f }, 36.0f, AudioParameterFloatAttributes{}.withLabel("dB")));
@@ -232,6 +237,7 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     params.emplace_back(std::make_unique<AudioParameterChoice>(ParameterID{ mslr, 1 }, "L/R | M/S", StringArray{ "L/R", "M/S" }, 0));
     params.emplace_back(std::make_unique<AudioParameterChoice>(ParameterID{ power, 1 }, "Power", StringArray{ "On", "Off" }, 0));
     params.emplace_back(std::make_unique<AudioParameterChoice>(ParameterID{ autoGain, 1 }, "Auto Gain", StringArray{ "Off", "On" }, 0));
+    params.emplace_back(std::make_unique<AudioParameterChoice>(ParameterID{ autoRelease, 1 }, "Auto Release", StringArray{ "Off", "On" }, 1));
 
     params.emplace_back(std::make_unique<AudioParameterChoice>(ParameterID{ ab, 1 }, "A/B", StringArray{ "A", "B" }, 0));
     params.emplace_back(std::make_unique<AudioParameterChoice>(ParameterID{ sidechain, 1 }, "Sidechain", StringArray{ "Off", "On" }, 0));

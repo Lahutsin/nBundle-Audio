@@ -24,6 +24,10 @@ struct MeterSnapshot
     float confidence { 0.0f };
     bool voiced { false };
     bool unvoiced { false };
+    bool midiActive { false };
+    int midiNote { -1 };
+    bool liveMode { false };
+    int latencySamples { 3072 };
     float cpuLoadPct { 0.0f };
 };
 
@@ -34,26 +38,37 @@ public:
 
     void prepare(double sampleRate, int maxBlockSize);
     void reset();
-    void process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorValueTreeState& apvts);
+    void process(juce::AudioBuffer<float>& buffer, const juce::MidiBuffer& midi, juce::AudioProcessorValueTreeState& apvts);
+    void process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorValueTreeState& apvts)
+    {
+        const juce::MidiBuffer emptyMidi;
+        process(buffer, emptyMidi, apvts);
+    }
 
     int getLatencySamples() const noexcept { return totalLatencySamples; }
+    bool detectKeyAndScale(int& outKey, int& outScale) const noexcept;
+    void clearKeyHistogram() noexcept;
 
     MeterSnapshot getMeterSnapshot() const noexcept
     {
         MeterSnapshot m;
-        m.inLDb        = meterInLDb.load(std::memory_order_relaxed);
-        m.inRDb        = meterInRDb.load(std::memory_order_relaxed);
-        m.outLDb       = meterOutLDb.load(std::memory_order_relaxed);
-        m.outRDb       = meterOutRDb.load(std::memory_order_relaxed);
-        m.detectedHz   = meterDetectedHz.load(std::memory_order_relaxed);
-        m.targetHz     = meterTargetHz.load(std::memory_order_relaxed);
-        m.detectedMidi = meterDetectedMidi.load(std::memory_order_relaxed);
-        m.targetMidi   = meterTargetMidi.load(std::memory_order_relaxed);
-        m.centsError   = meterCentsError.load(std::memory_order_relaxed);
-        m.corrCents    = meterCorrCents.load(std::memory_order_relaxed);
-        m.confidence   = meterConfidence.load(std::memory_order_relaxed);
-        m.voiced       = meterVoiced.load(std::memory_order_relaxed);
-        m.unvoiced     = meterUnvoiced.load(std::memory_order_relaxed);
+        m.inLDb          = meterInLDb.load(std::memory_order_relaxed);
+        m.inRDb          = meterInRDb.load(std::memory_order_relaxed);
+        m.outLDb         = meterOutLDb.load(std::memory_order_relaxed);
+        m.outRDb         = meterOutRDb.load(std::memory_order_relaxed);
+        m.detectedHz     = meterDetectedHz.load(std::memory_order_relaxed);
+        m.targetHz       = meterTargetHz.load(std::memory_order_relaxed);
+        m.detectedMidi   = meterDetectedMidi.load(std::memory_order_relaxed);
+        m.targetMidi     = meterTargetMidi.load(std::memory_order_relaxed);
+        m.centsError     = meterCentsError.load(std::memory_order_relaxed);
+        m.corrCents      = meterCorrCents.load(std::memory_order_relaxed);
+        m.confidence     = meterConfidence.load(std::memory_order_relaxed);
+        m.voiced         = meterVoiced.load(std::memory_order_relaxed);
+        m.unvoiced       = meterUnvoiced.load(std::memory_order_relaxed);
+        m.midiActive     = meterMidiActive.load(std::memory_order_relaxed);
+        m.midiNote       = meterMidiNote.load(std::memory_order_relaxed);
+        m.liveMode       = meterLiveMode.load(std::memory_order_relaxed);
+        m.latencySamples = meterLatencySamples.load(std::memory_order_relaxed);
         return m;
     }
 
@@ -83,44 +98,69 @@ public:
 
     static double quantizeMidiNote(double midiFloat, int key, int scale, int customMask = 0xFFF) noexcept;
     static uint16_t getActiveNoteMask(int key, int scale, int customMask = 0xFFF) noexcept;
-    static double midiToHz(double midi) noexcept;
-    static double hzToMidi(double hz) noexcept;
+    static double midiToHz(double midi, double refA4 = 440.0) noexcept;
+    static double hzToMidi(double hz, double refA4 = 440.0) noexcept;
     static juce::String midiToNoteName(int midiNote) noexcept;
 
 private:
     void runYinDetection();
+    void updateLatencyMode(bool wantLiveMode) noexcept;
+    void updateVoiceRange(int rangeIdx) noexcept;
+    double refineGciOffset(double candidateCenter, double pIn, double maxShift) noexcept;
     float readCubic(int ch, double pos) const noexcept;
 
     double sr { 48000.0 };
 
-    // YIN pitch detector state (2x decimated for low CPU)
+    // YIN pitch detector state (2x decimated with anti-aliasing LPF + HPF pre-filter)
     static constexpr int kYinRingSize = 4096;
     static constexpr int kYinRingMask = kYinRingSize - 1;
     std::vector<float> yinInputBuf;
     std::vector<float> yinWorkBuf;
     std::vector<float> yinDiffBuf;
     std::vector<float> yinCmndfBuf;
+    nbundle::dsp::Biquad64 yinPreHpf;
+    nbundle::dsp::Biquad64 yinPreLpf;
     int yinWritePos { 0 };
     int yinHopSize { 256 };
     int yinHopCounter { 0 };
     int yinWindowSize { 384 };
     int yinMinTau { 20 };
-    int yinMaxTau { 400 };
+    int yinMaxTau { 480 };
+    int activeVoiceRange { -1 };
+    int activeYinMinTau { 20 };
+    int activeYinMaxTau { 400 };
+    double rangeMinHz { 55.0 };
+    double rangeMaxHz { 1250.0 };
+    double refPitchHz { 440.0 };
     double yinSr { 24000.0 };
-    float yinPrevMono { 0.0f };
     int yinDecimPhase { 0 };
 
-    // Pitch tracking & smoothing
+    // Pitch tracking, sustain-aware humanize & band-limited vibrato
     double detectedHz { 0.0 };
     double detectedMidi { 69.0 };
     double slowMidi { 69.0 };
     double targetMidi { 69.0 };
     double correctedMidi { 69.0 };
+    double lastQuantizedMidi { 69.0 };
+    double noteSustainSec { 0.0 };
+    nbundle::dsp::Biquad64 vibratoBp;
     double pitchConfidence { 0.0 };
     bool isVoiced { false };
     double currentPitchRatio { 1.0 };
+    double ratioSmoothAlpha { 0.017 };
     double totalSamples { 0.0 };
     double lastEpochSample { 0.0 };
+    float gciPolarity { 1.0f };
+
+    // MIDI target (monophonic last-note priority)
+    static constexpr int kMaxHeldNotes = 16;
+    std::array<int, kMaxHeldNotes> heldMidiNotes {};
+    int heldMidiCount { 0 };
+    int activeMidiNote { -1 };
+
+    // Pitch-class histogram for 1-click Auto Key Detect
+    std::array<double, 12> pitchClassHist {};
+    std::array<std::atomic<float>, 12> pitchClassHistAtomic {};
 
     // TD-PSOLA ring buffers (stereo-linked)
     static constexpr int kRingSize = 16384;
@@ -132,6 +172,7 @@ private:
     int inLookback { 2048 };
     int outLookback { 1024 };
     int totalLatencySamples { 3072 };
+    bool liveModeActive { false };
     double synthCountdown { 0.0 };
 
     // Bypass crossfade & DC blockers
@@ -173,6 +214,10 @@ private:
     std::atomic<float> meterConfidence { 0.0f };
     std::atomic<bool>  meterVoiced { false };
     std::atomic<bool>  meterUnvoiced { false };
+    std::atomic<bool>  meterMidiActive { false };
+    std::atomic<int>   meterMidiNote { -1 };
+    std::atomic<bool>  meterLiveMode { false };
+    std::atomic<int>   meterLatencySamples { 3072 };
 
     std::array<std::atomic<float>, kHistorySize> pitchHistory {};
     std::array<std::atomic<float>, kHistorySize> targetHistory {};

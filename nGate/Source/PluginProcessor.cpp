@@ -18,6 +18,9 @@ void NGateAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     activeSampleRate = std::max(8000.0, sampleRate);
     dsp.prepare(activeSampleRate, samplesPerBlock);
     safetyGuard.prepare(activeSampleRate);
+
+    const double lookMs = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, NGate::params::kLookahead, 2.0f)), 0.0, 10.0);
+    latencyReporter.reportImmediate(static_cast<int>(std::lround(lookMs * 0.001 * activeSampleRate)));
 }
 
 void NGateAudioProcessor::releaseResources()
@@ -44,11 +47,19 @@ bool NGateAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) con
     return true;
 }
 
-void NGateAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+void NGateAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
     juce::ScopedNoDenormals noDenormals;
 
-    auto mainBuf = getBusBuffer(buffer, true, 0);
+    const double lookMs = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, NGate::params::kLookahead, 2.0f)), 0.0, 10.0);
+    latencyReporter.report(static_cast<int>(std::lround(lookMs * 0.001 * activeSampleRate)));
+
+    auto mainIn  = getBusBuffer(buffer, true, 0);
+    auto mainOut = getBusBuffer(buffer, false, 0);
+    const int inCh = mainIn.getNumChannels();
+    const int outCh = mainOut.getNumChannels();
+    const int numSamples = mainOut.getNumSamples();
+
     const juce::AudioBuffer<float>* scPtr = nullptr;
     juce::AudioBuffer<float> scBuf;
     if (getBusCount(true) > 1)
@@ -56,13 +67,25 @@ void NGateAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         if (const auto* scBus = getBus(true, 1); scBus != nullptr && scBus->isEnabled())
         {
             scBuf = getBusBuffer(buffer, true, 1);
-            if (scBuf.getNumChannels() > 0 && scBuf.getNumSamples() == mainBuf.getNumSamples())
+            if (scBuf.getNumChannels() > 0 && scBuf.getNumSamples() == numSamples)
                 scPtr = &scBuf;
         }
     }
 
-    dsp.process(mainBuf, apvts, scPtr);
-    safetyGuard.process(mainBuf);
+    if (inCh == 1 && outCh > 1)
+    {
+        dsp.process(mainIn, apvts, scPtr, &midiMessages);
+        if (mainOut.getWritePointer(0) != mainIn.getReadPointer(0))
+            mainOut.copyFrom(0, 0, mainIn, 0, 0, numSamples);
+        for (int ch = 1; ch < outCh; ++ch)
+            mainOut.copyFrom(ch, 0, mainIn, 0, 0, numSamples);
+        safetyGuard.process(mainOut);
+    }
+    else
+    {
+        dsp.process(mainOut, apvts, scPtr, &midiMessages);
+        safetyGuard.process(mainOut);
+    }
 }
 
 void NGateAudioProcessor::setCurrentProgram(int index)

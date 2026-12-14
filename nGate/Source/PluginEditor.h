@@ -51,8 +51,9 @@ public:
     void refreshVisualsNow() { timerCallback(); }
 
 private:
-    using SliderAttachment = juce::AudioProcessorValueTreeState::SliderAttachment;
-    using ButtonAttachment = juce::AudioProcessorValueTreeState::ButtonAttachment;
+    using SliderAttachment   = juce::AudioProcessorValueTreeState::SliderAttachment;
+    using ButtonAttachment   = juce::AudioProcessorValueTreeState::ButtonAttachment;
+    using ComboBoxAttachment = juce::AudioProcessorValueTreeState::ComboBoxAttachment;
 
     void timerCallback() override;
     void applyUiScale(int newScaleIndex);
@@ -92,12 +93,19 @@ private:
 
     // Card 1: Gate Engine
     std::array<juce::TextButton, NGate::params::kModeCount> modeBtns;
+    std::array<juce::TextButton, NGate::params::kStereoModeCount> stereoModeBtns;
     juce::Slider thresholdSlider;
     juce::Slider hysteresisSlider;
     juce::Slider rangeSlider;
+    juce::Slider ratioSlider;
+    juce::Slider kneeSlider;
     juce::Slider lookaheadSlider;
 
     // Card 2: Envelope & Sidechain
+    juce::TextButton scSlopeBtn { "24 dB" };
+    juce::ToggleButton midiTriggerBtn { "MIDI IN" };
+    juce::ToggleButton midiOutBtn { "MIDI OUT" };
+    juce::ComboBox midiNoteBox;
     juce::Slider attackSlider;
     juce::Slider holdSlider;
     juce::Slider releaseSlider;
@@ -112,8 +120,11 @@ private:
     std::unique_ptr<ButtonAttachment> scListenAtt;
     std::unique_ptr<ButtonAttachment> extScAtt;
     std::unique_ptr<ButtonAttachment> deltaAtt;
+    std::unique_ptr<ButtonAttachment> midiTriggerAtt;
+    std::unique_ptr<ButtonAttachment> midiOutAtt;
+    std::unique_ptr<ComboBoxAttachment> midiNoteAtt;
 
-    std::unique_ptr<SliderAttachment> thresholdAtt, hysteresisAtt, rangeAtt, lookaheadAtt;
+    std::unique_ptr<SliderAttachment> thresholdAtt, hysteresisAtt, rangeAtt, ratioAtt, kneeAtt, lookaheadAtt;
     std::unique_ptr<SliderAttachment> attackAtt, holdAtt, releaseAtt, mixAtt;
     std::unique_ptr<SliderAttachment> scHpfAtt, scLpfAtt, dynCloseAtt, outputAtt;
 

@@ -222,6 +222,10 @@ juce::String formatCompactValue(const juce::String& paramId, double v)
 {
     if (paramId == NComp::params::sidechainHpf)
         return v <= 20.5 ? "OFF" : juce::String(juce::roundToInt(v)) + " Hz";
+    if (paramId == NComp::params::sidechainLpf)
+        return v >= 19950.0 ? "OFF" : juce::String(v / 1000.0, 1) + " kHz";
+    if (paramId == NComp::params::sidechainFocusFreq)
+        return v >= 1000.0 ? (juce::String(v / 1000.0, 1) + " kHz") : (juce::String(juce::roundToInt(v)) + " Hz");
     if (paramId == NComp::params::sidechainTilt || paramId == NComp::params::sidechainFocus)
     {
         const double cleanV = std::abs(v) < 0.05 ? 0.0 : v;
@@ -1006,7 +1010,7 @@ void NCompButton::paintButton(juce::Graphics& g, bool shouldDrawButtonAsHighligh
             g.setGradientFill(grad);
             g.fillRoundedRectangle(activeRect, 3.5f);
 
-            g.setFont(makeFont(10.5f, juce::Font::bold));
+            g.setFont(makeFont(9.5f, juce::Font::bold));
             g.setColour(active ? textOff : textOn);
             g.drawFittedText(primaryText, left.toNearestInt(), juce::Justification::centred, 1);
             g.setColour(active ? textOn : textOff);
@@ -1059,11 +1063,13 @@ NCompAudioProcessorEditor::NCompAudioProcessorEditor(NCompAudioProcessor& p)
     addSlider(driveSlider, "Drive", NComp::params::drive, "%");
     addSlider(mixSlider, "Mix", NComp::params::mix, "%");
 
-    // 5 Precision horizontal sliders
+    // 7 Precision horizontal sliders
     addCompactSlider(linkAmountSlider, linkAmountLabel, linkAmountVal, "LINK", NComp::params::linkAmount, "%");
     addCompactSlider(sidechainHpfSlider, sidechainHpfLabel, sidechainHpfVal, "SC HPF", NComp::params::sidechainHpf, "Hz");
+    addCompactSlider(sidechainLpfSlider, sidechainLpfLabel, sidechainLpfVal, "SC LPF", NComp::params::sidechainLpf, "Hz");
     addCompactSlider(sidechainTiltSlider, sidechainTiltLabel, sidechainTiltVal, "SC TILT", NComp::params::sidechainTilt, "dB");
     addCompactSlider(sidechainFocusSlider, sidechainFocusLabel, sidechainFocusVal, "SC FOC", NComp::params::sidechainFocus, "dB");
+    addCompactSlider(sidechainFocusFreqSlider, sidechainFocusFreqLabel, sidechainFocusFreqVal, "FOC FRQ", NComp::params::sidechainFocusFreq, "Hz");
     addCompactSlider(lookaheadSlider, lookaheadLabel, lookaheadVal, "LOOKAH", NComp::params::lookahead, "ms");
 
     // 7-Position Topology Strip (6 classic + flagship Transparent 20dB Dual-Stage)
@@ -1120,6 +1126,7 @@ NCompAudioProcessorEditor::NCompAudioProcessorEditor(NCompAudioProcessor& p)
     redoButton.setTooltip("Redo parameter change.");
     powerButton.setTooltip("Toggle processing bypass (click-free crossfade).");
     autoGainButton.setTooltip("Perceptual K-weighted automatic loudness compensation.");
+    autoRelButton.setTooltip("Program-dependent dual-stage release (ON) vs. exact manual single-stage release (OFF).");
 
     refreshPresetFileListAsync();
 
@@ -1176,6 +1183,7 @@ NCompAudioProcessorEditor::NCompAudioProcessorEditor(NCompAudioProcessor& p)
     addAndMakeVisible(listenButton);
     addAndMakeVisible(scButton);
     addAndMakeVisible(autoGainButton);
+    addAndMakeVisible(autoRelButton);
     addAndMakeVisible(mslrButton);
     addAndMakeVisible(powerButton);
 
@@ -1184,6 +1192,7 @@ NCompAudioProcessorEditor::NCompAudioProcessorEditor(NCompAudioProcessor& p)
     listenButton.onClick   = [this] { setChoiceParam(NComp::params::sidechainListen, listenButton.getToggleState() ? 1 : 0); };
     mslrButton.onClick     = [this] { setChoiceParam(NComp::params::mslr, mslrButton.getToggleState() ? 1 : 0); };
     autoGainButton.onClick = [this] { setChoiceParam(NComp::params::autoGain, autoGainButton.getToggleState() ? 1 : 0); };
+    autoRelButton.onClick  = [this] { setChoiceParam(NComp::params::autoRelease, autoRelButton.getToggleState() ? 1 : 0); };
     powerButton.onClick    = [this] { setChoiceParam(NComp::params::power, powerButton.getToggleState() ? 0 : 1); };
 
     // Inline numeric editor for double-clicking knob captions
@@ -1325,7 +1334,7 @@ NCompAudioProcessorEditor::~NCompAudioProcessorEditor()
         s->setLookAndFeel(nullptr);
     }
 
-    for (auto* s : std::array<juce::Slider*, 5>{ &linkAmountSlider, &sidechainHpfSlider, &sidechainTiltSlider, &sidechainFocusSlider, &lookaheadSlider })
+    for (auto* s : std::array<juce::Slider*, 7>{ &linkAmountSlider, &sidechainHpfSlider, &sidechainLpfSlider, &sidechainTiltSlider, &sidechainFocusSlider, &sidechainFocusFreqSlider, &lookaheadSlider })
         s->setLookAndFeel(nullptr);
 }
 
@@ -1544,27 +1553,29 @@ void NCompAudioProcessorEditor::resized()
     placeKnob(mixSlider,   toneCol2X, Layout::tonePanelY + 284);
 
     // 4. OLED Display & Control Module
-    oledDisplay.setBounds(Layout::ctrlPanelX + 8, Layout::ctrlPanelY + 26, Layout::ctrlPanelW - 16, 114);
+    oledDisplay.setBounds(Layout::ctrlPanelX + 8, Layout::ctrlPanelY + 24, Layout::ctrlPanelW - 16, 94);
 
     auto placeSliderRow = [&](juce::Label& lbl, juce::Slider& s, juce::Label& valLbl, int rowIdx)
     {
-        const int y = Layout::ctrlPanelY + 148 + rowIdx * 19;
-        lbl.setBounds(Layout::ctrlPanelX + 8, y, 48, 16);
-        s.setBounds(Layout::ctrlPanelX + 58, y, 96, 16);
-        valLbl.setBounds(Layout::ctrlPanelX + 156, y, 48, 16);
+        const int y = Layout::ctrlPanelY + 123 + rowIdx * 17;
+        lbl.setBounds(Layout::ctrlPanelX + 8, y, 48, 15);
+        s.setBounds(Layout::ctrlPanelX + 58, y, 96, 15);
+        valLbl.setBounds(Layout::ctrlPanelX + 156, y, 48, 15);
     };
 
     placeSliderRow(linkAmountLabel, linkAmountSlider, linkAmountVal, 0);
     placeSliderRow(sidechainHpfLabel, sidechainHpfSlider, sidechainHpfVal, 1);
-    placeSliderRow(sidechainTiltLabel, sidechainTiltSlider, sidechainTiltVal, 2);
-    placeSliderRow(sidechainFocusLabel, sidechainFocusSlider, sidechainFocusVal, 3);
-    placeSliderRow(lookaheadLabel, lookaheadSlider, lookaheadVal, 4);
+    placeSliderRow(sidechainLpfLabel, sidechainLpfSlider, sidechainLpfVal, 2);
+    placeSliderRow(sidechainTiltLabel, sidechainTiltSlider, sidechainTiltVal, 3);
+    placeSliderRow(sidechainFocusLabel, sidechainFocusSlider, sidechainFocusVal, 4);
+    placeSliderRow(sidechainFocusFreqLabel, sidechainFocusFreqSlider, sidechainFocusFreqVal, 5);
+    placeSliderRow(lookaheadLabel, lookaheadSlider, lookaheadVal, 6);
 
     const int btnX = Layout::ctrlPanelX + 10;
     const int btnGap = 6;
     const int btnW = (Layout::ctrlPanelW - 20 - btnGap) / 2;
     const int btnH = 26;
-    const int row1Y = Layout::ctrlPanelY + 252;
+    const int row1Y = Layout::ctrlPanelY + 248;
     const int row2Y = row1Y + btnH + btnGap;
     const int row3Y = row2Y + btnH + btnGap;
 
@@ -1572,7 +1583,8 @@ void NCompAudioProcessorEditor::resized()
     listenButton.setBounds(btnX + btnW + btnGap, row1Y, btnW, btnH);
     scButton.setBounds(btnX, row2Y, btnW, btnH);
     autoGainButton.setBounds(btnX + btnW + btnGap, row2Y, btnW, btnH);
-    mslrButton.setBounds(btnX, row3Y, Layout::ctrlPanelW - 20, 28);
+    autoRelButton.setBounds(btnX, row3Y, btnW, 28);
+    mslrButton.setBounds(btnX + btnW + btnGap, row3Y, btnW, 28);
 
     // 5. Metering Bay
     inputLedMeter.setBounds(Layout::meterPanelX + 6, Layout::meterPanelY + 14, 12, 320);
@@ -1742,10 +1754,11 @@ void NCompAudioProcessorEditor::updateTopologyAccent(int characterIdx)
     listenButton.setAccentColour(accent);
     scButton.setAccentColour(accent);
     autoGainButton.setAccentColour(accent);
+    autoRelButton.setAccentColour(accent);
     mslrButton.setAccentColour(accent);
     powerButton.setAccentColour(accent);
 
-    for (auto* lbl : std::array<juce::Label*, 5>{ &linkAmountVal, &sidechainHpfVal, &sidechainTiltVal, &sidechainFocusVal, &lookaheadVal })
+    for (auto* lbl : std::array<juce::Label*, 7>{ &linkAmountVal, &sidechainHpfVal, &sidechainLpfVal, &sidechainTiltVal, &sidechainFocusVal, &sidechainFocusFreqVal, &lookaheadVal })
         lbl->setColour(juce::Label::textColourId, accent);
 }
 
@@ -2029,6 +2042,7 @@ bool NCompAudioProcessorEditor::syncButtonsFromState()
     listenButton.setToggleState(getIdx(NComp::params::sidechainListen) == 1, juce::dontSendNotification);
     scButton.setToggleState(getIdx(NComp::params::sidechain) == 1, juce::dontSendNotification);
     autoGainButton.setToggleState(getIdx(NComp::params::autoGain) == 1, juce::dontSendNotification);
+    autoRelButton.setToggleState(getIdx(NComp::params::autoRelease) == 1, juce::dontSendNotification);
     mslrButton.setToggleState(mslrIdx == 1, juce::dontSendNotification);
     powerButton.setToggleState(powerOn, juce::dontSendNotification);
     deltaButton.setToggleState(getIdx(NComp::params::delta) == 1, juce::dontSendNotification);

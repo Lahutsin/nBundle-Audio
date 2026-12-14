@@ -46,6 +46,7 @@ private:
     void savePresetDialog();
     void updatePresetDisplay();
     void refreshControlStates();
+    void showBandModelMenu(const char* paramId, juce::TextButton& anchor);
     static juce::File getUserPresetDir();
 
     NSatAudioProcessor& processor;
@@ -81,21 +82,27 @@ private:
     std::array<juce::TextButton, NSat::params::kModelCount> modelBtns;
     juce::ToggleButton multibandBtn { "3-BAND" };
     juce::Slider biasSlider;
+    juce::Slider sagSlider;
     juce::Slider wowSlider;
     juce::Slider toneSlider;
     juce::Slider msSlider;
 
     // Lower Deck: Low / Mid / High Bands
+    juce::TextButton lowModelBtn { "MODEL: GLOBAL" };
     juce::Slider lowDriveSlider, lowLevelSlider, lowXoverSlider;
     juce::ToggleButton lowSoloBtn { "S" }, lowBypassBtn { "B" };
 
+    juce::TextButton midModelBtn { "MODEL: GLOBAL" };
     juce::Slider midDriveSlider, midLevelSlider;
     juce::ToggleButton midSoloBtn { "S" }, midBypassBtn { "B" };
 
+    juce::TextButton highModelBtn { "MODEL: GLOBAL" };
     juce::Slider highDriveSlider, highLevelSlider, highXoverSlider;
     juce::ToggleButton highSoloBtn { "S" }, highBypassBtn { "B" };
 
-    // Lower Deck: Master
+    // Lower Deck: Master & Tone Guard
+    juce::Slider preHpfSlider;
+    juce::Slider postLpfSlider;
     juce::Slider mixSlider;
     juce::Slider outputSlider;
 

@@ -38,7 +38,8 @@ public:
 
     void process(juce::AudioBuffer<float>& buffer,
                  juce::AudioProcessorValueTreeState& apvts,
-                 double hostBpm = 120.0);
+                 double hostBpm = 120.0,
+                 const juce::AudioBuffer<float>* sidechain = nullptr);
 
     MeterSnapshot getMeterSnapshot() const noexcept;
     void copyHistory(std::array<float, kHistorySize>& tailDbOut,
@@ -112,6 +113,7 @@ private:
     std::array<DelayLine, kNumLines> fdnLines;
     std::array<float, kNumLines> dampLpState {};
     std::array<float, kNumLines> dampHpState {};
+    std::array<float, kNumLines> bassLpState {};
     std::array<float, kNumLines> lfoPhase {};
     std::array<float, kNumLines> currentDelaySamples {};
 
@@ -137,7 +139,9 @@ private:
     float smoothPreDelaySamp { 0.0f };
     float smoothSize         { 1.0f };
     float smoothDiff         { 0.78f };
+    float smoothErLevel      { 0.5f };
     float smoothMix          { 0.32f };
+    float smoothOutputGain   { 1.0f };
     float smoothWidth        { 1.0f };
     float smoothPower        { 1.0f };
     float smoothFreeze       { 0.0f };

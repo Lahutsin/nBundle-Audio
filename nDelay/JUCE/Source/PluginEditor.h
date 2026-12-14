@@ -46,6 +46,7 @@ private:
     void savePresetDialog();
     void updatePresetDisplay();
     void refreshControlStates();
+    void handleTapTempo();
     static juce::File getUserPresetDir();
 
     NDelayAudioProcessor& processor;
@@ -76,17 +77,26 @@ private:
     std::array<juce::TextButton, NDelay::params::kModeCount> modeBtns;
     juce::ToggleButton syncBtn { "SYNC" };
     juce::ToggleButton linkBtn { "LINK" };
+    juce::ToggleButton pingPongBtn { "P-PONG" };
+    juce::TextButton   tapBtn { "TAP" };
+    juce::TextButton   timeModeBtn { "REPITCH" };
     juce::Slider timeLSlider;
     juce::Slider timeRSlider;
     juce::Slider divLSlider;
     juce::Slider divRSlider;
     juce::Slider offsetSlider;
 
+    // Tap tempo history (hi-res ms timestamps)
+    std::array<double, 4> tapHistoryMs {};
+    int tapCount { 0 };
+
     // Card 2: FEEDBACK & TONE
     juce::Slider feedbackSlider;
+    juce::Slider crossFbSlider;
     juce::Slider driveSlider;
     juce::Slider hpfSlider;
     juce::Slider lpfSlider;
+    juce::Slider diffusionSlider;
 
     // Card 3: MOD & DUCKING
     juce::ToggleButton extScBtn { "EXT SC" };
@@ -100,15 +110,17 @@ private:
     juce::Slider widthSlider;
     juce::Slider outputSlider;
     juce::Slider mixSlider;
+    juce::ToggleButton killDryBtn { "KILL DRY" };
+    juce::ToggleButton mixLockBtn { "MIX LOCK" };
 
     // Overlay Preset Browser (added last)
     std::unique_ptr<nbundle::PresetBrowser> presetBrowser;
     juce::String currentUserPresetPath;
 
     // APVTS attachments
-    std::unique_ptr<ButtonAttachment> powerAtt, syncAtt, linkAtt, freezeAtt, extScAtt;
+    std::unique_ptr<ButtonAttachment> powerAtt, syncAtt, linkAtt, pingPongAtt, freezeAtt, extScAtt, killDryAtt, mixLockAtt;
     std::unique_ptr<SliderAttachment> timeLAtt, timeRAtt, divLAtt, divRAtt, offsetAtt;
-    std::unique_ptr<SliderAttachment> feedbackAtt, driveAtt, hpfAtt, lpfAtt;
+    std::unique_ptr<SliderAttachment> feedbackAtt, crossFbAtt, driveAtt, hpfAtt, lpfAtt, diffusionAtt;
     std::unique_ptr<SliderAttachment> modRateAtt, modDepthAtt, duckAtt, duckThrAtt, duckRelAtt;
     std::unique_ptr<SliderAttachment> widthAtt, outputAtt, mixAtt;
 

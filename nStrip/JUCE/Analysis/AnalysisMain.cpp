@@ -415,6 +415,164 @@ int main(int argc, char* argv[])
               "CPU=" + std::to_string(cpuPct).substr(0, 5) + "% of real-time");
     }
 
+    // 10. Dynamic EQ OS-Invariance (1x vs 4x OS)
+    {
+        proc.setCurrentProgram(proc.getNumPrograms() - 1); // Init Flat Zero-Color
+        setParam(state, NStrip::params::hmfFreq, 1000.0f);
+        setParam(state, NStrip::params::hmfQ, 1.0f);
+        setParam(state, NStrip::params::hmfDynThresh, -24.0f);
+        setParam(state, NStrip::params::hmfDynRange, -6.0f);
+
+        setParam(state, NStrip::params::oversampling, 0.0f); // 1x
+        const double g1x = measureGainDb(dsp, state, sr, 1000.0, 0.25);
+
+        setParam(state, NStrip::params::oversampling, 2.0f); // 4x
+        const double g4x = measureGainDb(dsp, state, sr, 1000.0, 0.25);
+
+        check("Dynamic EQ OS-Invariant (1x vs 4x)", g1x < -1.5 && std::abs(g1x - g4x) < 0.35,
+              "1x=" + std::to_string(g1x).substr(0, 6) + " dB, 4x=" + std::to_string(g4x).substr(0, 6) + " dB");
+    }
+
+    // 11. Real M/S Mode: Per-Band M/S EQ + Unlinked M/S Compressor
+    {
+        proc.setCurrentProgram(proc.getNumPrograms() - 1);
+        setParam(state, NStrip::params::oversampling, 0.0f);
+        setParam(state, NStrip::params::hmfGain, 6.0f);
+        setParam(state, NStrip::params::hmfFreq, 1000.0f);
+        setParam(state, NStrip::params::hmfPlacement, 1.0f); // M-only
+
+        // Pure Mid (L = +x, R = +x) should get +6 dB
+        const double gMid = measureGainDb(dsp, state, sr, 1000.0, 0.15);
+
+        // Pure Side (L = +x, R = -x) should stay ~0 dB
+        constexpr int bs = 512;
+        juce::dsp::ProcessSpec spec { sr, bs, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, bs);
+        double ph = 0.0;
+        const double inc = 2.0 * juce::MathConstants<double>::pi * 1000.0 / sr;
+        double inP = 0.0, outP = 0.0;
+        for (int blk = 0; blk < 40; ++blk)
+        {
+            for (int i = 0; i < bs; ++i)
+            {
+                const float x = static_cast<float>(0.15 * std::sin(ph));
+                buf.setSample(0, i, x);
+                buf.setSample(1, i, -x);
+                ph += inc;
+                if (blk >= 20) inP += static_cast<double>(x) * static_cast<double>(x);
+            }
+            dsp.process(buf, nullptr, state);
+            if (blk >= 20)
+                for (int i = 0; i < bs; ++i)
+                {
+                    const double y = buf.getSample(0, i);
+                    outP += y * y;
+                }
+        }
+        const double gSide = 10.0 * std::log10(std::max(1.0e-18, outP / std::max(1.0e-18, inP)));
+        check("Per-Band M/S EQ Isolation (M-only)", std::abs(gMid - 6.0) < 0.4 && std::abs(gSide) < 0.25,
+              "Mid=" + std::to_string(gMid).substr(0, 5) + " dB, Side=" + std::to_string(gSide).substr(0, 5) + " dB");
+
+        // Unlinked M/S Compressor: hot Mid + quiet Side -> Mid compresses, Side stays untouched
+        proc.setCurrentProgram(proc.getNumPrograms() - 1);
+        setParam(state, NStrip::params::oversampling, 0.0f);
+        setParam(state, NStrip::params::msMode, 1.0f);
+        setParam(state, NStrip::params::compIn, 1.0f);
+        setParam(state, NStrip::params::compThresh, -20.0f);
+        setParam(state, NStrip::params::compRatio, 8.0f);
+        setParam(state, NStrip::params::compAttack, 1.0f);
+        setParam(state, NStrip::params::compRelease, 80.0f);
+        dsp.prepare(spec);
+        double phM = 0.0, phS = 0.0;
+        const double incM = 2.0 * juce::MathConstants<double>::pi * 400.0 / sr;
+        const double incS = 2.0 * juce::MathConstants<double>::pi * 2200.0 / sr;
+        double inMidP = 0.0, outMidP = 0.0, inSideP = 0.0, outSideP = 0.0;
+        for (int blk = 0; blk < 50; ++blk)
+        {
+            for (int i = 0; i < bs; ++i)
+            {
+                const double m = 0.45 * std::sin(phM);   // loud Mid (-7 dBFS)
+                const double s = 0.02 * std::sin(phS);   // quiet Side (-34 dBFS, well below -20 dB thresh)
+                buf.setSample(0, i, static_cast<float>(0.70710678 * (m + s)));
+                buf.setSample(1, i, static_cast<float>(0.70710678 * (m - s)));
+                phM += incM;
+                phS += incS;
+                if (blk >= 25) { inMidP += m * m; inSideP += s * s; }
+            }
+            dsp.process(buf, nullptr, state);
+            if (blk >= 25)
+            {
+                for (int i = 0; i < bs; ++i)
+                {
+                    const double yL = buf.getSample(0, i);
+                    const double yR = buf.getSample(1, i);
+                    const double mOut = 0.70710678 * (yL + yR);
+                    const double sOut = 0.70710678 * (yL - yR);
+                    outMidP  += mOut * mOut;
+                    outSideP += sOut * sOut;
+                }
+            }
+        }
+        const double midGr  = 10.0 * std::log10(std::max(1.0e-18, outMidP  / std::max(1.0e-18, inMidP)));
+        const double sideGr = 10.0 * std::log10(std::max(1.0e-18, outSideP / std::max(1.0e-18, inSideP)));
+        check("Unlinked M/S Compressor Detection", midGr < -5.0 && std::abs(sideGr) < 0.5,
+              "Mid gain=" + std::to_string(midGr).substr(0, 6) + " dB, Side gain=" + std::to_string(sideGr).substr(0, 5) + " dB");
+    }
+
+    // 12. Gate Lookahead PDC, Expander 4:1 vs 2:1, & SC Listen Safety
+    {
+        proc.setCurrentProgram(proc.getNumPrograms() - 1);
+        setParam(state, NStrip::params::oversampling, 0.0f);
+        setParam(state, NStrip::params::gateIn, 1.0f);
+        setParam(state, NStrip::params::gateExpMode, 1.0f); // Expander
+        setParam(state, NStrip::params::gateThresh, -20.0f);
+        setParam(state, NStrip::params::gateRange, 30.0f);
+        setParam(state, NStrip::params::gateRelease, 40.0f);
+
+        setParam(state, NStrip::params::gateExpRatio, 0.0f); // 2:1
+        const double gExp2 = measureGainDb(dsp, state, sr, 1000.0, 0.03); // ~-30.5 dBFS (~10.5 dB below thresh)
+        setParam(state, NStrip::params::gateExpRatio, 1.0f); // 4:1
+        const double gExp4 = measureGainDb(dsp, state, sr, 1000.0, 0.03);
+        check("Expander 4:1 vs 2:1 Slope", gExp4 < gExp2 - 8.0,
+              "2:1=" + std::to_string(gExp2).substr(0, 6) + " dB, 4:1=" + std::to_string(gExp4).substr(0, 6) + " dB");
+
+        // Gate Lookahead PDC + DELTA nulling when gate is open
+        setParam(state, NStrip::params::gateThresh, -60.0f);
+        setParam(state, NStrip::params::gateLookahead, 2.0f); // 2 ms = 96 samples @ 48 kHz
+        setParam(state, NStrip::params::delta, 1.0f);
+        const double lookDelta = measureGainDb(dsp, state, sr, 1000.0, 0.25);
+        const int lookLat = dsp.getLatencySamples();
+        check("Gate Lookahead PDC & DELTA Null", lookLat == 96 && lookDelta < -35.0,
+              "Latency=" + std::to_string(lookLat) + " smp, Delta=" + std::to_string(lookDelta).substr(0, 6) + " dB");
+
+        // SC Listen safety limiting & finite output
+        proc.setCurrentProgram(proc.getNumPrograms() - 1);
+        setParam(state, NStrip::params::scListen, 1.0f);
+        setParam(state, NStrip::params::compScHpf, 200.0f);
+        juce::dsp::ProcessSpec spec { sr, 512, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, 512);
+        for (int i = 0; i < 512; ++i)
+        {
+            const float x = 4.0f * std::sin(0.2f * static_cast<float>(i)); // hot +12 dBFS key
+            buf.setSample(0, i, x);
+            buf.setSample(1, i, x);
+        }
+        dsp.process(buf, nullptr, state);
+        bool allFinite = true;
+        float maxPeak = 0.0f;
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < 512; ++i)
+            {
+                const float y = buf.getSample(ch, i);
+                if (!std::isfinite(y)) allFinite = false;
+                maxPeak = std::max(maxPeak, std::abs(y));
+            }
+        check("SC Listen Audition & Safety Limit", allFinite && maxPeak > 0.2f && maxPeak <= 0.96f,
+              "Peak=" + std::to_string(maxPeak).substr(0, 5) + ", Finite=" + (allFinite ? "yes" : "NO"));
+    }
+
     std::cout << "\nSummary: " << (failures == 0 ? "ALL GATES PASSED" : (std::to_string(failures) + " FAILED")) << "\n";
     return failures;
 }

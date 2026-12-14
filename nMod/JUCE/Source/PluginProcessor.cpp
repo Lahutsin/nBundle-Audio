@@ -22,7 +22,8 @@ void NModAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
         2
     };
     dsp.prepare(spec);
-    setLatencySamples(0);
+    safetyGuard.prepare(sampleRate);
+    latencyReporter.reportImmediate(dsp.computeLatencySamples(apvts));
 }
 
 void NModAudioProcessor::releaseResources()
@@ -50,16 +51,26 @@ void NModAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
     juce::ScopedNoDenormals noDenormals;
 
     double bpm = 120.0;
+    bool isPlaying = false;
+    bool hasPpq = false;
+    double ppqPosition = 0.0;
     if (auto* ph = getPlayHead())
     {
         if (auto pos = ph->getPosition())
         {
             if (auto hostBpm = pos->getBpm())
                 bpm = *hostBpm;
+            isPlaying = pos->getIsPlaying();
+            if (auto ppq = pos->getPpqPosition())
+            {
+                hasPpq = true;
+                ppqPosition = *ppq;
+            }
         }
     }
 
-    dsp.process(buffer, apvts, bpm);
+    dsp.process(buffer, apvts, bpm, isPlaying, hasPpq, ppqPosition);
+    latencyReporter.report(dsp.getCurrentLatencySamples());
     safetyGuard.process(buffer);
 }
 

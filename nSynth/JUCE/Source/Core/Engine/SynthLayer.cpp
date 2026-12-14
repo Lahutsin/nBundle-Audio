@@ -33,6 +33,16 @@ double msegCycleSeconds (const LayerSnapshot& s, int m, double bpm) noexcept
     return s.msegSync[(size_t) m] ? rates::msegDivisionBeats (toInt (s.msegDivision[(size_t) m])) * 60.0 / juce::jmax (1.0, bpm)
                                   : (double) juce::jmax (0.001f, s.msegTime[(size_t) m]);
 }
+
+double arpDivisionBeats (ArpDivision div) noexcept
+{
+    static constexpr double beats[] = {
+        0.125, 1.0 / 6.0, 0.1875, 0.25, 1.0 / 3.0, 0.375, 0.5,
+        2.0 / 3.0, 0.75, 1.0, 4.0 / 3.0, 1.5, 2.0, 3.0, 4.0
+    };
+    const int idx = juce::jlimit (0, (int) std::size (beats) - 1, toInt (div));
+    return beats[idx];
+}
 } // namespace
 
 SynthLayer::SynthLayer (juce::AudioProcessorValueTreeState& state, Layer layerId)
@@ -173,6 +183,32 @@ void SynthLayer::startBlock (int numHostSamples, const VoiceContext& context, ui
 
     if (wasSustained && ! (pedal || snap.hold))
         releaseHeldBySustainEnd();
+
+    // Arpeggiator enable / latch transitions
+    if (arp.wasEnabled && ! snap.arpEnabled)
+        arpReset (true);
+    else if (! arp.wasEnabled && snap.arpEnabled)
+        arp.clear();
+    else if (snap.arpEnabled && arp.wasLatch && ! snap.arpLatch)
+    {
+        if (arp.physicalCount == 0)
+        {
+            arpReleaseSounding();
+            arp.latchedCount = 0;
+            arp.running = false;
+            arp.samplesUntilGateOff = -1;
+            arp.latchWaitForNewChord = false;
+        }
+        else
+        {
+            arp.latchedCount = arp.physicalCount;
+            for (int i = 0; i < arp.physicalCount; ++i)
+                arp.latched[(size_t) i] = arp.physical[(size_t) i];
+            arp.latchWaitForNewChord = false;
+        }
+    }
+    arp.wasEnabled = snap.arpEnabled;
+    arp.wasLatch = snap.arpLatch;
 
     hostScratch.clear (0, numHostSamples);
 
@@ -414,7 +450,7 @@ void SynthLayer::applyEffects (juce::AudioBuffer<float>& dest, int numHostSample
             if (! matrix.slotOnLayer[(size_t) s])
                 continue;
             const auto& slot = matrix.slots[(size_t) s];
-            offsets[(size_t) slot.destination] += slot.shape (sources[(size_t) slot.source]) * slot.amount;
+            offsets[(size_t) slot.destination] += slot.evaluate (sources.data());
         }
     }
 
@@ -566,6 +602,11 @@ uint64_t SynthLayer::unitAge (int unit) const noexcept
     return voices[(size_t) (unit * getUnitSize())]->getAge();
 }
 
+float SynthLayer::unitAmpLevel (int unit) const noexcept
+{
+    return voices[(size_t) (unit * getUnitSize())]->getAmpEnvelope().getValue();
+}
+
 int SynthLayer::findUnitPlaying (int note, int midiChannel) const noexcept
 {
     // The newest unit still sounding this note on this channel (held or releasing).
@@ -583,19 +624,48 @@ int SynthLayer::findUnitPlaying (int note, int midiChannel) const noexcept
 
 int SynthLayer::pickUnit() noexcept
 {
-    // Priority: idle (longest idle first) -> releasing (oldest) -> playing (oldest).
+    // Priority: idle (longest idle first) -> releasing (quietest amp envelope first, tie-break oldest) -> playing (oldest).
     int best = 0, bestClass = 3;
+    float bestAmp = std::numeric_limits<float>::max();
     uint64_t bestAge = std::numeric_limits<uint64_t>::max();
     for (int u = 0; u < numUnits(); ++u)
     {
         const int cls = ! unitActive (u) ? 0 : ! unitGateOn (u) ? 1 : 2;
         const auto a = unitAge (u);
-        if (cls < bestClass || (cls == bestClass && a < bestAge))
+        const float amp = cls == 1 ? unitAmpLevel (u) : 0.0f;
+        bool better = cls < bestClass;
+        if (! better && cls == bestClass)
+        {
+            if (cls == 1)
+                better = (amp < bestAmp - 1.0e-5f) || (std::abs (amp - bestAmp) <= 1.0e-5f && a < bestAge);
+            else
+                better = a < bestAge;
+        }
+        if (better)
         {
             best = u;
             bestClass = cls;
+            bestAmp = amp;
             bestAge = a;
         }
+    }
+    return best;
+}
+
+int SynthLayer::pickMonoNoteIndex() const noexcept
+{
+    if (heldNotes.empty())
+        return -1;
+    if (snap.monoPriority == MonoPriority::last)
+        return (int) heldNotes.size() - 1;
+    int best = 0;
+    for (int i = 1; i < (int) heldNotes.size(); ++i)
+    {
+        const bool take = snap.monoPriority == MonoPriority::low
+                        ? (heldNotes[(size_t) i] <= heldNotes[(size_t) best])
+                        : (heldNotes[(size_t) i] >= heldNotes[(size_t) best]);
+        if (take)
+            best = i;
     }
     return best;
 }
@@ -650,7 +720,7 @@ void SynthLayer::startUnit (int unit, int note, float velocity, float pitchOffse
         {
             const auto& slot = matrixData->slots[matrixData->activeSlots[(size_t) k]];
             if (slot.destination == lrPhaseIndex)
-                lrPhase += slot.shape (sources[(size_t) slot.source]) * slot.amount;
+                lrPhase += slot.evaluate (sources.data());
         }
     }
     const float spread = lrPhaseRange.convertFrom0to1 (juce::jlimit (0.0f, 1.0f, lrPhase));
@@ -745,6 +815,58 @@ void SynthLayer::noteOn (int note, float velocity, int midiChannel)
 {
     if (voices.empty() || numUnits() == 0)
         return;
+
+    if (snap.arpEnabled)
+    {
+        asleep = false;
+        quietSamples = 0;
+        auto removeFrom = [] (auto& arr, int& count, int n, int ch)
+        {
+            for (int i = 0; i < count; ++i)
+                if (arr[(size_t) i].note == n && arr[(size_t) i].channel == ch)
+                {
+                    for (int j = i; j + 1 < count; ++j)
+                        arr[(size_t) j] = arr[(size_t) j + 1];
+                    --count;
+                    return;
+                }
+        };
+        removeFrom (arp.physical, arp.physicalCount, note, midiChannel);
+        if (arp.physicalCount < Arpeggiator::kMaxHeld)
+            arp.physical[(size_t) arp.physicalCount++] = { note, velocity, midiChannel };
+
+        if (snap.arpLatch && arp.latchWaitForNewChord)
+        {
+            arpReleaseSounding();
+            arp.latchedCount = 0;
+            arp.latchWaitForNewChord = false;
+            arp.stepIndex = 0;
+            arp.stepParity = 0;
+            arp.samplesUntilStep = 0;
+            arp.samplesUntilGateOff = -1;
+        }
+        removeFrom (arp.latched, arp.latchedCount, note, midiChannel);
+        if (arp.latchedCount < Arpeggiator::kMaxHeld)
+            arp.latched[(size_t) arp.latchedCount++] = { note, velocity, midiChannel };
+
+        if (! arp.running)
+        {
+            arp.running = true;
+            arp.stepIndex = 0;
+            arp.stepParity = 0;
+            arp.samplesUntilStep = 0;
+            arp.samplesUntilGateOff = -1;
+        }
+        return;
+    }
+
+    noteOnInternal (note, velocity, midiChannel);
+}
+
+void SynthLayer::noteOnInternal (int note, float velocity, int midiChannel)
+{
+    if (voices.empty() || numUnits() == 0)
+        return;
     asleep = false;   // render from this note on, even in the middle of the block
     quietSamples = 0;
 
@@ -814,6 +936,45 @@ void SynthLayer::noteOn (int note, float velocity, int midiChannel)
 
 void SynthLayer::noteOff (int note, int midiChannel)
 {
+    if (snap.arpEnabled)
+    {
+        auto removeFrom = [] (auto& arr, int& count, int n, int ch) -> bool
+        {
+            for (int i = 0; i < count; ++i)
+                if (arr[(size_t) i].note == n && arr[(size_t) i].channel == ch)
+                {
+                    for (int j = i; j + 1 < count; ++j)
+                        arr[(size_t) j] = arr[(size_t) j + 1];
+                    --count;
+                    return true;
+                }
+            return false;
+        };
+        const bool wasPhysical = removeFrom (arp.physical, arp.physicalCount, note, midiChannel);
+        if (! wasPhysical)
+            return;
+        if (snap.arpLatch)
+        {
+            if (arp.physicalCount == 0)
+                arp.latchWaitForNewChord = true;
+            return;
+        }
+        removeFrom (arp.latched, arp.latchedCount, note, midiChannel);
+        if (arp.latchedCount == 0)
+        {
+            arpReleaseSounding();
+            arp.running = false;
+            arp.samplesUntilGateOff = -1;
+            arp.samplesUntilStep = 0;
+        }
+        return;
+    }
+
+    noteOffInternal (note, midiChannel);
+}
+
+void SynthLayer::noteOffInternal (int note, int midiChannel)
+{
     bool wasHeld = false;
     for (size_t i = 0; i < heldNotes.size(); ++i)
         if (heldNotes[i] == note && heldChannels[i] == midiChannel)
@@ -862,6 +1023,10 @@ void SynthLayer::monoNoteOn (int note, float velocity, int midiChannel)
 
     if (sounding && monoUnits == n)
     {
+        const int priorityIdx = pickMonoNoteIndex();
+        if (priorityIdx >= 0 && (heldNotes[(size_t) priorityIdx] != note || heldChannels[(size_t) priorityIdx] != midiChannel))
+            return; // lower/higher priority note is already held and takes precedence
+
         // SOLO retriggers the envelopes, LEGATO does not.
         const bool retrigger = snap.voiceMode == VoiceMode::solo;
         for (int u = 0; u < n; ++u)
@@ -888,9 +1053,10 @@ void SynthLayer::monoNoteOff (int note, int midiChannel)
     {
         if (unitNote (0) == note && unitVoice (0, 0).getMidiChannel() == midiChannel)
         {
-            const int back = heldNotes.back();
-            const float vel = heldVelocities.back();
-            const int channel = heldChannels.back();
+            const int idx = pickMonoNoteIndex();
+            const int back = heldNotes[(size_t) idx];
+            const float vel = heldVelocities[(size_t) idx];
+            const int channel = heldChannels[(size_t) idx];
             for (int u = 0; u < monoUnits; ++u)
                 for (int j = 0; j < getUnitSize(); ++j)
                     unitVoice (u, j).changeNote (back, vel, false, ++(*ageCounter), snap, channel);
@@ -950,8 +1116,147 @@ void SynthLayer::setMidiExpression (int midiChannel, float bend, float bendSensi
             v->setMidiExpression (bend, bendSensitivity, tuning, pressure, timbre, mpeMember, zoneBend, zoneBendSensitivity);
 }
 
+void SynthLayer::arpReleaseSounding()
+{
+    for (int i = 0; i < arp.soundingCount; ++i)
+        noteOffInternal (arp.sounding[(size_t) i].note, arp.sounding[(size_t) i].channel);
+    arp.soundingCount = 0;
+}
+
+void SynthLayer::arpReset (bool releaseSounding)
+{
+    if (releaseSounding)
+        arpReleaseSounding();
+    arp.clear();
+}
+
+int SynthLayer::nextArpEventSamples (int maxSamples) const noexcept
+{
+    if (! snap.arpEnabled || ! arp.running || arp.latchedCount == 0)
+        return maxSamples;
+    int next = maxSamples;
+    if (arp.samplesUntilGateOff >= 0)
+        next = juce::jmin (next, arp.samplesUntilGateOff);
+    next = juce::jmin (next, juce::jmax (0, arp.samplesUntilStep));
+    return next;
+}
+
+void SynthLayer::arpTriggerStep()
+{
+    if (arp.latchedCount <= 0)
+        return;
+
+    arpReleaseSounding();
+
+    const int octaves = juce::jlimit (1, 4, snap.arpOctaves);
+    std::array<Arpeggiator::NoteEntry, Arpeggiator::kMaxHeld> sorted {};
+    for (int i = 0; i < arp.latchedCount; ++i)
+        sorted[(size_t) i] = arp.latched[(size_t) i];
+
+    if (snap.arpMode != ArpMode::played)
+        std::sort (sorted.begin(), sorted.begin() + arp.latchedCount,
+                   [] (const Arpeggiator::NoteEntry& a, const Arpeggiator::NoteEntry& b) { return a.note < b.note; });
+
+    // Build expanded pattern across octaves.
+    std::array<Arpeggiator::NoteEntry, Arpeggiator::kMaxPattern> pattern {};
+    int patternCount = 0;
+    auto pushNote = [&] (const Arpeggiator::NoteEntry& e, int oct)
+    {
+        if (patternCount < Arpeggiator::kMaxPattern)
+        {
+            auto copy = e;
+            copy.note = juce::jlimit (0, 127, e.note + oct * 12);
+            pattern[(size_t) patternCount++] = copy;
+        }
+    };
+
+    if (snap.arpMode == ArpMode::chord)
+    {
+        for (int oct = 0; oct < octaves; ++oct)
+            for (int i = 0; i < arp.latchedCount; ++i)
+                pushNote (sorted[(size_t) i], oct);
+        for (int i = 0; i < patternCount; ++i)
+        {
+            const auto& e = pattern[(size_t) i];
+            noteOnInternal (e.note, e.velocity, e.channel);
+            if (arp.soundingCount < Arpeggiator::kMaxPattern)
+                arp.sounding[(size_t) arp.soundingCount++] = e;
+        }
+    }
+    else
+    {
+        if (snap.arpMode == ArpMode::down)
+        {
+            for (int oct = octaves - 1; oct >= 0; --oct)
+                for (int i = arp.latchedCount - 1; i >= 0; --i)
+                    pushNote (sorted[(size_t) i], oct);
+        }
+        else
+        {
+            for (int oct = 0; oct < octaves; ++oct)
+                for (int i = 0; i < arp.latchedCount; ++i)
+                    pushNote (sorted[(size_t) i], oct);
+        }
+
+        if (patternCount > 0)
+        {
+            int idx = 0;
+            if (snap.arpMode == ArpMode::random)
+            {
+                idx = rng.nextInt (patternCount);
+            }
+            else if (snap.arpMode == ArpMode::upDown && patternCount > 2)
+            {
+                const int cycle = 2 * patternCount - 2;
+                const int pos = arp.stepIndex % cycle;
+                idx = pos < patternCount ? pos : (cycle - pos);
+            }
+            else
+            {
+                idx = arp.stepIndex % patternCount;
+            }
+            const auto& e = pattern[(size_t) idx];
+            noteOnInternal (e.note, e.velocity, e.channel);
+            arp.sounding[0] = e;
+            arp.soundingCount = 1;
+        }
+    }
+
+    const double beats = arpDivisionBeats (snap.arpDivision);
+    const double baseSamples = (beats * 60.0 / juce::jmax (1.0, ctx.bpm)) * hostRate;
+    const double swingFactor = (double) juce::jlimit (0.0f, 0.66f, snap.arpSwing) * 0.5;
+    const double swungSamples = baseSamples * (arp.stepParity == 0 ? (1.0 + swingFactor) : (1.0 - swingFactor));
+    const int stepSamples = juce::jmax (1, (int) std::llround (swungSamples));
+    const int gateSamples = juce::jlimit (1, stepSamples, (int) std::llround ((double) stepSamples * (double) juce::jlimit (0.10f, 1.0f, snap.arpGate)));
+
+    arp.samplesUntilStep = stepSamples;
+    arp.samplesUntilGateOff = gateSamples;
+    arp.stepParity ^= 1;
+    ++arp.stepIndex;
+}
+
+void SynthLayer::advanceArp (int numSamples)
+{
+    if (! snap.arpEnabled || ! arp.running || arp.latchedCount == 0)
+        return;
+
+    arp.samplesUntilStep -= numSamples;
+    if (arp.samplesUntilGateOff >= 0)
+    {
+        arp.samplesUntilGateOff -= numSamples;
+        if (arp.samplesUntilGateOff <= 0)
+        {
+            arpReleaseSounding();
+            arp.samplesUntilGateOff = -1;
+        }
+    }
+    if (arp.samplesUntilStep <= 0)
+        arpTriggerStep();
+}
+
 void SynthLayer::allNotesOff (bool immediate)
 {
+    arp.clear();
     heldNotes.clear();
     heldChannels.clear();
     heldVelocities.clear();

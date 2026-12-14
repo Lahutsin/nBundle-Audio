@@ -4,7 +4,8 @@
 NFilterAudioProcessor::NFilterAudioProcessor()
     : AudioProcessor(BusesProperties()
                          .withInput("Input", juce::AudioChannelSet::stereo(), true)
-                         .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
+                         .withOutput("Output", juce::AudioChannelSet::stereo(), true)
+                         .withInput("Sidechain", juce::AudioChannelSet::stereo(), false)),
       apvts(*this, &undoManager, "PARAMETERS", NFilter::params::createParameterLayout())
 {
     NFilter::presets::applyPreset(apvts, 0, false);
@@ -17,6 +18,7 @@ void NFilterAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock
     activeSampleRate = std::max(8000.0, sampleRate);
     dsp.prepare(activeSampleRate, samplesPerBlock);
     safetyGuard.prepare(activeSampleRate);
+    latencyReporter.reportImmediate(dsp.getLatencySamples());
 }
 
 void NFilterAudioProcessor::releaseResources()
@@ -33,24 +35,56 @@ bool NFilterAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) c
         return false;
     if (mainIn != mainOut && mainIn != juce::AudioChannelSet::mono())
         return false;
+
+    if (layouts.inputBuses.size() > 1)
+    {
+        const auto& scIn = layouts.inputBuses.getReference(1);
+        if (!scIn.isDisabled()
+            && scIn != juce::AudioChannelSet::mono()
+            && scIn != juce::AudioChannelSet::stereo())
+            return false;
+    }
     return true;
 }
 
-void NFilterAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+void NFilterAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
     juce::ScopedNoDenormals noDenormals;
 
+    NFilter::TransportInfo transport;
+    transport.bpm = lastHostBpm.load(std::memory_order_relaxed);
     if (auto* ph = getPlayHead())
     {
         if (auto pos = ph->getPosition())
         {
             if (auto bpm = pos->getBpm())
-                lastHostBpm.store(std::clamp(*bpm, 30.0, 300.0), std::memory_order_relaxed);
+            {
+                const double clampedBpm = std::clamp(*bpm, 30.0, 300.0);
+                lastHostBpm.store(clampedBpm, std::memory_order_relaxed);
+                transport.bpm = clampedBpm;
+            }
+            transport.isPlaying = pos->getIsPlaying();
+            if (auto ppq = pos->getPpqPosition())
+            {
+                transport.hasPpq = true;
+                transport.ppqPosition = *ppq;
+            }
         }
     }
 
-    dsp.process(buffer, apvts, lastHostBpm.load(std::memory_order_relaxed));
-    safetyGuard.process(buffer);
+    auto mainBuf = getBusBuffer(buffer, true, 0);
+    juce::AudioBuffer<float> scBuf;
+    const juce::AudioBuffer<float>* scPtr = nullptr;
+    if (auto* scBus = getBus(true, 1); scBus != nullptr && scBus->isEnabled())
+    {
+        scBuf = getBusBuffer(buffer, true, 1);
+        if (scBuf.getNumChannels() > 0 && scBuf.getNumSamples() == mainBuf.getNumSamples())
+            scPtr = &scBuf;
+    }
+
+    dsp.process(mainBuf, scPtr, midiMessages, apvts, transport);
+    safetyGuard.process(mainBuf);
+    latencyReporter.report(dsp.getLatencySamples());
 }
 
 void NFilterAudioProcessor::setCurrentProgram(int index)
@@ -141,6 +175,11 @@ void NFilterAudioProcessor::initPreset()
     nbundle::dsp::setParamPlain(apvts, NFilter::params::kLfoDepth, 0.0f);
     nbundle::dsp::setParamPlain(apvts, NFilter::params::kEnvDepth, 0.0f);
     nbundle::dsp::setParamPlain(apvts, NFilter::params::kStepDepth, 0.0f);
+    nbundle::dsp::setParamPlain(apvts, NFilter::params::kStepSmooth, 10.0f);
+    nbundle::dsp::setParamPlain(apvts, NFilter::params::kStepLength, 8.0f);
+    nbundle::dsp::setParamPlain(apvts, NFilter::params::kExtSc, 0.0f);
+    nbundle::dsp::setParamPlain(apvts, NFilter::params::kMidiTrack, 0.0f);
+    nbundle::dsp::setParamPlain(apvts, NFilter::params::kMidiRetrig, 0.0f);
 }
 
 void NFilterAudioProcessor::selectSlot(bool slotB)

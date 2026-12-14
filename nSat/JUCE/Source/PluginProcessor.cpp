@@ -22,8 +22,8 @@ void NSatAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
         2
     };
     dsp.prepare(spec);
-    lastReportedLatency = dsp.getLatencySamples();
-    setLatencySamples(lastReportedLatency);
+    safetyGuard.prepare(sampleRate);
+    latencyReporter.reportImmediate(dsp.getLatencySamples());
 }
 
 void NSatAudioProcessor::releaseResources()
@@ -49,13 +49,7 @@ void NSatAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
 
     dsp.process(buffer, apvts);
     safetyGuard.process(buffer);
-
-    const int newLatency = dsp.getLatencySamples();
-    if (newLatency != lastReportedLatency)
-    {
-        lastReportedLatency = newLatency;
-        setLatencySamples(newLatency);
-    }
+    latencyReporter.report(dsp.getLatencySamples());
 }
 
 juce::AudioProcessorEditor* NSatAudioProcessor::createEditor()

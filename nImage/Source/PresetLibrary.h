@@ -126,6 +126,8 @@ inline void applyPreset(juce::AudioProcessorValueTreeState& state, int index, bo
     nbundle::dsp::setParamPlain(state, params::kHighPan, p.highPan);
     nbundle::dsp::setParamPlain(state, params::kHighSolo, 0.0f);
     nbundle::dsp::setParamPlain(state, params::kDynWidth, 0.0f);
+    nbundle::dsp::setParamPlain(state, params::kStereoizeMode, 0.0f);
+    nbundle::dsp::setParamPlain(state, params::kCorrGuard, 0.0f);
     nbundle::dsp::setParamPlain(state, params::kOutput, p.output);
 }
 } // namespace NImage::presets

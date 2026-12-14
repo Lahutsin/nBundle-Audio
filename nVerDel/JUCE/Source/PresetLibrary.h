@@ -156,13 +156,20 @@ inline void applyPreset(juce::AudioProcessorValueTreeState& apvts, int index, bo
     nbundle::dsp::setParamPlain(apvts, params::kEchoFeedback, p.echoFeedback);
     nbundle::dsp::setParamPlain(apvts, params::kEchoSpread, p.echoSpread);
     nbundle::dsp::setParamPlain(apvts, params::kEchoDriveDetune, p.echoDriveDetune);
+    nbundle::dsp::setParamPlain(apvts, params::kEchoHpf, 20.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kEchoLpf, 20000.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kEchoTimeMode, 0.0f);
     nbundle::dsp::setParamPlain(apvts, params::kEchoLevel, p.echoLevel);
+    nbundle::dsp::setParamPlain(apvts, params::kEchoFreeze, 0.0f);
 
     if (!mixLocked)
         nbundle::dsp::setParamPlain(apvts, params::kMix, p.mix);
 
+    nbundle::dsp::setParamPlain(apvts, params::kCrossSend, 100.0f);
     nbundle::dsp::setParamPlain(apvts, params::kWidth, p.width);
     nbundle::dsp::setParamPlain(apvts, params::kDuck, p.duck);
+    nbundle::dsp::setParamPlain(apvts, params::kDuckTarget, 0.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kDuckRelease, 140.0f);
     nbundle::dsp::setParamPlain(apvts, params::kOutput, p.output);
 }
 } // namespace NVerDel::presets

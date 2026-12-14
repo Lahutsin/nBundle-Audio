@@ -8,7 +8,7 @@
 
 namespace
 {
-static constexpr std::array<const char*, 32> kObservedParamIds = {
+static constexpr std::array<const char*, 35> kObservedParamIds = {
     NComp::params::link,
     NComp::params::input1,
     NComp::params::input2,
@@ -27,12 +27,15 @@ static constexpr std::array<const char*, 32> kObservedParamIds = {
     NComp::params::mslr,
     NComp::params::power,
     NComp::params::autoGain,
+    NComp::params::autoRelease,
     NComp::params::sidechain,
     NComp::params::sidechainListen,
     NComp::params::linkAmount,
     NComp::params::sidechainHpf,
+    NComp::params::sidechainLpf,
     NComp::params::sidechainTilt,
     NComp::params::sidechainFocus,
+    NComp::params::sidechainFocusFreq,
     NComp::params::knee,
     NComp::params::range,
     NComp::params::drive,
@@ -64,7 +67,7 @@ static constexpr const char* kApvtsValueNodeType = "PARAM";
 static constexpr const char* kApvtsValueProperty = "value";
 static constexpr const char* kApvtsIdProperty = "id";
 
-static constexpr std::array<const char*, 35> kPresetParamIds = {
+static constexpr std::array<const char*, 38> kPresetParamIds = {
     NComp::params::input1,
     NComp::params::input2,
     NComp::params::output1,
@@ -81,8 +84,10 @@ static constexpr std::array<const char*, 35> kPresetParamIds = {
     NComp::params::character,
     NComp::params::linkAmount,
     NComp::params::sidechainHpf,
+    NComp::params::sidechainLpf,
     NComp::params::sidechainTilt,
     NComp::params::sidechainFocus,
+    NComp::params::sidechainFocusFreq,
     NComp::params::knee,
     NComp::params::range,
     NComp::params::drive,
@@ -91,6 +96,7 @@ static constexpr std::array<const char*, 35> kPresetParamIds = {
     NComp::params::mslr,
     NComp::params::power,
     NComp::params::autoGain,
+    NComp::params::autoRelease,
     NComp::params::ab,
     NComp::params::sidechain,
     NComp::params::sidechainListen,
@@ -253,6 +259,7 @@ void applyPresetValues(int index, SetFloatFn&& setFloat, SetChoiceFn&& setChoice
     setChoice(NComp::params::mslr, p.mslr);
     setChoice(NComp::params::sidechain, p.sidechain);
     setChoice(NComp::params::autoGain, p.autoGain);
+    setChoice(NComp::params::autoRelease, 1);
     setChoice(NComp::params::softClip, p.softClip);
     setChoice(NComp::params::oversampling, p.oversampling);
 
@@ -272,8 +279,10 @@ void applyPresetValues(int index, SetFloatFn&& setFloat, SetChoiceFn&& setChoice
     setFloat(NComp::params::mix, p.mix);
     setFloat(NComp::params::linkAmount, p.linkAmount);
     setFloat(NComp::params::sidechainHpf, p.scHpf);
+    setFloat(NComp::params::sidechainLpf, 20000.0f);
     setFloat(NComp::params::sidechainTilt, p.scTilt);
     setFloat(NComp::params::sidechainFocus, p.scFocus);
+    setFloat(NComp::params::sidechainFocusFreq, 2500.0f);
     setFloat(NComp::params::knee, p.knee);
     setFloat(NComp::params::range, p.range);
     setFloat(NComp::params::drive, p.drive);
@@ -354,15 +363,14 @@ void NCompAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     spec.maximumBlockSize = static_cast<juce::uint32>(samplesPerBlock);
     spec.numChannels = static_cast<juce::uint32>(getTotalNumOutputChannels());
     dsp.prepare(spec);
+    safetyGuard.prepare(sampleRate);
     meterL.store(0.0f);
     meterR.store(0.0f);
     transferInputDb.store(-60.0f);
     transferOutputDb.store(-60.0f);
     transferReductionDb.store(0.0f);
 
-    const int lat = dsp.getLatencySamples();
-    lastReportedLatency.store(lat);
-    setLatencySamples(lat);
+    latencyReporter.reportImmediate(dsp.getLatencySamples());
 }
 
 void NCompAudioProcessor::releaseResources()
@@ -647,13 +655,7 @@ void NCompAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
 
     dsp.process(mainOutput, scBuffer, apvts, meterL, meterR, transferInputDb, transferOutputDb, transferReductionDb);
     safetyGuard.process(mainOutput);
-
-    const int currentLat = dsp.getLatencySamples();
-    if (currentLat != lastReportedLatency.load(std::memory_order_relaxed))
-    {
-        lastReportedLatency.store(currentLat, std::memory_order_relaxed);
-        setLatencySamples(currentLat);
-    }
+    latencyReporter.report(dsp.getLatencySamples());
 }
 
 void NCompAudioProcessor::getStateInformation(juce::MemoryBlock& destData)

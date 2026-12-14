@@ -23,12 +23,14 @@ void NDelayAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
         2
     };
     dsp.prepare(spec);
+    safetyGuard.prepare(sampleRate);
     setLatencySamples(0);
 }
 
 void NDelayAudioProcessor::releaseResources()
 {
     dsp.reset();
+    safetyGuard.reset();
 }
 
 bool NDelayAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
@@ -105,7 +107,16 @@ void NDelayAudioProcessor::setCurrentProgram(int index)
     {
         auto tree = juce::ValueTree::fromXml(*xml);
         if (tree.isValid())
+        {
+            const bool  lockMix  = nbundle::dsp::loadBool(apvts, NDelay::params::mixLock, false);
+            const float savedMix = nbundle::dsp::loadFloat(apvts, NDelay::params::mix, 32.0f);
             apvts.replaceState(tree);
+            if (lockMix)
+            {
+                nbundle::dsp::setParamPlain(apvts, NDelay::params::mixLock, 1.0f);
+                nbundle::dsp::setParamPlain(apvts, NDelay::params::mix, savedMix);
+            }
+        }
     }
 }
 
@@ -169,7 +180,14 @@ bool NDelayAudioProcessor::loadPresetFromFile(const juce::File& file)
         auto tree = juce::ValueTree::fromXml(*xml);
         if (tree.isValid() && tree.hasType(apvts.state.getType()))
         {
+            const bool  lockMix  = nbundle::dsp::loadBool(apvts, NDelay::params::mixLock, false);
+            const float savedMix = nbundle::dsp::loadFloat(apvts, NDelay::params::mix, 32.0f);
             apvts.replaceState(tree);
+            if (lockMix)
+            {
+                nbundle::dsp::setParamPlain(apvts, NDelay::params::mixLock, 1.0f);
+                nbundle::dsp::setParamPlain(apvts, NDelay::params::mix, savedMix);
+            }
             customPresetName = file.getFileNameWithoutExtension();
             return true;
         }

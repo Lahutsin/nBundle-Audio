@@ -203,6 +203,130 @@ inline void drawKnobReadout(juce::Graphics& g, const juce::Slider& s,
     g.drawText(valueText, r.getX() - 16, r.getBottom() + 1, r.getWidth() + 32, 14, juce::Justification::centred);
 }
 
+namespace detail
+{
+inline bool parseNumericInput(const juce::String& raw, const juce::Slider& s, double& outVal)
+{
+    auto t = raw.trim().toLowerCase();
+    if (t.isEmpty())
+        return false;
+    double mult = 1.0;
+    if (t.endsWith("khz") || (t.endsWith("k") && s.getMaximum() >= 500.0))
+    {
+        mult = 1000.0;
+        t = t.upToLastOccurrenceOf("k", false, false).trim();
+    }
+    else if (t.endsWith("ms"))
+    {
+        t = t.dropLastCharacters(2).trim();
+    }
+    else if (t.endsWith("s") && !t.endsWith("st") && s.getMaximum() >= 100.0)
+    {
+        mult = 1000.0;
+        t = t.dropLastCharacters(1).trim();
+    }
+    else if (t.endsWith("hz"))
+    {
+        t = t.dropLastCharacters(2).trim();
+    }
+    else if (t.endsWith("db"))
+    {
+        t = t.dropLastCharacters(2).trim();
+    }
+    else if (t.endsWith("%"))
+    {
+        t = t.dropLastCharacters(1).trim();
+    }
+    t = t.replaceCharacter(',', '.');
+    const auto trimmed = t.retainCharacters("+-0123456789.");
+    if (trimmed.isEmpty() || trimmed == "+" || trimmed == "-" || trimmed == ".")
+        return false;
+    outVal = trimmed.getDoubleValue() * mult;
+    return std::isfinite(outVal);
+}
+
+class InlineSliderValueEditor final : public juce::TextEditor,
+                                      private juce::TextEditor::Listener
+{
+public:
+    InlineSliderValueEditor(juce::Slider& targetSlider, juce::Component& parentComp)
+        : sliderRef(&targetSlider)
+    {
+        setFont(juce::Font(juce::FontOptions(11.0f, juce::Font::bold)));
+        setColour(juce::TextEditor::backgroundColourId, theme::kSurfaceWell);
+        setColour(juce::TextEditor::outlineColourId, theme::kGold);
+        setColour(juce::TextEditor::focusedOutlineColourId, theme::kGold);
+        setColour(juce::TextEditor::textColourId, theme::kTextMain);
+        setJustification(juce::Justification::centred);
+        setSelectAllWhenFocused(true);
+        setText(juce::String(targetSlider.getValue(), std::abs(targetSlider.getValue()) >= 100.0 ? 1 : 2), false);
+        addListener(this);
+
+        const auto localInParent = parentComp.getLocalArea(&targetSlider, targetSlider.getLocalBounds());
+        const int w = std::max(64, localInParent.getWidth() + 18);
+        const int h = 22;
+        int bx = localInParent.getCentreX() - w / 2;
+        int by = localInParent.getCentreY() - h / 2;
+        bx = juce::jlimit(4, std::max(4, parentComp.getWidth() - w - 4), bx);
+        by = juce::jlimit(4, std::max(4, parentComp.getHeight() - h - 4), by);
+        setBounds(bx, by, w, h);
+
+        parentComp.addAndMakeVisible(this);
+        grabKeyboardFocus();
+    }
+
+    ~InlineSliderValueEditor() override { removeListener(this); }
+
+    void focusLost(FocusChangeType) override { commitAndDestroy(true); }
+
+private:
+    void textEditorReturnKeyPressed(juce::TextEditor&) override { commitAndDestroy(true); }
+    void textEditorEscapeKeyPressed(juce::TextEditor&) override { commitAndDestroy(false); }
+
+    void commitAndDestroy(bool commit)
+    {
+        if (dismissed)
+            return;
+        dismissed = true;
+        if (commit && sliderRef != nullptr)
+        {
+            double val = 0.0;
+            if (parseNumericInput(getText(), *sliderRef, val))
+                sliderRef->setValue(juce::jlimit(sliderRef->getMinimum(), sliderRef->getMaximum(), val),
+                                    juce::sendNotificationSync);
+        }
+        juce::Component::SafePointer<InlineSliderValueEditor> self(this);
+        juce::MessageManager::callAsync([self]() { delete self.getComponent(); });
+    }
+
+    juce::Component::SafePointer<juce::Slider> sliderRef;
+    bool dismissed { false };
+};
+
+class RightClickNumericListener final : public juce::MouseListener
+{
+public:
+    static RightClickNumericListener& instance()
+    {
+        static RightClickNumericListener inst;
+        return inst;
+    }
+
+    void mouseDown(const juce::MouseEvent& e) override
+    {
+        if (!e.mods.isRightButtonDown())
+            return;
+        if (auto* s = dynamic_cast<juce::Slider*>(e.eventComponent))
+        {
+            if (!s->isEnabled())
+                return;
+            if (auto* top = s->getTopLevelComponent())
+                new InlineSliderValueEditor(*s, *top); // self-deletes on Enter/Esc/FocusLost
+        }
+    }
+};
+} // namespace detail
+
 inline void configureRotary(juce::Slider& s, const juce::String& accentHex, bool bipolar = false, double defaultVal = 0.0)
 {
     s.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
@@ -210,6 +334,11 @@ inline void configureRotary(juce::Slider& s, const juce::String& accentHex, bool
     s.setDoubleClickReturnValue(true, defaultVal);
     s.getProperties().set("accent", accentHex);
     s.getProperties().set("bipolar", bipolar);
+    if (!static_cast<bool>(s.getProperties().getWithDefault("nbTyped", false)))
+    {
+        s.getProperties().set("nbTyped", true);
+        s.addMouseListener(&detail::RightClickNumericListener::instance(), false);
+    }
 }
 
 inline juce::String fmtFreq(double hz)
@@ -239,20 +368,57 @@ inline juce::String fmtPct(double pct)
     return juce::String(static_cast<int>(std::round(pct))) + "%";
 }
 
-// Reusable Stereo IN / GR / OUT vertical LED meter bridge.
+// Reusable Stereo IN / GR / OUT vertical LED meter bridge with time-based peak hold & click-to-reset.
 class MeterBridge : public juce::Component
 {
 public:
+    MeterBridge()
+    {
+        setMouseCursor(juce::MouseCursor::PointingHandCursor);
+    }
+
+    void resetPeaks()
+    {
+        peakInL = peakInR = peakOutL = peakOutR = -60.0f;
+        maxOutPeakDb = -60.0f;
+        clipped = false;
+        repaint();
+    }
+
+    void mouseDown(const juce::MouseEvent&) override
+    {
+        resetPeaks();
+    }
+
     void setLevels(float inL, float inR, float outL, float outR, float grDb = 0.0f, bool showGrBar = true)
     {
+        const double nowMs = juce::Time::getMillisecondCounterHiRes();
+        const float dtSec = (lastUpdateMs > 0.0)
+            ? static_cast<float>(std::clamp((nowMs - lastUpdateMs) * 0.001, 0.001, 0.25))
+            : (1.0f / 30.0f);
+        lastUpdateMs = nowMs;
+        const float decayDb = 18.0f * dtSec; // steady 18 dB/sec peak-hold decay regardless of FPS
+
         inDbL = inL; inDbR = inR;
         outDbL = outL; outDbR = outR;
         gr = grDb;
         showGr = showGrBar;
-        peakInL  = (inL  > peakInL)  ? inL  : (peakInL  * 0.96f + inL  * 0.04f);
-        peakInR  = (inR  > peakInR)  ? inR  : (peakInR  * 0.96f + inR  * 0.04f);
-        peakOutL = (outL > peakOutL) ? outL : (peakOutL * 0.96f + outL * 0.04f);
-        peakOutR = (outR > peakOutR) ? outR : (peakOutR * 0.96f + outR * 0.04f);
+
+        auto updatePeak = [decayDb](float& pk, float cur)
+        {
+            pk = (cur >= pk) ? cur : std::max(cur, pk - decayDb);
+        };
+        updatePeak(peakInL, inL);
+        updatePeak(peakInR, inR);
+        updatePeak(peakOutL, outL);
+        updatePeak(peakOutR, outR);
+
+        const float curMaxOut = std::max(outL, outR);
+        if (curMaxOut > maxOutPeakDb)
+            maxOutPeakDb = curMaxOut;
+        if (curMaxOut >= -0.05f)
+            clipped = true;
+
         repaint();
     }
 
@@ -262,11 +428,17 @@ public:
         const auto b = getLocalBounds().toFloat();
         g.setColour(kCardBg);
         g.fillRoundedRectangle(b, 7.0f);
-        g.setColour(kCardBorder);
-        g.drawRoundedRectangle(b.reduced(0.5f), 7.0f, 1.0f);
+        g.setColour(clipped ? kRedAlert.withAlpha(0.85f) : kCardBorder);
+        g.drawRoundedRectangle(b.reduced(0.5f), 7.0f, clipped ? 1.4f : 1.0f);
 
         const float top = 12.0f;
         const float h = b.getHeight() - 32.0f;
+
+        if (clipped)
+        {
+            g.setColour(kRedAlert);
+            g.fillRoundedRectangle(b.getWidth() - 28.0f, 3.5f, 20.0f, 5.0f, 2.0f);
+        }
 
         if (showGr)
         {
@@ -333,7 +505,10 @@ private:
 
     float inDbL { -60.0f }, inDbR { -60.0f }, outDbL { -60.0f }, outDbR { -60.0f };
     float peakInL { -60.0f }, peakInR { -60.0f }, peakOutL { -60.0f }, peakOutR { -60.0f };
+    float maxOutPeakDb { -60.0f };
     float gr { 0.0f };
+    double lastUpdateMs { 0.0 };
     bool showGr { true };
+    bool clipped { false };
 };
 } // namespace nbundle

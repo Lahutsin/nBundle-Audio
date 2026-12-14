@@ -65,6 +65,7 @@ private:
     void savePresetDialog();
     void updatePresetDisplay();
     void refreshControlStates();
+    void handleTapTempo();
     static juce::File getUserPresetDir();
     static juce::String fmtSec(double sec);
 
@@ -121,17 +122,29 @@ private:
     juce::Slider echoSpreadSlider;
     juce::Slider echoOffsetSlider;
     juce::Slider echoDriveDetuneSlider;
+    juce::Slider echoHpfSlider;
+    juce::Slider echoLpfSlider;
     juce::Slider echoLevelSlider;
+    juce::TextButton echoTapBtn { "TAP" };
+    juce::TextButton echoTimeModeBtn { "GLIDE" };
     juce::ToggleButton echoSyncBtn { "SYNC" };
     juce::ComboBox echoSyncDivBox;
     juce::ComboBox echoSyncDivRBox;
     juce::ToggleButton echoPingPongBtn { "PING-PONG" };
     juce::ToggleButton echoFreezeBtn { "E-FREEZE" };
 
+    // Tap tempo state
+    std::array<double, 4> tapIntervalsMs {};
+    int tapCount { 0 };
+    double lastTapTimeMs { 0.0 };
+
     // Card 3: Color & Master
     std::array<juce::TextButton, NVerDel::params::kColorModeCount> colorModeBtns;
+    std::array<juce::TextButton, 3> duckTargetBtns;
     juce::Slider widthSlider;
     juce::Slider duckSlider;
+    juce::Slider duckReleaseSlider;
+    juce::Slider crossSendSlider;
     juce::Slider mixSlider;
     juce::Slider outputSlider;
     juce::ToggleButton extScBtn { "EXT SC" };
@@ -153,8 +166,8 @@ private:
 
     std::unique_ptr<SliderAttachment> revDecayAtt, revPreDelayAtt, revSizeAtt, revModRateAtt;
     std::unique_ptr<SliderAttachment> revModDepthAtt, revDiffusionAtt, revHpfAtt, revLpfAtt, revShimmerAtt, revLevelAtt;
-    std::unique_ptr<SliderAttachment> echoDelayAtt, echoFeedbackAtt, echoSpreadAtt, echoOffsetAtt, echoDriveDetuneAtt, echoLevelAtt;
-    std::unique_ptr<SliderAttachment> widthAtt, duckAtt, mixAtt, outputAtt;
+    std::unique_ptr<SliderAttachment> echoDelayAtt, echoFeedbackAtt, echoSpreadAtt, echoOffsetAtt, echoDriveDetuneAtt, echoHpfAtt, echoLpfAtt, echoLevelAtt;
+    std::unique_ptr<SliderAttachment> widthAtt, duckAtt, duckReleaseAtt, crossSendAtt, mixAtt, outputAtt;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NVerDelAudioProcessorEditor)
 };

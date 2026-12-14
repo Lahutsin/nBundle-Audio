@@ -17,7 +17,7 @@ void NTuneAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     activeSampleRate = std::max(8000.0, sampleRate);
     dsp.prepare(activeSampleRate, samplesPerBlock);
     safetyGuard.prepare(activeSampleRate);
-    setLatencySamples(dsp.getLatencySamples());
+    latencyReporter.reportImmediate(dsp.getLatencySamples());
 }
 
 void NTuneAudioProcessor::releaseResources()
@@ -37,10 +37,11 @@ bool NTuneAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) con
     return true;
 }
 
-void NTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+void NTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
     juce::ScopedNoDenormals noDenormals;
-    dsp.process(buffer, apvts);
+    dsp.process(buffer, midiMessages, apvts);
+    latencyReporter.report(dsp.getLatencySamples());
     safetyGuard.process(buffer);
 }
 

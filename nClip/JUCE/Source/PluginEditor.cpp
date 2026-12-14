@@ -47,18 +47,27 @@ void ClipperOledDisplay::paint(juce::Graphics& g)
     g.drawRoundedRectangle(b.reduced(0.5f), 8.0f, 1.0f);
 
     auto& state = processor.getState();
-    const int modeIdx   = std::clamp(loadInt(state, NClip::params::clipMode, 0), 0, NClip::params::kModeCount - 1);
-    const int osIdx     = std::clamp(loadInt(state, NClip::params::oversampling, 2), 0, NClip::params::kOsCount - 1);
-    const float ceilDb  = loadFloat(state, NClip::params::ceiling, -0.3f);
-    const bool deltaOn  = loadBool(state, NClip::params::delta, false);
-    const bool autoOn   = loadBool(state, NClip::params::autoGain, false);
-    const bool bypassed = loadBool(state, NClip::params::bypass, false);
-    const float ceilLin = static_cast<float>(dbToLin(ceilDb));
+    const int modeIdx     = std::clamp(loadInt(state, NClip::params::clipMode, 0), 0, NClip::params::kModeCount - 1);
+    const int osIdx       = std::clamp(loadInt(state, NClip::params::oversampling, 2), 0, NClip::params::kOsCount - 1);
+    const int stereoIdx   = std::clamp(loadInt(state, NClip::params::stereoMode, 0), 0, NClip::params::kStereoModeCount - 1);
+    const int mbCurveIdx  = std::clamp(loadInt(state, NClip::params::mbCurve, 0), 0, NClip::params::kMbCurveCount - 1);
+    const float ceilDb    = loadFloat(state, NClip::params::ceiling, -0.3f);
+    const bool deltaOn    = loadBool(state, NClip::params::delta, false);
+    const bool autoOn     = loadBool(state, NClip::params::autoGain, false);
+    const bool strictOn   = loadBool(state, NClip::params::strictCeiling, true);
+    const bool bypassed   = loadBool(state, NClip::params::bypass, false);
+    const bool lowSolo    = loadBool(state, NClip::params::lowSolo, false);
+    const bool midSolo    = loadBool(state, NClip::params::midSolo, false);
+    const bool highSolo   = loadBool(state, NClip::params::highSolo, false);
+    const bool lowBypass  = loadBool(state, NClip::params::lowBypass, false);
+    const bool midBypass  = loadBool(state, NClip::params::midBypass, false);
+    const bool highBypass = loadBool(state, NClip::params::highBypass, false);
+    const float ceilLin   = static_cast<float>(dbToLin(ceilDb));
 
     // Top HUD strip inside OLED
     const auto hudRect = getLocalBounds().reduced(12, 7).removeFromTop(22);
 
-    // Left HUD: Mode badge + OS badge + Multiband per-band clip pills
+    // Left HUD: Mode badge + OS badge + Stereo/ISP badges + Multiband per-band clip pills
     int hx = hudRect.getX();
     const int hy = hudRect.getY();
 
@@ -79,19 +88,27 @@ void ClipperOledDisplay::paint(juce::Graphics& g)
 
     if (bypassed)
         drawPill("BYPASSED", kTextMuted, false);
+    else if (modeIdx == 4)
+        drawPill(juce::String("MULTI · ") + NClip::params::kMbCurveNames[static_cast<size_t>(mbCurveIdx)], kSky, false);
     else
-        drawPill(NClip::params::kModeNames[static_cast<size_t>(modeIdx)], modeIdx == 4 ? kSky : kGold, false);
+        drawPill(NClip::params::kModeNames[static_cast<size_t>(modeIdx)], kGold, false);
 
     drawPill(juce::String(NClip::params::kOsNames[static_cast<size_t>(osIdx)]) + " OS", kTextMuted, false);
+
+    if (stereoIdx > 0)
+        drawPill(NClip::params::kStereoModeNames[static_cast<size_t>(stereoIdx)], kGold, false);
+
+    if (strictOn && !bypassed)
+        drawPill("ISP", kEmerald, false);
 
     if (deltaOn)
         drawPill("DELTA: CLIPPED PEAKS", kCoral, true);
 
     if (modeIdx == 4 && !bypassed)
     {
-        drawPill("L -" + juce::String(latestMeters.lowClipDb, 1), kCoral, false);
-        drawPill("M -" + juce::String(latestMeters.midClipDb, 1), kSky, false);
-        drawPill("H -" + juce::String(latestMeters.highClipDb, 1), kEmerald, false);
+        drawPill(lowBypass  ? "L BYP" : ("L -" + juce::String(latestMeters.lowClipDb, 1)),  lowBypass  ? kTextDim : kCoral,   lowSolo);
+        drawPill(midBypass  ? "M BYP" : ("M -" + juce::String(latestMeters.midClipDb, 1)),  midBypass  ? kTextDim : kSky,     midSolo);
+        drawPill(highBypass ? "H BYP" : ("H -" + juce::String(latestMeters.highClipDb, 1)), highBypass ? kTextDim : kEmerald, highSolo);
     }
 
     // Right HUD: Live Clip dB + Max Clip dB + Auto-Gain offset
@@ -338,6 +355,18 @@ NClipAudioProcessorEditor::NClipAudioProcessorEditor(NClipAudioProcessor& p)
     addAndMakeVisible(autoGainBtn);
     buttonAttachments.push_back(std::make_unique<ButtonAttachment>(state, NClip::params::autoGain, autoGainBtn));
 
+    // Stereo Mode cycle button (L/R -> M/S -> LINKED)
+    stereoModeBtn.getProperties().set("accent", "eab354");
+    stereoModeBtn.setTooltip("Stereo Processing Mode: L/R, M/S, or Stereo-Linked Peak");
+    stereoModeBtn.onClick = [this]
+    {
+        const int cur = nbundle::dsp::loadInt(processor.getState(), NClip::params::stereoMode, 0);
+        const int next = (cur + 1) % NClip::params::kStereoModeCount;
+        nbundle::dsp::setParamPlain(processor.getState(), NClip::params::stereoMode, static_cast<float>(next));
+        refreshControlStates();
+    };
+    addAndMakeVisible(stereoModeBtn);
+
     // Oversampling cycle button (1x -> 2x -> 4x -> 8x)
     osBtn.getProperties().set("accent", "eab354");
     osBtn.onClick = [this]
@@ -372,6 +401,47 @@ NClipAudioProcessorEditor::NClipAudioProcessorEditor(NClipAudioProcessor& p)
         };
         addAndMakeVisible(btn);
     }
+
+    // Strict Ceiling (Post-OS ISP Guard) toggle
+    strictCeilingBtn.getProperties().set("accent", "42c288");
+    strictCeilingBtn.getProperties().set("solidOn", true);
+    strictCeilingBtn.setTooltip("Strict Ceiling: Post-oversampling ISP & FIR overshoot guard");
+    addAndMakeVisible(strictCeilingBtn);
+    buttonAttachments.push_back(std::make_unique<ButtonAttachment>(state, NClip::params::strictCeiling, strictCeilingBtn));
+
+    // Multiband curve selector & per-band Solo / Bypass buttons
+    mbCurveBtn.getProperties().set("accent", "4ea8e8");
+    mbCurveBtn.setTooltip("Multiband Clipping Curve (HARD / SOFT / TUBE / CUBIC)");
+    mbCurveBtn.onClick = [this]
+    {
+        const int cur = nbundle::dsp::loadInt(processor.getState(), NClip::params::mbCurve, 0);
+        const int next = (cur + 1) % NClip::params::kMbCurveCount;
+        nbundle::dsp::setParamPlain(processor.getState(), NClip::params::mbCurve, static_cast<float>(next));
+        refreshControlStates();
+    };
+    addAndMakeVisible(mbCurveBtn);
+
+    auto bindBandToggle = [&](juce::ToggleButton& btn, const char* paramId, const juce::String& accentHex, const juce::String& tip)
+    {
+        btn.getProperties().set("accent", accentHex);
+        btn.getProperties().set("solidOn", true);
+        btn.setTooltip(tip);
+        addAndMakeVisible(btn);
+        buttonAttachments.push_back(std::make_unique<ButtonAttachment>(state, paramId, btn));
+    };
+    bindBandToggle(lowSoloBtn,    NClip::params::lowSolo,    "eab354", "Solo Low Band");
+    bindBandToggle(midSoloBtn,    NClip::params::midSolo,    "eab354", "Solo Mid Band");
+    bindBandToggle(highSoloBtn,   NClip::params::highSolo,   "eab354", "Solo High Band");
+    bindBandToggle(lowBypassBtn,  NClip::params::lowBypass,  "e87b4a", "Bypass Low Band Clipping");
+    bindBandToggle(midBypassBtn,  NClip::params::midBypass,  "e87b4a", "Bypass Mid Band Clipping");
+    bindBandToggle(highBypassBtn, NClip::params::highBypass, "e87b4a", "Bypass High Band Clipping");
+
+    // Static Gain Link (1:1 Input <-> Output inverse compensation)
+    gainLinkBtn.getProperties().set("accent", "eab354");
+    gainLinkBtn.getProperties().set("solidOn", true);
+    gainLinkBtn.setTooltip("Gain Link: 1:1 inverse output compensation for Input Drive");
+    addAndMakeVisible(gainLinkBtn);
+    buttonAttachments.push_back(std::make_unique<ButtonAttachment>(state, NClip::params::gainLink, gainLinkBtn));
 
     // Configure rotary knobs
     auto bindKnob = [&](juce::Slider& s, const char* paramId, const juce::String& accentHex, bool bipolar, double defVal)
@@ -551,9 +621,11 @@ void NClipAudioProcessorEditor::updatePresetDisplay()
 void NClipAudioProcessorEditor::refreshControlStates()
 {
     auto& state = processor.getState();
-    const bool bypassed = nbundle::dsp::loadBool(state, NClip::params::bypass, false);
-    const int modeIdx   = std::clamp(nbundle::dsp::loadInt(state, NClip::params::clipMode, 0), 0, NClip::params::kModeCount - 1);
-    const int osIdx     = std::clamp(nbundle::dsp::loadInt(state, NClip::params::oversampling, 2), 0, NClip::params::kOsCount - 1);
+    const bool bypassed  = nbundle::dsp::loadBool(state, NClip::params::bypass, false);
+    const int modeIdx    = std::clamp(nbundle::dsp::loadInt(state, NClip::params::clipMode, 0), 0, NClip::params::kModeCount - 1);
+    const int osIdx      = std::clamp(nbundle::dsp::loadInt(state, NClip::params::oversampling, 2), 0, NClip::params::kOsCount - 1);
+    const int stereoIdx  = std::clamp(nbundle::dsp::loadInt(state, NClip::params::stereoMode, 0), 0, NClip::params::kStereoModeCount - 1);
+    const int mbCurveIdx = std::clamp(nbundle::dsp::loadInt(state, NClip::params::mbCurve, 0), 0, NClip::params::kMbCurveCount - 1);
 
     powerBtn.setToggleState(!bypassed, juce::dontSendNotification);
 
@@ -566,7 +638,16 @@ void NClipAudioProcessorEditor::refreshControlStates()
     highDriveSlider.setEnabled(isMultiband);
     lowXoverSlider.setEnabled(isMultiband);
     highXoverSlider.setEnabled(isMultiband);
+    mbCurveBtn.setEnabled(isMultiband);
+    lowSoloBtn.setEnabled(isMultiband);
+    midSoloBtn.setEnabled(isMultiband);
+    highSoloBtn.setEnabled(isMultiband);
+    lowBypassBtn.setEnabled(isMultiband);
+    midBypassBtn.setEnabled(isMultiband);
+    highBypassBtn.setEnabled(isMultiband);
 
+    mbCurveBtn.setButtonText(NClip::params::kMbCurveNames[static_cast<size_t>(mbCurveIdx)]);
+    stereoModeBtn.setButtonText(NClip::params::kStereoModeShortNames[static_cast<size_t>(stereoIdx)]);
     osBtn.setButtonText(NClip::params::kOsNames[static_cast<size_t>(osIdx)]);
 
     const bool slotB = processor.isSlotBActive();
@@ -602,7 +683,7 @@ void NClipAudioProcessorEditor::resized()
 
     int x = 192;
     prevPresetBtn.setBounds(x, hy, 24, hh); x += 27;
-    presetDisplay.setBounds(x, hy, 284, hh); x += 287;
+    presetDisplay.setBounds(x, hy, 250, hh); x += 253;
     nextPresetBtn.setBounds(x, hy, 24, hh); x += 28;
     savePresetBtn.setBounds(x, hy, 46, hh); x += 56;
 
@@ -616,7 +697,8 @@ void NClipAudioProcessorEditor::resized()
     // Right-aligned utility controls
     int rx = kBaseWidth - 12;
     scaleBtn.setBounds(rx - 44, hy, 44, hh); rx -= 48;
-    osBtn.setBounds(rx - 40, hy, 40, hh); rx -= 46;
+    osBtn.setBounds(rx - 40, hy, 40, hh); rx -= 44;
+    stereoModeBtn.setBounds(rx - 50, hy, 50, hh); rx -= 54;
     autoGainBtn.setBounds(rx - 48, hy, 48, hh); rx -= 52;
     deltaBtn.setBounds(rx - 52, hy, 52, hh);
 
@@ -630,8 +712,10 @@ void NClipAudioProcessorEditor::resized()
     multibandCardRect = { 420, 314, 400, 216 };
     outputCardRect    = { 830, 314, 240, 216 };
 
-    // Card 1: Mode buttons + 3 main knobs
+    // Card 1: Mode buttons + Strict Ceiling toggle + 3 main knobs
     {
+        strictCeilingBtn.setBounds(modeCardRect.getRight() - 68, modeCardRect.getY() + 6, 58, 18);
+
         const int bx0 = modeCardRect.getX() + 10;
         const int by  = modeCardRect.getY() + 34;
         const int bw  = 72;
@@ -647,14 +731,24 @@ void NClipAudioProcessorEditor::resized()
         kneeSlider.setBounds(modeCardRect.getX() + 2 * colW + (colW - knobD) / 2, ky, knobD, knobD);
     }
 
-    // Card 2: Multiband Clip (3 drive knobs top row, 2 xover knobs bottom row)
+    // Card 2: Multiband Clip (curve selector in header, 3 drive knobs + S/B toggles top row, 2 xover knobs bottom row)
     {
-        const int d1 = 56;
-        const int ky1 = multibandCardRect.getY() + 46;
+        mbCurveBtn.setBounds(multibandCardRect.getRight() - 64, multibandCardRect.getY() + 6, 54, 18);
+
+        const int d1 = 54;
+        const int ky1 = multibandCardRect.getY() + 44;
         const int col3 = multibandCardRect.getWidth() / 3;
-        lowDriveSlider.setBounds(multibandCardRect.getX() + (col3 - d1) / 2, ky1, d1, d1);
-        midDriveSlider.setBounds(multibandCardRect.getX() + col3 + (col3 - d1) / 2, ky1, d1, d1);
-        highDriveSlider.setBounds(multibandCardRect.getX() + 2 * col3 + (col3 - d1) / 2, ky1, d1, d1);
+        auto layoutBand = [&](int colIdx, juce::Slider& knob, juce::ToggleButton& soloB, juce::ToggleButton& bypB)
+        {
+            const int cx = multibandCardRect.getX() + colIdx * col3 + col3 / 2 - 10;
+            knob.setBounds(cx - d1 / 2, ky1, d1, d1);
+            const int bx = cx + d1 / 2 + 5;
+            soloB.setBounds(bx, ky1 + 6,  22, 18);
+            bypB.setBounds(bx,  ky1 + 28, 22, 18);
+        };
+        layoutBand(0, lowDriveSlider,  lowSoloBtn,  lowBypassBtn);
+        layoutBand(1, midDriveSlider,  midSoloBtn,  midBypassBtn);
+        layoutBand(2, highDriveSlider, highSoloBtn, highBypassBtn);
 
         const int d2 = 54;
         const int ky2 = multibandCardRect.getY() + 136;
@@ -663,8 +757,10 @@ void NClipAudioProcessorEditor::resized()
         highXoverSlider.setBounds(multibandCardRect.getX() + col2 + (col2 - d2) / 2, ky2, d2, d2);
     }
 
-    // Card 3: Output & Mix (2 large knobs + bottom status well)
+    // Card 3: Output & Mix (Gain Link toggle in header, 2 large knobs + bottom status well)
     {
+        gainLinkBtn.setBounds(outputCardRect.getRight() - 60, outputCardRect.getY() + 6, 50, 18);
+
         const int knobD = 72;
         const int ky = outputCardRect.getY() + 50;
         const int col2 = outputCardRect.getWidth() / 2;
@@ -705,10 +801,10 @@ void NClipAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawCard(g, multibandCardRect, "MULTIBAND CLIP", isMulti ? kSky : kCardBorder);
     nbundle::drawCard(g, outputCardRect, "OUTPUT & MIX", kEmerald);
 
-    // Subtle status pill on Multiband card header
+    // Subtle status pill on Multiband card header (positioned left of mbCurveBtn)
     {
-        const juce::Rectangle<float> pill(static_cast<float>(multibandCardRect.getRight() - 88),
-                                          static_cast<float>(multibandCardRect.getY() + 7), 78.0f, 16.0f);
+        const juce::Rectangle<float> pill(static_cast<float>(multibandCardRect.getRight() - 144),
+                                          static_cast<float>(multibandCardRect.getY() + 7), 74.0f, 16.0f);
         g.setColour((isMulti ? kSky : kTextDim).withAlpha(isMulti ? 0.18f : 0.10f));
         g.fillRoundedRectangle(pill, 3.0f);
         g.setColour((isMulti ? kSky : kTextDim).withAlpha(0.55f));
@@ -742,6 +838,7 @@ void NClipAudioProcessorEditor::paint(juce::Graphics& g)
 
         auto& st = processor.getState();
         const bool autoOn  = nbundle::dsp::loadBool(st, NClip::params::autoGain, false);
+        const bool linkOn  = nbundle::dsp::loadBool(st, NClip::params::gainLink, false);
         const bool deltaOn = nbundle::dsp::loadBool(st, NClip::params::delta, false);
         const int osIdx    = std::clamp(nbundle::dsp::loadInt(st, NClip::params::oversampling, 2), 0, NClip::params::kOsCount - 1);
 
@@ -757,7 +854,8 @@ void NClipAudioProcessorEditor::paint(juce::Graphics& g)
                    row1, juce::Justification::centredRight);
 
         g.setColour(kTextMuted);
-        g.drawText(deltaOn ? "MONITOR" : "AUTO-GAIN", row2, juce::Justification::centredLeft);
+        g.drawText(deltaOn ? "MONITOR" : (autoOn ? "AUTO-GAIN" : (linkOn ? "GAIN LINK" : "AUTO-GAIN")),
+                   row2, juce::Justification::centredLeft);
         if (deltaOn)
         {
             g.setColour(kCoral);
@@ -767,6 +865,12 @@ void NClipAudioProcessorEditor::paint(juce::Graphics& g)
         {
             g.setColour(kEmerald);
             g.drawText("1:1  " + nbundle::fmtDb(currentMeters.autoGainDb, true), row2, juce::Justification::centredRight);
+        }
+        else if (linkOn)
+        {
+            const double drv = static_cast<double>(nbundle::dsp::loadFloat(st, NClip::params::inputDrive, 0.0f));
+            g.setColour(kGold);
+            g.drawText("1:1  " + nbundle::fmtDb(-drv, true), row2, juce::Justification::centredRight);
         }
         else
         {

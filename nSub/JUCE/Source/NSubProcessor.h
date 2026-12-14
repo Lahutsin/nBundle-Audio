@@ -20,6 +20,8 @@ struct MeterSnapshot
     float subDb { -60.0f };
     float harmDb { -60.0f };
     float autoGainDb { 0.0f };
+    float phaseCorr { 0.0f };       // -1..+1 sub-to-dry low-end correlation
+    float optimalPhaseDeg { 0.0f }; // 0..360 solved optimal sub phase
 };
 
 class Processor
@@ -45,6 +47,7 @@ private:
     // Cached filter frequencies to avoid unnecessary trig recomputation
     double lastXoverHz { -1.0 };
     double lastSubLpHz { -1.0 };
+    double lastResHz { -1.0 };
     double lastHarmCutHz { -1.0 };
     double lastHpfHz { -1.0 };
 
@@ -52,20 +55,38 @@ private:
     std::array<nbundle::dsp::Biquad64, 2> xoverLp1, xoverLp2;
     std::array<nbundle::dsp::Biquad64, 2> xoverHp1, xoverHp2;
 
-    // Sub-octave generator path (mono)
+    // Sub-octave generator path (mono): DIVIDER / PLL SYNTH / RESONATOR
     nbundle::dsp::Biquad64 subDetHp;
     nbundle::dsp::Biquad64 subDetLp;
     nbundle::dsp::Biquad64 subSmoothLp1;
     nbundle::dsp::Biquad64 subSmoothLp2;
+    nbundle::dsp::Biquad64 subResBp;
     nbundle::dsp::DcBlocker subDc;
     nbundle::dsp::AdaaTanh subLimiter;
     double subFlipState { 1.0 };
     bool subAbovePos { false };
     double subEnv { 0.0 };
     double subAllpassZ1 { 0.0 };
+    double subQuadAllpassZ1 { 0.0 };
     double lastCachedPhaseDeg { -1.0 };
     double cachedPhaseA { 1.0 };
     double cachedPhasePol { 1.0 };
+
+    // PLL Synth pitch-tracked sine sub-octave oscillator
+    double pllPhase { 0.0 };
+    double pllFreqHz { 35.0 };
+    double pllTargetFreqHz { 35.0 };
+    int pllSamplesSinceZc { 0 };
+    std::array<double, 3> pllPeriodHist { 800.0, 800.0, 800.0 };
+    int pllHistIdx { 0 };
+
+    // Real-time sub-to-dry phase correlation & optimal phase estimator
+    double corrXY { 0.0 };
+    double corrXX { 0.0 };
+    double corrYY { 0.0 };
+    double refCorr0 { 0.0 };
+    double refCorr90 { 0.0 };
+    double lastSolvedPhaseDeg { 0.0 };
 
     // Psychoacoustic upper harmonics path (mono)
     nbundle::dsp::DcBlocker harmEvenDc;
@@ -75,9 +96,10 @@ private:
     nbundle::dsp::AdaaTanh harmLimiter;
     double harmRmsEnv { 0.05 };
 
-    // Low-end punch / transient shaper envelopes
+    // Low-end punch / transient shaper & sub-band tightener envelopes
     double fastLowEnv { 0.0 };
     double slowLowEnv { 0.0 };
+    double subTightEnv { 0.0 };
 
     // 24 dB/oct Butterworth Sub-Sonic HPF (2 channels)
     std::array<nbundle::dsp::Biquad64, 2> subSonicHp1, subSonicHp2;
@@ -94,6 +116,8 @@ private:
     double smHarmonics { 0.45 };
     double smOddEven { -0.2 };
     double smPunch { 0.3 };
+    double smSubTight { 0.0 };
+    double smOrigBassGain { 1.0 };
     double smMix { 1.0 };
     double smOutGain { 1.0 };
 
@@ -112,5 +136,7 @@ private:
     std::atomic<float> mSubDb { -60.0f };
     std::atomic<float> mHarmDb { -60.0f };
     std::atomic<float> mAutoGainDb { 0.0f };
+    std::atomic<float> mPhaseCorr { 0.0f };
+    std::atomic<float> mOptimalPhaseDeg { 0.0f };
 };
 } // namespace NSub

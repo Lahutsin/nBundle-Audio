@@ -17,8 +17,11 @@ inline constexpr const char* release   = "release";
 inline constexpr const char* lookahead = "lookahead";
 inline constexpr const char* relative  = "relative";
 inline constexpr const char* delta     = "delta";
-inline constexpr const char* mix       = "mix";
-inline constexpr const char* output    = "output";
+inline constexpr const char* mix         = "mix";
+inline constexpr const char* output      = "output";
+inline constexpr const char* channelMode = "channelMode";
+inline constexpr const char* scListen    = "scListen";
+inline constexpr const char* extSc       = "extSc";
 
 enum ModeIndex : int
 {
@@ -30,12 +33,29 @@ enum ModeIndex : int
     kModeCount = 5
 };
 
+enum ChannelModeIndex : int
+{
+    kChStereo   = 0,
+    kChMid      = 1,
+    kChSide     = 2,
+    kChDualMono = 3,
+    kChCount    = 4
+};
+
 inline constexpr std::array<const char*, kModeCount> kModeNames {
     "VOCAL", "RESONANCE", "WIDEBAND", "SPLIT", "MASTER"
 };
 
 inline constexpr std::array<const char*, kModeCount> kModeShortNames {
     "VOCAL", "RESON", "WIDE", "SPLIT", "MASTER"
+};
+
+inline constexpr std::array<const char*, kChCount> kChannelModeNames {
+    "STEREO", "MID", "SIDE", "DUAL-MONO"
+};
+
+inline constexpr std::array<const char*, kChCount> kChannelModeShortNames {
+    "STEREO", "MID", "SIDE", "DUAL"
 };
 
 inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
@@ -69,6 +89,13 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
 
     p.push_back(std::make_unique<P>(mix, "Mix", R(0.0f, 100.0f, 0.5f, 1.0f), 100.0f));
     p.push_back(std::make_unique<P>(output, "Output", R(-12.0f, 12.0f, 0.1f, 1.0f), 0.0f));
+
+    juce::StringArray chChoices;
+    for (auto* c : kChannelModeNames)
+        chChoices.add(c);
+    p.push_back(std::make_unique<C>(channelMode, "Channel Mode", chChoices, kChStereo));
+    p.push_back(std::make_unique<B>(scListen, "SC Listen", false));
+    p.push_back(std::make_unique<B>(extSc, "External Sidechain", false));
 
     return { p.begin(), p.end() };
 }

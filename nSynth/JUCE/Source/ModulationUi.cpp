@@ -475,8 +475,10 @@ ModSlotRow::ModSlotRow (ModMatrix& m, int index, juce::Colour a)
     : matrix (m), slotIndex (index), accent (a)
 {
     sourceBox.setTextWhenNothingSelected ("Source...");
+    viaBox.setTextWhenNothingSelected ("—");
+    viaBox.setTooltip ("Via: optional auxiliary source scaling this slot's depth (e.g. Mod Wheel, Velocity, Macro)");
     destinationBox.setTextWhenNothingSelected ("Choose destination...");
-    for (auto* box : { &sourceBox, &destinationBox })
+    for (auto* box : { &sourceBox, &viaBox, &destinationBox })
     {
         box->getProperties().set ("accent", (juce::int64) accent.getARGB());
         box->onChange = [this] { commit(); };
@@ -531,6 +533,8 @@ void ModSlotRow::commit()
         return;
     ModSlot slot;
     slot.source = sourceBox.getSelectedId() - 1;
+    slot.viaSource = viaBox.getSelectedId() >= 2 ? viaBox.getSelectedId() - 2 : -1;
+    slot.viaAmount = shown.viaAmount;
     slot.destination = destinationBox.getSelectedId() - 1;
     slot.amount = (float) amount.getValue();
     slot.curve = (float) curve.getValue();
@@ -547,13 +551,23 @@ void ModSlotRow::refresh (const juce::StringArray& macroNames, int msegCount)
         shownMsegCount = msegCount;
         sourceBox.clear (juce::dontSendNotification);
         fillSourceMenu (sourceBox, msegCount);
+        viaBox.clear (juce::dontSendNotification);
+        viaBox.addItem ("—", 1);
+        for (int i = 0; i < sourceBox.getNumItems(); ++i)
+            viaBox.addItem (sourceBox.getItemText (i), sourceBox.getItemId (i) + 1);
         destinationBox.clear (juce::dontSendNotification);
         fillDestinationMenu (destinationBox, msegCount);
         shown = { -2, -2 };   // select the slot's items again
     }
     for (int m = 0; m < macroNames.size(); ++m)
-        if (sourceBox.getItemText (sourceBox.indexOfItemId ((int) ModSource::macro1 + m + 1)) != macroNames[m])
-            sourceBox.changeItemText ((int) ModSource::macro1 + m + 1, macroNames[m]);
+    {
+        const int srcId = (int) ModSource::macro1 + m + 1;
+        if (sourceBox.getItemText (sourceBox.indexOfItemId (srcId)) != macroNames[m])
+            sourceBox.changeItemText (srcId, macroNames[m]);
+        const int viaId = srcId + 1;
+        if (viaBox.getItemText (viaBox.indexOfItemId (viaId)) != macroNames[m])
+            viaBox.changeItemText (viaId, macroNames[m]);
+    }
 
     const auto slot = matrix.getSlot (slotIndex);
     if (slot == shown || amount.isMouseButtonDown() || curve.isMouseButtonDown())
@@ -561,6 +575,7 @@ void ModSlotRow::refresh (const juce::StringArray& macroNames, int msegCount)
     shown = slot;
     const juce::ScopedValueSetter<bool> guard (updating, true);
     sourceBox.setSelectedId (slot.source + 1, juce::dontSendNotification);
+    viaBox.setSelectedId (slot.viaSource >= 0 ? slot.viaSource + 2 : 1, juce::dontSendNotification);
     destinationBox.setSelectedId (slot.destination + 1, juce::dontSendNotification);
     amount.setValue (slot.amount, juce::dontSendNotification);
     curve.setValue (slot.curve, juce::dontSendNotification);
@@ -584,26 +599,28 @@ void ModSlotRow::paint (juce::Graphics& g)
     g.setFont (juce::Font (juce::FontOptions (10.5f)).boldened());
     g.drawText (juce::String (slotIndex + 1).paddedLeft ('0', 2), getLocalBounds().withX (8).withWidth (20), juce::Justification::centredLeft);
     g.setColour (active ? kModAccent.withAlpha (0.85f) : kTextDim);
-    const auto arrowArea = sourceBox.getBounds().withX (sourceBox.getRight()).withWidth (kListColumnGap * 2 + 6).toFloat();
+    const auto arrowArea = sourceBox.getBounds().withX (sourceBox.getRight()).withWidth (kListColumnGap * 2 + 2).toFloat();
     juce::Path arrow;
-    arrow.addArrow ({ arrowArea.getX() + 3.0f, arrowArea.getCentreY(), arrowArea.getRight() - 3.0f, arrowArea.getCentreY() }, 1.2f, 6.0f, 5.0f);
+    arrow.addArrow ({ arrowArea.getX() + 2.0f, arrowArea.getCentreY(), arrowArea.getRight() - 2.0f, arrowArea.getCentreY() }, 1.2f, 5.5f, 4.5f);
     g.fillPath (arrow);
 }
 
 void ModSlotRow::resized()
 {
     auto r = getLocalBounds().reduced (0, 5);
-    r.removeFromLeft (30);
-    removeButton.setBounds (r.removeFromRight (24));
+    r.removeFromLeft (28);
+    removeButton.setBounds (r.removeFromRight (22));
     r.removeFromRight (kListColumnGap);
-    polarity.setBounds (r.removeFromRight (40));
+    polarity.setBounds (r.removeFromRight (36));
     r.removeFromRight (kListColumnGap);
-    curve.setBounds (r.removeFromRight (26).withSizeKeepingCentre (24, 24));
+    curve.setBounds (r.removeFromRight (24).withSizeKeepingCentre (24, 24));
     r.removeFromRight (kListColumnGap);
-    amount.setBounds (r.removeFromRight (150));
+    amount.setBounds (r.removeFromRight (130));
     r.removeFromRight (kListColumnGap);
-    sourceBox.setBounds (r.removeFromLeft (118));
-    r.removeFromLeft (kListColumnGap * 2 + 6);
+    viaBox.setBounds (r.removeFromRight (92));
+    r.removeFromRight (kListColumnGap);
+    sourceBox.setBounds (r.removeFromLeft (102));
+    r.removeFromLeft (kListColumnGap * 2 + 2);
     destinationBox.setBounds (r);
 }
 
@@ -1023,7 +1040,7 @@ void ModPage::paint (juce::Graphics& g)
                 paletteArea.withHeight (14), juce::Justification::centredLeft);
 
     auto header = listHeader;
-    header.removeFromLeft (30);
+    header.removeFromLeft (28);
     g.setFont (juce::Font (juce::FontOptions (10.5f)).boldened());
     auto column = [&] (juce::Rectangle<int> r, const char* text, juce::Justification j = juce::Justification::centredLeft)
     {
@@ -1031,13 +1048,15 @@ void ModPage::paint (juce::Graphics& g)
     };
     auto right = header;
     right.removeFromRight (viewport.getScrollBarThickness());
-    right.removeFromRight (24 + kListColumnGap);
-    column (right.removeFromRight (40), "+/-", juce::Justification::centred);
+    right.removeFromRight (22 + kListColumnGap);
+    column (right.removeFromRight (36), "+/-", juce::Justification::centred);
     right.removeFromRight (kListColumnGap);
-    column (right.removeFromRight (26).expanded (14, 0), "CURVE", juce::Justification::centred);
+    column (right.removeFromRight (24).expanded (14, 0), "CURVE", juce::Justification::centred);
     right.removeFromRight (kListColumnGap);
-    column (right.removeFromRight (150), "AMOUNT");
-    column (header.removeFromLeft (118 + kListColumnGap * 3 + 6), "SOURCE");
+    column (right.removeFromRight (130), "AMOUNT");
+    right.removeFromRight (kListColumnGap);
+    column (right.removeFromRight (92), "VIA");
+    column (header.removeFromLeft (102 + kListColumnGap * 2 + 2), "SOURCE");
     column (header, "DESTINATION");
     g.setColour (kOutline);
     g.drawHorizontalLine (listHeader.getBottom(), (float) listHeader.getX(), (float) listHeader.getRight());

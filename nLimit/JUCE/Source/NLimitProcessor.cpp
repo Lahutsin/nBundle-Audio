@@ -66,6 +66,13 @@ void Processor::prepare(const juce::dsp::ProcessSpec& spec)
     sampleRate = std::max(8000.0, spec.sampleRate);
     maxBlockSize = static_cast<int>(std::max<juce::uint32>(64, spec.maximumBlockSize));
 
+    // Pre-allocate stereo working & smoothed ceiling buffers (zero RT heap allocation)
+    stereoWork.setSize(2, maxBlockSize, false, true, true);
+    ceilWork.assign(static_cast<size_t>(maxBlockSize), dbToLin(-1.0f));
+
+    for (int ch = 0; ch < 2; ++ch)
+        dcBlocker[ch].prepare(sampleRate, 5.0);
+
     using OS = juce::dsp::Oversampling<float>;
     os2x = std::make_unique<OS>(2, 1, OS::filterHalfBandFIREquiripple, true);
     os4x = std::make_unique<OS>(2, 2, OS::filterHalfBandFIREquiripple, true);
@@ -92,6 +99,7 @@ void Processor::prepare(const juce::dsp::ProcessSpec& spec)
     dryDelayMask = dryCap - 1;
     for (int ch = 0; ch < 2; ++ch)
         dryDelayBuf[ch].assign(dryCap, 0.0f);
+    dryGainDelayBuf.assign(dryCap, 1.0f);
 
     inputGainSmooth.reset(sampleRate, 0.015);
     ceilingSmooth.reset(sampleRate, 0.015);
@@ -99,6 +107,10 @@ void Processor::prepare(const juce::dsp::ProcessSpec& spec)
     inputGainSmooth.setCurrentAndTargetValue(1.0f);
     ceilingSmooth.setCurrentAndTargetValue(dbToLin(-1.0f));
     unityGainSmooth.setCurrentAndTargetValue(1.0f);
+
+    ispReleaseCoeff = 1.0f - static_cast<float>(std::exp(-1.0 / (0.025 * sampleRate)));
+    ditherSilenceThreshold = std::max(1, static_cast<int>(std::round(0.5 * sampleRate))); // 500 ms
+    ditherGateStep = 1.0f / std::max(1.0f, static_cast<float>(std::round(0.005 * sampleRate))); // 5 ms fade
 
     lufsSamplesPerSubFrame = std::max(64, static_cast<int>(std::round(sampleRate * 0.010))); // 10 ms
     histSamplesPerFrame    = std::max(128, static_cast<int>(std::round(sampleRate * 0.016))); // ~60 Hz scrolling
@@ -155,7 +167,9 @@ void Processor::resetLimiterState()
         peakQueue[ch].reset();
         envDb[ch] = 0.0f;
         slowEnvDb[ch] = 0.0f;
+        ispCatchFir[ch].reset();
     }
+    ispCatchGain = 1.0f;
     osDelayWrite = 0;
     osSampleCounter = 0;
 }
@@ -171,17 +185,22 @@ void Processor::reset()
 
     for (int ch = 0; ch < 2; ++ch)
     {
+        dcBlocker[ch].reset();
         std::fill(dryDelayBuf[ch].begin(), dryDelayBuf[ch].end(), 0.0f);
-        tpHist[ch].fill(0.0f);
+        tpMeterFir[ch].reset();
         kStage1Wet[ch].reset();
         kStage2Wet[ch].reset();
         kStage1Dry[ch].reset();
         kStage2Dry[ch].reset();
+        ditherErr[ch].fill(0.0f);
     }
+    std::fill(dryGainDelayBuf.begin(), dryGainDelayBuf.end(), 1.0f);
     dryDelayWrite = 0;
     dryLoudnessSq = 1.0e-8;
     wetLoudnessSq = 1.0e-8;
     unityGainSmooth.setCurrentAndTargetValue(1.0f);
+    ditherSilenceSamples = 0;
+    ditherGate = 1.0f;
 
     historyRing.fill({});
     historyWritePos.store(0, std::memory_order_relaxed);
@@ -217,31 +236,6 @@ void Processor::resetMeters()
     atomLufsS.store(-70.0f, std::memory_order_relaxed);
     atomLufsI.store(-70.0f, std::memory_order_relaxed);
     atomDrDb.store(0.0f, std::memory_order_relaxed);
-}
-
-float Processor::measureTruePeakSample(int ch, float x) noexcept
-{
-    auto& h = tpHist[ch];
-    h[0] = h[1];
-    h[1] = h[2];
-    h[2] = h[3];
-    h[3] = x;
-
-    // Evaluate 4x Catmull-Rom inter-sample points between h[1] and h[2]
-    const float y0 = h[0], y1 = h[1], y2 = h[2], y3 = h[3];
-    const float c0 = y1;
-    const float c1 = 0.5f * (y2 - y0);
-    const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
-    const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
-
-    float pk = std::max(std::abs(y1), std::abs(y2));
-    for (int k = 1; k <= 3; ++k)
-    {
-        const float t = static_cast<float>(k) * 0.25f;
-        const float v = ((c3 * t + c2) * t + c1) * t + c0;
-        pk = std::max(pk, std::abs(v));
-    }
-    return pk;
 }
 
 void Processor::pushLufsFrame(float energySum) noexcept
@@ -332,6 +326,37 @@ float Processor::nextTpdf(int ch, float lsb) noexcept
     return (r1 - r2) * lsb;
 }
 
+float Processor::applyDitherSample(int ch, float x, float lsb, float invLsb, int shapeMode, float gate) noexcept
+{
+    if (gate <= 0.0f)
+    {
+        ditherErr[ch].fill(0.0f);
+        return x;
+    }
+
+    auto& e = ditherErr[ch];
+    float fb = 0.0f;
+    if (shapeMode == 1) // MILD: 2nd-order gentle F-weighted shaper H_n(z) = 1 - z^-1 + 0.5 z^-2
+    {
+        fb = 1.0f * e[0] - 0.5f * e[1];
+    }
+    else if (shapeMode == 2) // AGGRESSIVE: 3rd-order Lipshitz/Wannamaker F-weighted shaper
+    {
+        fb = 1.623f * e[0] - 0.982f * e[1] + 0.109f * e[2];
+    }
+
+    const float shapedIn = x - fb;
+    const float dithered = shapedIn + nextTpdf(ch, lsb);
+    const float quantized = juce::jlimit(-1.0f, 1.0f, std::round(dithered * invLsb) * lsb);
+
+    const float err = juce::jlimit(-4.0f * lsb, 4.0f * lsb, quantized - shapedIn);
+    e[2] = e[1];
+    e[1] = e[0];
+    e[0] = (shapeMode > 0) ? err : 0.0f;
+
+    return (gate >= 1.0f) ? quantized : (x + gate * (quantized - x));
+}
+
 void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorValueTreeState& state)
 {
     const int numSamples = buffer.getNumSamples();
@@ -339,21 +364,29 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
     if (numSamples == 0 || numCh == 0)
         return;
 
-    const bool  powerOn     = getParam(state, params::limitIn, 1.0f) > 0.5f;
-    const int   algoIdx     = juce::jlimit(0, params::kAlgoCount - 1, static_cast<int>(std::lround(getParam(state, params::algorithm, 0.0f))));
-    const float inGainDb    = getParam(state, params::inputGain, 0.0f);
-    const float ceilingDb   = getParam(state, params::ceiling, -1.0f);
-    const float lookaheadMs = getParam(state, params::lookahead, 2.0f);
-    const float attackMs    = getParam(state, params::attack, 1.0f);
-    const float releaseMs   = getParam(state, params::release, 120.0f);
-    const bool  autoRel     = getParam(state, params::autoRelease, 1.0f) > 0.5f;
-    const float linkNorm    = juce::jlimit(0.0f, 1.0f, getParam(state, params::channelLink, 100.0f) * 0.01f);
-    const float punchNorm   = juce::jlimit(0.0f, 1.0f, getParam(state, params::punch, 25.0f) * 0.01f);
-    const bool  truePeakOn  = getParam(state, params::truePeak, 1.0f) > 0.5f;
-    const int   ditherMode  = juce::jlimit(0, params::kDitherCount - 1, static_cast<int>(std::lround(getParam(state, params::dither, 0.0f))));
-    const bool  unityOn     = getParam(state, params::unity, 0.0f) > 0.5f;
-    const bool  deltaOn     = getParam(state, params::delta, 0.0f) > 0.5f;
-    const int   userOsIdx   = juce::jlimit(0, params::kOsCount - 1, static_cast<int>(std::lround(getParam(state, params::oversampling, 2.0f))));
+    const bool  powerOn         = getParam(state, params::limitIn, 1.0f) > 0.5f;
+    const int   algoIdx         = juce::jlimit(0, params::kAlgoCount - 1, static_cast<int>(std::lround(getParam(state, params::algorithm, 0.0f))));
+    const float inGainDb        = getParam(state, params::inputGain, 0.0f);
+    const float ceilingDb       = getParam(state, params::ceiling, -1.0f);
+    const float lookaheadMs     = getParam(state, params::lookahead, 2.0f);
+    const float attackMs        = getParam(state, params::attack, 1.0f);
+    const float releaseMs       = getParam(state, params::release, 120.0f);
+    const bool  autoRel         = getParam(state, params::autoRelease, 1.0f) > 0.5f;
+    const float relLinkNorm     = juce::jlimit(0.0f, 1.0f, getParam(state, params::channelLink, 100.0f) * 0.01f);
+    const float transLinkNorm   = juce::jlimit(0.0f, 1.0f, getParam(state, params::transientLink, 100.0f) * 0.01f);
+    const float punchNorm       = juce::jlimit(0.0f, 1.0f, getParam(state, params::punch, 25.0f) * 0.01f);
+    const bool  truePeakOn      = getParam(state, params::truePeak, 1.0f) > 0.5f;
+    const int   ditherMode      = juce::jlimit(0, params::kDitherCount - 1, static_cast<int>(std::lround(getParam(state, params::dither, 0.0f))));
+    const int   ditherShapeMode = juce::jlimit(0, params::kDitherShapeCount - 1, static_cast<int>(std::lround(getParam(state, params::ditherShape, 0.0f))));
+    const bool  unityOn         = getParam(state, params::unity, 0.0f) > 0.5f;
+    const bool  deltaOn         = getParam(state, params::delta, 0.0f) > 0.5f;
+    const int   userOsIdx       = juce::jlimit(0, params::kOsCount - 1, static_cast<int>(std::lround(getParam(state, params::oversampling, 2.0f))));
+
+    // Safety fallback only if a host exceeds declared maximumBlockSize
+    if (numSamples > stereoWork.getNumSamples())
+        stereoWork.setSize(2, numSamples, false, false, true);
+    if (static_cast<size_t>(numSamples) > ceilWork.size())
+        ceilWork.resize(static_cast<size_t>(numSamples), dbToLin(ceilingDb));
 
     // When True Peak ISP is enabled, enforce at least 4x oversampling internally
     const int effectiveOsIdx = truePeakOn ? std::max(userOsIdx, 2) : userOsIdx;
@@ -379,28 +412,34 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
     const float totalLatencyFloat = osLatencyBase + static_cast<float>(lookaheadBase);
     currentLatencySamples.store(static_cast<int>(std::lround(totalLatencyFloat)), std::memory_order_relaxed);
 
-    // Measure raw input peaks and record dry signal into latency-aligned dry delay buffer
+    // Measure raw input peaks and prepare pre-limiter buffers
     float blkInPeakL = 0.0f;
     float blkInPeakR = 0.0f;
     const float* inL = buffer.getReadPointer(0);
     const float* inR = (numCh > 1) ? buffer.getReadPointer(1) : inL;
 
-    // Record dry samples before processing (we'll read them back after processing for DELTA/UNITY)
     const size_t dryWriteStart = dryDelayWrite;
-    for (int i = 0; i < numSamples; ++i)
-    {
-        const float xL = inL[i];
-        const float xR = inR[i];
-        blkInPeakL = std::max(blkInPeakL, std::abs(xL));
-        blkInPeakR = std::max(blkInPeakR, std::abs(xR));
-        dryDelayBuf[0][dryDelayWrite] = xL;
-        dryDelayBuf[1][dryDelayWrite] = xR;
-        dryDelayWrite = (dryDelayWrite + 1) & dryDelayMask;
-    }
 
     if (!powerOn)
     {
         // True bypass (maintain latency alignment when bypassed for seamless A/B)
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const float xL = inL[i];
+            const float xR = inR[i];
+            blkInPeakL = std::max(blkInPeakL, std::abs(xL));
+            blkInPeakR = std::max(blkInPeakR, std::abs(xR));
+            dryDelayBuf[0][dryDelayWrite] = xL;
+            dryDelayBuf[1][dryDelayWrite] = xR;
+            dryGainDelayBuf[dryDelayWrite] = 1.0f;
+            dryDelayWrite = (dryDelayWrite + 1) & dryDelayMask;
+        }
+
+        inputGainSmooth.setTargetValue(dbToLin(inGainDb));
+        inputGainSmooth.skip(numSamples);
+        ceilingSmooth.setTargetValue(dbToLin(ceilingDb));
+        ceilingSmooth.skip(numSamples);
+
         float* outL = buffer.getWritePointer(0);
         float* outR = (numCh > 1) ? buffer.getWritePointer(1) : nullptr;
         size_t wPos = dryWriteStart;
@@ -420,20 +459,32 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         return;
     }
 
-    // Apply smoothed Input Gain before oversampling
+    // Apply subtle 5 Hz DC blocker, record dry + gain into latency-aligned buffers, and apply smoothed Input Gain
     inputGainSmooth.setTargetValue(dbToLin(inGainDb));
     ceilingSmooth.setTargetValue(dbToLin(ceilingDb));
-
-    // Prepare stereo working buffer (handles mono safely)
-    juce::AudioBuffer<float> stereoWork(2, numSamples);
     {
         float* wL = stereoWork.getWritePointer(0);
         float* wR = stereoWork.getWritePointer(1);
         for (int i = 0; i < numSamples; ++i)
         {
+            const float rawL = inL[i];
+            const float rawR = inR[i];
+            blkInPeakL = std::max(blkInPeakL, std::abs(rawL));
+            blkInPeakR = std::max(blkInPeakR, std::abs(rawR));
+
+            const float cleanL = static_cast<float>(dcBlocker[0].process(static_cast<double>(rawL)));
+            const float cleanR = static_cast<float>(dcBlocker[1].process(static_cast<double>(rawR)));
+
             const float g = inputGainSmooth.getNextValue();
-            wL[i] = inL[i] * g;
-            wR[i] = inR[i] * g;
+            ceilWork[static_cast<size_t>(i)] = ceilingSmooth.getNextValue();
+
+            dryDelayBuf[0][dryDelayWrite] = cleanL;
+            dryDelayBuf[1][dryDelayWrite] = cleanR;
+            dryGainDelayBuf[dryDelayWrite] = g;
+            dryDelayWrite = (dryDelayWrite + 1) & dryDelayMask;
+
+            wL[i] = cleanL * g;
+            wR[i] = cleanR * g;
         }
     }
 
@@ -482,8 +533,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
 
     const double osRate = sampleRate * static_cast<double>(osFactor);
     const size_t lookaheadOs = static_cast<size_t>(lookaheadBase * osFactor);
-    const float ceilTargetLin = dbToLin(ceilingDb + algoSafetyDb);
-    const float hardCeilLin   = dbToLin(ceilingDb);
+    const float safetyLin = dbToLin(algoSafetyDb);
 
     // Attack time: bounded by lookahead so lookahead ramp completes before peak arrives
     const float effAtkMs = std::max(0.05f, std::min(lookaheadMs * algoAtkScale, attackMs));
@@ -505,6 +555,9 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
 
         for (size_t i = 0; i < osSamples; ++i)
         {
+            const size_t baseIdx = std::min(static_cast<size_t>(numSamples - 1), i / static_cast<size_t>(osFactor));
+            const float ceilTargetLin = ceilWork[baseIdx] * safetyLin;
+
             const float xL = ptrL[i];
             const float xR = ptrR[i];
 
@@ -512,61 +565,79 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
             osDelayBuf[0][osDelayWrite] = xL;
             osDelayBuf[1][osDelayWrite] = xR;
 
+            // Transient detection linking (separate from release link)
             const float pL = std::abs(xL);
             const float pR = std::abs(xR);
             const float pMax = std::max(pL, pR);
 
-            const float detL = pL * (1.0f - linkNorm) + pMax * linkNorm;
-            const float detR = pR * (1.0f - linkNorm) + pMax * linkNorm;
+            const float detL = pL * (1.0f - transLinkNorm) + pMax * transLinkNorm;
+            const float detR = pR * (1.0f - transLinkNorm) + pMax * transLinkNorm;
 
             peakQueue[0].push(osSampleCounter, detL, static_cast<uint64_t>(lookaheadOs));
             peakQueue[1].push(osSampleCounter, detR, static_cast<uint64_t>(lookaheadOs));
 
-            const float winPkL = peakQueue[0].maxVal();
-            const float winPkR = peakQueue[1].maxVal();
+            const float winPk[2] = { peakQueue[0].maxVal(), peakQueue[1].maxVal() };
 
             // Delayed audio exiting lookahead buffer
             const size_t readIdx = (osDelayWrite - lookaheadOs) & osDelayMask;
-            const float delL = osDelayBuf[0][readIdx];
-            const float delR = osDelayBuf[1][readIdx];
+            const float del[2] = { osDelayBuf[0][readIdx], osDelayBuf[1][readIdx] };
 
-            const float winPk[2] = { winPkL, winPkR };
-            const float del[2]   = { delL, delR };
-            float out[2]         = { 0.0f, 0.0f };
-
+            float targetGrDb[2] = { 0.0f, 0.0f };
             for (int ch = 0; ch < 2; ++ch)
             {
-                const float targetGrDb = (winPk[ch] > ceilTargetLin)
+                targetGrDb[ch] = (winPk[ch] > ceilTargetLin)
                     ? (20.0f * std::log10(ceilTargetLin / std::max(1.0e-7f, winPk[ch])))
                     : 0.0f;
 
                 // Track program density for dual-stage auto release
-                slowEnvDb[ch] = targetGrDb + programCoeff * (slowEnvDb[ch] - targetGrDb);
+                slowEnvDb[ch] = targetGrDb[ch] + programCoeff * (slowEnvDb[ch] - targetGrDb[ch]);
+            }
 
-                if (targetGrDb < envDb[ch])
+            const float linkedSlow = std::min(slowEnvDb[0], slowEnvDb[1]);
+            bool isReleasing[2] = { false, false };
+            float relCoeffUsed[2] = { slowRelCoeff, slowRelCoeff };
+
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                if (targetGrDb[ch] < envDb[ch])
                 {
-                    envDb[ch] = targetGrDb + atkCoeff * (envDb[ch] - targetGrDb);
+                    envDb[ch] = targetGrDb[ch] + atkCoeff * (envDb[ch] - targetGrDb[ch]);
                 }
                 else
                 {
+                    isReleasing[ch] = true;
                     float relC = slowRelCoeff;
                     if (autoRel)
                     {
-                        // Dense sustained limiting -> slower release; brief transient -> fast release
-                        const float density = juce::jlimit(0.0f, 1.0f, -slowEnvDb[ch] / 6.0f);
+                        const float effSlow = slowEnvDb[ch] * (1.0f - relLinkNorm) + linkedSlow * relLinkNorm;
+                        const float density = juce::jlimit(0.0f, 1.0f, -effSlow / 6.0f);
                         relC = fastRelCoeff + density * (slowRelCoeff - fastRelCoeff);
                     }
-                    envDb[ch] = targetGrDb + relC * (envDb[ch] - targetGrDb);
+                    relCoeffUsed[ch] = relC;
+                    envDb[ch] = targetGrDb[ch] + relC * (envDb[ch] - targetGrDb[ch]);
                 }
+            }
 
-                // Brickwall safety floor: if no soft-clip knee (SAFE/TRANSPARENT), guarantee envDb <= instantGr
+            // Release Link: smoothly couple releasing channels without crushing unlinked transients
+            if (relLinkNorm > 0.0f)
+            {
+                const float minEnv = std::min(envDb[0], envDb[1]);
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    if (isReleasing[ch] && envDb[ch] > minEnv)
+                        envDb[ch] += (1.0f - relCoeffUsed[ch]) * relLinkNorm * (minEnv - envDb[ch]);
+                }
+            }
+
+            float out[2] = { 0.0f, 0.0f };
+            for (int ch = 0; ch < 2; ++ch)
+            {
                 const float gainLin = dbToLin(envDb[ch]);
                 float y = del[ch] * gainLin;
 
                 if (std::abs(y) > ceilTargetLin)
-                {
                     y = shapeCeiling(y, ceilTargetLin, algoKneeMax);
-                }
+
                 out[ch] = y;
                 blkMinGrDb = std::min(blkMinGrDb, envDb[ch]);
             }
@@ -579,7 +650,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         }
     };
 
-    juce::dsp::AudioBlock<float> baseBlock(stereoWork);
+    auto baseBlock = juce::dsp::AudioBlock<float>(stereoWork).getSubBlock(0, static_cast<size_t>(numSamples));
     if (activeOs != nullptr)
     {
         auto osBlock = activeOs->processSamplesUp(baseBlock);
@@ -591,7 +662,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         runLimiterCore(baseBlock);
     }
 
-    // Post-limiting base-rate stage: final ceiling guard, UNITY auto-match, DELTA, TPDF dither, LUFS & True Peak metering
+    // Post-limiting base-rate stage: smooth ISP micro-gain catch, UNITY, DELTA, shaped dither, LUFS & True Peak metering
     float* wL = stereoWork.getWritePointer(0);
     float* wR = stereoWork.getWritePointer(1);
     float* outL = buffer.getWritePointer(0);
@@ -600,6 +671,9 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
     const float lsb = (ditherMode == 1) ? (1.0f / 32768.0f)
                     : (ditherMode == 2) ? (1.0f / 8388608.0f)
                                         : 0.0f;
+    const float invLsb = (ditherMode == 1) ? 32768.0f
+                       : (ditherMode == 2) ? 8388608.0f
+                                           : 0.0f;
 
     const double rmsAlpha = 1.0 - std::exp(-1.0 / (0.30 * sampleRate));
 
@@ -611,13 +685,33 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
     size_t wPos = dryWriteStart;
     for (int i = 0; i < numSamples; ++i)
     {
-        // Final sample-domain ceiling guard (catches any tiny FIR downsampling overshoot)
-        float yL = juce::jlimit(-hardCeilLin, hardCeilLin, wL[i]);
-        float yR = juce::jlimit(-hardCeilLin, hardCeilLin, wR[i]);
+        const float hardCeilLin = ceilWork[static_cast<size_t>(i)];
 
-        // Latency-aligned dry signal
+        // Smooth micro-gain ISP safety catch (zero 1x hard-clip aliasing after FIR downsampling)
+        const float instPk = std::max(std::abs(wL[i]), std::abs(wR[i]));
+        float reqGain = (instPk > hardCeilLin) ? (hardCeilLin / std::max(1.0e-7f, instPk)) : 1.0f;
+        if (truePeakOn)
+        {
+            const float preTpL = static_cast<float>(ispCatchFir[0].processSample(static_cast<double>(wL[i])));
+            const float preTpR = static_cast<float>(ispCatchFir[1].processSample(static_cast<double>(wR[i])));
+            const float preTp  = std::max(preTpL, preTpR);
+            if (preTp > hardCeilLin)
+                reqGain = std::min(reqGain, hardCeilLin / std::max(1.0e-7f, preTp));
+        }
+        if (reqGain < ispCatchGain)
+            ispCatchGain = reqGain;
+        else
+            ispCatchGain += ispReleaseCoeff * (1.0f - ispCatchGain);
+        if (ispCatchGain > 0.99995f)
+            ispCatchGain = 1.0f;
+
+        const float yL = wL[i] * ispCatchGain;
+        const float yR = wR[i] * ispCatchGain;
+
+        // Latency-aligned dry signal & smoothed input gain
         const float dL = readDelayFractional(dryDelayBuf[0], dryDelayMask, wPos, totalLatencyFloat);
         const float dR = readDelayFractional(dryDelayBuf[1], dryDelayMask, wPos, totalLatencyFloat);
+        const float dGain = readDelayFractional(dryGainDelayBuf, dryDelayMask, wPos, totalLatencyFloat);
         wPos = (wPos + 1) & dryDelayMask;
 
         // K-weighted signals for LUFS & Unity auto-match
@@ -646,9 +740,9 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
             lufsSubFrameSampleCount = 0;
         }
 
-        // Measure True Peak of limited output
-        const float tpL = measureTruePeakSample(0, yL);
-        const float tpR = measureTruePeakSample(1, yR);
+        // Measure ITU-R BS.1770-4 4x FIR True Peak of limited output
+        const float tpL = static_cast<float>(tpMeterFir[0].processSample(static_cast<double>(yL)));
+        const float tpR = static_cast<float>(tpMeterFir[1].processSample(static_cast<double>(yR)));
         blkTpL = std::max(blkTpL, tpL);
         blkTpR = std::max(blkTpR, tpR);
         blkOutPeakL = std::max(blkOutPeakL, std::abs(yL));
@@ -683,11 +777,11 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         unityGainSmooth.setTargetValue(targetUnityLin);
         const float uGain = unityGainSmooth.getNextValue();
 
-        // Output routing: DELTA vs Normal (with optional UNITY + TPDF Dither)
+        // Output routing: DELTA (isolates limiter GR only) vs Normal (with optional UNITY + Noise-Shaped Dither & Auto-Blanking)
         if (deltaOn)
         {
-            outL[i] = yL - dL;
-            if (outR) outR[i] = yR - dR;
+            outL[i] = yL - dL * dGain;
+            if (outR) outR[i] = yR - dR * dGain;
         }
         else
         {
@@ -695,8 +789,24 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
             float finR = yR * uGain;
             if (lsb > 0.0f)
             {
-                finL = juce::jlimit(-1.0f, 1.0f, finL + nextTpdf(0, lsb));
-                finR = juce::jlimit(-1.0f, 1.0f, finR + nextTpdf(1, lsb));
+                if (std::abs(finL) < 1.0e-6f && std::abs(finR) < 1.0e-6f)
+                {
+                    if (ditherSilenceSamples <= ditherSilenceThreshold)
+                        ++ditherSilenceSamples;
+                }
+                else
+                {
+                    ditherSilenceSamples = 0;
+                }
+
+                const float targetGate = (ditherSilenceSamples > ditherSilenceThreshold) ? 0.0f : 1.0f;
+                if (ditherGate < targetGate)
+                    ditherGate = std::min(1.0f, ditherGate + ditherGateStep);
+                else if (ditherGate > targetGate)
+                    ditherGate = std::max(0.0f, ditherGate - ditherGateStep);
+
+                finL = applyDitherSample(0, finL, lsb, invLsb, ditherShapeMode, ditherGate);
+                finR = applyDitherSample(1, finR, lsb, invLsb, ditherShapeMode, ditherGate);
             }
             outL[i] = finL;
             if (outR) outR[i] = finR;

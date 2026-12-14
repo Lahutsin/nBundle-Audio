@@ -38,15 +38,21 @@ inline constexpr const char* kEchoOffset      = "echoOffset";
 inline constexpr const char* kEchoFeedback    = "echoFeedback";
 inline constexpr const char* kEchoSpread      = "echoSpread";
 inline constexpr const char* kEchoDriveDetune = "echoDriveDetune";
+inline constexpr const char* kEchoHpf         = "echoHpf";
+inline constexpr const char* kEchoLpf         = "echoLpf";
+inline constexpr const char* kEchoTimeMode    = "echoTimeMode";
 inline constexpr const char* kEchoLevel       = "echoLevel";
 inline constexpr const char* kEchoFreeze      = "echoFreeze";
 
 // Global Master
+inline constexpr const char* kCrossSend       = "crossSend";
 inline constexpr const char* kMix             = "mix";
 inline constexpr const char* kMixLock         = "mixLock";
 inline constexpr const char* kKillDry         = "killDry";
 inline constexpr const char* kWidth           = "width";
 inline constexpr const char* kDuck            = "duck";
+inline constexpr const char* kDuckTarget      = "duckTarget";
+inline constexpr const char* kDuckRelease     = "duckRelease";
 inline constexpr const char* kExtSc           = "extSc";
 inline constexpr const char* kOutput          = "output";
 
@@ -80,6 +86,14 @@ inline const std::array<const char*, 3> kRoutingNames {
 
 inline const std::array<const char*, 5> kShimmerPitchNames {
     "-12 st", "-7 st", "+5 st", "+7 st", "+12 st"
+};
+
+inline const std::array<const char*, 3> kDuckTargetNames {
+    "BOTH", "REV", "ECHO"
+};
+
+inline const std::array<const char*, 2> kEchoTimeModeNames {
+    "GLIDE", "FADE"
 };
 
 inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
@@ -166,17 +180,23 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
     addFloat(kEchoFeedback,    "Feedback",       0.0f, 100.0f, 0.1f, 1.0f, 38.0f);
     addFloat(kEchoSpread,      "Spread",         0.0f, 100.0f, 0.1f, 1.0f, 30.0f);
     addFloat(kEchoDriveDetune, "Drive / Detune", 0.0f, 100.0f, 0.1f, 1.0f, 20.0f);
+    addFloat(kEchoHpf,         "Echo HPF",       20.0f, 2000.0f, 1.0f, 0.40f, 20.0f);
+    addFloat(kEchoLpf,         "Echo LPF",       500.0f, 20000.0f, 1.0f, 0.40f, 20000.0f);
+    addChoice(kEchoTimeMode,   "Echo Time Mode", juce::StringArray { "GLIDE", "FADE" }, 0);
     addFloat(kEchoLevel,       "Echo Level",     0.0f, 100.0f, 0.1f, 1.0f, 65.0f);
     addBool(kEchoFreeze,       "Echo Freeze",    false);
 
     // Master
-    addFloat(kMix,     "Mix",      0.0f,    100.0f, 0.1f, 1.0f, 42.0f);
-    addBool(kMixLock,  "Mix Lock", false);
-    addBool(kKillDry,  "Kill Dry", false);
-    addFloat(kWidth,   "Width",    -100.0f, 200.0f, 0.1f, 1.0f, 100.0f);
-    addFloat(kDuck,    "Duck",     0.0f,    100.0f, 0.1f, 1.0f, 15.0f);
-    addBool(kExtSc,    "Ext Sidechain", false);
-    addFloat(kOutput,  "Output",   -12.0f,  12.0f,  0.1f, 1.0f, 0.0f);
+    addFloat(kCrossSend,   "Cross-Send",   0.0f,    100.0f,  0.1f, 1.0f,  100.0f);
+    addFloat(kMix,         "Mix",          0.0f,    100.0f,  0.1f, 1.0f,  42.0f);
+    addBool(kMixLock,      "Mix Lock",     false);
+    addBool(kKillDry,      "Kill Dry",     false);
+    addFloat(kWidth,       "Width",        -100.0f, 200.0f,  0.1f, 1.0f,  100.0f);
+    addFloat(kDuck,        "Duck",         0.0f,    100.0f,  0.1f, 1.0f,  15.0f);
+    addChoice(kDuckTarget, "Duck Target",  juce::StringArray { "BOTH", "REV", "ECHO" }, 0);
+    addFloat(kDuckRelease, "Duck Release", 20.0f,   500.0f,  1.0f, 0.55f, 140.0f);
+    addBool(kExtSc,        "Ext Sidechain",false);
+    addFloat(kOutput,      "Output",       -12.0f,  12.0f,   0.1f, 1.0f,  0.0f);
 
     return { layout.begin(), layout.end() };
 }

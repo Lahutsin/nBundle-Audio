@@ -388,6 +388,166 @@ int main(int argc, char* argv[])
         if (!ok) ++failures;
     }
 
+    // 7. Dynamic EQ OS Rate Invariance (1x vs 4x should match closely)
+    {
+        auto measureDynAtOs = [](int osIdx)
+        {
+            DummyAudioProcessor host;
+            NEQ::Processor dsp;
+            setParam(host.apvts, NEQ::params::phaseMode, 0.0f);
+            setParam(host.apvts, NEQ::params::oversampling, static_cast<float>(osIdx));
+            setParam(host.apvts, "hmfFreq", 2000.0f);
+            setParam(host.apvts, "hmfQ", 1.5f);
+            setParam(host.apvts, "hmfDynThresh", -18.0f);
+            setParam(host.apvts, "hmfDynRange", -6.0f);
+            return measureSineGainDb(dsp, host.apvts, 48000.0, 2000.0, 0.50);
+        };
+        const double g1x = measureDynAtOs(0);
+        const double g4x = measureDynAtOs(2);
+        const bool ok = (g1x < -3.0) && (g4x < -3.0) && (std::abs(g1x - g4x) < 0.35);
+        std::cout << "[DynEQ OS Invariance] 1x=" << g1x << " dB, 4x=" << g4x << " dB -> "
+                  << (ok ? "PASS" : "FAIL") << "\n";
+        if (!ok) ++failures;
+    }
+
+    // 8. External Sidechain Keying Verification
+    {
+        DummyAudioProcessor host;
+        NEQ::Processor dsp;
+        setParam(host.apvts, NEQ::params::phaseMode, 0.0f);
+        setParam(host.apvts, NEQ::params::oversampling, 0.0f);
+        setParam(host.apvts, NEQ::params::extSc, 1.0f);
+        setParam(host.apvts, "lfFreq", 80.0f);
+        setParam(host.apvts, "lfBell", 1.0f);
+        setParam(host.apvts, "lfDynThresh", -20.0f);
+        setParam(host.apvts, "lfDynRange", -8.0f);
+
+        constexpr int blockSize = 512;
+        constexpr double sr = 48000.0;
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> mainBuf(2, blockSize);
+        juce::AudioBuffer<float> scBuf(2, blockSize);
+        double phase = 0.0;
+        const double inc = 2.0 * juce::MathConstants<double>::pi * 80.0 / sr;
+
+        auto runKeyed = [&](float scAmp)
+        {
+            dsp.reset();
+            phase = 0.0;
+            double inP = 0.0, outP = 0.0;
+            bool finite = true;
+            for (int blk = 0; blk < 50; ++blk)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float s = static_cast<float>(std::sin(phase));
+                    const float mainS = s * 0.02f; // -34 dBFS quiet main
+                    const float scS   = s * scAmp;
+                    mainBuf.setSample(0, i, mainS);
+                    mainBuf.setSample(1, i, mainS);
+                    scBuf.setSample(0, i, scS);
+                    scBuf.setSample(1, i, scS);
+                    phase += inc;
+                    if (blk >= 30) inP += static_cast<double>(mainS) * static_cast<double>(mainS);
+                }
+                dsp.process(mainBuf, host.apvts, &scBuf);
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float y = mainBuf.getSample(0, i);
+                    if (!std::isfinite(y)) finite = false;
+                    if (blk >= 30) outP += static_cast<double>(y) * static_cast<double>(y);
+                }
+            }
+            return finite ? 10.0 * std::log10(std::max(1.0e-18, outP / std::max(1.0e-18, inP))) : 999.0;
+        };
+
+        const double silentScGain = runKeyed(0.0f);
+        const double loudScGain   = runKeyed(0.6f);
+        const bool ok = (std::abs(silentScGain) < 0.35) && (loudScGain < -3.5);
+        std::cout << "[External Sidechain] SilentSC=" << silentScGain << " dB, LoudSC=" << loudScGain
+                  << " dB -> " << (ok ? "PASS" : "FAIL") << "\n";
+        if (!ok) ++failures;
+    }
+
+    // 9. Linear-Phase Resolutions (LOW / MED / HIGH) + Latency check
+    {
+        bool allOk = true;
+        const std::array<int, 3> expectedLat { 1536, 3072, 6144 };
+        for (int res = 0; res < NEQ::params::kLinPhaseResCount; ++res)
+        {
+            DummyAudioProcessor host;
+            NEQ::Processor dsp;
+            setParam(host.apvts, NEQ::params::phaseMode, static_cast<float>(NEQ::params::phaseLinear));
+            setParam(host.apvts, NEQ::params::linPhaseRes, static_cast<float>(res));
+            setParam(host.apvts, "lfFreq", 80.0f);
+            setParam(host.apvts, "lfGain", 6.0f);
+
+            const double g30 = measureSineGainDb(dsp, host.apvts, 44100.0, 30.0);
+            const int lat = dsp.getLatencySamples();
+            const bool ok = (g30 > 4.5 && g30 < 6.8) && (lat == expectedLat[static_cast<size_t>(res)]);
+            if (!ok) allOk = false;
+            std::cout << "[LIN Res " << NEQ::params::kLinPhaseResNames[static_cast<size_t>(res)]
+                      << "] LF@30Hz=" << g30 << " dB, Latency=" << lat << " samp -> "
+                      << (ok ? "PASS" : "FAIL") << "\n";
+        }
+        if (!allOk) ++failures;
+    }
+
+    // 10. Per-Band ST / M / S Placement & LF/HF Q
+    {
+        DummyAudioProcessor host;
+        NEQ::Processor dsp;
+        setParam(host.apvts, NEQ::params::phaseMode, 0.0f);
+        setParam(host.apvts, NEQ::params::oversampling, 0.0f);
+        setParam(host.apvts, "lmfFreq", 1000.0f);
+        setParam(host.apvts, "lmfGain", 6.0f);
+        setParam(host.apvts, "lmfPlace", static_cast<float>(NEQ::params::placeMid)); // Mid only
+
+        constexpr int blockSize = 512;
+        constexpr double sr = 48000.0;
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        double phase = 0.0;
+        const double inc = 2.0 * juce::MathConstants<double>::pi * 1000.0 / sr;
+
+        auto measureMsSplit = [&](bool outOfPhase)
+        {
+            dsp.reset();
+            phase = 0.0;
+            double inP = 0.0, outP = 0.0;
+            for (int blk = 0; blk < 40; ++blk)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float s = static_cast<float>(0.25 * std::sin(phase));
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, outOfPhase ? -s : s);
+                    phase += inc;
+                    if (blk >= 20) inP += static_cast<double>(s) * static_cast<double>(s);
+                }
+                dsp.process(buf, host.apvts);
+                if (blk >= 20)
+                {
+                    for (int i = 0; i < blockSize; ++i)
+                    {
+                        const double y = static_cast<double>(buf.getSample(0, i));
+                        outP += y * y;
+                    }
+                }
+            }
+            return 10.0 * std::log10(std::max(1.0e-18, outP / std::max(1.0e-18, inP)));
+        };
+
+        const double midSignalGain  = measureMsSplit(false); // Pure Mid -> should get +6 dB
+        const double sideSignalGain = measureMsSplit(true);  // Pure Side -> should stay ~0 dB
+        const bool ok = (std::abs(midSignalGain - 6.0) < 0.35) && (std::abs(sideSignalGain) < 0.25);
+        std::cout << "[Per-Band M Placement] MidGain=" << midSignalGain << " dB, SideGain=" << sideSignalGain
+                  << " dB -> " << (ok ? "PASS" : "FAIL") << "\n";
+        if (!ok) ++failures;
+    }
+
     std::cout << "\nTotal failures: " << failures << "\n";
     return failures == 0 ? 0 : 1;
 }

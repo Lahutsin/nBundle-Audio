@@ -101,11 +101,13 @@ inline constexpr std::array<FactoryPreset, 16> kFactoryPresets {{
       0.75f, 32.0f, 85.0f, 12500.0f, 0.0f, 0.0f, 0.0f, 180.0f, 100.0f, 32.0f, false, false }
 }};
 
-inline void applyPreset(juce::AudioProcessorValueTreeState& apvts, const FactoryPreset& pr)
+inline void applyPreset(juce::AudioProcessorValueTreeState& apvts, const FactoryPreset& pr, bool respectMixLock = true)
 {
     auto setP = [&](const char* id, float plain) {
         nbundle::dsp::setParamPlain(apvts, id, plain);
     };
+
+    const bool keepMix = respectMixLock && nbundle::dsp::loadBool(apvts, params::mixLock, false);
 
     setP(params::power,        1.0f);
     setP(params::mode,         static_cast<float>(pr.mode));
@@ -115,6 +117,8 @@ inline void applyPreset(juce::AudioProcessorValueTreeState& apvts, const Factory
     setP(params::size,         pr.size);
     setP(params::diffusion,    pr.diffusion);
     setP(params::dampFreq,     pr.dampFreq);
+    setP(params::erLevel,      50.0f);
+    setP(params::bassMult,     1.0f);
     setP(params::modRate,      pr.modRate);
     setP(params::modDepth,     pr.modDepth);
     setP(params::hpfFreq,      pr.hpfFreq);
@@ -124,7 +128,9 @@ inline void applyPreset(juce::AudioProcessorValueTreeState& apvts, const Factory
     setP(params::duckAmount,   pr.duckAmount);
     setP(params::duckRelease,  pr.duckRelease);
     setP(params::width,        pr.width);
-    setP(params::mix,          pr.mix);
+    if (!keepMix)
+        setP(params::mix,      pr.mix);
+    setP(params::outputGain,   0.0f);
     setP(params::freeze,       pr.freeze ? 1.0f : 0.0f);
     setP(params::killDry,      pr.killDry ? 1.0f : 0.0f);
 }

@@ -514,5 +514,172 @@ int main(int argc, char* argv[])
              "rms0=" + std::to_string(r0) + ", rms100=" + std::to_string(r100));
     }
 
+    // Gate 15: Echo Feedback HPF/LPF filtering
+    {
+        auto runEchoFilter = [](float hpfHz, float lpfHz)
+        {
+            NVerDelAudioProcessor proc;
+            proc.prepareToPlay(48000.0, 512);
+            auto& st = proc.getState();
+            setParam(st, NVerDel::params::kRouting, 2.0f);
+            setParam(st, NVerDel::params::kKillDry, 1.0f);
+            setParam(st, NVerDel::params::kRevLevel, 0.0f);
+            setParam(st, NVerDel::params::kEchoLevel, 100.0f);
+            setParam(st, NVerDel::params::kEchoMode, 0.0f);
+            setParam(st, NVerDel::params::kEchoDelay, 25.0f);
+            setParam(st, NVerDel::params::kEchoFeedback, 75.0f);
+            setParam(st, NVerDel::params::kEchoSpread, 0.0f);
+            setParam(st, NVerDel::params::kEchoHpf, hpfHz);
+            setParam(st, NVerDel::params::kEchoLpf, lpfHz);
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            double rms = 0.0;
+            for (int b = 0; b < 32; ++b)
+            {
+                for (int i = 0; i < 512; ++i)
+                {
+                    const float s = (b == 0) ? 0.5f * std::sin(2.0f * juce::MathConstants<float>::pi * 6000.0f * static_cast<float>(i) / 48000.0f) : 0.0f;
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                }
+                proc.processBlock(buf, midi);
+                if (!checkFinite(buf)) return -1.0;
+                if (b >= 16) rms += bufferRms(buf);
+            }
+            return rms / 16.0;
+        };
+        const double rOpen = runEchoFilter(20.0f, 20000.0f);
+        const double rDark = runEchoFilter(20.0f, 800.0f);
+        gate("Echo Feedback HPF/LPF",
+             rOpen > 1e-4 && rDark >= 0.0 && rDark < rOpen * 0.35,
+             "openRms=" + std::to_string(rOpen) + ", lpf800Rms=" + std::to_string(rDark));
+    }
+
+    // Gate 16: Series Cross-Send (0% vs 100%)
+    {
+        auto runCross = [](float crossPct)
+        {
+            NVerDelAudioProcessor proc;
+            proc.prepareToPlay(48000.0, 512);
+            auto& st = proc.getState();
+            setParam(st, NVerDel::params::kRouting, 0.0f); // ECHO > REV
+            setParam(st, NVerDel::params::kKillDry, 1.0f);
+            setParam(st, NVerDel::params::kEchoLevel, 100.0f);
+            setParam(st, NVerDel::params::kRevLevel, 100.0f);
+            setParam(st, NVerDel::params::kEchoDelay, 50.0f);
+            setParam(st, NVerDel::params::kEchoFeedback, 60.0f);
+            setParam(st, NVerDel::params::kCrossSend, crossPct);
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            std::vector<float> out;
+            for (int b = 0; b < 32; ++b)
+            {
+                buf.clear();
+                if (b == 0)
+                    for (int i = 0; i < 64; ++i) { buf.setSample(0, i, 0.5f); buf.setSample(1, i, 0.5f); }
+                proc.processBlock(buf, midi);
+                if (!checkFinite(buf)) return std::vector<float>{};
+                for (int i = 0; i < 512; ++i) out.push_back(buf.getSample(0, i));
+            }
+            return out;
+        };
+        auto c0 = runCross(0.0f);
+        auto c100 = runCross(100.0f);
+        double diff = 0.0;
+        if (c0.size() == c100.size() && !c0.empty())
+            for (size_t i = 0; i < c0.size(); ++i) diff += std::abs(c0[i] - c100[i]);
+        gate("Series Cross-Send (0% vs 100%)",
+             !c0.empty() && !c100.empty() && diff > 1.0,
+             "L1 diff=" + std::to_string(diff));
+    }
+
+    // Gate 17: Ducking Target (REV vs ECHO) & Release
+    {
+        auto runDuckTarget = [](int targetIdx, float revLvl, float echoLvl)
+        {
+            NVerDelAudioProcessor proc;
+            proc.prepareToPlay(48000.0, 512);
+            auto& st = proc.getState();
+            setParam(st, NVerDel::params::kRouting, 2.0f);
+            setParam(st, NVerDel::params::kMix, 100.0f);
+            setParam(st, NVerDel::params::kRevLevel, revLvl);
+            setParam(st, NVerDel::params::kEchoLevel, echoLvl);
+            setParam(st, NVerDel::params::kDuck, 100.0f);
+            setParam(st, NVerDel::params::kDuckTarget, static_cast<float>(targetIdx));
+            setParam(st, NVerDel::params::kDuckRelease, 40.0f);
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            double totalRms = 0.0;
+            for (int b = 0; b < 24; ++b)
+            {
+                for (int i = 0; i < 512; ++i)
+                {
+                    const float s = 0.45f * std::sin(2.0f * juce::MathConstants<float>::pi * 220.0f * static_cast<float>(i) / 48000.0f);
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                }
+                proc.processBlock(buf, midi);
+                if (!checkFinite(buf)) return -1.0;
+                if (b >= 12) totalRms += bufferRms(buf);
+            }
+            return totalRms / 12.0;
+        };
+        // Only Echo active: targeting ECHO (2) should duck much more than targeting REV (1)
+        const double echoDucked = runDuckTarget(2, 0.0f, 100.0f);
+        const double echoUnducked = runDuckTarget(1, 0.0f, 100.0f);
+        gate("Ducking Target (REV vs ECHO) & Release",
+             echoDucked > 0.0 && echoUnducked > 0.0 && echoDucked < echoUnducked * 0.7,
+             "echoDucked=" + std::to_string(echoDucked) + ", echoUnducked=" + std::to_string(echoUnducked));
+    }
+
+    // Gate 18: Clean Echo Freeze (in LOFI mode) & Time-Change FADE mode & Reverb Freeze RMS Guard
+    {
+        NVerDelAudioProcessor proc;
+        proc.prepareToPlay(48000.0, 512);
+        auto& st = proc.getState();
+        setParam(st, NVerDel::params::kRouting, 2.0f);
+        setParam(st, NVerDel::params::kKillDry, 1.0f);
+        setParam(st, NVerDel::params::kRevLevel, 100.0f);
+        setParam(st, NVerDel::params::kEchoLevel, 100.0f);
+        setParam(st, NVerDel::params::kEchoMode, 4.0f); // LOFI
+        setParam(st, NVerDel::params::kEchoDriveDetune, 80.0f);
+        setParam(st, NVerDel::params::kEchoHpf, 600.0f);
+        setParam(st, NVerDel::params::kEchoLpf, 2200.0f);
+        setParam(st, NVerDel::params::kEchoDelay, 25.0f);
+        setParam(st, NVerDel::params::kEchoTimeMode, 1.0f); // FADE
+
+        juce::AudioBuffer<float> buf(2, 512);
+        juce::MidiBuffer midi;
+        bool finiteOk = true;
+        for (int b = 0; b < 8; ++b)
+        {
+            for (int i = 0; i < 512; ++i)
+            {
+                const float s = (b < 2) ? 0.45f * std::sin(0.07f * static_cast<float>(b * 512 + i)) : 0.0f;
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            if (b == 3) setParam(st, NVerDel::params::kEchoDelay, 60.0f); // trigger FADE crossfade
+            proc.processBlock(buf, midi);
+            finiteOk = finiteOk && checkFinite(buf);
+        }
+
+        // Engage both Echo Freeze and Reverb Freeze and hold for 120 blocks (~1.28 s)
+        setParam(st, NVerDel::params::kEchoFreeze, 1.0f);
+        setParam(st, NVerDel::params::kFreeze, 1.0f);
+        double lateRms = 0.0;
+        for (int b = 0; b < 120; ++b)
+        {
+            buf.clear();
+            proc.processBlock(buf, midi);
+            finiteOk = finiteOk && checkFinite(buf);
+            if (b >= 100) lateRms += bufferRms(buf);
+        }
+        lateRms /= 20.0;
+        gate("Clean Echo/Rev Freeze & Time FADE Mode",
+             finiteOk && lateRms > 0.005 && lateRms < 1.5,
+             "lateFrozenRms=" + std::to_string(lateRms));
+    }
+
     return failures == 0 ? 0 : 1;
 }

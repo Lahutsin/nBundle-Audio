@@ -34,6 +34,11 @@ struct MeterSnapshot
     int latencySamples { 0 };
     float lowXoverHz { 180.0f };
     float highXoverHz { 3200.0f };
+    int channelMode { 0 };
+    bool extScActive { false };
+    float scHpfHz { 20.0f };
+    float scLpfHz { 20000.0f };
+    float clipCeilingDb { -0.3f };
 };
 
 class Processor
@@ -43,7 +48,9 @@ public:
 
     void prepare(double sampleRate, int maxBlockSize);
     void reset();
-    void process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorValueTreeState& state);
+    void process(juce::AudioBuffer<float>& buffer,
+                 juce::AudioProcessorValueTreeState& state,
+                 const juce::AudioBuffer<float>* sidechainBuffer = nullptr);
 
     int getLatencySamples() const noexcept { return currentLatencySamples.load(std::memory_order_relaxed); }
     int computeLatencySamples(bool lookaheadOn) const noexcept { return lookaheadOn ? lookaheadSamples : 0; }
@@ -73,11 +80,12 @@ private:
         double fastAtt { 0.0 }, fastRel { 0.0 };
         double medAtt  { 0.0 }, medRel  { 0.0 };
         double slowAtt { 0.0 }, slowRel { 0.0 };
+        double susGainRel { 0.0 };
     };
 
-    EnvCoeffs computeEnvCoeffs(double speed01, int bandIndex, bool multiband) const noexcept;
+    EnvCoeffs computeEnvCoeffs(double attSpeed01, double susSpeed01, int bandIndex, bool multiband) const noexcept;
     double processBandDetector(BandDetector& det, const EnvCoeffs& c,
-                               double absL, double absR,
+                               double level,
                                double attackPct, double sustainPct,
                                double& outAttDb, double& outSusDb) noexcept;
 
@@ -87,10 +95,17 @@ private:
     double kwRmsCoeff { 0.0 };
     double autoGainSmoothCoeff { 0.0 };
 
-    // Crossover & detectors
+    // Crossover, focus filters (24 dB/oct cascaded TPT SVF) & detectors (2 channels for Stereo / M-S / Dual-Mono)
     std::array<nbundle::dsp::LinkwitzRiley3Band, 2> xover;
-    std::array<BandDetector, params::kNumBands> bandDet;
-    BandDetector fullbandDet;
+    std::array<nbundle::dsp::LinkwitzRiley3Band, 2> detXover;
+    std::array<nbundle::dsp::TptSvf64, 2> scHpfFilterA;
+    std::array<nbundle::dsp::TptSvf64, 2> scHpfFilterB;
+    std::array<nbundle::dsp::TptSvf64, 2> scLpfFilterA;
+    std::array<nbundle::dsp::TptSvf64, 2> scLpfFilterB;
+    std::array<std::array<BandDetector, params::kNumBands>, 2> bandDet;
+    std::array<BandDetector, 2> fullbandDet;
+    EnvCoeffs fbCoeffs {};
+    std::array<EnvCoeffs, params::kNumBands> mbCoeffs {};
 
     // 1.5 ms Lookahead delay ring (dry L/R + 3 bands L/R)
     static constexpr int kDelayChannels = 8;
@@ -114,10 +129,19 @@ private:
 
     // Smoothed parameters
     juce::SmoothedValue<double> powerSmooth;
-    juce::SmoothedValue<double> modeBlendSmooth; // 0 = Single, 1 = 3-Band
+    juce::SmoothedValue<double> modeBlendSmooth;      // 0 = Single, 1 = 3-Band
+    juce::SmoothedValue<double> msBlendSmooth;        // 0 = L/R, 1 = M-S
+    juce::SmoothedValue<double> linkBlendSmooth;      // 1 = Stereo linked, 0 = unlinked
+    juce::SmoothedValue<double> lookaheadBlendSmooth; // 0 = zero-latency tap, 1 = lookahead tap
     juce::SmoothedValue<double> lowXoverSmooth;
     juce::SmoothedValue<double> highXoverSmooth;
     juce::SmoothedValue<double> speedSmooth;
+    juce::SmoothedValue<double> sustainSpeedSmooth;
+    juce::SmoothedValue<double> extScBlendSmooth;
+    juce::SmoothedValue<double> scHpfSmooth;
+    juce::SmoothedValue<double> scLpfSmooth;
+    juce::SmoothedValue<double> scHpfActiveSmooth;
+    juce::SmoothedValue<double> scLpfActiveSmooth;
     std::array<juce::SmoothedValue<double>, params::kNumBands> attackSmooth;
     std::array<juce::SmoothedValue<double>, params::kNumBands> sustainSmooth;
     std::array<juce::SmoothedValue<double>, params::kNumBands> bandGainSmooth;
@@ -126,10 +150,15 @@ private:
     juce::SmoothedValue<double> outputSmooth;
     juce::SmoothedValue<double> deltaSmooth;
     juce::SmoothedValue<double> softClipSmooth;
+    juce::SmoothedValue<double> clipCeilingSmooth;
     juce::SmoothedValue<double> autoGainSmooth;
 
     double lastLowXoverHz { -1.0 };
     double lastHighXoverHz { -1.0 };
+    double lastSpeedVal { -1.0 };
+    double lastSusSpeedVal { -1.0 };
+    double lastScHpfHz { -1.0 };
+    double lastScLpfHz { -1.0 };
     bool firstBlock { true };
 
     // Lock-free scrolling scope ring buffer
@@ -155,5 +184,10 @@ private:
     std::atomic<bool> meterIsMultiband { true };
     std::atomic<float> meterLowXoverHz { 180.0f };
     std::atomic<float> meterHighXoverHz { 3200.0f };
+    std::atomic<int> meterChannelMode { 0 };
+    std::atomic<bool> meterExtScActive { false };
+    std::atomic<float> meterScHpfHz { 20.0f };
+    std::atomic<float> meterScLpfHz { 20000.0f };
+    std::atomic<float> meterClipCeilingDb { -0.3f };
 };
 } // namespace NTraShaper

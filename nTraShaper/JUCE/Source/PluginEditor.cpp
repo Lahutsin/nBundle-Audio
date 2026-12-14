@@ -5,13 +5,23 @@
 namespace
 {
 constexpr int kBaseWidth  = 1080;
-constexpr int kBaseHeight = 560;
+constexpr int kBaseHeight = 590;
 constexpr std::array<float, 4> kUiScales { 0.75f, 1.0f, 1.25f, 1.5f };
 
 juce::String fmtSignedPct(double pct)
 {
     const int v = static_cast<int>(std::round(pct));
     return (v > 0 ? "+" : "") + juce::String(v) + "%";
+}
+
+juce::String fmtScHpf(double hz)
+{
+    return (hz <= 20.5) ? "OFF" : nbundle::fmtFreq(hz);
+}
+
+juce::String fmtScLpf(double hz)
+{
+    return (hz >= 19950.0) ? "OFF" : nbundle::fmtFreq(hz);
 }
 } // namespace
 
@@ -173,7 +183,8 @@ void TraShaperOledDisplay::paint(juce::Graphics& g)
     int hudX = static_cast<int>(bounds.getX()) + 10;
 
     // Mode pill
-    const juce::String modeTxt = snap.isMultiband ? "3-BAND LR4" : "SINGLE FULLBAND";
+    const juce::String chTag = (snap.channelMode == 1) ? " M-S" : (snap.channelMode == 2 ? " DUAL" : "");
+    const juce::String modeTxt = (snap.isMultiband ? "3-BAND LR4" : "SINGLE") + chTag;
     g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
     const int modeW = juce::GlyphArrangement::getStringWidthInt(g.getCurrentFont(), modeTxt) + 14;
     const juce::Rectangle<float> modePill(static_cast<float>(hudX), static_cast<float>(hudY), static_cast<float>(modeW), 16.0f);
@@ -184,6 +195,20 @@ void TraShaperOledDisplay::paint(juce::Graphics& g)
     g.setColour(kGoldBright);
     g.drawText(modeTxt, modePill, juce::Justification::centred);
     hudX += modeW + 8;
+
+    if (snap.extScActive)
+    {
+        const juce::String scTxt = "EXT SC";
+        const int scW = juce::GlyphArrangement::getStringWidthInt(g.getCurrentFont(), scTxt) + 12;
+        const juce::Rectangle<float> scPill(static_cast<float>(hudX), static_cast<float>(hudY), static_cast<float>(scW), 16.0f);
+        g.setColour(kSky.withAlpha(0.18f));
+        g.fillRoundedRectangle(scPill, 3.5f);
+        g.setColour(kSky.withAlpha(0.65f));
+        g.drawRoundedRectangle(scPill, 3.5f, 0.8f);
+        g.setColour(kSky);
+        g.drawText(scTxt, scPill, juce::Justification::centred);
+        hudX += scW + 8;
+    }
 
     // Crossover readout
     if (snap.isMultiband)
@@ -295,19 +320,23 @@ NTraShaperAudioProcessorEditor::NTraShaperAudioProcessorEditor(NTraShaperAudioPr
     addAndMakeVisible(undoBtn);
     addAndMakeVisible(redoBtn);
 
+    extScBtn.getProperties().set("accent", "4ea8e8");
+    extScBtn.setTooltip("External Sidechain detection input");
     lookaheadBtn.getProperties().set("accent", "42b8d4");
     lookaheadBtn.setTooltip("1.5 ms Lookahead (sample-accurate transient tracking)");
     deltaBtn.getProperties().set("accent", "c78cff");
     clipBtn.getProperties().set("accent", "e87b4a");
     autoBtn.getProperties().set("accent", "42c288");
+    addAndMakeVisible(extScBtn);
     addAndMakeVisible(lookaheadBtn);
     addAndMakeVisible(deltaBtn);
     addAndMakeVisible(clipBtn);
     addAndMakeVisible(autoBtn);
+    extScAtt     = std::make_unique<ButtonAttachment>(state, NTraShaper::params::extSc,     extScBtn);
     lookaheadAtt = std::make_unique<ButtonAttachment>(state, NTraShaper::params::lookahead, lookaheadBtn);
-    deltaAtt = std::make_unique<ButtonAttachment>(state, NTraShaper::params::delta, deltaBtn);
-    clipAtt  = std::make_unique<ButtonAttachment>(state, NTraShaper::params::softClip, clipBtn);
-    autoAtt  = std::make_unique<ButtonAttachment>(state, NTraShaper::params::autoGain, autoBtn);
+    deltaAtt     = std::make_unique<ButtonAttachment>(state, NTraShaper::params::delta,     deltaBtn);
+    clipAtt      = std::make_unique<ButtonAttachment>(state, NTraShaper::params::softClip,  clipBtn);
+    autoAtt      = std::make_unique<ButtonAttachment>(state, NTraShaper::params::autoGain,  autoBtn);
 
     scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % static_cast<int>(kUiScales.size())); };
     addAndMakeVisible(scaleBtn);
@@ -317,7 +346,7 @@ NTraShaperAudioProcessorEditor::NTraShaperAudioProcessorEditor(NTraShaperAudioPr
     addAndMakeVisible(*oledDisplay);
     addAndMakeVisible(meterBridge);
 
-    // --- Crossover & Mode Card ---
+    // --- Crossover, Channel Mode & Detection Card ---
     for (int m = 0; m < NTraShaper::params::kModeCount; ++m)
     {
         auto& btn = modeBtns[static_cast<size_t>(m)];
@@ -333,15 +362,39 @@ NTraShaperAudioProcessorEditor::NTraShaperAudioProcessorEditor(NTraShaperAudioPr
         addAndMakeVisible(btn);
     }
 
-    nbundle::configureRotary(lowXoverSlider,  "eab354", false, 180.0);
-    nbundle::configureRotary(highXoverSlider, "eab354", false, 3200.0);
-    nbundle::configureRotary(speedSlider,     "f0a038", false, 55.0);
+    for (int c = 0; c < NTraShaper::params::kChannelModeCount; ++c)
+    {
+        auto& btn = chModeBtns[static_cast<size_t>(c)];
+        btn.setButtonText(NTraShaper::params::kChannelModeNames[static_cast<size_t>(c)]);
+        btn.getProperties().set("accent", "4ea8e8");
+        btn.getProperties().set("solidOn", true);
+        btn.onClick = [this, c]
+        {
+            nbundle::dsp::setParamPlain(processor.getState(), NTraShaper::params::channelMode, static_cast<float>(c));
+            refreshControlStates();
+            repaint();
+        };
+        addAndMakeVisible(btn);
+    }
+
+    nbundle::configureRotary(lowXoverSlider,     "eab354", false, 180.0);
+    nbundle::configureRotary(highXoverSlider,    "eab354", false, 3200.0);
+    nbundle::configureRotary(speedSlider,        "e87b4a", false, 55.0);
+    nbundle::configureRotary(sustainSpeedSlider, "4ea8e8", false, 55.0);
+    nbundle::configureRotary(scHpfSlider,        "42b8d4", false, 20.0);
+    nbundle::configureRotary(scLpfSlider,        "42b8d4", false, 20000.0);
     addAndMakeVisible(lowXoverSlider);
     addAndMakeVisible(highXoverSlider);
     addAndMakeVisible(speedSlider);
-    lowXoverAtt  = std::make_unique<SliderAttachment>(state, NTraShaper::params::lowXover,  lowXoverSlider);
-    highXoverAtt = std::make_unique<SliderAttachment>(state, NTraShaper::params::highXover, highXoverSlider);
-    speedAtt     = std::make_unique<SliderAttachment>(state, NTraShaper::params::speed,     speedSlider);
+    addAndMakeVisible(sustainSpeedSlider);
+    addAndMakeVisible(scHpfSlider);
+    addAndMakeVisible(scLpfSlider);
+    lowXoverAtt     = std::make_unique<SliderAttachment>(state, NTraShaper::params::lowXover,     lowXoverSlider);
+    highXoverAtt    = std::make_unique<SliderAttachment>(state, NTraShaper::params::highXover,    highXoverSlider);
+    speedAtt        = std::make_unique<SliderAttachment>(state, NTraShaper::params::speed,        speedSlider);
+    sustainSpeedAtt = std::make_unique<SliderAttachment>(state, NTraShaper::params::sustainSpeed, sustainSpeedSlider);
+    scHpfAtt        = std::make_unique<SliderAttachment>(state, NTraShaper::params::scHpf,        scHpfSlider);
+    scLpfAtt        = std::make_unique<SliderAttachment>(state, NTraShaper::params::scLpf,        scLpfSlider);
 
     // --- 3 Band Cards (Low / Mid / High) ---
     const std::array<const char*, NTraShaper::params::kNumBands> bandAccents { "e87b4a", "4ea8e8", "42c288" };
@@ -372,12 +425,15 @@ NTraShaperAudioProcessorEditor::NTraShaperAudioProcessorEditor(NTraShaperAudioPr
     }
 
     // --- Output Card ---
-    nbundle::configureRotary(mixSlider,    "eab354", false, 100.0);
-    nbundle::configureRotary(outputSlider, "f0a038", true,  0.0);
+    nbundle::configureRotary(mixSlider,         "eab354", false, 100.0);
+    nbundle::configureRotary(clipCeilingSlider, "e87b4a", false, -0.3);
+    nbundle::configureRotary(outputSlider,      "f0a038", true,  0.0);
     addAndMakeVisible(mixSlider);
+    addAndMakeVisible(clipCeilingSlider);
     addAndMakeVisible(outputSlider);
-    mixAtt    = std::make_unique<SliderAttachment>(state, NTraShaper::params::mix,    mixSlider);
-    outputAtt = std::make_unique<SliderAttachment>(state, NTraShaper::params::output, outputSlider);
+    mixAtt         = std::make_unique<SliderAttachment>(state, NTraShaper::params::mix,         mixSlider);
+    clipCeilingAtt = std::make_unique<SliderAttachment>(state, NTraShaper::params::clipCeiling, clipCeilingSlider);
+    outputAtt      = std::make_unique<SliderAttachment>(state, NTraShaper::params::output,      outputSlider);
 
     // --- PresetBrowser overlay (added LAST so it sits on top) ---
     nbundle::PresetBrowser::Adapter adapter;
@@ -552,12 +608,18 @@ void NTraShaperAudioProcessorEditor::refreshControlStates()
     auto& state = processor.getState();
     const int modeIdx = nbundle::dsp::loadInt(state, NTraShaper::params::mode, 1);
     const bool isMb = (modeIdx != 0);
+    const int chModeIdx = nbundle::dsp::loadInt(state, NTraShaper::params::channelMode, 0);
+    const bool clipOn = nbundle::dsp::loadBool(state, NTraShaper::params::softClip, true);
 
     for (int m = 0; m < NTraShaper::params::kModeCount; ++m)
         modeBtns[static_cast<size_t>(m)].setToggleState(m == modeIdx, juce::dontSendNotification);
 
+    for (int c = 0; c < NTraShaper::params::kChannelModeCount; ++c)
+        chModeBtns[static_cast<size_t>(c)].setToggleState(c == chModeIdx, juce::dontSendNotification);
+
     lowXoverSlider.setEnabled(isMb);
     highXoverSlider.setEnabled(isMb);
+    clipCeilingSlider.setEnabled(clipOn);
 
     for (int b = 1; b < NTraShaper::params::kNumBands; ++b)
     {
@@ -609,16 +671,19 @@ void NTraShaperAudioProcessorEditor::paint(juce::Graphics& g)
     const bool isMb = (nbundle::dsp::loadInt(state, NTraShaper::params::mode, 1) != 0);
 
     // --- Draw lower deck cards ---
-    nbundle::drawCard(g, xoverCardRect, "CROSSOVER & MODE", kGold);
+    nbundle::drawCard(g, xoverCardRect, "MODE & DETECT", kGold);
     nbundle::drawCard(g, bandCardRects[0], isMb ? "LOW BAND" : "FULLBAND", kCoral);
     nbundle::drawCard(g, bandCardRects[1], "MID BAND",  isMb ? kSky : kCardBorder);
     nbundle::drawCard(g, bandCardRects[2], "HIGH BAND", isMb ? kEmerald : kCardBorder);
     nbundle::drawCard(g, outputCardRect, "OUTPUT", kAmber);
 
-    // Crossover & Mode readouts
-    nbundle::drawKnobReadout(g, lowXoverSlider,  "LOW XOVER",  nbundle::fmtFreq(lowXoverSlider.getValue()));
-    nbundle::drawKnobReadout(g, highXoverSlider, "HIGH XOVER", nbundle::fmtFreq(highXoverSlider.getValue()));
-    nbundle::drawKnobReadout(g, speedSlider,     "SPEED / PUNCH", nbundle::fmtPct(speedSlider.getValue()));
+    // Crossover & Detection readouts
+    nbundle::drawKnobReadout(g, lowXoverSlider,     "LOW XOVER",  nbundle::fmtFreq(lowXoverSlider.getValue()));
+    nbundle::drawKnobReadout(g, highXoverSlider,    "HIGH XOVER", nbundle::fmtFreq(highXoverSlider.getValue()));
+    nbundle::drawKnobReadout(g, speedSlider,        "ATT SPEED",  nbundle::fmtPct(speedSlider.getValue()));
+    nbundle::drawKnobReadout(g, scHpfSlider,        "SC HPF",     fmtScHpf(scHpfSlider.getValue()));
+    nbundle::drawKnobReadout(g, scLpfSlider,        "SC LPF",     fmtScLpf(scLpfSlider.getValue()));
+    nbundle::drawKnobReadout(g, sustainSpeedSlider, "SUS SPEED",  nbundle::fmtPct(sustainSpeedSlider.getValue()));
 
     // Per-band readouts
     for (int b = 0; b < NTraShaper::params::kNumBands; ++b)
@@ -630,8 +695,9 @@ void NTraShaperAudioProcessorEditor::paint(juce::Graphics& g)
     }
 
     // Output readouts
-    nbundle::drawKnobReadout(g, mixSlider,    "MIX",    nbundle::fmtPct(mixSlider.getValue()));
-    nbundle::drawKnobReadout(g, outputSlider, "OUTPUT", nbundle::fmtDb(outputSlider.getValue(), true));
+    nbundle::drawKnobReadout(g, mixSlider,         "MIX",       nbundle::fmtPct(mixSlider.getValue()));
+    nbundle::drawKnobReadout(g, clipCeilingSlider, "CLIP CEIL", nbundle::fmtDb(clipCeilingSlider.getValue(), false));
+    nbundle::drawKnobReadout(g, outputSlider,      "OUTPUT",    nbundle::fmtDb(outputSlider.getValue(), true));
 
     // Output status pill at bottom of OUTPUT card
     const auto pill = juce::Rectangle<float>(static_cast<float>(outputCardRect.getX() + 14),
@@ -649,7 +715,7 @@ void NTraShaperAudioProcessorEditor::paint(juce::Graphics& g)
     if (autoOn)
         statusTxt = "AUTO " + nbundle::fmtDb(currentMeters.autoGainDb, true);
     else if (clipOn)
-        statusTxt = "ADAA1 CLIP -0.3 dB";
+        statusTxt = "ADAA1 CLIP " + nbundle::fmtDb(clipCeilingSlider.getValue(), false);
     else
         statusTxt = "CLEAN LINEAR OUT";
 
@@ -682,32 +748,48 @@ void NTraShaperAudioProcessorEditor::resized()
     clipBtn.setBounds(kBaseWidth - 166, hy, 46, hh);
     deltaBtn.setBounds(kBaseWidth - 226, hy, 54, hh);
     lookaheadBtn.setBounds(kBaseWidth - 280, hy, 48, hh);
+    extScBtn.setBounds(kBaseWidth - 340, hy, 54, hh);
 
     // --- Upper deck (y = 54 .. 274, h = 220) ---
     if (oledDisplay)
         oledDisplay->setBounds(12, 54, 974, 220);
     meterBridge.setBounds(994, 54, 74, 220);
 
-    // --- Lower deck (y = 282 .. 548, h = 266) ---
+    // --- Lower deck (y = 282 .. 578, h = 296) ---
     const int ly = 282;
-    const int lh = 266;
-    xoverCardRect    = { 12,  ly, 196, lh };
-    bandCardRects[0] = { 216, ly, 212, lh };
-    bandCardRects[1] = { 436, ly, 212, lh };
-    bandCardRects[2] = { 656, ly, 212, lh };
-    outputCardRect   = { 876, ly, 192, lh };
+    const int lh = 296;
+    xoverCardRect    = { 12,  ly, 266, lh };
+    bandCardRects[0] = { 286, ly, 184, lh };
+    bandCardRects[1] = { 478, ly, 184, lh };
+    bandCardRects[2] = { 670, ly, 184, lh };
+    outputCardRect   = { 862, ly, 206, lh };
 
-    // Crossover & Mode controls
+    // Crossover, Channel Mode & Detection controls
     {
         const auto& r = xoverCardRect;
-        const int bw = (r.getWidth() - 26) / 2;
-        modeBtns[0].setBounds(r.getX() + 10, r.getY() + 30, bw, 24);
-        modeBtns[1].setBounds(r.getX() + 16 + bw, r.getY() + 30, bw, 24);
+        const int bw = (r.getWidth() - 24) / 2;
+        modeBtns[0].setBounds(r.getX() + 10, r.getY() + 28, bw, 22);
+        modeBtns[1].setBounds(r.getX() + 14 + bw, r.getY() + 28, bw, 22);
 
-        const int ks = 56;
-        lowXoverSlider.setBounds(r.getX() + 24, r.getY() + 78, ks, ks);
-        highXoverSlider.setBounds(r.getRight() - 24 - ks, r.getY() + 78, ks, ks);
-        speedSlider.setBounds(r.getCentreX() - ks / 2, r.getY() + 174, ks, ks);
+        const int cw = (r.getWidth() - 28) / 3;
+        chModeBtns[0].setBounds(r.getX() + 10, r.getY() + 54, cw, 20);
+        chModeBtns[1].setBounds(r.getX() + 14 + cw, r.getY() + 54, cw, 20);
+        chModeBtns[2].setBounds(r.getX() + 18 + cw * 2, r.getY() + 54, r.getWidth() - 28 - cw * 2, 20);
+
+        const int ks = 48;
+        const int c0 = r.getX() + 48 - ks / 2;
+        const int c1 = r.getX() + 133 - ks / 2;
+        const int c2 = r.getX() + 218 - ks / 2;
+        const int row1Y = r.getY() + 102;
+        const int row2Y = r.getY() + 206;
+
+        lowXoverSlider.setBounds(c0, row1Y, ks, ks);
+        highXoverSlider.setBounds(c1, row1Y, ks, ks);
+        speedSlider.setBounds(c2, row1Y, ks, ks);
+
+        scHpfSlider.setBounds(c0, row2Y, ks, ks);
+        scLpfSlider.setBounds(c1, row2Y, ks, ks);
+        sustainSpeedSlider.setBounds(c2, row2Y, ks, ks);
     }
 
     // Band cards (Low / Mid / High)
@@ -719,18 +801,21 @@ void NTraShaperAudioProcessorEditor::resized()
         bc.muteBtn.setBounds(r.getRight() - 32, r.getY() + 7, 22, 18);
         bc.soloBtn.setBounds(r.getRight() - 57, r.getY() + 7, 22, 18);
 
-        const int ks = 62;
-        bc.attackSlider.setBounds(r.getX() + 24, r.getY() + 52, ks, ks);
-        bc.sustainSlider.setBounds(r.getRight() - 24 - ks, r.getY() + 52, ks, ks);
-        bc.gainSlider.setBounds(r.getCentreX() - ks / 2, r.getY() + 162, ks, ks);
+        const int ks = 58;
+        bc.attackSlider.setBounds(r.getX() + 18, r.getY() + 64, ks, ks);
+        bc.sustainSlider.setBounds(r.getRight() - 18 - ks, r.getY() + 64, ks, ks);
+        bc.gainSlider.setBounds(r.getCentreX() - ks / 2, r.getY() + 184, ks, ks);
     }
 
     // Output card
     {
         const auto& r = outputCardRect;
-        const int ks = 62;
-        mixSlider.setBounds(r.getCentreX() - ks / 2, r.getY() + 46, ks, ks);
-        outputSlider.setBounds(r.getCentreX() - ks / 2, r.getY() + 148, ks, ks);
+        const int ks = 54;
+        mixSlider.setBounds(r.getX() + 24, r.getY() + 56, ks, ks);
+        clipCeilingSlider.setBounds(r.getRight() - 24 - ks, r.getY() + 56, ks, ks);
+
+        const int outKs = 62;
+        outputSlider.setBounds(r.getCentreX() - outKs / 2, r.getY() + 168, outKs, outKs);
     }
 
     if (presetBrowser)

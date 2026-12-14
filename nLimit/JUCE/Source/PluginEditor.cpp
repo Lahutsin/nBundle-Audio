@@ -195,10 +195,16 @@ void LimiterOledDisplay::paint(juce::Graphics& g)
     drawPill(tpOn ? "TRUE PEAK ISP" : "SAMPLE PEAK", tpOn ? kEmerald : kTextMuted);
     drawPill("OS " + juce::String(latestMeters.effectiveOs) + "x", kCyan);
 
-    // Right Telemetry Panel (LUFS / TP / GR / DR)
+    const int lufsTargetIdx = juce::jlimit(0, NLimit::params::kLufsTargetCount - 1,
+        static_cast<int>(std::lround(getParamPlain(processor.getState(), NLimit::params::lufsTarget, 0.0f))));
+    if (lufsTargetIdx > 0)
+        drawPill("TGT " + juce::String(NLimit::params::kLufsTargetNames[static_cast<size_t>(lufsTargetIdx)]) + " LUFS", kGold);
+
+    // Right Telemetry Panel (LUFS / TP / GR / DR + Target Selector slot at bottom)
     auto tArea = telemetryArea.reduced(2, 2);
     auto drawMetricRow = [&](const juce::String& label, const juce::String& value, const juce::String& unit,
-                             juce::Colour valCol, bool hero = false)
+                             juce::Colour valCol, bool hero = false,
+                             const juce::String& badgeText = {}, juce::Colour badgeCol = kTextDim)
     {
         const int rowH = hero ? 40 : 31;
         auto r = tArea.removeFromTop(rowH);
@@ -209,6 +215,11 @@ void LimiterOledDisplay::paint(juce::Graphics& g)
         g.setFont(juce::Font(juce::FontOptions(8.0f, juce::Font::bold)));
         g.setColour(kTextMuted);
         g.drawText(label, top, juce::Justification::centredLeft);
+        if (badgeText.isNotEmpty())
+        {
+            g.setColour(badgeCol);
+            g.drawText(badgeText, top, juce::Justification::centredRight);
+        }
 
         auto bot = r.reduced(6, 0);
         g.setFont(juce::Font(juce::FontOptions(hero ? 16.5f : 13.0f, juce::Font::bold)));
@@ -220,7 +231,34 @@ void LimiterOledDisplay::paint(juce::Graphics& g)
         g.drawText(unit, bot, juce::Justification::centredRight);
     };
 
-    drawMetricRow("INTEGRATED", fmtLufs(latestMeters.lufsIntegrated), "LUFS", kTextMain, true);
+    juce::String deltaBadge;
+    juce::Colour deltaCol = kTextDim;
+    if (lufsTargetIdx > 0)
+    {
+        const float targetLufs = NLimit::params::kLufsTargetValues[static_cast<size_t>(lufsTargetIdx)];
+        if (latestMeters.lufsIntegrated > -69.5f)
+        {
+            const float deltaLu = latestMeters.lufsIntegrated - targetLufs;
+            deltaBadge = (deltaLu >= 0.0f ? "+" : "") + juce::String(deltaLu, 1) + " LU";
+            if (std::abs(deltaLu) <= 1.0f)
+                deltaCol = kEmerald;
+            else if (deltaLu > 2.5f)
+                deltaCol = kRedAlert;
+            else if (deltaLu > 1.0f)
+                deltaCol = kAmber;
+            else if (deltaLu < -2.5f)
+                deltaCol = kSky;
+            else
+                deltaCol = kGold;
+        }
+        else
+        {
+            deltaBadge = "-- LU";
+            deltaCol = kTextDim;
+        }
+    }
+
+    drawMetricRow("INTEGRATED", fmtLufs(latestMeters.lufsIntegrated), "LUFS", kTextMain, true, deltaBadge, deltaCol);
     drawMetricRow("SHORT-TERM", fmtLufs(latestMeters.lufsShortTerm),  "LUFS", kGold);
     drawMetricRow("MOMENTARY",  fmtLufs(latestMeters.lufsMomentary),  "LUFS", kSky);
 
@@ -499,6 +537,16 @@ NLimitAudioProcessorEditor::NLimitAudioProcessorEditor(NLimitAudioProcessor& p)
     // Visualizers
     oledDisplay = std::make_unique<LimiterOledDisplay>(processor);
     addAndMakeVisible(*oledDisplay);
+
+    lufsTargetBtn.getProperties().set("accent", "eab354");
+    lufsTargetBtn.setTooltip("Cycle Loudness Target (OFF / -14 / -16 / -9 / -23 LUFS)");
+    lufsTargetBtn.onClick = [this] {
+        const int cur = static_cast<int>(std::lround(getParamPlain(processor.getState(), NLimit::params::lufsTarget, 0.0f)));
+        setParamNormalized(processor.getState(), NLimit::params::lufsTarget, static_cast<float>((cur + 1) % NLimit::params::kLufsTargetCount));
+        refreshControlStates();
+    };
+    addAndMakeVisible(lufsTargetBtn);
+
     addAndMakeVisible(meterBridge);
 
     // Algorithm & Output Card
@@ -527,14 +575,26 @@ NLimitAudioProcessorEditor::NLimitAudioProcessorEditor(NLimitAudioProcessor& p)
         addAndMakeVisible(ditherBtns[static_cast<size_t>(i)]);
     }
 
+    for (int i = 0; i < NLimit::params::kDitherShapeCount; ++i)
+    {
+        ditherShapeBtns[static_cast<size_t>(i)].setButtonText(NLimit::params::kDitherShapeNames[static_cast<size_t>(i)]);
+        ditherShapeBtns[static_cast<size_t>(i)].getProperties().set("accent", "42b8d4");
+        ditherShapeBtns[static_cast<size_t>(i)].onClick = [this, i] {
+            setParamNormalized(processor.getState(), NLimit::params::ditherShape, static_cast<float>(i));
+            refreshControlStates();
+        };
+        addAndMakeVisible(ditherShapeBtns[static_cast<size_t>(i)]);
+    }
+
     // Limiter Knobs
-    attachSlider(inputGainSlider, NLimit::params::inputGain,   "eab354", false, 0.0);
-    attachSlider(ceilingSlider,   NLimit::params::ceiling,     "e87b4a", false, -1.0);
-    attachSlider(punchSlider,     NLimit::params::punch,       "f0a038", false, 25.0);
-    attachSlider(linkSlider,      NLimit::params::channelLink, "4ea8e8", false, 100.0);
-    attachSlider(lookaheadSlider, NLimit::params::lookahead,   "42b8d4", false, 2.0);
-    attachSlider(attackSlider,    NLimit::params::attack,      "eab354", false, 1.0);
-    attachSlider(releaseSlider,   NLimit::params::release,     "42c288", false, 120.0);
+    attachSlider(inputGainSlider,     NLimit::params::inputGain,     "eab354", false, 0.0);
+    attachSlider(ceilingSlider,       NLimit::params::ceiling,       "e87b4a", false, -1.0);
+    attachSlider(punchSlider,         NLimit::params::punch,         "f0a038", false, 25.0);
+    attachSlider(linkSlider,          NLimit::params::channelLink,   "4ea8e8", false, 100.0);
+    attachSlider(transientLinkSlider, NLimit::params::transientLink, "42b8d4", false, 100.0);
+    attachSlider(lookaheadSlider,     NLimit::params::lookahead,     "42b8d4", false, 2.0);
+    attachSlider(attackSlider,        NLimit::params::attack,        "eab354", false, 1.0);
+    attachSlider(releaseSlider,       NLimit::params::release,       "42c288", false, 120.0);
 
     // Unified Overlay Preset Browser
     {
@@ -712,6 +772,23 @@ void NLimitAudioProcessorEditor::refreshControlStates()
     for (int i = 0; i < NLimit::params::kDitherCount; ++i)
         ditherBtns[static_cast<size_t>(i)].setToggleState(i == ditherIdx, juce::dontSendNotification);
 
+    const int shapeIdx = juce::jlimit(0, NLimit::params::kDitherShapeCount - 1,
+                                      static_cast<int>(std::lround(getParamPlain(st, NLimit::params::ditherShape, 0.0f))));
+    for (int i = 0; i < NLimit::params::kDitherShapeCount; ++i)
+    {
+        auto& btn = ditherShapeBtns[static_cast<size_t>(i)];
+        btn.setToggleState(i == shapeIdx, juce::dontSendNotification);
+        btn.setEnabled(ditherIdx > 0);
+        btn.setAlpha(ditherIdx > 0 ? 1.0f : 0.45f);
+    }
+
+    const int targetIdx = juce::jlimit(0, NLimit::params::kLufsTargetCount - 1,
+                                       static_cast<int>(std::lround(getParamPlain(st, NLimit::params::lufsTarget, 0.0f))));
+    lufsTargetBtn.setButtonText(targetIdx == 0
+        ? "TGT: OFF"
+        : ("TGT: " + juce::String(NLimit::params::kLufsTargetNames[static_cast<size_t>(targetIdx)]) + " LUFS"));
+    lufsTargetBtn.setToggleState(targetIdx > 0, juce::dontSendNotification);
+
     const int osIdx = juce::jlimit(0, NLimit::params::kOsCount - 1,
                                    static_cast<int>(std::lround(getParamPlain(st, NLimit::params::oversampling, 2.0f))));
     osBtn.setButtonText("OS " + juce::String(NLimit::params::kOsNames[static_cast<size_t>(osIdx)]));
@@ -763,6 +840,8 @@ void NLimitAudioProcessorEditor::resized()
     // Recessed OLED Display
     if (oledDisplay)
         oledDisplay->setBounds(12, 58, 808, 242);
+    // Compact LUFS Target selector inside bottom of OLED telemetry panel
+    lufsTargetBtn.setBounds(12 + 644, 58 + 207, 154, 24);
 
     // Bottom Cards
     algoCardRect     = { 12,  310, 244, 238 };
@@ -772,22 +851,26 @@ void NLimitAudioProcessorEditor::resized()
     {
         const int ax = algoCardRect.getX() + 12;
         const int aw = algoCardRect.getWidth() - 24;
-        int ay = algoCardRect.getY() + 30;
+        int ay = algoCardRect.getY() + 28;
         for (int i = 0; i < NLimit::params::kAlgoCount; ++i)
         {
-            algoBtns[static_cast<size_t>(i)].setBounds(ax, ay, aw, 22);
-            ay += 25;
+            algoBtns[static_cast<size_t>(i)].setBounds(ax, ay, aw, 20);
+            ay += 22;
         }
 
-        const int toggleY = algoCardRect.getY() + 166;
+        const int toggleY = algoCardRect.getY() + 146;
         const int halfW = (aw - 6) / 2;
-        truePeakBtn.setBounds(ax, toggleY, halfW, 25);
-        autoRelBtn.setBounds(ax + halfW + 6, toggleY, aw - halfW - 6, 25);
+        truePeakBtn.setBounds(ax, toggleY, halfW, 22);
+        autoRelBtn.setBounds(ax + halfW + 6, toggleY, aw - halfW - 6, 22);
 
-        const int ditherY = algoCardRect.getY() + 204;
+        const int ditherY = algoCardRect.getY() + 183;
         const int dW = (aw - 8) / 3;
         for (int i = 0; i < NLimit::params::kDitherCount; ++i)
-            ditherBtns[static_cast<size_t>(i)].setBounds(ax + i * (dW + 4), ditherY, dW, 23);
+            ditherBtns[static_cast<size_t>(i)].setBounds(ax + i * (dW + 4), ditherY, dW, 21);
+
+        const int shapeY = algoCardRect.getY() + 208;
+        for (int i = 0; i < NLimit::params::kDitherShapeCount; ++i)
+            ditherShapeBtns[static_cast<size_t>(i)].setBounds(ax + i * (dW + 4), shapeY, dW, 21);
     }
 
     // Inside Limiter Controls Card
@@ -804,14 +887,16 @@ void NLimitAudioProcessorEditor::resized()
         punchSlider.setBounds    (cx + colW * 2 + (colW - k1) / 2, row1Y, k1, k1);
         linkSlider.setBounds     (cx + colW * 3 + (colW - k1) / 2, row1Y, k1, k1);
 
-        // Bottom row: 3 timing knobs (56x56) + info well on 4th column
+        // Bottom row: 4 timing/link knobs (54x54) + info well on right
         const int row2Y = controlsCardRect.getY() + 154;
-        const int k2 = 56;
-        lookaheadSlider.setBounds(cx + colW * 0 + (colW - k2) / 2, row2Y, k2, k2);
-        attackSlider.setBounds   (cx + colW * 1 + (colW - k2) / 2, row2Y, k2, k2);
-        releaseSlider.setBounds  (cx + colW * 2 + (colW - k2) / 2, row2Y, k2, k2);
+        const int k2 = 54;
+        const int botColW = 99;
+        lookaheadSlider.setBounds    (cx + botColW * 0 + (botColW - k2) / 2, row2Y, k2, k2);
+        attackSlider.setBounds       (cx + botColW * 1 + (botColW - k2) / 2, row2Y, k2, k2);
+        releaseSlider.setBounds      (cx + botColW * 2 + (botColW - k2) / 2, row2Y, k2, k2);
+        transientLinkSlider.setBounds(cx + botColW * 3 + (botColW - k2) / 2, row2Y, k2, k2);
 
-        infoWellRect = { cx + colW * 3 + 4, row2Y - 12, colW - 8, 80 };
+        infoWellRect = { cx + botColW * 4 + 4, row2Y - 12, cw - botColW * 4 - 4, 80 };
     }
 
     if (presetBrowser)
@@ -837,12 +922,12 @@ void NLimitAudioProcessorEditor::paint(juce::Graphics& g)
 
     // Subtle divider & Dither label inside Algorithm card
     g.setColour(kCardBorder.withAlpha(0.75f));
-    g.drawHorizontalLine(algoCardRect.getY() + 158,
+    g.drawHorizontalLine(algoCardRect.getY() + 141,
                          static_cast<float>(algoCardRect.getX() + 12),
                          static_cast<float>(algoCardRect.getRight() - 12));
     g.setFont(juce::Font(juce::FontOptions(8.0f, juce::Font::bold)));
     g.setColour(kTextDim);
-    g.drawText("TPDF DITHER", algoCardRect.getX() + 12, algoCardRect.getY() + 193, 100, 11, juce::Justification::centredLeft);
+    g.drawText("TPDF DITHER & NOISE SHAPING", algoCardRect.getX() + 12, algoCardRect.getY() + 171, 180, 11, juce::Justification::centredLeft);
 
     // Knob labels & value readouts
     auto& st = processor.getState();
@@ -851,12 +936,13 @@ void NLimitAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawKnobReadout(g, inputGainSlider, "INPUT GAIN", nbundle::fmtDb(inputGainSlider.getValue(), true));
     nbundle::drawKnobReadout(g, ceilingSlider,   "CEILING",    juce::String(ceilingSlider.getValue(), 2) + " dBTP");
     nbundle::drawKnobReadout(g, punchSlider,     "PUNCH",      nbundle::fmtPct(punchSlider.getValue()));
-    nbundle::drawKnobReadout(g, linkSlider,      "CH LINK",    nbundle::fmtPct(linkSlider.getValue()));
+    nbundle::drawKnobReadout(g, linkSlider,      "REL LINK",   nbundle::fmtPct(linkSlider.getValue()));
 
-    nbundle::drawKnobReadout(g, lookaheadSlider, "LOOKAHEAD",  nbundle::fmtMs(lookaheadSlider.getValue()));
-    nbundle::drawKnobReadout(g, attackSlider,    "ATTACK",     nbundle::fmtMs(attackSlider.getValue()));
-    nbundle::drawKnobReadout(g, releaseSlider,   autoRel ? "REL (AUTO)" : "RELEASE",
+    nbundle::drawKnobReadout(g, lookaheadSlider,     "LOOKAHEAD",  nbundle::fmtMs(lookaheadSlider.getValue()));
+    nbundle::drawKnobReadout(g, attackSlider,        "ATTACK",     nbundle::fmtMs(attackSlider.getValue()));
+    nbundle::drawKnobReadout(g, releaseSlider,       autoRel ? "REL (AUTO)" : "RELEASE",
                                  nbundle::fmtMs(releaseSlider.getValue()));
+    nbundle::drawKnobReadout(g, transientLinkSlider, "TRN LINK",   nbundle::fmtPct(transientLinkSlider.getValue()));
 
     // Status info well in 4th column of bottom row
     g.setColour(kSurfaceWell);

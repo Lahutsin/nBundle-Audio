@@ -83,6 +83,19 @@ void TuneOledDisplay::paint(juce::Graphics& g)
 
     drawPill(352, 8, 84, 22, "UNVOICED", latestMeters.unvoiced ? kAmber : kTextDim);
 
+    if (latestMeters.midiActive && latestMeters.midiNote >= 0)
+    {
+        drawPill(442, 8, 96, 22, "MIDI: " + NTune::Processor::midiToNoteName(latestMeters.midiNote), juce::Colour(0xffc78cff));
+    }
+    else
+    {
+        const double latMs = (static_cast<double>(latestMeters.latencySamples) * 1000.0)
+                           / std::max(8000.0, processor.getActiveSampleRate());
+        const juce::String latStr = (latestMeters.liveMode ? "LIVE " : "STUDIO ")
+                                  + juce::String(latMs, 1) + " ms";
+        drawPill(442, 8, 114, 22, latStr, latestMeters.liveMode ? kEmerald : kTextMuted);
+    }
+
     // Right side of top strip: Note readout + Cents error meter
     const juce::String noteStr = latestMeters.voiced
         ? NTune::Processor::midiToNoteName(static_cast<int>(std::lround(latestMeters.targetMidi)))
@@ -449,6 +462,11 @@ NTuneAudioProcessorEditor::NTuneAudioProcessorEditor(NTuneAudioProcessor& p)
     addAndMakeVisible(undoBtn);
     addAndMakeVisible(redoBtn);
 
+    liveModeBtn.getProperties().set("accent", "42c288");
+    liveModeBtn.setTooltip("Toggle Studio (64 ms) vs Low-Latency Live (~15 ms) tracking mode");
+    liveModeAtt = std::make_unique<ButtonAttachment>(apvts, NTune::params::kLiveMode, liveModeBtn);
+    addAndMakeVisible(liveModeBtn);
+
     scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4); };
     addAndMakeVisible(scaleBtn);
 
@@ -497,6 +515,51 @@ NTuneAudioProcessorEditor::NTuneAudioProcessorEditor(NTuneAudioProcessor& p)
         addAndMakeVisible(b);
     }
 
+    for (int i = 0; i < NTune::params::kVoiceRangeCount; ++i)
+    {
+        auto& b = voiceRangeBtns[static_cast<size_t>(i)];
+        b.setButtonText(NTune::params::kVoiceRangeShortNames[static_cast<size_t>(i)]);
+        b.getProperties().set("accent", "42b8d4");
+        b.onClick = [this, i]
+        {
+            nbundle::dsp::setParamPlain(processor.getState(), NTune::params::kVoiceRange, static_cast<float>(i));
+            refreshControlStates();
+        };
+        addAndMakeVisible(b);
+    }
+
+    detectKeyBtn.getProperties().set("accent", "eab354");
+    detectKeyBtn.setTooltip("Detect Key & Major/Minor scale from recent vocal audio");
+    detectKeyBtn.onClick = [this]
+    {
+        int detKey = 0;
+        int detScale = 1;
+        if (processor.getDsp().detectKeyAndScale(detKey, detScale))
+        {
+            processor.getUndoManager().beginNewTransaction("Auto Detect Key");
+            auto& st = processor.getState();
+            nbundle::dsp::setParamPlain(st, NTune::params::kKey, static_cast<float>(detKey));
+            nbundle::dsp::setParamPlain(st, NTune::params::kScale, static_cast<float>(detScale));
+            detectKeyFeedback = "DETECTED: "
+                + juce::String(NTune::params::kKeyNames[static_cast<size_t>(std::clamp(detKey, 0, 11))])
+                + " " + juce::String(NTune::params::kScaleNames[static_cast<size_t>(std::clamp(detScale, 0, NTune::params::kScaleCount - 1))]).toUpperCase();
+            detectKeyFeedbackTicks = 90; // ~3 s at 30 Hz
+            refreshControlStates();
+        }
+        else
+        {
+            detectKeyFeedback = "SING / PLAY AUDIO FIRST TO DETECT KEY";
+            detectKeyFeedbackTicks = 60;
+        }
+        repaint();
+    };
+    addAndMakeVisible(detectKeyBtn);
+
+    midiTargetBtn.getProperties().set("accent", "c78cff");
+    midiTargetBtn.setTooltip("Override scale target pitch with incoming MIDI notes (last-note priority)");
+    midiTargetAtt = std::make_unique<ButtonAttachment>(apvts, NTune::params::kMidiTarget, midiTargetBtn);
+    addAndMakeVisible(midiTargetBtn);
+
     unvoicedBypassBtn.getProperties().set("accent", "42c288");
     unvoicedBypassBtn.setTooltip("Bypass pitch & formant shift on unvoiced consonants (s, sh, t, breath)");
     unvoicedBypassAtt = std::make_unique<ButtonAttachment>(apvts, NTune::params::kUnvoicedBypass, unvoicedBypassBtn);
@@ -517,15 +580,17 @@ NTuneAudioProcessorEditor::NTuneAudioProcessorEditor(NTuneAudioProcessor& p)
     vibratoAtt     = std::make_unique<SliderAttachment>(apvts, NTune::params::kVibrato, vibratoSlider);
 
     // Card 2: Formant & Tone
-    initKnob(formantSlider, "42b8d4", 0.0, true);
-    initKnob(detuneSlider,  "f0a038", 0.0, true);
-    initKnob(mixSlider,     "42c288", 100.0);
-    initKnob(outputSlider,  "eab354", 0.0, true);
+    initKnob(formantSlider,  "42b8d4", 0.0, true);
+    initKnob(detuneSlider,   "f0a038", 0.0, true);
+    initKnob(refPitchSlider, "eab354", 440.0, false);
+    initKnob(mixSlider,      "42c288", 100.0);
+    initKnob(outputSlider,   "eab354", 0.0, true);
 
-    formantAtt = std::make_unique<SliderAttachment>(apvts, NTune::params::kFormant, formantSlider);
-    detuneAtt  = std::make_unique<SliderAttachment>(apvts, NTune::params::kDetune, detuneSlider);
-    mixAtt     = std::make_unique<SliderAttachment>(apvts, NTune::params::kMix, mixSlider);
-    outputAtt  = std::make_unique<SliderAttachment>(apvts, NTune::params::kOutput, outputSlider);
+    formantAtt  = std::make_unique<SliderAttachment>(apvts, NTune::params::kFormant, formantSlider);
+    detuneAtt   = std::make_unique<SliderAttachment>(apvts, NTune::params::kDetune, detuneSlider);
+    refPitchAtt = std::make_unique<SliderAttachment>(apvts, NTune::params::kRefPitch, refPitchSlider);
+    mixAtt      = std::make_unique<SliderAttachment>(apvts, NTune::params::kMix, mixSlider);
+    outputAtt   = std::make_unique<SliderAttachment>(apvts, NTune::params::kOutput, outputSlider);
 
     // Preset Browser Overlay
     nbundle::PresetBrowser::Adapter adapter;
@@ -697,6 +762,13 @@ void NTuneAudioProcessorEditor::refreshControlStates()
     for (int i = 0; i < NTune::params::kScaleCount; ++i)
         scaleBtns[static_cast<size_t>(i)].setToggleState(i == scale, juce::dontSendNotification);
 
+    const int voiceRange = nbundle::dsp::loadInt(apvts, NTune::params::kVoiceRange, 0);
+    for (int i = 0; i < NTune::params::kVoiceRangeCount; ++i)
+        voiceRangeBtns[static_cast<size_t>(i)].setToggleState(i == voiceRange, juce::dontSendNotification);
+
+    const bool isLive = nbundle::dsp::loadBool(apvts, NTune::params::kLiveMode, false);
+    liveModeBtn.setButtonText(isLive ? "LIVE" : "STUDIO");
+
     const bool tuningActive = (scale != NTune::params::kScaleBypass);
     retuneSpeedSlider.setEnabled(tuningActive);
     humanizeSlider.setEnabled(tuningActive);
@@ -710,6 +782,12 @@ void NTuneAudioProcessorEditor::refreshControlStates()
 
 void NTuneAudioProcessorEditor::timerCallback()
 {
+    if (detectKeyFeedbackTicks > 0)
+    {
+        if (--detectKeyFeedbackTicks == 0)
+            detectKeyFeedback.clear();
+    }
+
     currentMeters = processor.getDsp().getMeterSnapshot();
     if (oledDisplay)
         oledDisplay->updateData(currentMeters);
@@ -734,6 +812,7 @@ void NTuneAudioProcessorEditor::resized()
     slotBBtn.setBounds(654, 11, 26, 26);
     undoBtn.setBounds(694, 11, 48, 26);
     redoBtn.setBounds(744, 11, 48, 26);
+    liveModeBtn.setBounds(990, 11, 78, 26);
     scaleBtn.setBounds(1076, 11, 52, 26);
 
     // Upper Deck (y=56..276)
@@ -742,28 +821,34 @@ void NTuneAudioProcessorEditor::resized()
     meterBridge.setBounds(1050, 56, 78, 220);
 
     // Card 1: Pitch Correction (x=12..632, y=286..588)
+    detectKeyBtn.setBounds(310, 294, 96, 20);
+    midiTargetBtn.setBounds(412, 294, 86, 20);
     unvoicedBypassBtn.setBounds(504, 294, 116, 20);
 
     for (int i = 0; i < NTune::params::kKeyCount; ++i)
-        keyBtns[static_cast<size_t>(i)].setBounds(24 + i * 50, 322, 47, 24);
+        keyBtns[static_cast<size_t>(i)].setBounds(24 + i * 50, 322, 47, 22);
 
     for (int i = 0; i < NTune::params::kScaleCount; ++i)
-        scaleBtns[static_cast<size_t>(i)].setBounds(24 + i * 86, 354, 80, 24);
+        scaleBtns[static_cast<size_t>(i)].setBounds(24 + i * 86, 350, 80, 22);
+
+    for (int i = 0; i < NTune::params::kVoiceRangeCount; ++i)
+        voiceRangeBtns[static_cast<size_t>(i)].setBounds(80 + i * 136, 378, 130, 22);
 
     auto placeKnob = [](juce::Slider& s, int cx, int y, int size = 64)
     {
         s.setBounds(cx - size / 2, y, size, size);
     };
 
-    placeKnob(retuneSpeedSlider, 124, 418, 64);
-    placeKnob(humanizeSlider,    322, 418, 64);
-    placeKnob(vibratoSlider,     520, 418, 64);
+    placeKnob(retuneSpeedSlider, 124, 418, 62);
+    placeKnob(humanizeSlider,    322, 418, 62);
+    placeKnob(vibratoSlider,     520, 418, 62);
 
     // Card 2: Formant & Tone (x=644..1128, y=286..588)
-    placeKnob(formantSlider, 716, 392, 64);
-    placeKnob(detuneSlider,  830, 392, 64);
-    placeKnob(mixSlider,     944, 392, 64);
-    placeKnob(outputSlider, 1058, 392, 64);
+    placeKnob(formantSlider,  696, 394, 58);
+    placeKnob(detuneSlider,   791, 394, 58);
+    placeKnob(refPitchSlider, 886, 394, 58);
+    placeKnob(mixSlider,      981, 394, 58);
+    placeKnob(outputSlider,  1076, 394, 58);
 
     if (presetBrowser)
         presetBrowser->setBounds(0, 0, kBaseW, kBaseH);
@@ -786,16 +871,22 @@ void NTuneAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawCard(g, { 12,  286, 620, 302 }, "PITCH CORRECTION", kGold);
     nbundle::drawCard(g, { 644, 286, 484, 302 }, "FORMANT & TONE",   kCyan);
 
+    // Voice range row label
+    g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
+    g.setColour(kTextDim);
+    g.drawText("RANGE", 24, 378, 52, 22, juce::Justification::centredLeft);
+
     // Knob readouts - Card 1
     nbundle::drawKnobReadout(g, retuneSpeedSlider, "RETUNE SPEED", nbundle::fmtMs(retuneSpeedSlider.getValue()));
     nbundle::drawKnobReadout(g, humanizeSlider,    "HUMANIZE",     nbundle::fmtPct(humanizeSlider.getValue()));
     nbundle::drawKnobReadout(g, vibratoSlider,     "VIBRATO",      nbundle::fmtPct(vibratoSlider.getValue()));
 
     // Knob readouts - Card 2
-    nbundle::drawKnobReadout(g, formantSlider, "FORMANT", fmtSt(formantSlider.getValue()));
-    nbundle::drawKnobReadout(g, detuneSlider,  "DETUNE",  fmtCents(detuneSlider.getValue()));
-    nbundle::drawKnobReadout(g, mixSlider,     "MIX",     nbundle::fmtPct(mixSlider.getValue()));
-    nbundle::drawKnobReadout(g, outputSlider,  "OUTPUT",  nbundle::fmtDb(outputSlider.getValue()));
+    nbundle::drawKnobReadout(g, formantSlider,  "FORMANT", fmtSt(formantSlider.getValue()));
+    nbundle::drawKnobReadout(g, detuneSlider,   "DETUNE",  fmtCents(detuneSlider.getValue()));
+    nbundle::drawKnobReadout(g, refPitchSlider, "A4 REF",  juce::String(refPitchSlider.getValue(), 1) + " Hz");
+    nbundle::drawKnobReadout(g, mixSlider,      "MIX",     nbundle::fmtPct(mixSlider.getValue()));
+    nbundle::drawKnobReadout(g, outputSlider,   "OUTPUT",  nbundle::fmtDb(outputSlider.getValue()));
 
     auto& apvts = processor.getState();
     const int key = nbundle::dsp::loadInt(apvts, NTune::params::kKey, 0);
@@ -827,9 +918,11 @@ void NTuneAudioProcessorEditor::paint(juce::Graphics& g)
             scaleDesc = "KEY: " + juce::String(NTune::params::kKeyNames[static_cast<size_t>(std::clamp(key, 0, 11))])
                       + " " + juce::String(NTune::params::kScaleNames[static_cast<size_t>(std::clamp(scale, 0, NTune::params::kScaleCount - 1))]).toUpperCase();
         }
-        const juce::String infoStr = scaleDesc + "   |   MODE: " + feel;
+        const juce::String infoStr = detectKeyFeedback.isNotEmpty()
+            ? detectKeyFeedback
+            : (scaleDesc + "   |   MODE: " + feel);
         g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
-        g.setColour(kTextMuted);
+        g.setColour(detectKeyFeedback.isNotEmpty() ? kGoldBright : kTextMuted);
         g.drawFittedText(infoStr, infoBox.reduced(12, 2), juce::Justification::centredLeft, 1, 0.85f);
     }
 

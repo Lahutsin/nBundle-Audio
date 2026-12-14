@@ -57,7 +57,7 @@ private:
     juce::UndoManager undoManager;
     NStrip::Processor dsp;
     double activeSampleRate { 44100.0 };
-    int lastReportedLatency { 0 };
+    nbundle::dsp::AsyncLatencyReporter latencyReporter { *this };
 
     int currentPresetIndex { 0 };
     juce::String customPresetName;

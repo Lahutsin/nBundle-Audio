@@ -48,12 +48,12 @@ float FilterOledDisplay::dbToY(float db, juce::Rectangle<float> plot, float minD
 float FilterOledDisplay::yToRes(float y, juce::Rectangle<float> plot) const noexcept
 {
     const float norm = std::clamp((plot.getBottom() - y) / std::max(1.0f, plot.getHeight()), 0.0f, 1.0f);
-    return norm * 95.0f;
+    return norm * 100.0f;
 }
 
 float FilterOledDisplay::resToY(float resPct, juce::Rectangle<float> plot) const noexcept
 {
-    const float norm = std::clamp(resPct / 95.0f, 0.0f, 1.0f);
+    const float norm = std::clamp(resPct / 100.0f, 0.0f, 1.0f);
     return plot.getBottom() - norm * plot.getHeight();
 }
 
@@ -337,23 +337,25 @@ void FilterOledDisplay::paint(juce::Graphics& g)
     g.setColour(kTextMuted);
     g.drawText("8-STEP SEQUENCER", static_cast<int>(seqBox.getX()), 7, 170, 16, juce::Justification::centredLeft);
 
-    const int activeStep = std::clamp(latestMeters.stepIndex, 0, 7);
+    const int stepLen    = std::clamp(nbundle::dsp::loadInt(apvts, NFilter::params::kStepLength, 8), 2, 8);
+    const int activeStep = std::clamp(latestMeters.stepIndex, 0, stepLen - 1);
     g.setColour(kModAccent);
-    g.drawText("STEP " + juce::String(activeStep + 1),
-               static_cast<int>(seqBox.getRight()) - 80, 7, 80, 16, juce::Justification::centredRight);
+    g.drawText("STEP " + juce::String(activeStep + 1) + "/" + juce::String(stepLen),
+               static_cast<int>(seqBox.getRight()) - 90, 7, 90, 16, juce::Justification::centredRight);
 
     const float barSlotW = seqBox.getWidth() / 8.0f;
     for (int s = 0; s < 8; ++s)
     {
+        const bool inRange = (s < stepLen);
         const float level = std::clamp(nbundle::dsp::loadFloat(apvts, NFilter::params::kStepIds[static_cast<size_t>(s)], 0.5f), 0.0f, 1.0f);
         const auto slot = juce::Rectangle<float>(seqBox.getX() + s * barSlotW + 3.0f, seqBox.getY(), barSlotW - 6.0f, seqBox.getHeight());
-        g.setColour(kCtrlBg);
+        g.setColour(inRange ? kCtrlBg : kCtrlBg.withAlpha(0.45f));
         g.fillRoundedRectangle(slot, 3.0f);
 
         const float fillH = std::max(3.0f, slot.getHeight() * level);
         const auto fillRect = juce::Rectangle<float>(slot.getX(), slot.getBottom() - fillH, slot.getWidth(), fillH);
         const bool isActive = (s == activeStep);
-        g.setColour(isActive ? kGoldBright : kModAccent.withAlpha(0.72f));
+        g.setColour(isActive ? kGoldBright : (inRange ? kModAccent.withAlpha(0.72f) : kTextDim.withAlpha(0.25f)));
         g.fillRoundedRectangle(fillRect, 3.0f);
 
         if (isActive)
@@ -503,6 +505,7 @@ NFilterAudioProcessorEditor::NFilterAudioProcessorEditor(NFilterAudioProcessor& 
     initKnob(spreadSlider,       "4ea8e8", 0.0, true);
     initKnob(mixSlider,          "42c288", 100.0);
     initKnob(outputSlider,       "eab354", 0.0, true);
+    initKnob(midiTrackSlider,    "c78cff", 0.0);
 
     cutoffAtt       = std::make_unique<SliderAttachment>(apvts, NFilter::params::kCutoff, cutoffSlider);
     resonanceAtt    = std::make_unique<SliderAttachment>(apvts, NFilter::params::kResonance, resonanceSlider);
@@ -511,6 +514,7 @@ NFilterAudioProcessorEditor::NFilterAudioProcessorEditor(NFilterAudioProcessor& 
     spreadAtt       = std::make_unique<SliderAttachment>(apvts, NFilter::params::kSpread, spreadSlider);
     mixAtt          = std::make_unique<SliderAttachment>(apvts, NFilter::params::kMix, mixSlider);
     outputAtt       = std::make_unique<SliderAttachment>(apvts, NFilter::params::kOutput, outputSlider);
+    midiTrackAtt    = std::make_unique<SliderAttachment>(apvts, NFilter::params::kMidiTrack, midiTrackSlider);
 
     // Card 2: Modulation Matrix
     for (int i = 0; i < NFilter::params::kLfoShapeCount; ++i)
@@ -559,11 +563,23 @@ NFilterAudioProcessorEditor::NFilterAudioProcessorEditor(NFilterAudioProcessor& 
     stepSyncDivAtt = std::make_unique<ComboAttachment>(apvts, NFilter::params::kStepSyncDiv, stepSyncDivBox);
     addAndMakeVisible(stepSyncDivBox);
 
-    initKnob(stepRateSlider,  "42b8d4", 4.0);
-    initKnob(stepDepthSlider, "42b8d4", 0.0, true);
+    for (int len = 2; len <= 8; ++len)
+        stepLengthBox.addItem("STEP LEN: " + juce::String(len), len);
+    stepLengthBox.onChange = [this]
+    {
+        const int id = stepLengthBox.getSelectedId();
+        if (id >= 2 && id <= 8)
+            nbundle::dsp::setParamPlain(processor.getState(), NFilter::params::kStepLength, static_cast<float>(id));
+    };
+    addAndMakeVisible(stepLengthBox);
 
-    stepRateAtt  = std::make_unique<SliderAttachment>(apvts, NFilter::params::kStepRate, stepRateSlider);
-    stepDepthAtt = std::make_unique<SliderAttachment>(apvts, NFilter::params::kStepDepth, stepDepthSlider);
+    initKnob(stepRateSlider,   "42b8d4", 4.0);
+    initKnob(stepDepthSlider,  "42b8d4", 0.0, true);
+    initKnob(stepSmoothSlider, "42b8d4", 10.0);
+
+    stepRateAtt   = std::make_unique<SliderAttachment>(apvts, NFilter::params::kStepRate, stepRateSlider);
+    stepDepthAtt  = std::make_unique<SliderAttachment>(apvts, NFilter::params::kStepDepth, stepDepthSlider);
+    stepSmoothAtt = std::make_unique<SliderAttachment>(apvts, NFilter::params::kStepSmooth, stepSmoothSlider);
 
     trigResetBtn.getProperties().set("accent", "f0a038");
     trigResetAtt = std::make_unique<ButtonAttachment>(apvts, NFilter::params::kTrigReset, trigResetBtn);
@@ -571,6 +587,14 @@ NFilterAudioProcessorEditor::NFilterAudioProcessorEditor(NFilterAudioProcessor& 
 
     initKnob(trigThreshSlider, "f0a038", -18.0);
     trigThreshAtt = std::make_unique<SliderAttachment>(apvts, NFilter::params::kTrigThresh, trigThreshSlider);
+
+    extScBtn.getProperties().set("accent", "f0a038");
+    extScAtt = std::make_unique<ButtonAttachment>(apvts, NFilter::params::kExtSc, extScBtn);
+    addAndMakeVisible(extScBtn);
+
+    midiRetrigBtn.getProperties().set("accent", "c78cff");
+    midiRetrigAtt = std::make_unique<ButtonAttachment>(apvts, NFilter::params::kMidiRetrig, midiRetrigBtn);
+    addAndMakeVisible(midiRetrigBtn);
 
     // Preset Browser Overlay
     nbundle::PresetBrowser::Adapter adapter;
@@ -718,6 +742,7 @@ void NFilterAudioProcessorEditor::refreshControlStates()
     const int lfoShape      = nbundle::dsp::loadInt(apvts, NFilter::params::kLfoShape, 0);
     const bool lfoSync      = nbundle::dsp::loadBool(apvts, NFilter::params::kLfoSync, false);
     const bool stepSync     = nbundle::dsp::loadBool(apvts, NFilter::params::kStepSync, true);
+    const int  stepLen      = std::clamp(nbundle::dsp::loadInt(apvts, NFilter::params::kStepLength, 8), 2, 8);
     const bool trigReset    = nbundle::dsp::loadBool(apvts, NFilter::params::kTrigReset, false);
 
     for (int i = 0; i < NFilter::params::kFilterModeCount; ++i)
@@ -737,6 +762,8 @@ void NFilterAudioProcessorEditor::refreshControlStates()
     lfoSyncDivBox.setEnabled(lfoSync);
     stepRateSlider.setEnabled(!stepSync);
     stepSyncDivBox.setEnabled(stepSync);
+    if (stepLengthBox.getSelectedId() != stepLen)
+        stepLengthBox.setSelectedId(stepLen, juce::dontSendNotification);
     trigThreshSlider.setEnabled(trigReset);
 
     slotABtn.setToggleState(!processor.isSlotBActive(), juce::dontSendNotification);
@@ -807,10 +834,14 @@ void NFilterAudioProcessorEditor::resized()
     placeKnob(spreadSlider,       filterCx[0], 488, 50);
     placeKnob(mixSlider,          filterCx[1], 488, 50);
     placeKnob(outputSlider,       filterCx[2], 488, 50);
+    placeKnob(midiTrackSlider,    filterCx[3], 488, 50);
 
     // Card 2: Modulation Matrix (x=532..1128, y=266..588, w=596)
     for (int i = 0; i < NFilter::params::kLfoShapeCount; ++i)
         lfoShapeBtns[static_cast<size_t>(i)].setBounds(546 + i * 54, 298, 50, 22);
+
+    extScBtn.setBounds(822, 298, 56, 22);
+    midiRetrigBtn.setBounds(882, 298, 54, 22);
 
     lfoSyncBtn.setBounds(546, 324, 76, 22);
     lfoSyncDivBox.setBounds(628, 324, 76, 22);
@@ -818,6 +849,7 @@ void NFilterAudioProcessorEditor::resized()
 
     stepSyncBtn.setBounds(944, 298, 84, 22);
     stepSyncDivBox.setBounds(1034, 298, 82, 22);
+    stepLengthBox.setBounds(944, 324, 172, 22);
 
     const int modCx[5] = { 592, 711, 830, 949, 1068 };
     placeKnob(lfoRateSlider,   modCx[0], 376, 48);
@@ -829,6 +861,7 @@ void NFilterAudioProcessorEditor::resized()
     placeKnob(envDepthSlider,   modCx[0], 488, 48);
     placeKnob(envAttackSlider,  modCx[1], 488, 48);
     placeKnob(envReleaseSlider, modCx[2], 488, 48);
+    placeKnob(stepSmoothSlider, modCx[3], 488, 48);
     placeKnob(stepRateSlider,   modCx[4], 488, 48);
 
     if (presetBrowser)
@@ -876,6 +909,7 @@ void NFilterAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawKnobReadout(g, spreadSlider,       "SPREAD",    nbundle::fmtPct(spreadSlider.getValue()));
     nbundle::drawKnobReadout(g, mixSlider,          "MIX",       nbundle::fmtPct(mixSlider.getValue()));
     nbundle::drawKnobReadout(g, outputSlider,       "OUTPUT",    nbundle::fmtDb(outputSlider.getValue()));
+    nbundle::drawKnobReadout(g, midiTrackSlider,    "KEY TRK",   nbundle::fmtPct(midiTrackSlider.getValue()));
 
     // Card 2 knob readouts
     const bool lfoSyncOn = lfoSyncBtn.getToggleState();
@@ -897,6 +931,7 @@ void NFilterAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawKnobReadout(g, envDepthSlider,   "ENV DEPTH", nbundle::fmtPct(envDepthSlider.getValue()));
     nbundle::drawKnobReadout(g, envAttackSlider,  "ENV ATK",   nbundle::fmtMs(envAttackSlider.getValue()));
     nbundle::drawKnobReadout(g, envReleaseSlider, "ENV REL",   nbundle::fmtMs(envReleaseSlider.getValue()));
+    nbundle::drawKnobReadout(g, stepSmoothSlider, "STEP GLIDE",nbundle::fmtPct(stepSmoothSlider.getValue()));
     nbundle::drawKnobReadout(g, stepRateSlider,   "STEP RATE", stepRateText);
 
     // Subtle trigger LED indicator next to TRIG RST button

@@ -50,6 +50,8 @@ public:
         std::function<bool(const juce::File&, juce::String& statusOut)> importPreset;
         std::function<juce::File()> getUserDirectory;
         std::function<void()> onPresetChanged;
+        std::function<bool(const PresetEntry&, juce::String& statusOut)> deletePreset;
+        std::function<bool(const PresetEntry&, const juce::String& newName, juce::String& statusOut)> renamePreset;
     };
 
     static inline const juce::String kFavouritesCategory { "Favourites" };
@@ -694,7 +696,13 @@ private:
         if (!juce::isPositiveAndBelow(row, static_cast<int>(visible.size())))
             return;
 
-        const auto& entry = allEntries[static_cast<size_t>(visible[static_cast<size_t>(row)])];
+        const auto entry = allEntries[static_cast<size_t>(visible[static_cast<size_t>(row)])];
+        if (e.mods.isRightButtonDown())
+        {
+            showRowContextMenu(entry);
+            return;
+        }
+
         if (e.x < kStarWidth)
         {
             toggleFavourite(entry.key);
@@ -702,6 +710,102 @@ private:
         }
 
         loadEntry(entry);
+    }
+
+    void showRowContextMenu(const PresetEntry& entry)
+    {
+        juce::PopupMenu menu;
+        const bool fav = isFavourite(entry.key);
+        menu.addItem(1, fav ? "Remove from Favourites" : "Add to Favourites");
+        const bool canManage = entry.isUser && (adapter.deletePreset || entry.file.existsAsFile());
+        if (canManage)
+        {
+            menu.addSeparator();
+            menu.addItem(2, "Rename User Preset...");
+            menu.addItem(3, "Delete User Preset");
+        }
+
+        juce::Component::SafePointer<PresetBrowser> safeThis(this);
+        menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&list),
+                           [safeThis, entry](int result)
+                           {
+                               if (safeThis == nullptr || result == 0)
+                                   return;
+                               if (result == 1)
+                                   safeThis->toggleFavourite(entry.key);
+                               else if (result == 2)
+                                   safeThis->promptRenamePreset(entry);
+                               else if (result == 3)
+                                   safeThis->performDeletePreset(entry);
+                           });
+    }
+
+    void performDeletePreset(const PresetEntry& entry)
+    {
+        juce::String msg;
+        bool ok = false;
+        if (adapter.deletePreset)
+            ok = adapter.deletePreset(entry, msg);
+        else if (entry.file.existsAsFile())
+            ok = entry.file.moveToTrash();
+
+        if (ok)
+        {
+            favourites.erase(entry.key);
+            saveFavourites();
+            refresh();
+            status.setText(msg.isNotEmpty() ? msg : ("Deleted: " + entry.name), juce::dontSendNotification);
+            if (adapter.onPresetChanged)
+                adapter.onPresetChanged();
+        }
+        else
+        {
+            status.setText(msg.isNotEmpty() ? msg : "Could not delete preset.", juce::dontSendNotification);
+        }
+    }
+
+    void promptRenamePreset(const PresetEntry& entry)
+    {
+        auto* aw = new juce::AlertWindow("Rename User Preset", "Enter a new preset name:", juce::MessageBoxIconType::NoIcon);
+        aw->addTextEditor("name", entry.name, "Name:");
+        aw->addButton("Rename", 1, juce::KeyPress(juce::KeyPress::returnKey));
+        aw->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+        juce::Component::SafePointer<PresetBrowser> safeThis(this);
+        aw->enterModalState(true, juce::ModalCallbackFunction::create([safeThis, aw, entry](int res)
+        {
+            if (safeThis == nullptr || res != 1)
+                return;
+            const auto newName = aw->getTextEditorContents("name").trim();
+            if (newName.isEmpty() || newName == entry.name)
+                return;
+            juce::String msg;
+            bool ok = false;
+            if (safeThis->adapter.renamePreset)
+            {
+                ok = safeThis->adapter.renamePreset(entry, newName, msg);
+            }
+            else if (entry.file.existsAsFile())
+            {
+                const auto ext = entry.file.getFileExtension();
+                const auto sanitized = juce::File::createLegalFileName(newName);
+                const auto target = entry.file.getSiblingFile(sanitized + ext);
+                if (!target.existsAsFile())
+                    ok = entry.file.moveFileTo(target);
+                else
+                    msg = "A preset with that name already exists.";
+            }
+            if (ok)
+            {
+                safeThis->refresh();
+                safeThis->status.setText(msg.isNotEmpty() ? msg : ("Renamed to: " + newName), juce::dontSendNotification);
+                if (safeThis->adapter.onPresetChanged)
+                    safeThis->adapter.onPresetChanged();
+            }
+            else
+            {
+                safeThis->status.setText(msg.isNotEmpty() ? msg : "Could not rename preset.", juce::dontSendNotification);
+            }
+        }), true);
     }
 
     void listBoxItemDoubleClicked(int row, const juce::MouseEvent& e) override

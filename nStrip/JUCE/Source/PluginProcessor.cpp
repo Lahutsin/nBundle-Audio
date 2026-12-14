@@ -17,14 +17,14 @@ NStripAudioProcessor::NStripAudioProcessor()
 void NStripAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
     activeSampleRate = sampleRate;
+    safetyGuard.prepare(sampleRate);
     juce::dsp::ProcessSpec spec {
         sampleRate,
         static_cast<juce::uint32>(std::max(64, samplesPerBlock)),
         2
     };
     dsp.prepare(spec);
-    lastReportedLatency = dsp.getLatencySamples();
-    setLatencySamples(lastReportedLatency);
+    latencyReporter.reportImmediate(dsp.getLatencySamples());
 }
 
 void NStripAudioProcessor::releaseResources()
@@ -73,13 +73,7 @@ void NStripAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
 
     dsp.process(mainBus, scPtr, apvts);
     safetyGuard.process(mainBus);
-
-    const int newLatency = dsp.getLatencySamples();
-    if (newLatency != lastReportedLatency)
-    {
-        lastReportedLatency = newLatency;
-        setLatencySamples(newLatency);
-    }
+    latencyReporter.report(dsp.getLatencySamples());
 }
 
 juce::AudioProcessorEditor* NStripAudioProcessor::createEditor()

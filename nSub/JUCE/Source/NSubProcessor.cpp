@@ -9,6 +9,7 @@ void Processor::prepare(const juce::dsp::ProcessSpec& spec)
     sampleRate = std::max(8000.0, spec.sampleRate);
     lastXoverHz = -1.0;
     lastSubLpHz = -1.0;
+    lastResHz = -1.0;
     lastHarmCutHz = -1.0;
     lastHpfHz = -1.0;
 
@@ -44,16 +45,34 @@ void Processor::reset()
     subDetLp.reset();
     subSmoothLp1.reset();
     subSmoothLp2.reset();
+    subResBp.reset();
     subDc.reset();
     subLimiter.reset();
     subFlipState = 1.0;
     subAbovePos = false;
     subEnv = 0.0;
     subAllpassZ1 = 0.0;
+    subQuadAllpassZ1 = 0.0;
     lastCachedPhaseDeg = -1.0;
     cachedPhaseA = 1.0;
     cachedPhasePol = 1.0;
     smSubPhaseDeg = 0.0;
+
+    pllPhase = 0.0;
+    pllFreqHz = 35.0;
+    pllTargetFreqHz = 35.0;
+    pllSamplesSinceZc = 0;
+    pllPeriodHist.fill(sampleRate / 70.0);
+    pllHistIdx = 0;
+
+    corrXY = 0.0;
+    corrXX = 0.0;
+    corrYY = 0.0;
+    refCorr0 = 0.0;
+    refCorr90 = 0.0;
+    lastSolvedPhaseDeg = 0.0;
+    mPhaseCorr.store(0.0f, std::memory_order_relaxed);
+    mOptimalPhaseDeg.store(0.0f, std::memory_order_relaxed);
 
     harmEvenDc.reset();
     harmOddDc.reset();
@@ -66,6 +85,9 @@ void Processor::reset()
 
     fastLowEnv = 0.0;
     slowLowEnv = 0.0;
+    subTightEnv = 0.0;
+    smSubTight = 0.0;
+    smOrigBassGain = 1.0;
 
     kwDryPower = 1.0e-5;
     kwWetPower = 1.0e-5;
@@ -111,6 +133,13 @@ void Processor::updateFilters(double xoverHz, double subLpHz, double harmCutHz, 
         subSmoothLp2.setLowpass(sampleRate, clampedSubLp, kButt4Q2);
     }
 
+    const double clampedResHz = std::clamp(subLpHz, 32.0, 110.0);
+    if (std::abs(clampedResHz - lastResHz) > 0.05)
+    {
+        lastResHz = clampedResHz;
+        subResBp.setBandpass(sampleRate, clampedResHz, 6.5);
+    }
+
     const double clampedHarmCut = std::clamp(harmCutHz, std::max(120.0, xoverHz * 1.35), 480.0);
     if (std::abs(clampedHarmCut - lastHarmCutHz) > 0.2)
     {
@@ -144,10 +173,14 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
     const double subLvlT = std::clamp(static_cast<double>(loadFloat(state, params::subLevel, 40.0f)) * 0.01, 0.0, 1.0);
     const double subLpHz = std::clamp(static_cast<double>(loadFloat(state, params::subLp, 72.0f)), 35.0, 110.0);
     const double subPhaseT = std::clamp(static_cast<double>(loadFloat(state, params::subPhase, 0.0f)), 0.0, 360.0);
+    const int    subMode = std::clamp(loadInt(state, params::subMode, 0), 0, 2);
     const double harmT   = std::clamp(static_cast<double>(loadFloat(state, params::harmonics, 45.0f)) * 0.01, 0.0, 1.0);
     const double oddEvenT = std::clamp(static_cast<double>(loadFloat(state, params::oddEven, -20.0f)) * 0.01, -1.0, 1.0);
     const double harmCut = std::clamp(static_cast<double>(loadFloat(state, params::harmCutoff, 280.0f)), 120.0, 450.0);
     const double punchT  = std::clamp(static_cast<double>(loadFloat(state, params::punch, 30.0f)) * 0.01, 0.0, 1.0);
+    const double subTightT = std::clamp(static_cast<double>(loadFloat(state, params::subTight, 0.0f)) * 0.01, 0.0, 1.0);
+    const double origBassDb = std::clamp(static_cast<double>(loadFloat(state, params::origBass, 0.0f)), -12.0, 0.0);
+    const double origBassGainT = dbToLin(origBassDb);
     const bool subMono   = loadBool(state, params::subMono, true);
     const bool hpfOn     = loadBool(state, params::hpfOn, true);
     const double hpfHz   = std::clamp(static_cast<double>(loadFloat(state, params::hpfFreq, 28.0f)), 18.0, 45.0);
@@ -168,6 +201,16 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
     const double rmsCoeff = 1.0 - std::exp(-1.0 / (0.080 * sampleRate));
     const double kwCoeff  = 1.0 - std::exp(-1.0 / (0.280 * sampleRate));
     const double agSmooth = 1.0 - std::exp(-1.0 / (0.120 * sampleRate));
+    const double pllFreqSmooth = 1.0 - std::exp(-1.0 / (0.025 * sampleRate));
+    const double corrCoeff = 1.0 - std::exp(-1.0 / (0.120 * sampleRate));
+    const double tightAtt = 1.0 - std::exp(-1.0 / (0.004 * sampleRate));
+    const double tightRel = 1.0 - std::exp(-1.0 / (0.055 * sampleRate));
+
+    // Reference frequency for 1st-order allpass phase rotator & 90-deg quadrature solver
+    const double phaseRefHz = std::clamp(subMode == 2 ? lastResHz : (0.55 * lastSubLpHz), 25.0, 110.0);
+    const double tanHalfPhaseW = std::tan(0.5 * (kTwoPi * phaseRefHz / sampleRate));
+    const double quadAllpassA = std::clamp((tanHalfPhaseW - 1.0) / (tanHalfPhaseW + 1.0), -0.9999, 0.9999);
+    const int maxZcSamples = std::max(64, static_cast<int>(sampleRate / 14.0));
 
     auto* chL = buffer.getWritePointer(0);
     auto* chR = (numChannels > 1) ? buffer.getWritePointer(1) : nullptr;
@@ -201,13 +244,15 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         }
 
         // Smooth parameters per sample
-        smSubLevel    += (subLvlT   - smSubLevel)    * smoothCoeff;
-        smSubPhaseDeg += (subPhaseT - smSubPhaseDeg) * smoothCoeff;
-        smHarmonics   += (harmT     - smHarmonics)   * smoothCoeff;
-        smOddEven   += (oddEvenT - smOddEven)   * smoothCoeff;
-        smPunch     += (punchT   - smPunch)     * smoothCoeff;
-        smMix       += (mixT     - smMix)       * smoothCoeff;
-        smOutGain   += (outGainT - smOutGain)   * smoothCoeff;
+        smSubLevel     += (subLvlT       - smSubLevel)     * smoothCoeff;
+        smSubPhaseDeg  += (subPhaseT     - smSubPhaseDeg)  * smoothCoeff;
+        smHarmonics    += (harmT         - smHarmonics)    * smoothCoeff;
+        smOddEven      += (oddEvenT      - smOddEven)      * smoothCoeff;
+        smPunch        += (punchT        - smPunch)        * smoothCoeff;
+        smSubTight     += (subTightT     - smSubTight)     * smoothCoeff;
+        smOrigBassGain += (origBassGainT - smOrigBassGain) * smoothCoeff;
+        smMix          += (mixT          - smMix)          * smoothCoeff;
+        smOutGain      += (outGainT      - smOutGain)      * smoothCoeff;
 
         // 1. Phase-coherent LR4 2-band split
         double lowL  = xoverLp2[0].process(xoverLp1[0].process(dryL));
@@ -215,7 +260,10 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         double lowR  = xoverLp2[1].process(xoverLp1[1].process(dryR));
         double highR = xoverHp2[1].process(xoverHp1[1].process(dryR));
 
-        const double lowMono = 0.5 * (lowL + lowR);
+        // Phase-matched dry reference (LR4 LP + HP sums flat with identical allpass phase)
+        const double dryPhaseL = lowL + highL;
+        const double dryPhaseR = lowR + highR;
+        const double lowMono   = 0.5 * (lowL + lowR);
 
         // 2. Sub Mono: force everything below Crossover Freq to pure mono
         if (subMono)
@@ -224,45 +272,110 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
             lowR = lowMono;
         }
 
-        // 3. Low-End Punch / Tightness transient shaper
+        // 3. Low-End Punch / Tightness transient shaper + Original Bass Trim (MaxxBass/RBass workflow)
         const double absLow = std::abs(lowMono);
         fastLowEnv += (absLow - fastLowEnv) * (absLow > fastLowEnv ? fastAtt : fastRel);
         slowLowEnv += (absLow - slowLowEnv) * (absLow > slowLowEnv ? slowAtt : slowRel);
 
         const double transientDelta = std::max(0.0, fastLowEnv - slowLowEnv);
         const double punchGain = 1.0 + smPunch * std::min(0.65, transientDelta * 3.8);
+        const double lowBandGain = punchGain * smOrigBassGain;
 
-        lowL *= punchGain;
-        lowR *= punchGain;
+        lowL *= lowBandGain;
+        lowR *= lowBandGain;
 
-        // 4. Sub-Octave Generator (zero-crossing flip-flop divider + envelope follower + 4th-order LP)
+        // 4. Multi-Engine Sub Generator: DIVIDER (adaptive hysteresis) / PLL SYNTH / RESONATOR
         const double detSig = subDetLp.process(subDetHp.process(lowMono));
-        constexpr double kHyst = 0.0006;
-        if (!subAbovePos && detSig > kHyst)
+        const double adaptiveHyst = std::max(0.0015, subEnv * 0.14);
+
+        if (pllSamplesSinceZc < maxZcSamples)
+            ++pllSamplesSinceZc;
+
+        bool risingCrossing = false;
+        if (!subAbovePos && detSig > adaptiveHyst)
         {
             subAbovePos = true;
             subFlipState = -subFlipState;
+            risingCrossing = true;
         }
-        else if (subAbovePos && detSig < -kHyst)
+        else if (subAbovePos && detSig < -adaptiveHyst)
         {
             subAbovePos = false;
         }
+
+        if (risingCrossing && pllSamplesSinceZc > 0)
+        {
+            const double instFundHz = sampleRate / static_cast<double>(pllSamplesSinceZc);
+            pllSamplesSinceZc = 0;
+            const double maxFundHz = std::max(145.0, xoverHz * 1.25);
+            if (instFundHz >= 24.0 && instFundHz <= maxFundHz)
+            {
+                pllPeriodHist[static_cast<size_t>(pllHistIdx)] = instFundHz;
+                pllHistIdx = (pllHistIdx + 1) % 3;
+
+                // Median-of-3 suppresses single-cycle glitches and octave flutter
+                double ma = pllPeriodHist[0], mb = pllPeriodHist[1], mc = pllPeriodHist[2];
+                if (ma > mb) std::swap(ma, mb);
+                if (mb > mc) std::swap(mb, mc);
+                if (ma > mb) std::swap(ma, mb);
+                const double medFundHz = mb;
+
+                pllTargetFreqHz = std::clamp(0.5 * medFundHz, 18.0, std::max(38.0, lastSubLpHz * 1.1));
+
+                // Gentle type-II PLL phase pull to stay locked to fundamental crossings
+                pllPhase -= std::sin(2.0 * pllPhase) * 0.08;
+            }
+        }
+
+        pllFreqHz += (pllTargetFreqHz - pllFreqHz) * pllFreqSmooth;
+        pllPhase += kTwoPi * pllFreqHz / sampleRate;
+        if (pllPhase >= kTwoPi)
+            pllPhase -= kTwoPi * std::floor(pllPhase / kTwoPi);
+        else if (pllPhase < 0.0)
+            pllPhase += kTwoPi;
 
         // Punch tightens the sub release envelope (150 ms -> 38 ms)
         const double subRelSec = 0.150 - smPunch * 0.112;
         const double subRel = 1.0 - std::exp(-1.0 / (std::max(0.025, subRelSec) * sampleRate));
         subEnv += (absLow - subEnv) * (absLow > subEnv ? subAtt : subRel);
 
-        // Smooth divided wave through 4th-order Butterworth LP to yield pure sub-octave sine weight
-        const double rawSub = subFlipState * subEnv * 1.45;
-        double subSig = subSmoothLp2.process(subSmoothLp1.process(rawSub));
-        subSig = subDc.process(subSig);
-        subSig = 0.85 * subLimiter.process(subSig * 1.35) * (smSubLevel * 1.35);
+        // Keep resonant bandpass warm for seamless mode switching
+        const double resSample = subResBp.process(lowMono + 0.35 * std::tanh(lowMono * 2.5));
+
+        double subUnit = 0.0;
+        if (subMode == 0)
+        {
+            // DIVIDER: adaptive-hysteresis flip-flop + 4th-order Butterworth LP
+            const double rawSub = subFlipState * subEnv * 1.45;
+            subUnit = subSmoothLp2.process(subSmoothLp1.process(rawSub));
+        }
+        else if (subMode == 1)
+        {
+            // PLL SYNTH: phase-locked pitch-tracked clean sine sub-octave oscillator
+            const double rawSub = std::sin(pllPhase) * subEnv * 1.35;
+            subUnit = subSmoothLp2.process(subSmoothLp1.process(rawSub));
+        }
+        else
+        {
+            // RESONATOR: tuned resonant sub-kick / 808 enhancer at subLp frequency
+            (void) subSmoothLp2.process(subSmoothLp1.process(0.0));
+            subUnit = resSample * 1.75;
+        }
+
+        subUnit = subDc.process(subUnit);
+        const double subPrePhase = 0.85 * subLimiter.process(subUnit * 1.35);
+
+        // Quadrature 90-deg reference on unrotated sub for 1-click AUTO PHASE solver
+        const double subQuad90 = quadAllpassA * subPrePhase + subQuadAllpassZ1;
+        subQuadAllpassZ1 = subPrePhase - quadAllpassA * subQuad90;
+        refCorr0  += (lowMono * subPrePhase - refCorr0)  * corrCoeff;
+        refCorr90 += (lowMono * subQuad90   - refCorr90) * corrCoeff;
 
         // 1st-order allpass phase rotator (0..360 deg) for phase-aligning sub with dry bass/kick
+        double subPostPhase = subPrePhase;
         if (smSubPhaseDeg > 0.05 && smSubPhaseDeg < 359.95)
         {
-            if (std::abs(smSubPhaseDeg - lastCachedPhaseDeg) > 1.0e-3)
+            if (i == 0 || std::abs(smSubPhaseDeg - lastCachedPhaseDeg) > 1.0e-3)
             {
                 lastCachedPhaseDeg = smSubPhaseDeg;
                 if (smSubPhaseDeg >= 179.5 && smSubPhaseDeg <= 180.5)
@@ -280,11 +393,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
                     }
                     else
                     {
-                        const double refHz = std::clamp(0.55 * lastSubLpHz, 25.0, 75.0);
-                        const double omega0 = kTwoPi * refHz / sampleRate;
-                        const double tanHalfW = std::tan(0.5 * omega0);
                         const double tanHalfPhi = std::tan(0.5 * effDeg * (kPi / 180.0));
-                        const double omegaC = tanHalfW / std::max(1.0e-6, tanHalfPhi);
+                        const double omegaC = tanHalfPhaseW / std::max(1.0e-6, tanHalfPhi);
                         cachedPhaseA = std::clamp((omegaC - 1.0) / (omegaC + 1.0), -0.9999, 0.9999);
                     }
                 }
@@ -292,14 +402,14 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
 
             if (cachedPhaseA >= 0.999999)
             {
-                subSig *= cachedPhasePol;
+                subPostPhase *= cachedPhasePol;
                 subAllpassZ1 = 0.0;
             }
             else
             {
-                const double apOut = cachedPhaseA * subSig + subAllpassZ1;
-                subAllpassZ1 = subSig - cachedPhaseA * apOut;
-                subSig = cachedPhasePol * apOut;
+                const double apOut = cachedPhaseA * subPostPhase + subAllpassZ1;
+                subAllpassZ1 = subPostPhase - cachedPhaseA * apOut;
+                subPostPhase = cachedPhasePol * apOut;
             }
         }
         else
@@ -309,6 +419,13 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
             cachedPhaseA = 1.0;
             cachedPhasePol = 1.0;
         }
+
+        // Real-time smoothed sub-to-dry low-end phase correlation
+        corrXY += (lowMono * subPostPhase      - corrXY) * corrCoeff;
+        corrXX += (lowMono * lowMono           - corrXX) * corrCoeff;
+        corrYY += (subPostPhase * subPostPhase - corrYY) * corrCoeff;
+
+        const double subSig = subPostPhase * (smSubLevel * 1.35);
 
         // 5. Psychoacoustic Upper Harmonics (MaxxBass / RBass style H2 / H3 / H4 above crossover)
         harmRmsEnv += (lowMono * lowMono - harmRmsEnv) * rmsCoeff;
@@ -334,18 +451,35 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         subSqSum  += subSig * subSig;
         harmSqSum += harmSig * harmSig;
 
-        // 6. Recombine or Solo Low
+        // 6. Fast Sub-Band Tightener (locks sub level without pumping highs) & Recombine / Solo Low
+        const double subBandL = lowL + subSig;
+        const double subBandR = lowR + subSig;
+        const double subBandAbs = std::abs(0.5 * (subBandL + subBandR));
+        subTightEnv += (subBandAbs - subTightEnv) * (subBandAbs > subTightEnv ? tightAtt : tightRel);
+
+        double tightGain = 1.0;
+        if (smSubTight > 1.0e-4)
+        {
+            const double threshLin = dbToLin(-6.0 - 18.0 * smSubTight);
+            const double slope = smSubTight * (5.0 / 6.0);
+            double gr = 1.0;
+            if (subTightEnv > threshLin && subTightEnv > 1.0e-7)
+                gr = std::pow(threshLin / subTightEnv, slope);
+            const double makeup = 1.0 + smSubTight * 0.35;
+            tightGain = std::clamp(gr * makeup, 0.15, 1.5);
+        }
+
         double wetL = 0.0;
         double wetR = 0.0;
         if (soloLow)
         {
-            wetL = subSig + harmSig;
+            wetL = subSig * tightGain + harmSig;
             wetR = wetL;
         }
         else
         {
-            wetL = lowL + highL + subSig + harmSig;
-            wetR = lowR + highR + subSig + harmSig;
+            wetL = subBandL * tightGain + highL + harmSig;
+            wetR = subBandR * tightGain + highR + harmSig;
         }
 
         // 7. Sub-Sonic HPF (24 dB/oct Butterworth rumble filter)
@@ -356,8 +490,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         }
 
         // 8. ITU-R BS.1770-4 K-weighted 1:1 Auto-Gain
-        const double kDryL = kwDry[0].process(dryL);
-        const double kDryR = kwDry[1].process(dryR);
+        const double kDryL = kwDry[0].process(dryPhaseL);
+        const double kDryR = kwDry[1].process(dryPhaseR);
         const double kWetL = kwWet[0].process(wetL);
         const double kWetR = kwWet[1].process(wetR);
         kwDryPower += (0.5 * (kDryL * kDryL + kDryR * kDryR) - kwDryPower) * kwCoeff;
@@ -373,13 +507,13 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         wetL *= smoothAutoGain;
         wetR *= smoothAutoGain;
 
-        // 9. Delta / Mix / Output Trim
+        // 9. Phase-Matched Delta / Parallel Mix / Output Trim
         double outL = 0.0;
         double outR = 0.0;
         if (deltaMode)
         {
-            outL = (wetL - dryL) * smOutGain;
-            outR = (wetR - dryR) * smOutGain;
+            outL = (wetL - dryPhaseL) * smOutGain;
+            outR = (wetR - dryPhaseR) * smOutGain;
         }
         else if (soloLow)
         {
@@ -388,8 +522,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         }
         else
         {
-            outL = (dryL * (1.0 - smMix) + wetL * smMix) * smOutGain;
-            outR = (dryR * (1.0 - smMix) + wetR * smMix) * smOutGain;
+            outL = (dryPhaseL * (1.0 - smMix) + wetL * smMix) * smOutGain;
+            outR = (dryPhaseR * (1.0 - smMix) + wetR * smMix) * smOutGain;
         }
 
         chL[i] = static_cast<float>(outL);
@@ -421,20 +555,38 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
     mSubAct.store(std::clamp((subDbVal + 48.0f) / 42.0f, 0.0f, 1.0f), std::memory_order_relaxed);
     mHarmAct.store(std::clamp((harmDbVal + 48.0f) / 42.0f, 0.0f, 1.0f), std::memory_order_relaxed);
     mAutoGainDb.store(static_cast<float>(linToDb(smoothAutoGain)), std::memory_order_relaxed);
+
+    double phaseCorrVal = 0.0;
+    const double corrDenom = std::sqrt(std::max(0.0, corrXX * corrYY));
+    if (corrDenom > 1.0e-7)
+        phaseCorrVal = std::clamp(corrXY / corrDenom, -1.0, 1.0);
+    mPhaseCorr.store(static_cast<float>(phaseCorrVal), std::memory_order_relaxed);
+
+    const double refMag = std::hypot(refCorr0, refCorr90);
+    if (refMag > 1.0e-7)
+    {
+        double deg = std::atan2(refCorr90, refCorr0) * (180.0 / kPi);
+        if (deg < 0.0)
+            deg += 360.0;
+        lastSolvedPhaseDeg = std::clamp(deg, 0.0, 359.9);
+    }
+    mOptimalPhaseDeg.store(static_cast<float>(lastSolvedPhaseDeg), std::memory_order_relaxed);
 }
 
 MeterSnapshot Processor::getMeterSnapshot() const noexcept
 {
     MeterSnapshot s;
-    s.inDbL        = mInDbL.load(std::memory_order_relaxed);
-    s.inDbR        = mInDbR.load(std::memory_order_relaxed);
-    s.outDbL       = mOutDbL.load(std::memory_order_relaxed);
-    s.outDbR       = mOutDbR.load(std::memory_order_relaxed);
-    s.subActivity  = mSubAct.load(std::memory_order_relaxed);
-    s.harmActivity = mHarmAct.load(std::memory_order_relaxed);
-    s.subDb        = mSubDb.load(std::memory_order_relaxed);
-    s.harmDb       = mHarmDb.load(std::memory_order_relaxed);
-    s.autoGainDb   = mAutoGainDb.load(std::memory_order_relaxed);
+    s.inDbL           = mInDbL.load(std::memory_order_relaxed);
+    s.inDbR           = mInDbR.load(std::memory_order_relaxed);
+    s.outDbL          = mOutDbL.load(std::memory_order_relaxed);
+    s.outDbR          = mOutDbR.load(std::memory_order_relaxed);
+    s.subActivity     = mSubAct.load(std::memory_order_relaxed);
+    s.harmActivity    = mHarmAct.load(std::memory_order_relaxed);
+    s.subDb           = mSubDb.load(std::memory_order_relaxed);
+    s.harmDb          = mHarmDb.load(std::memory_order_relaxed);
+    s.autoGainDb      = mAutoGainDb.load(std::memory_order_relaxed);
+    s.phaseCorr       = mPhaseCorr.load(std::memory_order_relaxed);
+    s.optimalPhaseDeg = mOptimalPhaseDeg.load(std::memory_order_relaxed);
     return s;
 }
 

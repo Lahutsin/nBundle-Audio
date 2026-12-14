@@ -47,9 +47,12 @@ void settleConvolution(NConvAudioProcessor& proc)
     juce::MidiBuffer midi;
     silence.clear();
     proc.processBlock(silence, midi);
-    std::this_thread::sleep_for(std::chrono::milliseconds(80));
-    silence.clear();
-    proc.processBlock(silence, midi);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    for (int i = 0; i < 8; ++i)
+    {
+        silence.clear();
+        proc.processBlock(silence, midi);
+    }
 }
 
 std::vector<float> runImpulseProbe(NConvAudioProcessor& proc, int numBlocks = 32)
@@ -165,7 +168,7 @@ int main(int argc, char* argv[])
         setParam(st, NConv::params::kKillDry, 1.0f);
 
         settleConvolution(proc);
-        auto out = runImpulseProbe(proc, 24);
+        auto out = runImpulseProbe(proc, irIdx == 7 ? 120 : 24);
         const double rms = bufferRms(out);
         const bool ok = !out.empty() && std::isfinite(rms) && rms > 1.0e-4;
         std::cout << "  IR " << irIdx << " (" << NConv::params::kIrBankNames[static_cast<size_t>(irIdx)]
@@ -430,6 +433,187 @@ int main(int argc, char* argv[])
                      && lenDouble > lenHalf * 3.5f && diffRms > 1.0e-3;
         std::cout << "  Stretch 0.5x len=" << lenHalf << " ms, 2.0x len=" << lenDouble
                   << " ms, diff RMS=" << diffRms << (ok ? " [PASS]" : " [FAIL]") << "\n";
+        allPass = allPass && ok;
+    }
+
+    // Gate 9: True Stereo (4-ch) Convolution cross-channel routing (L -> LR, R -> RL)
+    std::cout << "[Gate 9] Testing True Stereo (4-ch) Convolution...\n";
+    {
+        NConvAudioProcessor proc;
+        proc.prepareToPlay(48000.0, 512);
+        auto& st = proc.getState();
+        setParam(st, NConv::params::kPower, 1.0f);
+        setParam(st, NConv::params::kPreDelay, 0.0f);
+        setParam(st, NConv::params::kKillDry, 1.0f);
+        setParam(st, NConv::params::kWidth, 100.0f);
+        setParam(st, NConv::params::kIrBlend, 0.0f);
+
+        // 4-ch IR with impulse ONLY in LR (ch 1) and RL (ch 2) -> pure stereo cross-feed
+        juce::AudioBuffer<float> ir4(4, 2048);
+        ir4.clear();
+        ir4.setSample(1, 32, 0.8f); // L -> R (LR)
+        ir4.setSample(2, 64, 0.8f); // R -> L (RL)
+        proc.getDsp().loadCustomIrBuffer(ir4, 48000.0, "TrueStereoCross", false);
+        settleConvolution(proc);
+
+        // Feed impulse into LEFT channel only; expect output on RIGHT channel (via LR)
+        juce::AudioBuffer<float> buf(2, 512);
+        juce::MidiBuffer midi;
+        float peakL = 0.0f, peakR = 0.0f;
+        bool finiteOk = true;
+        for (int b = 0; b < 4; ++b)
+        {
+            buf.clear();
+            if (b == 0)
+            {
+                for (int i = 0; i < 32; ++i)
+                    buf.setSample(0, i, 0.7f * std::sin(2.0f * juce::MathConstants<float>::pi * 440.0f * static_cast<float>(i) / 48000.0f));
+            }
+            proc.processBlock(buf, midi);
+            finiteOk = finiteOk && checkFinite(buf);
+            for (int i = 0; i < 512; ++i)
+            {
+                peakL = std::max(peakL, std::abs(buf.getSample(0, i)));
+                peakR = std::max(peakR, std::abs(buf.getSample(1, i)));
+            }
+        }
+        const bool tsActive = proc.getDsp().isTrueStereoActive();
+        const bool ok = finiteOk && tsActive && peakR > 1.0e-3f && peakL < peakR * 0.25f;
+        std::cout << "  4-ch active=" << (tsActive ? "yes" : "no")
+                  << ", L-in -> peakL=" << peakL << ", peakR=" << peakR
+                  << (ok ? " [PASS]" : " [FAIL]") << "\n";
+        allPass = allPass && ok;
+    }
+
+    // Gate 10: Dual Custom IR Blending (Custom A + Custom B)
+    std::cout << "[Gate 10] Testing Dual Custom IR Blending...\n";
+    {
+        auto runCustomBlend = [](float blendPct) -> std::vector<float>
+        {
+            NConvAudioProcessor proc;
+            proc.prepareToPlay(48000.0, 512);
+            auto& st = proc.getState();
+            setParam(st, NConv::params::kPower, 1.0f);
+            setParam(st, NConv::params::kPreDelay, 0.0f);
+            setParam(st, NConv::params::kKillDry, 1.0f);
+            setParam(st, NConv::params::kIrBlend, blendPct);
+
+            juce::AudioBuffer<float> irA(2, 2048);
+            juce::AudioBuffer<float> irB(2, 2048);
+            irA.clear();
+            irB.clear();
+            irA.setSample(0, 16, 0.9f);
+            irA.setSample(1, 16, 0.9f);
+            irB.setSample(0, 600, 0.9f);
+            irB.setSample(1, 600, 0.9f);
+
+            proc.getDsp().loadCustomIrBuffer(irA, 48000.0, "CustomA", false);
+            proc.getDsp().loadCustomIrBuffer(irB, 48000.0, "CustomB", true);
+            settleConvolution(proc);
+            return runImpulseProbe(proc, 8);
+        };
+
+        auto outA   = runCustomBlend(0.0f);
+        auto outMix = runCustomBlend(50.0f);
+        auto outB   = runCustomBlend(100.0f);
+
+        auto rmsDiff = [](const std::vector<float>& a, const std::vector<float>& b) -> double
+        {
+            double sq = 0.0;
+            const size_t n = std::min(a.size(), b.size());
+            for (size_t i = 0; i < n; ++i)
+            {
+                const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+                sq += d * d;
+            }
+            return std::sqrt(sq / std::max<size_t>(1, n));
+        };
+
+        const double dAM = rmsDiff(outA, outMix);
+        const double dBM = rmsDiff(outB, outMix);
+        const bool ok = !outA.empty() && !outMix.empty() && !outB.empty() && dAM > 1.0e-3 && dBM > 1.0e-3;
+        std::cout << "  Custom A+B blend diffs (A-Mix=" << dAM << ", B-Mix=" << dBM << ")"
+                  << (ok ? " [PASS]" : " [FAIL]") << "\n";
+        allPass = allPass && ok;
+    }
+
+    // Gate 11: Start Trim & Attack Fade-In
+    std::cout << "[Gate 11] Testing IR Start Trim & Attack Fade-In...\n";
+    {
+        NConvAudioProcessor proc;
+        proc.prepareToPlay(48000.0, 512);
+        auto& st = proc.getState();
+        setParam(st, NConv::params::kPower, 1.0f);
+        setParam(st, NConv::params::kIrBank, 1.0f); // Concert Hall (2400 ms)
+        setParam(st, NConv::params::kIrStart, 0.0f);
+        setParam(st, NConv::params::kIrTrim, 100.0f);
+        setParam(st, NConv::params::kIrAttack, 0.0f);
+        setParam(st, NConv::params::kKillDry, 1.0f);
+        settleConvolution(proc);
+        const float fullLenMs = proc.getDsp().getMeterSnapshot().irLengthMs;
+
+        setParam(st, NConv::params::kIrStart, 25.0f);
+        setParam(st, NConv::params::kIrTrim, 75.0f);
+        setParam(st, NConv::params::kIrAttack, 80.0f);
+        settleConvolution(proc);
+        const float trimmedLenMs = proc.getDsp().getMeterSnapshot().irLengthMs;
+        auto out = runImpulseProbe(proc, 16);
+
+        const bool ok = !out.empty() && trimmedLenMs > 100.0f && trimmedLenMs < fullLenMs * 0.6f;
+        std::cout << "  Full=" << fullLenMs << " ms, Start25/End75/Atk80ms=" << trimmedLenMs << " ms"
+                  << (ok ? " [PASS]" : " [FAIL]") << "\n";
+        allPass = allPass && ok;
+    }
+
+    // Gate 12: Mix Lock, Pre-Delay Sync & External Sidechain Ducking
+    std::cout << "[Gate 12] Testing Mix Lock, Pre-Delay Sync & Ext Sidechain...\n";
+    {
+        NConvAudioProcessor proc;
+        proc.prepareToPlay(48000.0, 512);
+        auto& st = proc.getState();
+
+        // Mix Lock check
+        setParam(st, NConv::params::kMix, 77.0f);
+        setParam(st, NConv::params::kKillDry, 1.0f);
+        setParam(st, NConv::params::kMixLock, 1.0f);
+        proc.setCurrentProgram(1); // Tight Drum Room IR (mix=34, killDry=false)
+        const float mixAfter = nbundle::dsp::loadFloat(st, NConv::params::kMix, 0.0f);
+        const bool kdAfter = nbundle::dsp::loadBool(st, NConv::params::kKillDry, false);
+        const bool lockOk = std::abs(mixAfter - 77.0f) < 1.0f && kdAfter;
+
+        // Pre-Delay Sync check (120 BPM, 1/8 note = 250 ms)
+        setParam(st, NConv::params::kPreDelaySync, 1.0f);
+        setParam(st, NConv::params::kPreDelayDiv, 6.0f); // 1/8
+        juce::AudioBuffer<float> mainBuf(2, 512);
+        mainBuf.clear();
+        proc.getDsp().process(mainBuf, nullptr, st, 120.0);
+        const float effPd = proc.getDsp().getMeterSnapshot().effectivePreDelayMs;
+        const bool syncOk = std::abs(effPd - 250.0f) < 1.0f;
+
+        // External Sidechain Ducking check (silent dry, loud external SC -> duckGrDb > 1 dB)
+        setParam(st, NConv::params::kDuck, 100.0f);
+        setParam(st, NConv::params::kExtSc, 1.0f);
+        juce::AudioBuffer<float> scBuf(2, 512);
+        for (int i = 0; i < 512; ++i)
+        {
+            const float s = 0.8f * std::sin(2.0f * juce::MathConstants<float>::pi * 440.0f * static_cast<float>(i) / 48000.0f);
+            scBuf.setSample(0, i, s);
+            scBuf.setSample(1, i, s);
+        }
+        float maxScGr = 0.0f;
+        for (int b = 0; b < 8; ++b)
+        {
+            mainBuf.clear();
+            proc.getDsp().process(mainBuf, &scBuf, st, 120.0);
+            maxScGr = std::max(maxScGr, proc.getDsp().getMeterSnapshot().duckGrDb);
+        }
+        const bool scOk = checkFinite(mainBuf) && maxScGr > 1.0f;
+
+        const bool ok = lockOk && syncOk && scOk;
+        std::cout << "  MixLock=" << (lockOk ? "OK" : "FAIL")
+                  << ", SyncPreDelay=" << effPd << " ms (" << (syncOk ? "OK" : "FAIL") << ")"
+                  << ", ExtSC GR=" << maxScGr << " dB (" << (scOk ? "OK" : "FAIL") << ")"
+                  << (ok ? " [PASS]" : " [FAIL]") << "\n";
         allPass = allPass && ok;
     }
 

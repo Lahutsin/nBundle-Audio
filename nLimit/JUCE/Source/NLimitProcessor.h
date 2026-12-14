@@ -7,6 +7,7 @@
 #include <vector>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_dsp/juce_dsp.h>
+#include "NBundleDsp.h"
 #include "Parameters.h"
 
 namespace NLimit
@@ -117,12 +118,19 @@ private:
 
     void setupKWeightingFilters(double sr);
     void resetLimiterState();
-    float measureTruePeakSample(int ch, float x) noexcept;
     void pushLufsFrame(float energySum) noexcept;
     float nextTpdf(int ch, float lsb) noexcept;
+    float applyDitherSample(int ch, float x, float lsb, float invLsb, int shapeMode, float gate) noexcept;
 
     double sampleRate { 48000.0 };
     int maxBlockSize { 512 };
+
+    // Pre-allocated working buffers (zero heap allocation in audio thread)
+    juce::AudioBuffer<float> stereoWork;
+    std::vector<float> ceilWork;
+
+    // Subtle 5 Hz DC blocker pre-limiter
+    std::array<nbundle::dsp::DcBlocker, 2> dcBlocker;
 
     // Oversamplers (linear-phase FIR)
     std::unique_ptr<juce::dsp::Oversampling<float>> os2x;
@@ -143,6 +151,7 @@ private:
 
     // Dry latency-aligned delay buffer at base sample rate (for DELTA and UNITY)
     std::array<std::vector<float>, 2> dryDelayBuf;
+    std::vector<float> dryGainDelayBuf;
     size_t dryDelayMask { 0 };
     size_t dryDelayWrite { 0 };
 
@@ -151,8 +160,11 @@ private:
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Multiplicative> ceilingSmooth;
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> unityGainSmooth;
 
-    // 4-point cubic Catmull-Rom True Peak interpolator history per channel
-    std::array<std::array<float, 4>, 2> tpHist {};
+    // Post-downsample smooth micro-gain ISP safety catch & ITU-R BS.1770-4 True Peak meter
+    std::array<nbundle::dsp::TruePeak4xFir, 2> ispCatchFir;
+    std::array<nbundle::dsp::TruePeak4xFir, 2> tpMeterFir;
+    float ispCatchGain { 1.0f };
+    float ispReleaseCoeff { 0.0008f };
 
     // ITU-R BS.1770-4 K-weighting filters (dry for unity, wet for LUFS + unity)
     std::array<Biquad, 2> kStage1Wet, kStage2Wet;
@@ -177,8 +189,13 @@ private:
     double dryLoudnessSq { 1.0e-8 };
     double wetLoudnessSq { 1.0e-8 };
 
-    // TPDF PRNG state
+    // TPDF PRNG, F-weighted noise shaping error history & auto-blanking state
     std::array<uint32_t, 2> rngState { 0x12345678u, 0x9abcdef1u };
+    std::array<std::array<float, 3>, 2> ditherErr {};
+    int ditherSilenceSamples { 0 };
+    int ditherSilenceThreshold { 24000 };
+    float ditherGate { 1.0f };
+    float ditherGateStep { 0.004f };
 
     // Waveform + GR history ring buffer
     std::array<HistoryFrame, kHistorySize> historyRing {};

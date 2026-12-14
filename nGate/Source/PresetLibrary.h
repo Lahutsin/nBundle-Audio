@@ -114,5 +114,12 @@ inline void applyPreset(juce::AudioProcessorValueTreeState& apvts, int index, bo
     nbundle::dsp::setParamPlain(apvts, params::kDynClose,   0.0f);
     nbundle::dsp::setParamPlain(apvts, params::kMix,        p.mix);
     nbundle::dsp::setParamPlain(apvts, params::kOutput,     p.output);
+    nbundle::dsp::setParamPlain(apvts, params::kRatio,      3.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kKnee,       0.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kScSlope,    1.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kStereoMode, 0.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kMidiTrigger, 0.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kMidiOut,    0.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kMidiNote,   36.0f);
 }
 } // namespace NGate::presets

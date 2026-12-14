@@ -545,10 +545,12 @@ void EqOledDisplay::paint(juce::Graphics& g)
         const float dynOff = activeDyn[static_cast<size_t>(draggedBand)];
         const juce::String fStr = bs.freqHz >= 1000.0f ? juce::String(bs.freqHz / 1000.0f, 2) + " kHz"
                                                        : juce::String(juce::roundToInt(bs.freqHz)) + " Hz";
-        juce::String tip = juce::String(kBandNames[static_cast<size_t>(draggedBand)]) + "  " + fStr + "  "
-                         + (bs.gainDb >= 0.0f ? "+" : "") + juce::String(bs.gainDb, 1) + " dB";
-        if (draggedBand == 1 || draggedBand == 2)
-            tip += "  Q " + juce::String(bs.q, 2);
+        juce::String tip = juce::String(kBandNames[static_cast<size_t>(draggedBand)]);
+        if (bs.placement != NEQ::params::placeStereo)
+            tip += " [" + juce::String(NEQ::params::kBandPlacementNames[static_cast<size_t>(bs.placement)]) + "]";
+        tip += "  " + fStr + "  "
+             + (bs.gainDb >= 0.0f ? "+" : "") + juce::String(bs.gainDb, 1) + " dB"
+             + "  Q " + juce::String(bs.q, 2);
         if (std::abs(bs.dynRangeDb) >= 0.1f)
             tip += "  DYN " + juce::String(dynOff, 1) + " dB";
 
@@ -612,13 +614,15 @@ void EqOledDisplay::adjustBandQOrDyn(int pathIdx, int bandIdx, float delta, bool
             p->setValueNotifyingHost(p->convertTo0to1(juce::jlimit(-12.0f, 12.0f, cur + delta * 1.5f)));
         }
     }
-    else if (bandIdx == 1 || bandIdx == 2)
+    else
     {
-        const juce::String qId = (bandIdx == 1) ? ids.lmfQ : ids.hmfQ;
-        if (auto* p = state.getParameter(qId))
+        const juce::String qIds[4] { ids.lfQ, ids.lmfQ, ids.hmfQ, ids.hfQ };
+        const float minQ = (bandIdx == 0 || bandIdx == 3) ? 0.4f : 0.2f;
+        const float maxQ = (bandIdx == 0 || bandIdx == 3) ? 4.0f : 10.0f;
+        if (auto* p = state.getParameter(qIds[bandIdx]))
         {
             const float cur = p->convertFrom0to1(p->getValue());
-            p->setValueNotifyingHost(p->convertTo0to1(juce::jlimit(0.2f, 10.0f, cur * (1.0f + delta * 0.15f))));
+            p->setValueNotifyingHost(p->convertTo0to1(juce::jlimit(minQ, maxQ, cur * (1.0f + delta * 0.15f))));
         }
     }
 }
@@ -800,8 +804,10 @@ NEQAudioProcessorEditor::NEQAudioProcessorEditor(NEQAudioProcessor& p)
     undoBtn.onClick = [this] { processor.getUndoManager().undo(); };
     redoBtn.onClick = [this] { processor.getUndoManager().redo(); };
 
+    extScBtn.getProperties().set("accent", kIceBlue.toString());
     deltaBtn.getProperties().set("accent", kAmberDyn.toString());
     clipBtn.getProperties().set("accent", juce::Colour::fromRGB(235, 92, 92).toString());
+    globalButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, NEQ::params::extSc, extScBtn));
     globalButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, NEQ::params::delta, deltaBtn));
     globalButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, NEQ::params::softClip, clipBtn));
 
@@ -811,6 +817,18 @@ NEQAudioProcessorEditor::NEQAudioProcessorEditor(NEQAudioProcessor& p)
         {
             const int cur = juce::roundToInt(param->convertFrom0to1(param->getValue()));
             const int next = (cur + 1) % NEQ::params::kPhaseModeCount;
+            param->setValueNotifyingHost(param->convertTo0to1(static_cast<float>(next)));
+            refreshHeaderState();
+        }
+    };
+
+    linResBtn.getProperties().set("accent", kGold.toString());
+    linResBtn.onClick = [this]
+    {
+        if (auto* param = processor.getState().getParameter(NEQ::params::linPhaseRes))
+        {
+            const int cur = juce::roundToInt(param->convertFrom0to1(param->getValue()));
+            const int next = (cur + 1) % NEQ::params::kLinPhaseResCount;
             param->setValueNotifyingHost(param->convertTo0to1(static_cast<float>(next)));
             refreshHeaderState();
         }
@@ -834,8 +852,8 @@ NEQAudioProcessorEditor::NEQAudioProcessorEditor(NEQAudioProcessor& p)
 
     for (auto* b : std::initializer_list<juce::Component*>{
              &prevPresetBtn, &presetDisplay, &nextPresetBtn, &savePresetBtn,
-             &slotABtn, &copyABBtn, &slotBBtn, &undoBtn, &redoBtn, &deltaBtn, &clipBtn,
-             &phaseBtn, &osBtn, &scaleBtn })
+             &slotABtn, &copyABBtn, &slotBBtn, &undoBtn, &redoBtn, &extScBtn, &deltaBtn, &clipBtn,
+             &phaseBtn, &linResBtn, &osBtn, &scaleBtn })
         addAndMakeVisible(*b);
 
     // OLED Display & RTA Toggle & Meter
@@ -934,6 +952,7 @@ NEQAudioProcessorEditor::NEQAudioProcessorEditor(NEQAudioProcessor& p)
 
     // 4 Parametric + Dynamic EQ Bands
     const std::array<double, 4> defFreqs { 80.0, 450.0, 2400.0, 8000.0 };
+    const std::array<double, 4> defQs    { 0.85, 1.0, 1.0, 0.90 };
     for (int b = 0; b < NEQ::params::bandCount; ++b)
     {
         auto& bc = bands[static_cast<size_t>(b)];
@@ -955,23 +974,37 @@ NEQAudioProcessorEditor::NEQAudioProcessorEditor(NEQAudioProcessor& p)
             }
         };
 
+        bc.placeButton.getProperties().set("accent", kIceBlue.toString());
+        bc.placeButton.onClick = [this, b]
+        {
+            const auto ids = NEQ::params::idsForPath(activeEditPath);
+            const juce::String placeIds[4] { ids.lfPlace, ids.lmfPlace, ids.hmfPlace, ids.hfPlace };
+            if (auto* param = processor.getState().getParameter(placeIds[b]))
+            {
+                const int cur = juce::roundToInt(param->convertFrom0to1(param->getValue()));
+                const int next = (cur + 1) % NEQ::params::kBandPlacementCount;
+                param->setValueNotifyingHost(param->convertTo0to1(static_cast<float>(next)));
+                refreshHeaderState();
+            }
+        };
+
         configureRotary(bc.gainSlider, colStr, true, 0.0);
         configureRotary(bc.freqSlider, colStr, false, defFreqs[static_cast<size_t>(b)]);
-        configureRotary(bc.qSlider, colStr, false, 1.0);
+        configureRotary(bc.qSlider, colStr, false, defQs[static_cast<size_t>(b)]);
         configureRotary(bc.dynThreshSlider, kAmberDyn.toString(), false, -18.0);
         configureRotary(bc.dynRangeSlider, kEmeraldDyn.toString(), true, 0.0);
 
         addAndMakeVisible(bc.enableButton);
         addAndMakeVisible(bc.soloButton);
+        addAndMakeVisible(bc.placeButton);
         addAndMakeVisible(bc.gainSlider);
         addAndMakeVisible(bc.freqSlider);
+        addAndMakeVisible(bc.qSlider);
         addAndMakeVisible(bc.dynThreshSlider);
         addAndMakeVisible(bc.dynRangeSlider);
 
         if (b == 0 || b == 3)
             addAndMakeVisible(bc.bellButton);
-        else
-            addAndMakeVisible(bc.qSlider);
     }
 
     // Unified Overlay Preset Browser (added last so it renders on top)
@@ -1107,6 +1140,7 @@ void NEQAudioProcessorEditor::rebuildPathAttachments()
     pathButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, ids.lfBell, bands[0].bellButton));
     pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.lfGain, bands[0].gainSlider));
     pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.lfFreq, bands[0].freqSlider));
+    pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.lfQ, bands[0].qSlider));
     pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.lfDynThresh, bands[0].dynThreshSlider));
     pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.lfDynRange, bands[0].dynRangeSlider));
 
@@ -1131,6 +1165,7 @@ void NEQAudioProcessorEditor::rebuildPathAttachments()
     pathButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, ids.hfBell, bands[3].bellButton));
     pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.hfGain, bands[3].gainSlider));
     pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.hfFreq, bands[3].freqSlider));
+    pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.hfQ, bands[3].qSlider));
     pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.hfDynThresh, bands[3].dynThreshSlider));
     pathSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, ids.hfDynRange, bands[3].dynRangeSlider));
 }
@@ -1196,6 +1231,9 @@ void NEQAudioProcessorEditor::refreshHeaderState()
     slotBBtn.setToggleState(processor.isSlotBActive(), juce::dontSendNotification);
 
     phaseBtn.setButtonText(NEQ::params::kPhaseModeNames[static_cast<size_t>(p.phaseMode)]);
+    linResBtn.setButtonText(NEQ::params::kLinPhaseResNames[static_cast<size_t>(p.linPhaseRes)]);
+    linResBtn.setToggleState(p.phaseMode == NEQ::params::phaseLinear, juce::dontSendNotification);
+    linResBtn.setAlpha(p.phaseMode == NEQ::params::phaseLinear ? 1.0f : 0.45f);
     osBtn.setButtonText(NEQ::params::kOversamplingNames[static_cast<size_t>(p.oversamplingIndex)]);
 
     for (int i = 0; i < NEQ::params::kEqModelCount; ++i)
@@ -1217,7 +1255,15 @@ void NEQAudioProcessorEditor::refreshHeaderState()
     lpfSlopeBtn.setButtonText(NEQ::params::kSlopeNames[static_cast<size_t>(ap.lpfSlope)]);
 
     for (int b = 0; b < NEQ::params::bandCount; ++b)
-        bands[static_cast<size_t>(b)].soloButton.setToggleState(p.soloBand == b + 1, juce::dontSendNotification);
+    {
+        auto& bc = bands[static_cast<size_t>(b)];
+        bc.soloButton.setToggleState(p.soloBand == b + 1, juce::dontSendNotification);
+
+        const int place = ap.bands[static_cast<size_t>(b)].placement;
+        bc.placeButton.setButtonText(NEQ::params::kBandPlacementNames[static_cast<size_t>(place)]);
+        bc.placeButton.setToggleState(place != NEQ::params::placeStereo, juce::dontSendNotification);
+        bc.placeButton.getProperties().set("accent", (place == NEQ::params::placeMid ? kGold : kIceBlue).toString());
+    }
 }
 
 void NEQAudioProcessorEditor::timerCallback()
@@ -1315,8 +1361,7 @@ void NEQAudioProcessorEditor::drawBandCard(juce::Graphics& g, juce::Rectangle<in
     const auto& bc = bands[static_cast<size_t>(bandIndex)];
     drawKnobReadout(g, bc.gainSlider, "GAIN", fmtDb(bc.gainSlider.getValue()));
     drawKnobReadout(g, bc.freqSlider, "FREQ", fmtFreq(bc.freqSlider.getValue()));
-    if (bandIndex == 1 || bandIndex == 2)
-        drawKnobReadout(g, bc.qSlider, "Q", fmtQ(bc.qSlider.getValue()));
+    drawKnobReadout(g, bc.qSlider, "Q", fmtQ(bc.qSlider.getValue()));
 
     drawKnobReadout(g, bc.dynThreshSlider, "THRESH", fmtDb(bc.dynThreshSlider.getValue(), false));
     drawKnobReadout(g, bc.dynRangeSlider, "RANGE", fmtDb(bc.dynRangeSlider.getValue()));
@@ -1400,11 +1445,13 @@ void NEQAudioProcessorEditor::resized()
     undoBtn.setBounds(640, 10, 48, 28);
     redoBtn.setBounds(692, 10, 48, 28);
 
-    deltaBtn.setBounds(796, 10, 56, 28);
-    clipBtn.setBounds(858, 10, 48, 28);
-    phaseBtn.setBounds(912, 10, 48, 28);
-    osBtn.setBounds(966, 10, 42, 28);
-    scaleBtn.setBounds(1014, 10, 92, 28);
+    extScBtn.setBounds(750, 10, 50, 28);
+    deltaBtn.setBounds(804, 10, 48, 28);
+    clipBtn.setBounds(856, 10, 42, 28);
+    phaseBtn.setBounds(902, 10, 42, 28);
+    linResBtn.setBounds(948, 10, 44, 28);
+    osBtn.setBounds(996, 10, 38, 28);
+    scaleBtn.setBounds(1038, 10, 68, 28);
 
     // Upper Deck: OLED Display (14..790), Right Control Deck (800..1050), Stereo Meter (1058..1106)
     if (oledDisplay != nullptr)
@@ -1459,27 +1506,21 @@ void NEQAudioProcessorEditor::resized()
 
         if (b == 0 || b == 3)
         {
-            bc.enableButton.setBounds(card.getRight() - 110, card.getY() + 10, 32, 20);
-            bc.soloButton.setBounds(card.getRight() - 74, card.getY() + 10, 24, 20);
-            bc.bellButton.setBounds(card.getRight() - 46, card.getY() + 10, 36, 20);
+            bc.placeButton.setBounds(card.getRight() - 144, card.getY() + 10, 30, 20);
+            bc.enableButton.setBounds(card.getRight() - 110, card.getY() + 10, 30, 20);
+            bc.soloButton.setBounds(card.getRight() - 76, card.getY() + 10, 24, 20);
+            bc.bellButton.setBounds(card.getRight() - 48, card.getY() + 10, 38, 20);
         }
         else
         {
-            bc.enableButton.setBounds(card.getRight() - 74, card.getY() + 10, 34, 20);
+            bc.placeButton.setBounds(card.getRight() - 108, card.getY() + 10, 32, 20);
+            bc.enableButton.setBounds(card.getRight() - 72, card.getY() + 10, 32, 20);
             bc.soloButton.setBounds(card.getRight() - 36, card.getY() + 10, 26, 20);
         }
 
-        if (b == 0 || b == 3)
-        {
-            bc.gainSlider.setBounds(card.getX() + 26, card.getY() + 62, 74, 74);
-            bc.freqSlider.setBounds(card.getX() + 120, card.getY() + 62, 74, 74);
-        }
-        else
-        {
-            bc.gainSlider.setBounds(card.getX() + 14, card.getY() + 66, 60, 60);
-            bc.freqSlider.setBounds(card.getX() + 80, card.getY() + 66, 60, 60);
-            bc.qSlider.setBounds(card.getX() + 146, card.getY() + 66, 60, 60);
-        }
+        bc.gainSlider.setBounds(card.getX() + 14, card.getY() + 66, 60, 60);
+        bc.freqSlider.setBounds(card.getX() + 80, card.getY() + 66, 60, 60);
+        bc.qSlider.setBounds(card.getX() + 146, card.getY() + 66, 60, 60);
 
         // Dynamic EQ sub-panel knobs
         bc.dynThreshSlider.setBounds(card.getX() + 34, card.getY() + 236, 56, 56);

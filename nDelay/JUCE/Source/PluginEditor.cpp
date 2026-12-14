@@ -65,13 +65,22 @@ void DelayOledDisplay::paint(juce::Graphics& g)
     const juce::String modeStr = NDelay::params::kModeNames[static_cast<size_t>(modeIdx)];
 
     const juce::String sep = juce::String::fromUTF8("   \xE2\x80\xA2   ");
-    juce::String statusText = modeStr + sep + "L: " + nbundle::fmtMs(snap.effectiveTimeLMs)
+    juce::String modeLabel = modeStr;
+    if (snap.pingPongActive && modeIdx != NDelay::params::kModePingPong)
+        modeLabel += " + PP";
+    juce::String statusText = modeLabel + sep + "L: " + nbundle::fmtMs(snap.effectiveTimeLMs)
                             + "   R: " + nbundle::fmtMs(snap.effectiveTimeRMs)
                             + sep + "FB: " + nbundle::fmtPct(snap.feedbackPct);
+    if (snap.diffusionPct >= 0.5f)
+        statusText += sep + "DIFF: " + nbundle::fmtPct(snap.diffusionPct);
     if (std::abs(snap.offsetPct) >= 0.1f)
         statusText += sep + "SWING: " + fmtOffsetPct(snap.offsetPct);
+    if (snap.timeMode == NDelay::params::kTimeModeFade)
+        statusText += sep + "FADE";
     if (snap.syncActive)
         statusText += sep + juce::String(static_cast<int>(std::round(snap.bpm))) + " BPM";
+    if (snap.killDryActive)
+        statusText += sep + "KILL DRY";
     if (snap.freezeActive)
         statusText += sep + "FROZEN";
 
@@ -245,7 +254,7 @@ void DelayOledDisplay::paint(juce::Graphics& g)
     const float fb = snap.freezeActive ? 0.98f : juce::jlimit(0.0f, 0.96f, snap.feedbackPct * 0.01f);
     const float wetBoostL = 0.72f + 0.28f * std::min(1.0f, smoothWetL * 2.5f);
     const float wetBoostR = 0.72f + 0.28f * std::min(1.0f, smoothWetR * 2.5f);
-    const bool isPingPong = (snap.mode == NDelay::params::kModePingPong);
+    const bool isPingPong = snap.pingPongActive;
 
     juce::Path envL, envR;
     bool envLStarted = false, envRStarted = false;
@@ -419,10 +428,29 @@ NDelayAudioProcessorEditor::NDelayAudioProcessorEditor(NDelayAudioProcessor& p)
 
     syncBtn.getProperties().set("accent", "4ea8e8");
     linkBtn.getProperties().set("accent", "eab354");
+    pingPongBtn.getProperties().set("accent", "42b8d4");
+    tapBtn.getProperties().set("accent", "f0a038");
+    timeModeBtn.getProperties().set("accent", "42b8d4");
     addAndMakeVisible(syncBtn);
     addAndMakeVisible(linkBtn);
-    syncAtt = std::make_unique<ButtonAttachment>(state, NDelay::params::sync, syncBtn);
-    linkAtt = std::make_unique<ButtonAttachment>(state, NDelay::params::link, linkBtn);
+    addAndMakeVisible(pingPongBtn);
+    addAndMakeVisible(tapBtn);
+    addAndMakeVisible(timeModeBtn);
+    syncAtt     = std::make_unique<ButtonAttachment>(state, NDelay::params::sync, syncBtn);
+    linkAtt     = std::make_unique<ButtonAttachment>(state, NDelay::params::link, linkBtn);
+    pingPongAtt = std::make_unique<ButtonAttachment>(state, NDelay::params::pingPong, pingPongBtn);
+
+    tapBtn.onClick = [this] { handleTapTempo(); };
+    timeModeBtn.onClick = [this]
+    {
+        auto& st = processor.getState();
+        const int cur = nbundle::dsp::loadInt(st, NDelay::params::timeMode, NDelay::params::kTimeModeRepitch);
+        const int next = (cur == NDelay::params::kTimeModeRepitch)
+                       ? NDelay::params::kTimeModeFade
+                       : NDelay::params::kTimeModeRepitch;
+        nbundle::dsp::setParamPlain(st, NDelay::params::timeMode, static_cast<float>(next));
+        refreshControlStates();
+    };
 
     // Configure rotaries via shared NBundleLookAndFeel helpers
     nbundle::configureRotary(timeLSlider,    "f0a038", false, 375.0);
@@ -431,10 +459,12 @@ NDelayAudioProcessorEditor::NDelayAudioProcessorEditor(NDelayAudioProcessor& p)
     nbundle::configureRotary(divRSlider,     "4ea8e8", false, 6.0);
     nbundle::configureRotary(offsetSlider,   "eab354", true,  0.0);
 
-    nbundle::configureRotary(feedbackSlider, "eab354", false, 42.0);
-    nbundle::configureRotary(driveSlider,    "e87b4a", false, 18.0);
-    nbundle::configureRotary(hpfSlider,      "e87b4a", false, 120.0);
-    nbundle::configureRotary(lpfSlider,      "4ea8e8", false, 8500.0);
+    nbundle::configureRotary(feedbackSlider,  "eab354", false, 42.0);
+    nbundle::configureRotary(crossFbSlider,   "4ea8e8", false, 0.0);
+    nbundle::configureRotary(driveSlider,     "e87b4a", false, 18.0);
+    nbundle::configureRotary(hpfSlider,       "e87b4a", false, 120.0);
+    nbundle::configureRotary(lpfSlider,       "4ea8e8", false, 8500.0);
+    nbundle::configureRotary(diffusionSlider, "42b8d4", false, 0.0);
 
     nbundle::configureRotary(modRateSlider,  "c78cff", false, 0.65);
     nbundle::configureRotary(modDepthSlider, "c78cff", false, 16.0);
@@ -450,8 +480,15 @@ NDelayAudioProcessorEditor::NDelayAudioProcessorEditor(NDelayAudioProcessor& p)
     nbundle::configureRotary(outputSlider,   "eab354", true,  0.0);
     nbundle::configureRotary(mixSlider,      "42c288", false, 32.0);
 
+    killDryBtn.getProperties().set("accent", "e87b4a");
+    mixLockBtn.getProperties().set("accent", "42c288");
+    addAndMakeVisible(killDryBtn);
+    addAndMakeVisible(mixLockBtn);
+    killDryAtt = std::make_unique<ButtonAttachment>(state, NDelay::params::killDry, killDryBtn);
+    mixLockAtt = std::make_unique<ButtonAttachment>(state, NDelay::params::mixLock, mixLockBtn);
+
     for (auto* s : { &timeLSlider, &timeRSlider, &divLSlider, &divRSlider, &offsetSlider,
-                     &feedbackSlider, &driveSlider, &hpfSlider, &lpfSlider,
+                     &feedbackSlider, &crossFbSlider, &driveSlider, &hpfSlider, &lpfSlider, &diffusionSlider,
                      &modRateSlider, &modDepthSlider, &duckSlider, &duckThrSlider, &duckRelSlider,
                      &widthSlider, &outputSlider, &mixSlider })
     {
@@ -459,16 +496,18 @@ NDelayAudioProcessorEditor::NDelayAudioProcessorEditor(NDelayAudioProcessor& p)
         s->onValueChange = [this] { repaint(); };
     }
 
-    timeLAtt    = std::make_unique<SliderAttachment>(state, NDelay::params::timeL,    timeLSlider);
-    timeRAtt    = std::make_unique<SliderAttachment>(state, NDelay::params::timeR,    timeRSlider);
-    divLAtt     = std::make_unique<SliderAttachment>(state, NDelay::params::divL,     divLSlider);
-    divRAtt     = std::make_unique<SliderAttachment>(state, NDelay::params::divR,     divRSlider);
-    offsetAtt   = std::make_unique<SliderAttachment>(state, NDelay::params::offset,   offsetSlider);
+    timeLAtt     = std::make_unique<SliderAttachment>(state, NDelay::params::timeL,     timeLSlider);
+    timeRAtt     = std::make_unique<SliderAttachment>(state, NDelay::params::timeR,     timeRSlider);
+    divLAtt      = std::make_unique<SliderAttachment>(state, NDelay::params::divL,      divLSlider);
+    divRAtt      = std::make_unique<SliderAttachment>(state, NDelay::params::divR,      divRSlider);
+    offsetAtt    = std::make_unique<SliderAttachment>(state, NDelay::params::offset,    offsetSlider);
 
-    feedbackAtt = std::make_unique<SliderAttachment>(state, NDelay::params::feedback, feedbackSlider);
-    driveAtt    = std::make_unique<SliderAttachment>(state, NDelay::params::drive,    driveSlider);
-    hpfAtt      = std::make_unique<SliderAttachment>(state, NDelay::params::hpf,      hpfSlider);
-    lpfAtt      = std::make_unique<SliderAttachment>(state, NDelay::params::lpf,      lpfSlider);
+    feedbackAtt  = std::make_unique<SliderAttachment>(state, NDelay::params::feedback,  feedbackSlider);
+    crossFbAtt   = std::make_unique<SliderAttachment>(state, NDelay::params::crossFb,   crossFbSlider);
+    driveAtt     = std::make_unique<SliderAttachment>(state, NDelay::params::drive,     driveSlider);
+    hpfAtt       = std::make_unique<SliderAttachment>(state, NDelay::params::hpf,       hpfSlider);
+    lpfAtt       = std::make_unique<SliderAttachment>(state, NDelay::params::lpf,       lpfSlider);
+    diffusionAtt = std::make_unique<SliderAttachment>(state, NDelay::params::diffusion, diffusionSlider);
 
     modRateAtt  = std::make_unique<SliderAttachment>(state, NDelay::params::modRate,  modRateSlider);
     modDepthAtt = std::make_unique<SliderAttachment>(state, NDelay::params::modDepth, modDepthSlider);
@@ -653,6 +692,9 @@ void NDelayAudioProcessorEditor::refreshControlStates()
 
     const bool syncOn = nbundle::dsp::loadBool(state, NDelay::params::sync, false);
     const bool linkOn = nbundle::dsp::loadBool(state, NDelay::params::link, true);
+    const bool killDryOn = nbundle::dsp::loadBool(state, NDelay::params::killDry, false);
+    const int  timeModeIdx = juce::jlimit(0, NDelay::params::kTimeModeCount - 1,
+                                          nbundle::dsp::loadInt(state, NDelay::params::timeMode, NDelay::params::kTimeModeRepitch));
 
     timeLSlider.setVisible(!syncOn);
     timeRSlider.setVisible(!syncOn);
@@ -661,6 +703,55 @@ void NDelayAudioProcessorEditor::refreshControlStates()
 
     timeRSlider.setEnabled(!linkOn);
     divRSlider.setEnabled(!linkOn);
+    tapBtn.setEnabled(!syncOn);
+    mixSlider.setEnabled(!killDryOn);
+
+    const bool legacyPP = (modeIdx == NDelay::params::kModePingPong);
+    pingPongBtn.setEnabled(!legacyPP);
+    if (legacyPP)
+        pingPongBtn.setToggleState(true, juce::dontSendNotification);
+    else
+        pingPongBtn.setToggleState(nbundle::dsp::loadBool(state, NDelay::params::pingPong, false), juce::dontSendNotification);
+
+    const bool isFade = (timeModeIdx == NDelay::params::kTimeModeFade);
+    timeModeBtn.setButtonText(NDelay::params::kTimeModeNames[static_cast<size_t>(timeModeIdx)]);
+    timeModeBtn.setToggleState(isFade, juce::dontSendNotification);
+}
+
+void NDelayAudioProcessorEditor::handleTapTempo()
+{
+    auto& state = processor.getState();
+    if (nbundle::dsp::loadBool(state, NDelay::params::sync, false))
+        return;
+
+    const double nowMs = juce::Time::getMillisecondCounterHiRes();
+    if (tapCount > 0)
+    {
+        const double deltaMs = nowMs - tapHistoryMs[static_cast<size_t>(tapCount - 1)];
+        if (deltaMs > 2500.0 || deltaMs < 15.0)
+            tapCount = 0;
+    }
+
+    if (tapCount < static_cast<int>(tapHistoryMs.size()))
+    {
+        tapHistoryMs[static_cast<size_t>(tapCount++)] = nowMs;
+    }
+    else
+    {
+        for (size_t i = 1; i < tapHistoryMs.size(); ++i)
+            tapHistoryMs[i - 1] = tapHistoryMs[i];
+        tapHistoryMs.back() = nowMs;
+    }
+
+    if (tapCount >= 2)
+    {
+        const double totalMs = tapHistoryMs[static_cast<size_t>(tapCount - 1)] - tapHistoryMs[0];
+        const double avgMs   = juce::jlimit(1.0, 2000.0, totalMs / static_cast<double>(tapCount - 1));
+        nbundle::dsp::setParamPlain(state, NDelay::params::timeL, static_cast<float>(avgMs));
+        if (nbundle::dsp::loadBool(state, NDelay::params::link, true))
+            nbundle::dsp::setParamPlain(state, NDelay::params::timeR, static_cast<float>(avgMs));
+        repaint();
+    }
 }
 
 void NDelayAudioProcessorEditor::timerCallback()
@@ -712,6 +803,8 @@ void NDelayAudioProcessorEditor::resized()
     };
 
     // Card 1: MODE & TIME
+    timeModeBtn.setBounds(modeTimeCardRect.getRight() - 74, modeTimeCardRect.getY() + 7, 64, 18);
+
     constexpr std::array<int, 5> modeW { 48, 44, 62, 76, 48 };
     int mx = modeTimeCardRect.getX() + 10;
     for (int i = 0; i < NDelay::params::kModeCount; ++i)
@@ -720,8 +813,10 @@ void NDelayAudioProcessorEditor::resized()
         mx += modeW[static_cast<size_t>(i)] + 4;
     }
 
-    syncBtn.setBounds(modeTimeCardRect.getX() + 10, 328, 66, 24);
-    linkBtn.setBounds(modeTimeCardRect.getX() + 82, 328, 66, 24);
+    syncBtn.setBounds(modeTimeCardRect.getX() + 10,  326, 54, 22);
+    linkBtn.setBounds(modeTimeCardRect.getX() + 68,  326, 52, 22);
+    pingPongBtn.setBounds(modeTimeCardRect.getX() + 124, 326, 68, 22);
+    tapBtn.setBounds(modeTimeCardRect.getX() + 196, 326, 48, 22);
 
     placeKnob(timeLSlider,  72,  394, 60);
     placeKnob(divLSlider,   72,  394, 60);
@@ -729,11 +824,13 @@ void NDelayAudioProcessorEditor::resized()
     placeKnob(divRSlider,   171, 394, 60);
     placeKnob(offsetSlider, 270, 394, 60);
 
-    // Card 2: FEEDBACK & TONE
-    placeKnob(feedbackSlider, 402, 316, 60);
-    placeKnob(driveSlider,    516, 316, 60);
-    placeKnob(hpfSlider,      402, 434, 60);
-    placeKnob(lpfSlider,      516, 434, 60);
+    // Card 2: FEEDBACK & TONE (3x2 layout matching Card 3 spacing)
+    placeKnob(feedbackSlider,  382, 314, 52);
+    placeKnob(crossFbSlider,   459, 314, 52);
+    placeKnob(driveSlider,     536, 314, 52);
+    placeKnob(hpfSlider,       382, 434, 52);
+    placeKnob(lpfSlider,       459, 434, 52);
+    placeKnob(diffusionSlider, 536, 434, 52);
 
     // Card 3: MOD & DUCKING
     extScBtn.setBounds(modDuckCardRect.getRight() - 68, modDuckCardRect.getY() + 7, 58, 18);
@@ -744,9 +841,11 @@ void NDelayAudioProcessorEditor::resized()
     placeKnob(duckRelSlider,  788, 436, 52);
 
     // Card 4: OUTPUT & MIX
-    placeKnob(widthSlider,  900, 316, 60);
-    placeKnob(outputSlider, 1008, 316, 60);
-    placeKnob(mixSlider,    954, 430, 66);
+    placeKnob(widthSlider,  900, 312, 56);
+    placeKnob(outputSlider, 1008, 312, 56);
+    placeKnob(mixSlider,    954, 414, 62);
+    killDryBtn.setBounds(outputMixCardRect.getX() + 10,  512, 98, 22);
+    mixLockBtn.setBounds(outputMixCardRect.getX() + 116, 512, 98, 22);
 
     if (presetBrowser)
         presetBrowser->setBounds(0, 0, kBaseWidth, kBaseHeight);
@@ -777,11 +876,11 @@ void NDelayAudioProcessorEditor::paint(juce::Graphics& g)
     const bool linkOn = nbundle::dsp::loadBool(state, NDelay::params::link, true);
     const int modeIdx = juce::jlimit(0, NDelay::params::kModeCount - 1, currentMeters.mode);
 
-    // Subtle BPM & Mode description inside Card 1
-    g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
+    // Subtle BPM readout inside Card 1 Row 2
+    g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
     g.setColour(kTextMuted);
     g.drawText(juce::String(static_cast<int>(std::round(currentMeters.bpm))) + " BPM",
-               modeTimeCardRect.getX() + 156, 328, 148, 24, juce::Justification::centredRight);
+               modeTimeCardRect.getX() + 248, 326, 56, 22, juce::Justification::centredRight);
 
     // Bottom mode description pill in Card 1
     {
@@ -817,10 +916,12 @@ void NDelayAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawKnobReadout(g, offsetSlider, "OFFSET", fmtOffsetPct(offsetSlider.getValue()));
 
     // Card 2: FEEDBACK & TONE readouts
-    nbundle::drawKnobReadout(g, feedbackSlider, "FEEDBACK", nbundle::fmtPct(feedbackSlider.getValue()));
-    nbundle::drawKnobReadout(g, driveSlider,    "DRIVE",    nbundle::fmtPct(driveSlider.getValue()));
-    nbundle::drawKnobReadout(g, hpfSlider,      "HPF",      nbundle::fmtFreq(hpfSlider.getValue()));
-    nbundle::drawKnobReadout(g, lpfSlider,      "LPF",      nbundle::fmtFreq(lpfSlider.getValue()));
+    nbundle::drawKnobReadout(g, feedbackSlider,  "FEEDBACK", nbundle::fmtPct(feedbackSlider.getValue()));
+    nbundle::drawKnobReadout(g, crossFbSlider,   "CROSS FB", nbundle::fmtPct(crossFbSlider.getValue()));
+    nbundle::drawKnobReadout(g, driveSlider,     "DRIVE",    nbundle::fmtPct(driveSlider.getValue()));
+    nbundle::drawKnobReadout(g, hpfSlider,       "HPF",      nbundle::fmtFreq(hpfSlider.getValue()));
+    nbundle::drawKnobReadout(g, lpfSlider,       "LPF",      nbundle::fmtFreq(lpfSlider.getValue()));
+    nbundle::drawKnobReadout(g, diffusionSlider, "DIFFUSE",  nbundle::fmtPct(diffusionSlider.getValue()));
 
     // Card 3: MOD & DUCKING readouts
     nbundle::drawKnobReadout(g, modRateSlider,  "MOD RATE",  fmtHzRate(modRateSlider.getValue()));
@@ -832,5 +933,6 @@ void NDelayAudioProcessorEditor::paint(juce::Graphics& g)
     // Card 4: OUTPUT & MIX readouts
     nbundle::drawKnobReadout(g, widthSlider,  "WIDTH",  nbundle::fmtPct(widthSlider.getValue()));
     nbundle::drawKnobReadout(g, outputSlider, "OUTPUT", nbundle::fmtDb(outputSlider.getValue(), true));
-    nbundle::drawKnobReadout(g, mixSlider,    "MIX",    nbundle::fmtPct(mixSlider.getValue()));
+    nbundle::drawKnobReadout(g, mixSlider,    "MIX",
+                             currentMeters.killDryActive ? "100% WET" : nbundle::fmtPct(mixSlider.getValue()));
 }

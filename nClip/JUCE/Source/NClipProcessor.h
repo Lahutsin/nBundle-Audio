@@ -52,11 +52,69 @@ public:
     void resetPeakHold() noexcept;
 
 private:
-    double clipSampleSingle(double x, int ch, int mode, double ceilingLin, double kneeNorm) noexcept;
     double clipHardKnee(double u, double kneeNorm) const noexcept;
     double clipSoftKnee(double u, double kneeNorm) const noexcept;
     double clipCubicKnee(double u, double kneeNorm) const noexcept;
     void updateCrossoversIfNeeded(double osSr, double lowHz, double highHz) noexcept;
+
+    struct AdaaClipper
+    {
+        double xPrev { 0.0 };
+        bool initialized { false };
+
+        void reset() noexcept { xPrev = 0.0; initialized = false; }
+
+        static double evalHard(double u, double kneeNorm) noexcept;
+        static double antiHard(double u, double kneeNorm) noexcept;
+        static double evalSoft(double u, double kneeNorm) noexcept;
+        static double antiSoft(double u, double kneeNorm) noexcept;
+        static double evalCubic(double u, double kneeNorm) noexcept;
+        static double antiCubic(double u, double kneeNorm) noexcept;
+
+        double process(double u, int curve, double kneeNorm) noexcept;
+    };
+
+    struct ChannelClipper
+    {
+        AdaaClipper adaa;
+        nbundle::dsp::AdaaTanh tubeSat;
+        nbundle::dsp::DcBlocker dcBlocker;
+        double prevPass { 0.0 };
+        bool passInit { false };
+
+        void reset() noexcept
+        {
+            adaa.reset();
+            tubeSat.reset();
+            dcBlocker.reset();
+            prevPass = 0.0;
+            passInit = false;
+        }
+
+        void prepareDc(double sr) noexcept
+        {
+            dcBlocker.prepare(sr, 5.0);
+        }
+
+        double processHalfDelay(double x) noexcept
+        {
+            if (!passInit)
+            {
+                passInit = true;
+                prevPass = x;
+                return x;
+            }
+            const double y = 0.5 * (x + prevPass);
+            prevPass = x;
+            return y;
+        }
+    };
+
+    double clipChannelCurve(double x, ChannelClipper& st, int curve, double ceilingLin, double kneeNorm) noexcept;
+    void clipStereoPair(double xL, double xR, std::array<ChannelClipper, 2>& st,
+                        double& prevL, double& prevR, double& prevPeak, bool& linkedInit,
+                        int curve, int stereoMode, double ceilingLin, double kneeNorm,
+                        double& outL, double& outR) noexcept;
 
     double sampleRate { 48000.0 };
     int maxBlockSize { 512 };
@@ -74,22 +132,47 @@ private:
     int delayWritePos { 0 };
     int delayMask { 0 };
 
-    // Per-channel DSP state
-    std::array<nbundle::dsp::AdaaTanh, 2> tubeSat;
-    std::array<nbundle::dsp::DcBlocker, 2> dcBlocker;
+    // Per-channel & per-band DSP state
+    std::array<ChannelClipper, 2> mainClip;
+    double mainPrevL { 0.0 };
+    double mainPrevR { 0.0 };
+    double mainPrevPeak { 0.0 };
+    bool mainLinkedInit { false };
+
+    std::array<std::array<ChannelClipper, 2>, 3> mbClip;
+    std::array<double, 3> mbPrevL {};
+    std::array<double, 3> mbPrevR {};
+    std::array<double, 3> mbPrevPeak {};
+    std::array<bool, 3> mbLinkedInit {};
+
     std::array<nbundle::dsp::LinkwitzRiley3Band, 2> crossover;
     double lastOsSr { 0.0 };
     double lastLowXover { -1.0 };
     double lastHighXover { -1.0 };
 
+    // Post-OS Strict Ceiling ISP guard
+    std::array<nbundle::dsp::TruePeak4xFir, 2> truePeakFir;
+    double ispGain { 1.0 };
+
+    // Smooth bypass crossfade (~10 ms linear ramp; 0 = active, 1 = bypassed)
+    double bypassMix { 0.0 };
+    double bypassStep { 1.0 / 480.0 };
+
     // Smoothers
     double smoothDriveLin { 1.0 };
     double smoothCeilingLin { 0.966 };
+    double smoothKneeNorm { 0.15 };
     double smoothOutLin { 1.0 };
     double smoothMix { 1.0 };
     double smoothLowDrv { 1.0 };
     double smoothMidDrv { 1.0 };
     double smoothHighDrv { 1.0 };
+    double smoothLowSolo { 1.0 };
+    double smoothMidSolo { 1.0 };
+    double smoothHighSolo { 1.0 };
+    double smoothLowBypass { 0.0 };
+    double smoothMidBypass { 0.0 };
+    double smoothHighBypass { 0.0 };
 
     // K-weighted 1:1 Auto-Gain
     std::array<nbundle::dsp::KWeightFilter, 2> kWeightIn;

@@ -15,13 +15,22 @@ inline constexpr const char* kPreSync       = "preSync";
 inline constexpr const char* kPreSyncDiv    = "preSyncDiv";
 inline constexpr const char* kModulation    = "modulation";
 inline constexpr const char* kFormantSpread = "formantSpread";
+inline constexpr const char* kFormantLock   = "formantLock";
 inline constexpr const char* kWidth         = "width";
 inline constexpr const char* kHpf           = "hpf";
 inline constexpr const char* kLpf           = "lpf";
 inline constexpr const char* kDuck          = "duck";
+inline constexpr const char* kSibGuard      = "sibGuard";
 inline constexpr const char* kMix           = "mix";
 inline constexpr const char* kKillDry       = "killDry";
 inline constexpr const char* kOutput        = "output";
+
+inline constexpr std::array<const char*, 4> kVoicePan {
+    "voice1Pan", "voice2Pan", "voice3Pan", "voice4Pan"
+};
+inline constexpr std::array<const char*, 4> kVoiceTrim {
+    "voice1Trim", "voice2Trim", "voice3Trim", "voice4Trim"
+};
 
 inline constexpr int kVoiceModeCount = 2;
 inline constexpr std::array<const char*, kVoiceModeCount> kVoiceModeNames {
@@ -89,6 +98,9 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
         juce::ParameterID(kFormantSpread, 1), "Formant Spread",
         juce::NormalisableRange<float>(-100.0f, 100.0f, 0.5f), 25.0f));
 
+    params.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID(kFormantLock, 1), "Vocal Lock", false));
+
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID(kWidth, 1), "Width",
         juce::NormalisableRange<float>(0.0f, 200.0f, 0.5f), 120.0f));
@@ -106,6 +118,10 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
         juce::NormalisableRange<float>(0.0f, 100.0f, 0.5f), 0.0f));
 
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID(kSibGuard, 1), "Sibilance Guard",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.5f), 0.0f));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID(kMix, 1), "Mix",
         juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 42.0f));
 
@@ -115,6 +131,17 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID(kOutput, 1), "Output",
         juce::NormalisableRange<float>(-12.0f, 12.0f, 0.1f), 0.0f));
+
+    for (size_t v = 0; v < 4; ++v)
+    {
+        const juce::String vNum(static_cast<int>(v + 1));
+        params.push_back(std::make_unique<juce::AudioParameterFloat>(
+            juce::ParameterID(kVoicePan[v], 1), "Voice " + vNum + " Pan",
+            juce::NormalisableRange<float>(-1.0f, 1.0f, 0.01f), 0.0f));
+        params.push_back(std::make_unique<juce::AudioParameterFloat>(
+            juce::ParameterID(kVoiceTrim[v], 1), "Voice " + vNum + " Trim",
+            juce::NormalisableRange<float>(-12.0f, 6.0f, 0.1f), 0.0f));
+    }
 
     return { params.begin(), params.end() };
 }

@@ -13,10 +13,13 @@ inline constexpr const char* rate     = "rate";
 inline constexpr const char* syncDiv  = "syncDiv";
 inline constexpr const char* depth    = "depth";
 inline constexpr const char* feedback = "feedback";
-inline constexpr const char* envMod   = "envMod";
-inline constexpr const char* tzf      = "tzf";
-inline constexpr const char* voices   = "voices";
-inline constexpr const char* spread   = "spread";
+inline constexpr const char* envMod       = "envMod";
+inline constexpr const char* tzf          = "tzf";
+inline constexpr const char* voices       = "voices";
+inline constexpr const char* lfoShape     = "lfoShape";
+inline constexpr const char* centerFreq   = "centerFreq";
+inline constexpr const char* harmonicTrem = "harmonicTrem";
+inline constexpr const char* spread       = "spread";
 inline constexpr const char* warmth   = "warmth";
 inline constexpr const char* hpf      = "hpf";
 inline constexpr const char* width    = "width";
@@ -48,6 +51,15 @@ inline constexpr std::array<const char*, kVoicesCount> kVoiceLabels {
 
 inline constexpr std::array<const char*, kVoicesCount> kStageLabels {
     "4", "6", "8", "12"
+};
+
+inline constexpr int kLfoSine       = 0;
+inline constexpr int kLfoTriangle   = 1;
+inline constexpr int kLfoDrift      = 2;
+inline constexpr int kLfoShapeCount = 3;
+
+inline constexpr std::array<const char*, kLfoShapeCount> kLfoShapeNames {
+    "SINE", "TRI", "DRIFT"
 };
 
 inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
@@ -132,6 +144,20 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
         juce::ParameterID(output, 1), "Output",
         juce::NormalisableRange<float>(-12.0f, 12.0f, 0.1f), 0.0f,
         juce::AudioParameterFloatAttributes().withLabel("dB")));
+
+    juce::StringArray lfoShapeChoices;
+    for (const auto* s : kLfoShapeNames)
+        lfoShapeChoices.add(s);
+    p.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID(lfoShape, 1), "LFO Shape", lfoShapeChoices, kLfoSine));
+
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID(centerFreq, 1), "Manual / Center Freq",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 50.0f,
+        juce::AudioParameterFloatAttributes().withLabel("%")));
+
+    p.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID(harmonicTrem, 1), "Harmonic Tremolo", false));
 
     return { p.begin(), p.end() };
 }

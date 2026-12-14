@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <memory>
 #include <juce_gui_extra/juce_gui_extra.h>
 #include "PluginProcessor.h"
@@ -9,7 +10,8 @@
 #include "NBundlePresetDisplay.h"
 #include "NBundlePresetBrowser.h"
 
-class NConvOledDisplay : public juce::Component
+class NConvOledDisplay : public juce::Component,
+                         public juce::FileDragAndDropTarget
 {
 public:
     explicit NConvOledDisplay(NConvAudioProcessor& proc);
@@ -22,14 +24,26 @@ public:
     void mouseDrag(const juce::MouseEvent& e) override;
     void mouseUp(const juce::MouseEvent&) override;
 
+    // FileDragAndDropTarget
+    bool isInterestedInFileDrag(const juce::StringArray& files) override;
+    void fileDragEnter(const juce::StringArray& files, int x, int y) override;
+    void fileDragExit(const juce::StringArray& files) override;
+    void filesDropped(const juce::StringArray& files, int x, int y) override;
+
+    std::function<void()> onIrDropped;
+
 private:
+    juce::Rectangle<float> getWaveBox() const noexcept;
+    juce::Rectangle<float> getIrPlotBox(float effectivePreDelayMs) const noexcept;
     juce::Rectangle<float> getEqBox() const noexcept;
     float freqToX(float freqHz, juce::Rectangle<float> plot) const noexcept;
     float xToFreq(float x, juce::Rectangle<float> plot) const noexcept;
     float dbToY(float db, juce::Rectangle<float> plot, float minDb, float maxDb) const noexcept;
+    static bool isSupportedAudioFile(const juce::String& path);
 
-    int activeEqHandle { 0 }; // 0=none, 1=HPF, 2=LPF
-    int hoverEqHandle  { 0 };
+    int activeHandle { 0 }; // 0=none, 1=HPF, 2=LPF, 3=IR Start, 4=IR End Trim
+    int hoverHandle  { 0 };
+    bool isFileDragOver { false };
 
     NConvAudioProcessor& processor;
     NConv::MeterSnapshot latestMeters {};
@@ -55,7 +69,7 @@ private:
     void timerCallback() override;
     void applyUiScale(int newScaleIndex);
     void savePresetDialog();
-    void loadCustomIrDialog();
+    void loadCustomIrDialog(bool slotB);
     void updatePresetDisplay();
     void refreshControlStates();
     static juce::File getUserPresetDir();
@@ -80,8 +94,10 @@ private:
     juce::TextButton slotBBtn { "B" };
     juce::TextButton undoBtn { "UNDO" };
     juce::TextButton redoBtn { "REDO" };
+    juce::ToggleButton mixLockBtn { "LOCK" };
     juce::ToggleButton killDryBtn { "KILL DRY" };
-    juce::TextButton loadIrBtn { "LOAD IR" };
+    juce::TextButton loadIrBtn { "LOAD A" };
+    juce::TextButton loadIrBBtn { "LOAD B" };
     juce::TextButton scaleBtn { "100%" };
 
     // Upper Deck
@@ -91,14 +107,19 @@ private:
     // Card 1: IR Engine
     std::array<juce::TextButton, NConv::params::kIrBankCount> irBankBtns;
     juce::ComboBox irBankBBox;
-    juce::ToggleButton reverseBtn { "REVERSE IR" };
+    juce::ToggleButton preDelaySyncBtn { "SYNC" };
+    juce::ComboBox preDelayDivBox;
+    juce::ToggleButton reverseBtn { "REV" };
     juce::Slider preDelaySlider;
+    juce::Slider irStartSlider;
     juce::Slider irTrimSlider;
+    juce::Slider irAttackSlider;
     juce::Slider irStretchSlider;
     juce::Slider decaySlider;
     juce::Slider irBlendSlider;
 
     // Card 2: Tone & Master
+    juce::ToggleButton extScBtn { "EXT SC" };
     juce::Slider hpfSlider;
     juce::Slider lpfSlider;
     juce::Slider widthSlider;
@@ -109,10 +130,13 @@ private:
 
     // Attachments
     std::unique_ptr<ButtonAttachment> powerAtt;
+    std::unique_ptr<ButtonAttachment> mixLockAtt;
     std::unique_ptr<ButtonAttachment> killDryAtt;
+    std::unique_ptr<ButtonAttachment> preDelaySyncAtt;
+    std::unique_ptr<ComboBoxAttachment> preDelayDivAtt;
     std::unique_ptr<ButtonAttachment> reverseAtt;
-    std::unique_ptr<ComboBoxAttachment> irBankBAtt;
-    std::unique_ptr<SliderAttachment> preDelayAtt, irTrimAtt, irStretchAtt, decayAtt, irBlendAtt;
+    std::unique_ptr<ButtonAttachment> extScAtt;
+    std::unique_ptr<SliderAttachment> preDelayAtt, irStartAtt, irTrimAtt, irAttackAtt, irStretchAtt, decayAtt, irBlendAtt;
     std::unique_ptr<SliderAttachment> hpfAtt, lpfAtt, widthAtt, tailModAtt, duckAtt, mixAtt, outputAtt;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NConvAudioProcessorEditor)

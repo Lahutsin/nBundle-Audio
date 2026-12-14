@@ -58,7 +58,6 @@ private:
     juce::UndoManager undoManager;
     NClip::Processor dsp;
     double activeSampleRate { 48000.0 };
-    int lastReportedLatency { 0 };
 
     int currentPresetIndex { 0 };
     juce::String customPresetName;
@@ -67,6 +66,7 @@ private:
     juce::ValueTree slotAState;
     juce::ValueTree slotBState;
     nbundle::dsp::OutputSafetyGuard safetyGuard;
+    nbundle::dsp::AsyncLatencyReporter latencyReporter { *this };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NClipAudioProcessor)
 };

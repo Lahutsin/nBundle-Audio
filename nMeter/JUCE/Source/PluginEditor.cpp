@@ -7,6 +7,22 @@ namespace
 constexpr int kBaseWidth  = 1140;
 constexpr int kBaseHeight = 620;
 
+struct DeliveryTargetPreset
+{
+    const char* label;
+    const char* tooltip;
+    float lufs;
+    int tpCeilingIdx; // 0 = -1.0, 1 = -2.0, 2 = -0.3
+};
+
+constexpr std::array<DeliveryTargetPreset, 5> kDeliveryPresets {{
+    { "SPOTIFY", "Spotify / Streaming: -14.0 LUFS / -1.0 dBTP", -14.0f, 0 },
+    { "APPLE",   "Apple Music: -16.0 LUFS / -1.0 dBTP",         -16.0f, 0 },
+    { "R128",    "EBU R128 Broadcast: -23.0 LUFS / -1.0 dBTP",  -23.0f, 0 },
+    { "CLUB",    "Club / EDM Master: -8.0 LUFS / -0.3 dBTP",     -8.0f, 2 },
+    { "CUSTOM",  "Custom Loudness & True Peak Ceiling",          -14.0f, 0 }
+}};
+
 void setParamPlain(juce::AudioProcessorValueTreeState& state, const char* id, float plainVal)
 {
     if (auto* p = state.getParameter(id))
@@ -41,12 +57,13 @@ juce::String fmtDbTile(float v)
 } // namespace
 
 // ============================================================================
-// Recessed OLED Spectrum Analyzer + Tonal Balance Target Overlay
+// Recessed OLED Spectrum Analyzer (4096-pt + M/S) & Loudness/TP History Display
 // ============================================================================
 SpectrumOledDisplay::SpectrumOledDisplay(NMeterAudioProcessor& proc) : processor(proc)
 {
     visual.liveDb.fill(-96.0f);
     visual.peakHoldDb.fill(-96.0f);
+    visual.sideDb.fill(-96.0f);
     visual.refDb.fill(-96.0f);
 }
 
@@ -59,12 +76,9 @@ void SpectrumOledDisplay::updateData(const NMeter::VisualSnapshot& vis, const NM
 
 float SpectrumOledDisplay::getTargetCenterDb(float freqHz, int targetIdx, float slopeDbPerOct) const noexcept
 {
-    // Base reference curve calibrated for natural pink-ish modern mix (~ -4.5 dB/oct natural roll-off)
-    // expressed at 4.5 dB/oct display tilt, then adjusted for the active display slope.
     const float logF = std::log2(std::max(20.0f, freqHz) / 1000.0f);
     float base45 = -24.0f;
 
-    // Gentle sub rolloff below 40 Hz and air rolloff above 12 kHz
     const float subRolloff = (freqHz < 42.0f) ? (-6.0f * std::log2(42.0f / std::max(20.0f, freqHz))) : 0.0f;
     const float airRolloff = (freqHz > 11000.0f) ? (-7.0f * std::log2(freqHz / 11000.0f)) : 0.0f;
 
@@ -72,9 +86,9 @@ float SpectrumOledDisplay::getTargetCenterDb(float freqHz, int targetIdx, float 
     {
         case 0: // MODERN (balanced punchy pop/electronic)
             base45 = -36.5f
-                     + 2.4f * std::exp(-std::pow((logF + 3.6f) / 1.1f, 2.0f))   // ~80 Hz warmth/punch
-                     - 1.0f * std::exp(-std::pow((logF + 1.2f) / 1.0f, 2.0f))   // ~430 Hz clean low-mids
-                     + 1.6f * std::exp(-std::pow((logF - 1.6f) / 1.3f, 2.0f));  // ~3 kHz presence
+                     + 2.4f * std::exp(-std::pow((logF + 3.6f) / 1.1f, 2.0f))
+                     - 1.0f * std::exp(-std::pow((logF + 1.2f) / 1.0f, 2.0f))
+                     + 1.6f * std::exp(-std::pow((logF - 1.6f) / 1.3f, 2.0f));
             break;
         case 1: // MASTER (flat transparent mastering curve)
             base45 = -37.5f
@@ -83,9 +97,9 @@ float SpectrumOledDisplay::getTargetCenterDb(float freqHz, int targetIdx, float 
             break;
         case 2: // CLUB (extended sub & bright top)
             base45 = -36.0f
-                     + 4.5f * std::exp(-std::pow((logF + 4.1f) / 1.1f, 2.0f))   // ~58 Hz sub
-                     - 1.6f * std::exp(-std::pow((logF + 1.0f) / 1.1f, 2.0f))   // scooped mud
-                     + 2.4f * std::exp(-std::pow((logF - 2.4f) / 1.4f, 2.0f));  // crisp hats/air
+                     + 4.5f * std::exp(-std::pow((logF + 4.1f) / 1.1f, 2.0f))
+                     - 1.6f * std::exp(-std::pow((logF + 1.0f) / 1.1f, 2.0f))
+                     + 2.4f * std::exp(-std::pow((logF - 2.4f) / 1.4f, 2.0f));
             break;
         case 3: // WARM (analog / vinyl tilt)
             base45 = -37.0f
@@ -96,7 +110,6 @@ float SpectrumOledDisplay::getTargetCenterDb(float freqHz, int targetIdx, float 
             break;
     }
 
-    // Shift curve to match active display slope relative to 4.5 dB/oct
     const float slopeAdjust = (slopeDbPerOct - 4.5f) * logF;
     return base45 + subRolloff + airRolloff + slopeAdjust;
 }
@@ -113,12 +126,25 @@ void SpectrumOledDisplay::paint(juce::Graphics& g)
     g.setColour(kCardBorder);
     g.drawRoundedRectangle(bounds.reduced(0.5f), 7.0f, 1.0f);
 
+    const int mode = juce::jlimit(0, NMeter::params::kDisplayModeCount - 1,
+                                  static_cast<int>(std::lround(getParamPlain(processor.getState(), NMeter::params::displayMode, 0.0f))));
+    if (mode == 1)
+        paintHistoryMode(g, bounds);
+    else
+        paintSpectrumMode(g, bounds);
+}
+
+void SpectrumOledDisplay::paintSpectrumMode(juce::Graphics& g, const juce::Rectangle<float>& bounds)
+{
+    using namespace nbundle::theme;
+
     const int targetIdx = juce::jlimit(0, NMeter::params::kTonalTargetCount - 1,
                                        static_cast<int>(std::lround(getParamPlain(processor.getState(), NMeter::params::tonalTarget, 0.0f))));
     const int slopeIdx = juce::jlimit(0, NMeter::params::kSlopeCount - 1,
                                       static_cast<int>(std::lround(getParamPlain(processor.getState(), NMeter::params::fftSlope, 2.0f))));
     const bool peakHoldOn = getParamPlain(processor.getState(), NMeter::params::peakHold, 1.0f) > 0.5f;
     const bool showRefSpec = getParamPlain(processor.getState(), NMeter::params::showRefSpec, 1.0f) > 0.5f;
+    const bool showMsSpec = getParamPlain(processor.getState(), NMeter::params::showMsSpec, 0.0f) > 0.5f;
     const float slopeDbPerOct = slopeIndexToDbPerOct(slopeIdx);
 
     const auto plot = bounds.reduced(36.0f, 26.0f).withTrimmedBottom(4.0f).withTrimmedRight(-18.0f);
@@ -164,7 +190,7 @@ void SpectrumOledDisplay::paint(juce::Graphics& g)
                    juce::Justification::centred);
     }
 
-    // Tonal Balance Zone Dividers & Labels (LOW / LOW-MID / HIGH-MID / HIGH)
+    // Tonal Balance Zone Dividers & Labels
     if (targetIdx < 4)
     {
         const float x250 = freqToX(250.0f);
@@ -183,7 +209,6 @@ void SpectrumOledDisplay::paint(juce::Graphics& g)
         g.drawText("HIGH-MID", static_cast<int>(x2k),         static_cast<int>(plot.getY()) + 2, static_cast<int>(x6k - x2k),          12, juce::Justification::centred);
         g.drawText("HIGH",     static_cast<int>(x6k),         static_cast<int>(plot.getY()) + 2, static_cast<int>(plot.getRight() - x6k), 12, juce::Justification::centred);
 
-        // Shaded Tonal Balance Target Corridor
         constexpr int kTargetPts = 120;
         juce::Path targetBand, targetCenter;
         for (int i = 0; i < kTargetPts; ++i)
@@ -230,7 +255,7 @@ void SpectrumOledDisplay::paint(juce::Graphics& g)
         g.restoreState();
     }
 
-    // Helper to sample smoothed spectrum magnitude at frequency hz with ~1/12 octave averaging
+    // Helper to sample smoothed 4096-pt spectrum magnitude at frequency hz with ~1/12 octave averaging
     const double sr = std::max(8000.0, visual.sampleRate);
     const double binHz = sr / static_cast<double>(NMeter::kFftSize);
     auto sampleSpectrumDb = [&](const std::array<float, NMeter::kSpectrumBins>& arr, float hz) -> float {
@@ -251,7 +276,7 @@ void SpectrumOledDisplay::paint(juce::Graphics& g)
         return sum / static_cast<float>(bHi - bLo + 1);
     };
 
-    constexpr int kCurvePts = 220;
+    constexpr int kCurvePts = 240;
     g.saveState();
     g.reduceClipRegion(plot.toNearestInt());
 
@@ -280,7 +305,7 @@ void SpectrumOledDisplay::paint(juce::Graphics& g)
         g.strokePath(refLine, juce::PathStrokeType(1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
     }
 
-    // Live Mix Spectrum (Champagne Gold) + Peak Hold
+    // Live Mix / Mid Spectrum (Champagne Gold) + Peak Hold
     juce::Path liveFill, liveLine, peakLine;
     liveFill.startNewSubPath(plot.getX(), plot.getBottom());
     for (int i = 0; i < kCurvePts; ++i)
@@ -319,12 +344,38 @@ void SpectrumOledDisplay::paint(juce::Graphics& g)
 
     g.setColour(mainCol);
     g.strokePath(liveLine, juce::PathStrokeType(2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+    // Side Spectrum Overlay (Orchid-Violet) when M/S toggle is ON
+    if (showMsSpec && visual.hasSideSpectrum)
+    {
+        juce::Path sideFill, sideLine;
+        sideFill.startNewSubPath(plot.getX(), plot.getBottom());
+        for (int i = 0; i < kCurvePts; ++i)
+        {
+            const float norm = static_cast<float>(i) / static_cast<float>(kCurvePts - 1);
+            const float hz = minHz * std::pow(maxHz / minHz, norm);
+            const float x = plot.getX() + norm * plot.getWidth();
+            const float ySide = dbToY(sampleSpectrumDb(visual.sideDb, hz));
+            sideFill.lineTo(x, ySide);
+            if (i == 0) sideLine.startNewSubPath(x, ySide);
+            else        sideLine.lineTo(x, ySide);
+        }
+        sideFill.lineTo(plot.getRight(), plot.getBottom());
+        sideFill.closeSubPath();
+
+        g.setGradientFill(juce::ColourGradient(kModAccent.withAlpha(0.24f), 0.0f, plot.getY(),
+                                               kModAccent.withAlpha(0.02f), 0.0f, plot.getBottom(), false));
+        g.fillPath(sideFill);
+        g.setColour(kModAccent.withAlpha(0.95f));
+        g.strokePath(sideLine, juce::PathStrokeType(1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    }
+
     g.restoreState();
 
     // Header bar inside OLED
     g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
     g.setColour(kTextMuted);
-    g.drawText("REAL-TIME FFT SPECTRUM & TONAL BALANCE", static_cast<int>(bounds.getX()) + 12,
+    g.drawText("4096-PT FFT SPECTRUM & TONAL BALANCE", static_cast<int>(bounds.getX()) + 12,
                static_cast<int>(bounds.getY()) + 6, 260, 14, juce::Justification::centredLeft);
 
     // Legend pills on top-right
@@ -348,7 +399,177 @@ void SpectrumOledDisplay::paint(juce::Graphics& g)
         drawPill(juce::String("TARGET: ") + NMeter::params::kTonalTargetNames[static_cast<size_t>(targetIdx)], kEmerald);
     if (visual.hasRefSpectrum && showRefSpec)
         drawPill("REF", kSky);
-    drawPill(latestMeters.monitoringRef ? "MONITOR: REF" : "LIVE MIX", latestMeters.monitoringRef ? kSky : kGold);
+    if (showMsSpec)
+        drawPill("SIDE", kModAccent);
+    drawPill(showMsSpec ? "MID" : (latestMeters.monitoringRef ? "MONITOR: REF" : "LIVE MIX"),
+             latestMeters.monitoringRef ? kSky : kGold);
+}
+
+void SpectrumOledDisplay::paintHistoryMode(juce::Graphics& g, const juce::Rectangle<float>& bounds)
+{
+    using namespace nbundle::theme;
+
+    const float targetLufs = getParamPlain(processor.getState(), NMeter::params::targetLufs, -14.0f);
+    const int tpCeilIdx = juce::jlimit(0, NMeter::params::kTpCeilingCount - 1,
+                                       static_cast<int>(std::lround(getParamPlain(processor.getState(), NMeter::params::tpCeiling, 0.0f))));
+    const float tpCeilDb = NMeter::params::kTpCeilingValues[static_cast<size_t>(tpCeilIdx)];
+
+    const auto plot = bounds.reduced(36.0f, 26.0f).withTrimmedBottom(4.0f).withTrimmedRight(-18.0f);
+
+    constexpr float minDb = -48.0f;
+    constexpr float maxDb = 2.0f;
+
+    auto dbToY = [&](float db) -> float {
+        const float norm = std::clamp((db - minDb) / (maxDb - minDb), 0.0f, 1.0f);
+        return plot.getBottom() - norm * plot.getHeight();
+    };
+
+    // Horizontal LUFS / dBTP grid lines
+    g.setFont(juce::Font(juce::FontOptions(8.5f)));
+    const std::array<float, 8> gridDbs { 0.0f, -6.0f, -12.0f, -18.0f, -24.0f, -30.0f, -36.0f, -42.0f };
+    for (float db : gridDbs)
+    {
+        const float y = dbToY(db);
+        g.setColour(kCardBorder.withAlpha(db == 0.0f ? 0.65f : 0.35f));
+        g.drawHorizontalLine(juce::roundToInt(y), plot.getX(), plot.getRight());
+        g.setColour(kTextDim);
+        g.drawText(juce::String(static_cast<int>(db)),
+                   static_cast<int>(bounds.getX()) + 4, juce::roundToInt(y) - 6, 28, 12,
+                   juce::Justification::centredRight);
+    }
+
+    // Vertical time grid lines (-30s .. NOW)
+    const std::array<const char*, 7> timeLbls { "-30s", "-25s", "-20s", "-15s", "-10s", "-5s", "NOW" };
+    for (size_t i = 0; i < timeLbls.size(); ++i)
+    {
+        const float norm = static_cast<float>(i) / static_cast<float>(timeLbls.size() - 1);
+        const float x = plot.getX() + norm * plot.getWidth();
+        g.setColour(kCardBorder.withAlpha(0.32f));
+        g.drawVerticalLine(juce::roundToInt(x), plot.getY(), plot.getBottom());
+        g.setColour(kTextDim);
+        g.drawText(timeLbls[i], juce::roundToInt(x) - 16, static_cast<int>(plot.getBottom()) + 4, 32, 12,
+                   juce::Justification::centred);
+    }
+
+    g.saveState();
+    g.reduceClipRegion(plot.toNearestInt());
+
+    // Target LUFS dashed reference line (Emerald)
+    {
+        const float yT = dbToY(targetLufs);
+        juce::Path targetLine, dashed;
+        targetLine.startNewSubPath(plot.getX(), yT);
+        targetLine.lineTo(plot.getRight(), yT);
+        const float dashLens[2] = { 5.0f, 4.0f };
+        juce::PathStrokeType(1.2f).createDashedStroke(dashed, targetLine, dashLens, 2);
+        g.setColour(kEmerald.withAlpha(0.75f));
+        g.fillPath(dashed);
+    }
+
+    // True Peak Ceiling dashed reference line (Red Alert)
+    {
+        const float yC = dbToY(tpCeilDb);
+        juce::Path ceilLine, dashed;
+        ceilLine.startNewSubPath(plot.getX(), yC);
+        ceilLine.lineTo(plot.getRight(), yC);
+        const float dashLens[2] = { 3.0f, 3.0f };
+        juce::PathStrokeType(1.0f).createDashedStroke(dashed, ceilLine, dashLens, 2);
+        g.setColour(kRedAlert.withAlpha(0.65f));
+        g.fillPath(dashed);
+    }
+
+    const int n = std::clamp(visual.historyCount, 0, NMeter::kHistoryPoints);
+    if (n >= 2)
+    {
+        juce::Path momFill, momLine, stLine, tpLine;
+        const int offsetSlots = NMeter::kHistoryPoints - n;
+        const float dx = plot.getWidth() / static_cast<float>(NMeter::kHistoryPoints - 1);
+
+        const float xFirst = plot.getX() + static_cast<float>(offsetSlots) * dx;
+        momFill.startNewSubPath(xFirst, plot.getBottom());
+
+        for (int i = 0; i < n; ++i)
+        {
+            const auto& hp = visual.history[static_cast<size_t>(i)];
+            const float x = plot.getX() + static_cast<float>(offsetSlots + i) * dx;
+            const float yMom = dbToY(hp.momentaryLufs);
+            const float ySt  = dbToY(hp.shortTermLufs);
+            const float yTp  = dbToY(hp.truePeakDb);
+
+            momFill.lineTo(x, yMom);
+            if (i == 0)
+            {
+                momLine.startNewSubPath(x, yMom);
+                stLine.startNewSubPath(x, ySt);
+                tpLine.startNewSubPath(x, yTp);
+            }
+            else
+            {
+                momLine.lineTo(x, yMom);
+                stLine.lineTo(x, ySt);
+                tpLine.lineTo(x, yTp);
+            }
+        }
+        const float xLast = plot.getX() + static_cast<float>(offsetSlots + n - 1) * dx;
+        momFill.lineTo(xLast, plot.getBottom());
+        momFill.closeSubPath();
+
+        // Momentary LUFS fill + soft trace
+        g.setGradientFill(juce::ColourGradient(kGold.withAlpha(0.24f), 0.0f, plot.getY(),
+                                               kGold.withAlpha(0.02f), 0.0f, plot.getBottom(), false));
+        g.fillPath(momFill);
+        g.setColour(kAmber.withAlpha(0.50f));
+        g.strokePath(momLine, juce::PathStrokeType(1.1f));
+
+        // Short-Term LUFS bold Champagne Gold curve
+        g.setColour(kGold);
+        g.strokePath(stLine, juce::PathStrokeType(2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+        // True Peak crisp Cyan trace + Red over-ceiling markers
+        g.setColour(kCyan.withAlpha(0.88f));
+        g.strokePath(tpLine, juce::PathStrokeType(1.3f));
+
+        g.setColour(kRedAlert);
+        for (int i = 0; i < n; ++i)
+        {
+            const auto& hp = visual.history[static_cast<size_t>(i)];
+            if (hp.truePeakDb > tpCeilDb)
+            {
+                const float x = plot.getX() + static_cast<float>(offsetSlots + i) * dx;
+                const float yTp = dbToY(hp.truePeakDb);
+                g.fillEllipse(x - 2.2f, yTp - 2.2f, 4.4f, 4.4f);
+            }
+        }
+    }
+
+    g.restoreState();
+
+    // Header bar inside OLED
+    g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
+    g.setColour(kTextMuted);
+    g.drawText("LOUDNESS & TRUE PEAK HISTORY (30s TIMELINE)", static_cast<int>(bounds.getX()) + 12,
+               static_cast<int>(bounds.getY()) + 6, 280, 14, juce::Justification::centredLeft);
+
+    float rx = bounds.getRight() - 10.0f;
+    auto drawPill = [&](const juce::String& txt, juce::Colour col) {
+        g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
+        const int w = juce::GlyphArrangement::getStringWidthInt(g.getCurrentFont(), txt) + 14;
+        rx -= static_cast<float>(w);
+        const juce::Rectangle<float> pr(rx, bounds.getY() + 5.0f, static_cast<float>(w), 15.0f);
+        g.setColour(col.withAlpha(0.14f));
+        g.fillRoundedRectangle(pr, 3.5f);
+        g.setColour(col.withAlpha(0.55f));
+        g.drawRoundedRectangle(pr, 3.5f, 0.8f);
+        g.setColour(col.brighter(0.2f));
+        g.drawText(txt, pr, juce::Justification::centred);
+        rx -= 6.0f;
+    };
+
+    drawPill("CEIL " + juce::String(tpCeilDb, 1), kRedAlert);
+    drawPill("TARGET " + juce::String(targetLufs, 1), kEmerald);
+    drawPill("TRUE PEAK", kCyan);
+    drawPill("MOM", kAmber);
+    drawPill("SHORT-TERM", kGold);
 }
 
 // ============================================================================
@@ -431,7 +652,6 @@ void GoniometerOledDisplay::paint(juce::Graphics& g)
     {
         const float l = visual.scopeL[static_cast<size_t>(i)];
         const float r = visual.scopeR[static_cast<size_t>(i)];
-        // Gain boost slightly for visual readability + soft tanh limit inside circle
         const float sx = std::tanh((r - l) * kInvSqrt2 * 1.45f);
         const float sy = std::tanh((l + r) * kInvSqrt2 * 1.45f);
         const float px = centre.x + sx * radius * 0.94f;
@@ -494,11 +714,9 @@ void GoniometerOledDisplay::paint(juce::Graphics& g)
     g.setColour(corrCol);
     g.fillRoundedRectangle(x0, barRect.getY() + 2.0f, std::max(2.0f, x1 - x0), barRect.getHeight() - 4.0f, 2.0f);
 
-    // Center tick
     g.setColour(kTextMain.withAlpha(0.75f));
     g.drawVerticalLine(juce::roundToInt(midX), barRect.getY() - 1.0f, barRect.getBottom() + 1.0f);
 
-    // -1 / 0 / +1 ticks
     g.setFont(juce::Font(juce::FontOptions(8.0f)));
     g.setColour(kTextDim);
     g.drawText("-1", static_cast<int>(barRect.getX()), static_cast<int>(barRect.getBottom()) + 2, 20, 10, juce::Justification::centredLeft);
@@ -577,7 +795,7 @@ NMeterAudioProcessorEditor::NMeterAudioProcessorEditor(NMeterAudioProcessor& p)
     copyAbBtn.setTooltip("Copy active A/B state to inactive slot");
 
     resetBtn.getProperties().set("accent", "e87b4a");
-    resetBtn.setTooltip("Reset Integrated LUFS, Peak Hold, and Max True Peak");
+    resetBtn.setTooltip("Reset Integrated LUFS, LRA, Peak Hold, Max True Peak, Over Counter & History");
     resetBtn.onClick = [this]
     {
         processor.getDspMutable().resetMeters();
@@ -607,11 +825,41 @@ NMeterAudioProcessorEditor::NMeterAudioProcessorEditor(NMeterAudioProcessor& p)
     addAndMakeVisible(goniometerDisplay);
     addAndMakeVisible(meterBridge);
 
-    // Card 1: Target LUFS rotary knob
+    // Card 1: One-click Delivery Target Presets + Target LUFS knob + TP Ceiling cycle button
+    for (int i = 0; i < static_cast<int>(kDeliveryPresets.size()); ++i)
+    {
+        auto& btn = deliveryPresetBtns[static_cast<size_t>(i)];
+        btn.setButtonText(kDeliveryPresets[static_cast<size_t>(i)].label);
+        btn.setTooltip(kDeliveryPresets[static_cast<size_t>(i)].tooltip);
+        btn.getProperties().set("accent", "eab354");
+        btn.onClick = [this, i]
+        {
+            if (i < 4)
+            {
+                setParamPlain(processor.getState(), NMeter::params::targetLufs, kDeliveryPresets[static_cast<size_t>(i)].lufs);
+                setParamPlain(processor.getState(), NMeter::params::tpCeiling, static_cast<float>(kDeliveryPresets[static_cast<size_t>(i)].tpCeilingIdx));
+                syncDynamicControls();
+                repaint();
+            }
+        };
+        addAndMakeVisible(btn);
+    }
+
     nbundle::configureRotary(targetLufsKnob, "eab354", false, -14.0);
     addAndMakeVisible(targetLufsKnob);
     targetLufsAtt = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
         processor.getState(), NMeter::params::targetLufs, targetLufsKnob);
+
+    tpCeilingBtn.getProperties().set("accent", "e05252");
+    tpCeilingBtn.setTooltip("Cycle True Peak Ceiling (-1.0 / -2.0 / -0.3 dBTP)");
+    tpCeilingBtn.onClick = [this]
+    {
+        const int cur = static_cast<int>(std::lround(getParamPlain(processor.getState(), NMeter::params::tpCeiling, 0.0f)));
+        setParamPlain(processor.getState(), NMeter::params::tpCeiling, static_cast<float>((cur + 1) % NMeter::params::kTpCeilingCount));
+        syncDynamicControls();
+        repaint();
+    };
+    addAndMakeVisible(tpCeilingBtn);
 
     // Card 2: Reference Player controls
     loadRefBtn.getProperties().set("accent", "4ea8e8");
@@ -622,12 +870,16 @@ NMeterAudioProcessorEditor::NMeterAudioProcessorEditor(NMeterAudioProcessor& p)
     refAbBtn.getProperties().set("solidOn", true);
     refPlayBtn.getProperties().set("accent", "42c288");
     refLoopBtn.getProperties().set("accent", "eab354");
+    refSyncBtn.getProperties().set("accent", "42b8d4");
+    refSyncBtn.setTooltip("Sync Reference playback & position to DAW Transport Play/Stop");
     refMatchBtn.getProperties().set("accent", "eab354");
+    refMatchBtn.setTooltip("Match Reference loudness to Live Mix using real-time Short-Term LUFS (locks on A/B)");
     showRefSpecBtn.getProperties().set("accent", "4ea8e8");
 
     addAndMakeVisible(refAbBtn);
     addAndMakeVisible(refPlayBtn);
     addAndMakeVisible(refLoopBtn);
+    addAndMakeVisible(refSyncBtn);
     addAndMakeVisible(refMatchBtn);
     addAndMakeVisible(showRefSpecBtn);
 
@@ -637,10 +889,35 @@ NMeterAudioProcessorEditor::NMeterAudioProcessorEditor(NMeterAudioProcessor& p)
         processor.getState(), NMeter::params::refPlay, refPlayBtn);
     refLoopAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
         processor.getState(), NMeter::params::refLoop, refLoopBtn);
+    refSyncAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
+        processor.getState(), NMeter::params::refSync, refSyncBtn);
     refMatchAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
         processor.getState(), NMeter::params::refMatch, refMatchBtn);
     showRefSpecAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
         processor.getState(), NMeter::params::showRefSpec, showRefSpecBtn);
+
+    refSetABtn.getProperties().set("accent", "eab354");
+    refSetABtn.setTooltip("Set Reference Loop A marker at current playhead");
+    refSetABtn.onClick = [this]
+    {
+        if (latestMeters.refLoaded)
+            processor.getDspMutable().setRefLoopA(latestMeters.refProgress);
+    };
+    refSetBBtn.getProperties().set("accent", "eab354");
+    refSetBBtn.setTooltip("Set Reference Loop B marker at current playhead");
+    refSetBBtn.onClick = [this]
+    {
+        if (latestMeters.refLoaded)
+            processor.getDspMutable().setRefLoopB(latestMeters.refProgress);
+    };
+    refClrLoopBtn.setTooltip("Clear Reference Loop A/B region");
+    refClrLoopBtn.onClick = [this]
+    {
+        processor.getDspMutable().clearRefLoopRegion();
+    };
+    addAndMakeVisible(refSetABtn);
+    addAndMakeVisible(refSetBBtn);
+    addAndMakeVisible(refClrLoopBtn);
 
     nbundle::configureRotary(refGainKnob, "4ea8e8", true, 0.0);
     addAndMakeVisible(refGainKnob);
@@ -691,11 +968,28 @@ NMeterAudioProcessorEditor::NMeterAudioProcessorEditor(NMeterAudioProcessor& p)
         syncDynamicControls();
     };
     peakHoldBtn.getProperties().set("accent", "eab354");
+    msSpecBtn.getProperties().set("accent", "c78cff");
+    msSpecBtn.setTooltip("Overlay Side 4096-pt FFT spectrum over Mid spectrum");
+    historyBtn.getProperties().set("accent", "eab354");
+    historyBtn.setTooltip("Toggle OLED between 4096-pt Spectrum and 30s Loudness/TP History");
+    historyBtn.onClick = [this]
+    {
+        const int cur = static_cast<int>(std::lround(getParamPlain(processor.getState(), NMeter::params::displayMode, 0.0f)));
+        setParamPlain(processor.getState(), NMeter::params::displayMode, static_cast<float>((cur + 1) % NMeter::params::kDisplayModeCount));
+        syncDynamicControls();
+        spectrumDisplay.repaint();
+    };
+
     addAndMakeVisible(slopeBtn);
     addAndMakeVisible(speedBtn);
     addAndMakeVisible(peakHoldBtn);
+    addAndMakeVisible(msSpecBtn);
+    addAndMakeVisible(historyBtn);
+
     peakHoldAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
         processor.getState(), NMeter::params::peakHold, peakHoldBtn);
+    msSpecAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
+        processor.getState(), NMeter::params::showMsSpec, msSpecBtn);
 
     // Preset Browser overlay (added last!)
     nbundle::PresetBrowser::Adapter adapter;
@@ -801,6 +1095,26 @@ void NMeterAudioProcessorEditor::syncDynamicControls()
     slotABtn.setToggleState(!isB, juce::dontSendNotification);
     slotBBtn.setToggleState(isB, juce::dontSendNotification);
 
+    // Sync Delivery Target Presets & TP Ceiling button
+    const float curTarget = getParamPlain(processor.getState(), NMeter::params::targetLufs, -14.0f);
+    const int tpIdx = juce::jlimit(0, NMeter::params::kTpCeilingCount - 1,
+                                   static_cast<int>(std::lround(getParamPlain(processor.getState(), NMeter::params::tpCeiling, 0.0f))));
+    const std::array<const char*, 3> tpShort { "TP -1.0", "TP -2.0", "TP -0.3" };
+    tpCeilingBtn.setButtonText(tpShort[static_cast<size_t>(tpIdx)]);
+
+    int matchedPreset = 4; // CUSTOM
+    for (int i = 0; i < 4; ++i)
+    {
+        if (std::abs(curTarget - kDeliveryPresets[static_cast<size_t>(i)].lufs) < 0.05f
+            && tpIdx == kDeliveryPresets[static_cast<size_t>(i)].tpCeilingIdx)
+        {
+            matchedPreset = i;
+            break;
+        }
+    }
+    for (int i = 0; i < 5; ++i)
+        deliveryPresetBtns[static_cast<size_t>(i)].setToggleState(i == matchedPreset, juce::dontSendNotification);
+
     const int audIdx = juce::jlimit(0, NMeter::params::kAuditionBandCount - 1,
                                     static_cast<int>(std::lround(getParamPlain(processor.getState(), NMeter::params::auditionBand, 0.0f))));
     for (int i = 0; i < NMeter::params::kAuditionBandCount; ++i)
@@ -813,12 +1127,20 @@ void NMeterAudioProcessorEditor::syncDynamicControls()
 
     const int slopeIdx = juce::jlimit(0, NMeter::params::kSlopeCount - 1,
                                       static_cast<int>(std::lround(getParamPlain(processor.getState(), NMeter::params::fftSlope, 2.0f))));
-    slopeBtn.setButtonText(NMeter::params::kSlopeNames[static_cast<size_t>(slopeIdx)]);
+    const std::array<const char*, 3> slopeShort { "0 dB", "3 dB", "4.5 dB" };
+    slopeBtn.setButtonText(slopeShort[static_cast<size_t>(slopeIdx)]);
 
     const int speedIdx = juce::jlimit(0, NMeter::params::kSpeedCount - 1,
                                       static_cast<int>(std::lround(getParamPlain(processor.getState(), NMeter::params::fftSpeed, 1.0f))));
-    const std::array<const char*, 3> spdShort { "FAST", "MED", "SLOW" };
+    const std::array<const char*, 3> spdShort { "FST", "MED", "SLW" };
     speedBtn.setButtonText(spdShort[static_cast<size_t>(speedIdx)]);
+
+    const int modeIdx = juce::jlimit(0, NMeter::params::kDisplayModeCount - 1,
+                                     static_cast<int>(std::lround(getParamPlain(processor.getState(), NMeter::params::displayMode, 0.0f))));
+    historyBtn.setToggleState(modeIdx == 1, juce::dontSendNotification);
+
+    refSetABtn.setToggleState(latestMeters.refLoopRegionActive, juce::dontSendNotification);
+    refSetBBtn.setToggleState(latestMeters.refLoopRegionActive, juce::dontSendNotification);
 }
 
 void NMeterAudioProcessorEditor::refreshVisualsNow()
@@ -828,9 +1150,10 @@ void NMeterAudioProcessorEditor::refreshVisualsNow()
     const int speedIdx = juce::jlimit(0, NMeter::params::kSpeedCount - 1,
                                       static_cast<int>(std::lround(getParamPlain(processor.getState(), NMeter::params::fftSpeed, 1.0f))));
     const bool holdOn = getParamPlain(processor.getState(), NMeter::params::peakHold, 1.0f) > 0.5f;
+    const bool showMs = getParamPlain(processor.getState(), NMeter::params::showMsSpec, 0.0f) > 0.5f;
 
     latestMeters = processor.getDsp().getMeterSnapshot();
-    processor.getDspMutable().pullVisualData(latestVisual, slopeIndexToDbPerOct(slopeIdx), speedIdx, holdOn);
+    processor.getDspMutable().pullVisualData(latestVisual, slopeIndexToDbPerOct(slopeIdx), speedIdx, holdOn, showMs);
 
     spectrumDisplay.updateData(latestVisual, latestMeters);
     goniometerDisplay.updateData(latestVisual, latestMeters);
@@ -844,6 +1167,64 @@ void NMeterAudioProcessorEditor::refreshVisualsNow()
 void NMeterAudioProcessorEditor::timerCallback()
 {
     refreshVisualsNow();
+}
+
+void NMeterAudioProcessorEditor::seekRefBarFromX(int mouseX)
+{
+    if (!latestMeters.refLoaded || refTrackBarRect.getWidth() <= 8)
+        return;
+    const float norm = std::clamp(
+        static_cast<float>(mouseX - (refTrackBarRect.getX() + 4)) / static_cast<float>(refTrackBarRect.getWidth() - 8),
+        0.0f, 1.0f);
+    processor.getDspMutable().seekReference(norm);
+}
+
+void NMeterAudioProcessorEditor::mouseDown(const juce::MouseEvent& e)
+{
+    if (latestMeters.refLoaded && refTrackBarRect.contains(e.getPosition()))
+    {
+        const float norm = std::clamp(
+            static_cast<float>(e.x - (refTrackBarRect.getX() + 4)) / static_cast<float>(std::max(1, refTrackBarRect.getWidth() - 8)),
+            0.0f, 1.0f);
+
+        if (e.mods.isRightButtonDown() || e.mods.isPopupMenu())
+        {
+            juce::PopupMenu menu;
+            menu.addItem(1, "Set Loop A Here");
+            menu.addItem(2, "Set Loop B Here");
+            menu.addSeparator();
+            menu.addItem(3, "Clear Loop A/B", latestMeters.refLoopRegionActive);
+            menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this),
+                               [this, norm](int result)
+                               {
+                                   if (result == 1)      processor.getDspMutable().setRefLoopA(norm);
+                                   else if (result == 2) processor.getDspMutable().setRefLoopB(norm);
+                                   else if (result == 3) processor.getDspMutable().clearRefLoopRegion();
+                               });
+            return;
+        }
+
+        scrubbingRefBar = true;
+        seekRefBarFromX(e.x);
+        return;
+    }
+    AudioProcessorEditor::mouseDown(e);
+}
+
+void NMeterAudioProcessorEditor::mouseDrag(const juce::MouseEvent& e)
+{
+    if (scrubbingRefBar)
+    {
+        seekRefBarFromX(e.x);
+        return;
+    }
+    AudioProcessorEditor::mouseDrag(e);
+}
+
+void NMeterAudioProcessorEditor::mouseUp(const juce::MouseEvent& e)
+{
+    scrubbingRefBar = false;
+    AudioProcessorEditor::mouseUp(e);
 }
 
 juce::File NMeterAudioProcessorEditor::getUserPresetsDir() const
@@ -919,52 +1300,89 @@ void NMeterAudioProcessorEditor::resized()
     cardRefPlayer = { 468, 408, 368, 200 };
     cardMonitor   = { 846, 408, 282, 200 };
 
-    // Card 1: Loudness & Dynamics (Target LUFS knob on right)
-    targetLufsKnob.setBounds(cardLoudness.getRight() - 82, cardLoudness.getY() + 72, 66, 66);
-
-    // Card 2: Reference Player
-    const int rx = cardRefPlayer.getX() + 12;
-    const int ry = cardRefPlayer.getY() + 34;
-    loadRefBtn.setBounds(rx, ry, 76, 28);
-    refTrackBarRect = { rx + 84, ry, cardRefPlayer.getWidth() - 108, 28 };
-
-    const int btnRowY = ry + 38;
-    const int bw = 64;
-    const int bgap = 6;
-    refAbBtn.setBounds(rx + (bw + bgap) * 0, btnRowY, bw + 6, 26);
-    refPlayBtn.setBounds(rx + (bw + bgap) * 1 + 6, btnRowY, bw - 2, 26);
-    refLoopBtn.setBounds(rx + (bw + bgap) * 2 + 4, btnRowY, bw - 2, 26);
-    refMatchBtn.setBounds(rx + (bw + bgap) * 3 + 2, btnRowY, bw, 26);
-    showRefSpecBtn.setBounds(rx + (bw + bgap) * 4 + 2, btnRowY, bw - 2, 26);
-
-    refGainKnob.setBounds(rx + 12, btnRowY + 46, 56, 56);
-    refStatusBoxRect = { rx + 92, btnRowY + 38, cardRefPlayer.getWidth() - 116, 74 };
-
-    // Card 3: Monitor Check
-    const int mx = cardMonitor.getX() + 12;
-    const int my = cardMonitor.getY() + 34;
-    const int mw = cardMonitor.getWidth() - 24;
-
-    // 6 Audition Band buttons (3x2)
-    const int abW = (mw - 10) / 3;
-    for (int i = 0; i < 6; ++i)
+    // Card 1: Loudness & Dynamics
     {
-        const int col = i % 3;
-        const int row = i / 3;
-        auditionBtns[static_cast<size_t>(i)].setBounds(mx + col * (abW + 5), my + row * 28, abW, 24);
+        const int lx = cardLoudness.getX() + 12;
+        const int py = cardLoudness.getY() + 28;
+        const int totalW = cardLoudness.getWidth() - 24;
+        const int gap = 4;
+        const int pw = (totalW - gap * 4) / 5;
+        for (int i = 0; i < 5; ++i)
+            deliveryPresetBtns[static_cast<size_t>(i)].setBounds(lx + i * (pw + gap), py, pw, 19);
+
+        targetLufsKnob.setBounds(cardLoudness.getRight() - 78, cardLoudness.getY() + 72, 56, 56);
+        tpCeilingBtn.setBounds(cardLoudness.getRight() - 86, cardLoudness.getY() + 163, 74, 24);
     }
 
-    // 5 Tonal Target buttons
-    const int ty = my + 74;
-    const int tw = (mw - 16) / 5;
-    for (int i = 0; i < 5; ++i)
-        tonalBtns[static_cast<size_t>(i)].setBounds(mx + i * (tw + 4), ty, tw, 24);
+    // Card 2: Reference Player
+    {
+        const int rx = cardRefPlayer.getX() + 12;
+        const int ry = cardRefPlayer.getY() + 30;
+        const int rw = cardRefPlayer.getWidth() - 24;
+        loadRefBtn.setBounds(rx, ry, 72, 28);
+        refTrackBarRect = { rx + 78, ry, rw - 78, 28 };
 
-    // Bottom Analyzer row: Slope, Speed, Hold
-    const int ay = ty + 42;
-    slopeBtn.setBounds(mx, ay, 96, 26);
-    speedBtn.setBounds(mx + 102, ay, 72, 26);
-    peakHoldBtn.setBounds(mx + 180, ay, mw - 180, 26);
+        // 6 buttons across rw (344 px): REF A/B, PLAY, LOOP, SYNC, MATCH, SPEC
+        const int btnRowY = ry + 34;
+        const int bgap = 4;
+        const int wAb = 62, wPlay = 48, wLoop = 48, wSync = 48, wMatch = 56;
+        const int wSpec = rw - (wAb + wPlay + wLoop + wSync + wMatch + bgap * 5);
+        int bx = rx;
+        refAbBtn.setBounds(bx, btnRowY, wAb, 24);       bx += wAb + bgap;
+        refPlayBtn.setBounds(bx, btnRowY, wPlay, 24);   bx += wPlay + bgap;
+        refLoopBtn.setBounds(bx, btnRowY, wLoop, 24);   bx += wLoop + bgap;
+        refSyncBtn.setBounds(bx, btnRowY, wSync, 24);   bx += wSync + bgap;
+        refMatchBtn.setBounds(bx, btnRowY, wMatch, 24); bx += wMatch + bgap;
+        showRefSpecBtn.setBounds(bx, btnRowY, wSpec, 24);
+
+        // Bottom area: REF GAIN knob on left, Loop A/B strip + Status Box on right
+        refGainKnob.setBounds(rx + 10, btnRowY + 46, 54, 54);
+
+        const int sx = rx + 82;
+        const int sw = rw - 82;
+        const int loopRowY = btnRowY + 30;
+        const int lgap = 4;
+        const int lw = (sw - lgap * 2) / 3;
+        refSetABtn.setBounds(sx, loopRowY, lw, 20);
+        refSetBBtn.setBounds(sx + lw + lgap, loopRowY, lw, 20);
+        refClrLoopBtn.setBounds(sx + (lw + lgap) * 2, loopRowY, sw - (lw + lgap) * 2, 20);
+
+        refStatusBoxRect = { sx, loopRowY + 24, sw, 72 };
+    }
+
+    // Card 3: Monitor Check
+    {
+        const int mx = cardMonitor.getX() + 12;
+        const int my = cardMonitor.getY() + 34;
+        const int mw = cardMonitor.getWidth() - 24;
+
+        // 6 Audition Band buttons (3x2)
+        const int abW = (mw - 10) / 3;
+        for (int i = 0; i < 6; ++i)
+        {
+            const int col = i % 3;
+            const int row = i / 3;
+            auditionBtns[static_cast<size_t>(i)].setBounds(mx + col * (abW + 5), my + row * 28, abW, 24);
+        }
+
+        // 5 Tonal Target buttons
+        const int ty = my + 74;
+        const int tw = (mw - 16) / 5;
+        for (int i = 0; i < 5; ++i)
+            tonalBtns[static_cast<size_t>(i)].setBounds(mx + i * (tw + 4), ty, tw, 24);
+
+        // Bottom Analyzer row: Slope, Speed, Hold, M/S, HIST (total = mw = 258 px)
+        const int ay = ty + 42;
+        const int agap = 4;
+        const int wSlope = 58, wSpeed = 42, wHold = 46, wMs = 42;
+        const int wHist = mw - (wSlope + wSpeed + wHold + wMs + agap * 4);
+        int ax = mx;
+        slopeBtn.setBounds(ax, ay, wSlope, 26);    ax += wSlope + agap;
+        speedBtn.setBounds(ax, ay, wSpeed, 26);    ax += wSpeed + agap;
+        peakHoldBtn.setBounds(ax, ay, wHold, 26);  ax += wHold + agap;
+        msSpecBtn.setBounds(ax, ay, wMs, 26);      ax += wMs + agap;
+        historyBtn.setBounds(ax, ay, wHist, 26);
+    }
 
     if (presetBrowser)
         presetBrowser->setBounds(0, 0, kBaseWidth, kBaseHeight);
@@ -989,18 +1407,19 @@ void NMeterAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawCard(g, cardMonitor,   "MONITOR CHECK",       kEmerald);
 
     // ------------------------------------------------------------------------
-    // Card 1: Loudness & Dynamics Readout Tiles
+    // Card 1: Loudness & Dynamics Readout Tiles (with LRA + TP Ceiling/Overs)
     // ------------------------------------------------------------------------
     const float targetLufs = getParamPlain(processor.getState(), NMeter::params::targetLufs, -14.0f);
     const int lx = cardLoudness.getX() + 12;
-    const int ly = cardLoudness.getY() + 34;
+    const int ly = cardLoudness.getY() + 53;
     const int tileW = 104;
-    const int tileH = 72;
-    const int gap = 8;
+    const int tileH = 65;
+    const int gap = 7;
 
     auto drawTelemetryTile = [&](int col, int row, const juce::String& label,
                                  const juce::String& bigVal, const juce::String& unit,
-                                 juce::Colour valCol, float fontSize = 20.0f)
+                                 juce::Colour valCol, float fontSize = 19.0f,
+                                 juce::Colour unitCol = kTextDim)
     {
         const juce::Rectangle<float> r(static_cast<float>(lx + col * (tileW + gap)),
                                        static_cast<float>(ly + row * (tileH + gap)),
@@ -1011,18 +1430,18 @@ void NMeterAudioProcessorEditor::paint(juce::Graphics& g)
         g.setColour(kCardBorder);
         g.drawRoundedRectangle(r, 5.0f, 1.0f);
 
-        g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
+        g.setFont(juce::Font(juce::FontOptions(8.2f, juce::Font::bold)));
         g.setColour(kTextMuted);
-        g.drawText(label, r.toNearestInt().withHeight(18).translated(0, 4), juce::Justification::centred);
+        g.drawText(label, r.toNearestInt().withHeight(16).translated(0, 3), juce::Justification::centred);
 
         g.setFont(juce::Font(juce::FontOptions(fontSize, juce::Font::bold)));
         g.setColour(valCol);
-        g.drawFittedText(bigVal, r.toNearestInt().reduced(5, 0).withTrimmedTop(20).withHeight(28),
-                         juce::Justification::centred, 1, 0.75f);
+        g.drawFittedText(bigVal, r.toNearestInt().reduced(4, 0).withTrimmedTop(17).withHeight(27),
+                         juce::Justification::centred, 1, 0.72f);
 
-        g.setFont(juce::Font(juce::FontOptions(8.5f)));
-        g.setColour(kTextDim);
-        g.drawText(unit, r.toNearestInt().withTrimmedTop(50).withHeight(14), juce::Justification::centred);
+        g.setFont(juce::Font(juce::FontOptions(8.2f, unitCol == kRedAlert ? juce::Font::bold : juce::Font::plain)));
+        g.setColour(unitCol);
+        g.drawText(unit, r.toNearestInt().withTrimmedTop(46).withHeight(14), juce::Justification::centred);
     };
 
     const float iLufs = latestMeters.integratedLufs;
@@ -1035,22 +1454,28 @@ void NMeterAudioProcessorEditor::paint(juce::Graphics& g)
     }
 
     const float maxTp = latestMeters.maxTruePeakDb;
-    const juce::Colour tpCol = (maxTp > -1.0f) ? kRedAlert : ((maxTp > -2.0f) ? kAmber : kTextMain);
+    const float ceilDb = latestMeters.tpCeilingDb;
+    const juce::Colour tpCol = (maxTp > ceilDb) ? kRedAlert : ((maxTp > ceilDb - 1.0f) ? kAmber : kTextMain);
+    const bool hasOvers = latestMeters.tpOverCount > 0;
+    const juce::String tpSub = hasOvers
+                                   ? (juce::String(latestMeters.tpOverCount) + " OVER" + (latestMeters.tpOverCount == 1 ? "" : "S"))
+                                   : ("4x FIR | 0 OVR");
 
     drawTelemetryTile(0, 0, "MOMENTARY",  fmtLufs(latestMeters.momentaryLufs), "400 ms LUFS", kTextMain);
     drawTelemetryTile(1, 0, "SHORT-TERM", fmtLufs(latestMeters.shortTermLufs), "3.0 s LUFS",  kGold);
-    drawTelemetryTile(2, 0, "INTEGRATED", fmtLufs(iLufs),                      "BS.1770 LUFS", intCol);
+    drawTelemetryTile(2, 0, "INTEGRATED", fmtLufs(iLufs),                      latestMeters.monitoringRef ? "REF BS.1770" : "BS.1770 LUFS", intCol);
 
-    drawTelemetryTile(0, 1, "TRUE PEAK",  fmtDbTile(maxTp),                    "4x dBTP MAX", tpCol);
-    drawTelemetryTile(1, 1, "PLR / DR",   juce::String(latestMeters.plrDb, 1), "dB CREST",    kCyan);
+    drawTelemetryTile(0, 1, "TRUE PEAK",  fmtDbTile(maxTp),                    tpSub, tpCol, 19.0f, hasOvers ? kRedAlert : kTextDim);
+    drawTelemetryTile(1, 1, "LRA / PLR",  juce::String(latestMeters.lraLu, 1) + " LU",
+                      "PLR " + juce::String(latestMeters.plrDb, 1) + " dB", kCyan, 17.5f);
     drawTelemetryTile(2, 1, "RMS L / R",
                       fmtDbTile(latestMeters.rmsL) + " / " + fmtDbTile(latestMeters.rmsR),
-                      "dBFS", kTextMain, 14.0f);
+                      "dBFS", kTextMain, 13.5f);
 
     nbundle::drawKnobReadout(g, targetLufsKnob, "TARGET", juce::String(targetLufs, 1) + " LU");
 
     // ------------------------------------------------------------------------
-    // Card 2: Reference Track OLED Bar & Auto-Match Telemetry
+    // Card 2: Reference Track Interactive Seek & Loop A/B Bar + Telemetry
     // ------------------------------------------------------------------------
     {
         const auto tr = refTrackBarRect.toFloat();
@@ -1061,24 +1486,45 @@ void NMeterAudioProcessorEditor::paint(juce::Graphics& g)
 
         if (latestMeters.refLoaded)
         {
+            const float innerX = tr.getX() + 4.0f;
+            const float innerW = tr.getWidth() - 8.0f;
+
+            // Loop A/B highlighted region
+            if (latestMeters.refLoopRegionActive && latestMeters.refLoopEnd > latestMeters.refLoopStart + 0.005f)
+            {
+                const float ax = innerX + innerW * std::clamp(latestMeters.refLoopStart, 0.0f, 1.0f);
+                const float bx = innerX + innerW * std::clamp(latestMeters.refLoopEnd, 0.0f, 1.0f);
+                g.setColour(kGold.withAlpha(0.16f));
+                g.fillRect(ax, tr.getY() + 2.0f, std::max(2.0f, bx - ax), tr.getHeight() - 4.0f);
+                g.setColour(kGold.withAlpha(0.85f));
+                g.drawVerticalLine(juce::roundToInt(ax), tr.getY() + 2.0f, tr.getBottom() - 2.0f);
+                g.drawVerticalLine(juce::roundToInt(bx), tr.getY() + 2.0f, tr.getBottom() - 2.0f);
+            }
+
             const juce::String trackName = processor.getDsp().getReferenceTrackName();
             const juce::String info = trackName + "  (" + fmtLufs(latestMeters.refLufs) + " LUFS)";
-            g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
+            g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
             g.setColour(kTextMain);
-            g.drawFittedText(info, refTrackBarRect.reduced(8, 2).withTrimmedBottom(4), juce::Justification::centredLeft, 1);
+            g.drawFittedText(info, refTrackBarRect.reduced(8, 2).withTrimmedBottom(6), juce::Justification::centredLeft, 1);
 
-            // Playback progress bar along bottom edge
-            const float progW = (tr.getWidth() - 8.0f) * std::clamp(latestMeters.refProgress, 0.0f, 1.0f);
+            // Interactive scrub / progress bar along bottom edge
+            const float prog = std::clamp(latestMeters.refProgress, 0.0f, 1.0f);
+            const float progW = innerW * prog;
             g.setColour(kSky.withAlpha(0.22f));
-            g.fillRoundedRectangle(tr.getX() + 4.0f, tr.getBottom() - 4.5f, tr.getWidth() - 8.0f, 2.5f, 1.0f);
+            g.fillRoundedRectangle(innerX, tr.getBottom() - 5.5f, innerW, 3.0f, 1.5f);
             g.setColour(kSky);
-            g.fillRoundedRectangle(tr.getX() + 4.0f, tr.getBottom() - 4.5f, std::max(2.0f, progW), 2.5f, 1.0f);
+            g.fillRoundedRectangle(innerX, tr.getBottom() - 5.5f, std::max(2.0f, progW), 3.0f, 1.5f);
+
+            // Playhead needle
+            const float px = innerX + progW;
+            g.setColour(kTextMain.withAlpha(0.9f));
+            g.fillEllipse(px - 2.5f, tr.getBottom() - 6.5f, 5.0f, 5.0f);
         }
         else
         {
-            g.setFont(juce::Font(juce::FontOptions(10.0f)));
+            g.setFont(juce::Font(juce::FontOptions(9.5f)));
             g.setColour(kTextDim);
-            g.drawText("No Reference Loaded (WAV / AIFF / FLAC / MP3)", refTrackBarRect.reduced(8, 0),
+            g.drawText("No Reference Loaded (Click to Seek / Right-Click A-B)", refTrackBarRect.reduced(8, 0),
                        juce::Justification::centredLeft);
         }
 
@@ -1093,26 +1539,28 @@ void NMeterAudioProcessorEditor::paint(juce::Graphics& g)
         g.drawRoundedRectangle(sr, 5.0f, 1.0f);
 
         const bool matchOn = getParamPlain(processor.getState(), NMeter::params::refMatch, 1.0f) > 0.5f;
-        g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
+        g.setFont(juce::Font(juce::FontOptions(8.8f, juce::Font::bold)));
         g.setColour(kTextMuted);
-        g.drawText("ACTIVE SOURCE", refStatusBoxRect.getX() + 10, refStatusBoxRect.getY() + 8, 110, 14, juce::Justification::centredLeft);
+        g.drawText("SOURCE", refStatusBoxRect.getX() + 10, refStatusBoxRect.getY() + 7, 90, 14, juce::Justification::centredLeft);
         g.setColour(latestMeters.monitoringRef ? kSky : kGold);
-        g.drawText(latestMeters.monitoringRef ? "REFERENCE TRACK" : "LIVE MIX",
-                   refStatusBoxRect.getRight() - 126, refStatusBoxRect.getY() + 8, 116, 14, juce::Justification::centredRight);
+        g.drawText(latestMeters.monitoringRef ? "REFERENCE" : "LIVE MIX",
+                   refStatusBoxRect.getRight() - 126, refStatusBoxRect.getY() + 7, 116, 14, juce::Justification::centredRight);
 
         g.setColour(kTextMuted);
-        g.drawText("LOUDNESS MATCH", refStatusBoxRect.getX() + 10, refStatusBoxRect.getY() + 29, 110, 14, juce::Justification::centredLeft);
+        g.drawText("ST MATCH", refStatusBoxRect.getX() + 10, refStatusBoxRect.getY() + 28, 90, 14, juce::Justification::centredLeft);
         g.setColour(matchOn && latestMeters.refLoaded ? kEmerald : kTextDim);
-        const juce::String matchStr = (matchOn && latestMeters.refLoaded)
-                                          ? nbundle::fmtDb(latestMeters.matchDeltaDb, true)
-                                          : (matchOn ? "ARMED" : "OFF");
-        g.drawText(matchStr, refStatusBoxRect.getRight() - 110, refStatusBoxRect.getY() + 29, 100, 14, juce::Justification::centredRight);
+        juce::String matchStr = matchOn ? "ARMED" : "OFF";
+        if (matchOn && latestMeters.refLoaded)
+            matchStr = (latestMeters.monitoringRef ? "LOCK " : "") + nbundle::fmtDb(latestMeters.matchDeltaDb, true);
+        g.drawText(matchStr, refStatusBoxRect.getRight() - 126, refStatusBoxRect.getY() + 28, 116, 14, juce::Justification::centredRight);
 
         g.setColour(kTextMuted);
-        g.drawText("REF INTEGRATED", refStatusBoxRect.getX() + 10, refStatusBoxRect.getY() + 50, 110, 14, juce::Justification::centredLeft);
+        g.drawText("REF ST / INT", refStatusBoxRect.getX() + 10, refStatusBoxRect.getY() + 49, 96, 14, juce::Justification::centredLeft);
         g.setColour(latestMeters.refLoaded ? kSky : kTextDim);
-        g.drawText(latestMeters.refLoaded ? (fmtLufs(latestMeters.refLufs) + " LUFS") : "--",
-                   refStatusBoxRect.getRight() - 110, refStatusBoxRect.getY() + 50, 100, 14, juce::Justification::centredRight);
+        const juce::String refLoudStr = latestMeters.refLoaded
+                                            ? (fmtLufs(latestMeters.refShortTermLufs) + " / " + fmtLufs(latestMeters.refLufs))
+                                            : "--";
+        g.drawText(refLoudStr, refStatusBoxRect.getRight() - 126, refStatusBoxRect.getY() + 49, 116, 14, juce::Justification::centredRight);
     }
 
     // ------------------------------------------------------------------------
@@ -1122,6 +1570,6 @@ void NMeterAudioProcessorEditor::paint(juce::Graphics& g)
         g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
         g.setColour(kTextDim);
         g.drawText("TONAL BALANCE TARGET", cardMonitor.getX() + 12, cardMonitor.getY() + 94, 180, 12, juce::Justification::centredLeft);
-        g.drawText("SPECTRUM SLOPE / SPEED / HOLD", cardMonitor.getX() + 12, cardMonitor.getY() + 136, 220, 12, juce::Justification::centredLeft);
+        g.drawText("SLOPE / SPD / HOLD / M/S / HIST", cardMonitor.getX() + 12, cardMonitor.getY() + 136, 240, 12, juce::Justification::centredLeft);
     }
 }

@@ -4,6 +4,13 @@
 
 namespace NGate
 {
+namespace
+{
+constexpr double kInvSqrt2 = 0.70710678118654752440;
+constexpr double kButterworth4Q1 = 0.5411961001461970;
+constexpr double kButterworth4Q2 = 1.3065629648763766;
+} // namespace
+
 void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
 {
     sr = std::max(8000.0, sampleRate);
@@ -15,8 +22,11 @@ void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
     detRelCoeff = 1.0 - std::exp(-1.0 / (sr * 0.008));  // 8 ms smooth release to prevent zero-crossing chatter
     historyHopSamples = std::max(64, static_cast<int>(std::round(sr / 125.0))); // ~8 ms per history point
 
+    midiOutScratch.ensureSize(1024);
+
     lastScHpfHz = -1.0;
     lastScLpfHz = -1.0;
+    lastScSlope = -1;
     reset();
 }
 
@@ -24,19 +34,30 @@ void Processor::reset() noexcept
 {
     for (auto& dl : lookaheadDelay)
         dl.clear();
-    for (auto& f : scHpfFilter)
-        f.reset();
-    for (auto& f : scLpfFilter)
-        f.reset();
+    for (auto& f : scHpfA) f.reset();
+    for (auto& f : scHpfB) f.reset();
+    for (auto& f : scLpfA) f.reset();
+    for (auto& f : scLpfB) f.reset();
     for (auto& f : dynCloseLpf)
         f.reset();
+    for (auto& ch : gateCh)
+        ch.reset();
+
+    wasHpfActive = false;
+    wasLpfActive = false;
 
     smoothedLookaheadSamples = 0.0;
-    detectorEnv = 0.0;
-    currentGainDb = 0.0;
-    gateState = 0;
-    holdCounter = 0;
     bypassBlend = 1.0;
+    smoothedScListen = 0.0;
+    smoothedDelta = 0.0;
+    smoothedMix = 1.0;
+    smoothedOutGain = 1.0;
+    smoothersInitialized = false;
+
+    midiActiveNoteCount = 0;
+    midiOutNoteActive = false;
+    midiOutLastNote = 36;
+    midiOutScratch.clear();
 
     meterInL = meterInR = 0.0f;
     meterOutL = meterOutR = 0.0f;
@@ -49,7 +70,8 @@ void Processor::reset() noexcept
 
 void Processor::process(juce::AudioBuffer<float>& buffer,
                         juce::AudioProcessorValueTreeState& apvts,
-                        const juce::AudioBuffer<float>* sidechainBuffer) noexcept
+                        const juce::AudioBuffer<float>* sidechainBuffer,
+                        juce::MidiBuffer* midiMessages) noexcept
 {
     const int numCh = buffer.getNumChannels();
     const int numSamples = buffer.getNumSamples();
@@ -74,18 +96,66 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     const double mix       = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kMix, 100.0f)) * 0.01, 0.0, 1.0);
     const double outGain   = nbundle::dsp::dbToLin(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kOutput, 0.0f)));
 
-    if (std::abs(scHpfHz - lastScHpfHz) > 0.5)
+    const double ratio     = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kRatio, 3.0f)), 1.2, 10.0);
+    const double kneeDb    = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kKnee, 0.0f)), 0.0, 18.0);
+    const int scSlope      = std::clamp(nbundle::dsp::loadInt(apvts, params::kScSlope, 1), 0, 1); // 0=12 dB/oct, 1=24 dB/oct
+    const int stereoMode   = std::clamp(nbundle::dsp::loadInt(apvts, params::kStereoMode, 0), 0, params::kStereoModeCount - 1);
+    const bool midiTrigger = nbundle::dsp::loadBool(apvts, params::kMidiTrigger, false);
+    const bool midiOut     = nbundle::dsp::loadBool(apvts, params::kMidiOut, false);
+    const int midiNote     = std::clamp(nbundle::dsp::loadInt(apvts, params::kMidiNote, 36), 0, 127);
+
+    const bool sc24dB = (scSlope == 1);
+    const bool hpfActive = (scHpfHz > 21.0);
+    const bool lpfActive = (scLpfHz < 19500.0);
+
+    if (std::abs(scHpfHz - lastScHpfHz) > 0.5 || scSlope != lastScSlope)
     {
         lastScHpfHz = scHpfHz;
-        for (auto& f : scHpfFilter)
-            f.setHighpass(sr, scHpfHz, 0.70710678);
+        for (int c = 0; c < 2; ++c)
+        {
+            if (sc24dB)
+            {
+                scHpfA[static_cast<size_t>(c)].setHighpass(sr, scHpfHz, kButterworth4Q1);
+                scHpfB[static_cast<size_t>(c)].setHighpass(sr, scHpfHz, kButterworth4Q2);
+            }
+            else
+            {
+                scHpfA[static_cast<size_t>(c)].setHighpass(sr, scHpfHz, kInvSqrt2);
+                scHpfB[static_cast<size_t>(c)].setUnity();
+            }
+        }
     }
-    if (std::abs(scLpfHz - lastScLpfHz) > 0.5)
+    if (std::abs(scLpfHz - lastScLpfHz) > 0.5 || scSlope != lastScSlope)
     {
         lastScLpfHz = scLpfHz;
-        for (auto& f : scLpfFilter)
-            f.setLowpass(sr, scLpfHz, 0.70710678);
+        for (int c = 0; c < 2; ++c)
+        {
+            if (sc24dB)
+            {
+                scLpfA[static_cast<size_t>(c)].setLowpass(sr, scLpfHz, kButterworth4Q1);
+                scLpfB[static_cast<size_t>(c)].setLowpass(sr, scLpfHz, kButterworth4Q2);
+            }
+            else
+            {
+                scLpfA[static_cast<size_t>(c)].setLowpass(sr, scLpfHz, kInvSqrt2);
+                scLpfB[static_cast<size_t>(c)].setUnity();
+            }
+        }
     }
+    lastScSlope = scSlope;
+
+    if (!hpfActive && wasHpfActive)
+    {
+        for (auto& f : scHpfA) f.reset();
+        for (auto& f : scHpfB) f.reset();
+    }
+    if (!lpfActive && wasLpfActive)
+    {
+        for (auto& f : scLpfA) f.reset();
+        for (auto& f : scLpfB) f.reset();
+    }
+    wasHpfActive = hpfActive;
+    wasLpfActive = lpfActive;
 
     const bool hasExtSc = extScReq && (sidechainBuffer != nullptr)
                           && (sidechainBuffer->getNumChannels() > 0)
@@ -103,15 +173,189 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                                         : std::clamp(-rawRange, 0.0, 18.0);
 
     const double bypassTarget = power ? 1.0 : 0.0;
-    const double bypassCoeff = 1.0 - std::exp(-1.0 / (sr * 0.005));
+    const double scListenTarget = scListen ? 1.0 : 0.0;
+    const double deltaTarget = delta ? 1.0 : 0.0;
+    const double smoothCoeff = 1.0 - std::exp(-1.0 / (sr * 0.005)); // 5 ms click-free smoothing
     const double lookSmoothCoeff = 1.0 - std::exp(-1.0 / (sr * 0.015));
+
+    if (!smoothersInitialized)
+    {
+        bypassBlend = bypassTarget;
+        smoothedScListen = scListenTarget;
+        smoothedDelta = deltaTarget;
+        smoothedMix = mix;
+        smoothedOutGain = outGain;
+        smoothedLookaheadSamples = targetLookSamples;
+        smoothersInitialized = true;
+    }
+
+    midiOutScratch.clear();
+    if (!midiOut && midiOutNoteActive && midiMessages != nullptr)
+    {
+        midiOutScratch.addEvent(juce::MidiMessage::noteOff(1, midiOutLastNote), 0);
+        midiOutNoteActive = false;
+    }
+
+    const bool hasMidiIn = (midiMessages != nullptr) && !midiMessages->isEmpty();
+    auto midiIt  = hasMidiIn ? midiMessages->cbegin() : midiOutScratch.cbegin();
+    auto midiEnd = hasMidiIn ? midiMessages->cend()   : midiOutScratch.cend();
+
+    auto updateGateChannel = [&](GateChannelState& ch, double detAbs, bool midiOpen) noexcept -> double
+    {
+        const double detC = (detAbs > ch.detectorEnv) ? detAttCoeff : detRelCoeff;
+        ch.detectorEnv += detC * (detAbs - ch.detectorEnv);
+
+        const double keyDb = std::clamp(nbundle::dsp::linToDb(ch.detectorEnv), -96.0, 12.0);
+        double targetGainDb = 0.0;
+
+        if (midiTrigger)
+        {
+            if (midiOpen)
+            {
+                ch.gateState = 1;
+                ch.holdCounter = holdSamples;
+            }
+            else if (ch.gateState == 1 || ch.gateState == 2)
+            {
+                if (ch.holdCounter > 0)
+                {
+                    --ch.holdCounter;
+                    ch.gateState = 2;
+                }
+                else
+                {
+                    ch.gateState = 0;
+                }
+            }
+
+            if (mode == params::kDuckGate)
+                targetGainDb = (ch.gateState != 0) ? rangeFloorDb : 0.0;
+            else if (mode == params::kUpwardExp)
+                targetGainDb = (ch.gateState != 0) ? upwardMaxBoostDb : 0.0;
+            else
+                targetGainDb = (ch.gateState != 0) ? 0.0 : rangeFloorDb;
+        }
+        else if (mode == params::kUpwardExp)
+        {
+            const double slope = 1.0 - (1.0 / ratio);
+            const double d = threshDb - keyDb; // positive when below threshold
+            double rawBoost = 0.0;
+            if (kneeDb <= 0.01)
+            {
+                rawBoost = (d > 0.0) ? (d * slope) : 0.0;
+            }
+            else
+            {
+                const double halfK = 0.5 * kneeDb;
+                if (d <= -halfK)
+                    rawBoost = 0.0;
+                else if (d >= halfK)
+                    rawBoost = d * slope;
+                else
+                {
+                    const double u = d + halfK;
+                    rawBoost = slope * (u * u) / (2.0 * kneeDb);
+                }
+            }
+
+            if (keyDb > -75.0 && rawBoost > 0.0)
+            {
+                double boost = std::min(upwardMaxBoostDb, rawBoost);
+                if (keyDb < -65.0)
+                    boost *= std::clamp((keyDb + 75.0) / 10.0, 0.0, 1.0);
+                targetGainDb = boost;
+                ch.gateState = 1; // BOOST / ACTIVE
+            }
+            else
+            {
+                targetGainDb = 0.0;
+                ch.gateState = (keyDb >= threshDb) ? 1 : 0;
+            }
+        }
+        else
+        {
+            if (keyDb >= threshDb)
+            {
+                ch.gateState = 1; // OPEN
+                ch.holdCounter = holdSamples;
+            }
+            else if (ch.gateState == 1 || ch.gateState == 2)
+            {
+                if (keyDb >= closeThreshDb)
+                {
+                    ch.gateState = 1; // Inside hysteresis window: stay open
+                    ch.holdCounter = holdSamples;
+                }
+                else if (ch.holdCounter > 0)
+                {
+                    --ch.holdCounter;
+                    ch.gateState = 2; // HOLD
+                }
+                else
+                {
+                    ch.gateState = 0; // CLOSED
+                }
+            }
+
+            if (mode == params::kGate)
+            {
+                targetGainDb = (ch.gateState != 0) ? 0.0 : rangeFloorDb;
+            }
+            else if (mode == params::kExpander)
+            {
+                if (ch.gateState != 0)
+                {
+                    targetGainDb = 0.0;
+                }
+                else
+                {
+                    const double below = std::max(0.0, closeThreshDb - keyDb);
+                    const double slope = ratio - 1.0;
+                    double attenDb = 0.0;
+                    if (kneeDb <= 0.01)
+                    {
+                        attenDb = -below * slope;
+                    }
+                    else if (below < kneeDb)
+                    {
+                        attenDb = -slope * (below * below) / (2.0 * kneeDb);
+                    }
+                    else
+                    {
+                        attenDb = -slope * (below - 0.5 * kneeDb);
+                    }
+                    targetGainDb = std::max(rangeFloorDb, attenDb);
+                }
+            }
+            else // params::kDuckGate
+            {
+                targetGainDb = (ch.gateState != 0) ? rangeFloorDb : 0.0;
+            }
+        }
+
+        // Ballistics
+        double envCoeff = relCoeff;
+        if (mode == params::kDuckGate)
+            envCoeff = (targetGainDb < ch.currentGainDb) ? attCoeff : relCoeff;
+        else
+            envCoeff = (targetGainDb > ch.currentGainDb) ? attCoeff : relCoeff;
+
+        ch.currentGainDb += envCoeff * (targetGainDb - ch.currentGainDb);
+        return keyDb;
+    };
+
+    const bool isStereo = (numCh > 1);
+    const bool isDualMono = isStereo && (stereoMode == params::kDualMono);
+    const bool isMidSide = isStereo && (stereoMode == params::kMidSide);
 
     float maxInL = 0.0f, maxInR = 0.0f;
     float maxOutL = 0.0f, maxOutR = 0.0f;
     double lastKeyDb = -72.0;
+    double lastDisplayGainDb = 0.0;
+    int lastDisplayState = 0;
 
     float* ch0 = buffer.getWritePointer(0);
-    float* ch1 = (numCh > 1) ? buffer.getWritePointer(1) : nullptr;
+    float* ch1 = isStereo ? buffer.getWritePointer(1) : nullptr;
     const float* sc0 = hasExtSc ? sidechainBuffer->getReadPointer(0) : ch0;
     const float* sc1 = hasExtSc
                            ? ((sidechainBuffer->getNumChannels() > 1) ? sidechainBuffer->getReadPointer(1) : sc0)
@@ -119,7 +363,28 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
 
     for (int i = 0; i < numSamples; ++i)
     {
-        bypassBlend += bypassCoeff * (bypassTarget - bypassBlend);
+        // Process sample-accurate incoming MIDI triggers
+        if (hasMidiIn)
+        {
+            while (midiIt != midiEnd && (*midiIt).samplePosition <= i)
+            {
+                const auto msg = (*midiIt).getMessage();
+                if (msg.isNoteOn())
+                    ++midiActiveNoteCount;
+                else if (msg.isNoteOff())
+                    midiActiveNoteCount = std::max(0, midiActiveNoteCount - 1);
+                else if (msg.isAllNotesOff() || msg.isAllSoundOff())
+                    midiActiveNoteCount = 0;
+                ++midiIt;
+            }
+        }
+        const bool midiOpen = (midiActiveNoteCount > 0);
+
+        bypassBlend              += smoothCoeff * (bypassTarget - bypassBlend);
+        smoothedScListen         += smoothCoeff * (scListenTarget - smoothedScListen);
+        smoothedDelta            += smoothCoeff * (deltaTarget - smoothedDelta);
+        smoothedMix              += smoothCoeff * (mix - smoothedMix);
+        smoothedOutGain          += smoothCoeff * (outGain - smoothedOutGain);
         smoothedLookaheadSamples += lookSmoothCoeff * (targetLookSamples - smoothedLookaheadSamples);
 
         const double inL = static_cast<double>(ch0[i]);
@@ -130,135 +395,159 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
 
         // Write main audio into lookahead delay lines
         lookaheadDelay[0].write(inL);
-        if (numCh > 1)
+        if (isStereo)
             lookaheadDelay[1].write(inR);
 
         const double dryL = lookaheadDelay[0].readLinear(smoothedLookaheadSamples);
-        const double dryR = (numCh > 1) ? lookaheadDelay[1].readLinear(smoothedLookaheadSamples) : dryL;
+        const double dryR = isStereo ? lookaheadDelay[1].readLinear(smoothedLookaheadSamples) : dryL;
 
-        // Sidechain filtering (un-delayed key)
-        const double rawKeyL = static_cast<double>(sc0[i]);
-        const double rawKeyR = static_cast<double>(sc1[i]);
-        const double filtKeyL = scLpfFilter[0].process(scHpfFilter[0].process(rawKeyL));
-        const double filtKeyR = scLpfFilter[1].process(scHpfFilter[1].process(rawKeyR));
+        // Sidechain filtering (un-delayed key, 12 or 24 dB/oct Butterworth, true bypass at extremes)
+        double filtKeyL = static_cast<double>(sc0[i]);
+        double filtKeyR = static_cast<double>(sc1[i]);
+        if (hpfActive)
+        {
+            filtKeyL = scHpfA[0].process(filtKeyL);
+            filtKeyR = scHpfA[1].process(filtKeyR);
+            if (sc24dB)
+            {
+                filtKeyL = scHpfB[0].process(filtKeyL);
+                filtKeyR = scHpfB[1].process(filtKeyR);
+            }
+        }
+        if (lpfActive)
+        {
+            filtKeyL = scLpfA[0].process(filtKeyL);
+            filtKeyR = scLpfA[1].process(filtKeyR);
+            if (sc24dB)
+            {
+                filtKeyL = scLpfB[0].process(filtKeyL);
+                filtKeyR = scLpfB[1].process(filtKeyR);
+            }
+        }
 
-        const double detAbs = std::max(std::abs(filtKeyL), std::abs(filtKeyR));
-        const double detC = (detAbs > detectorEnv) ? detAttCoeff : detRelCoeff;
-        detectorEnv += detC * (detAbs - detectorEnv);
+        double wetL = dryL;
+        double wetR = dryR;
+        double keyDb = -72.0;
+        double dispGainDb = 0.0;
+        int dispState = 0;
 
-        const double keyDb = std::clamp(nbundle::dsp::linToDb(detectorEnv), -96.0, 12.0);
+        auto applyDynClose = [&](double x, double gainLin, OnePoleLpf& lpf) noexcept -> double
+        {
+            if (dynClose > 1.0e-4)
+            {
+                const double closeAmount = std::clamp((1.0 - std::clamp(gainLin, 0.0, 1.0)) * dynClose, 0.0, 1.0);
+                const double fc = std::clamp(20000.0 * std::pow(600.0 / 20000.0, closeAmount), 20.0, sr * 0.45);
+                const double lpfCoeff = 1.0 - std::exp(-nbundle::dsp::kTwoPi * fc / sr);
+                return lpf.process(x, lpfCoeff);
+            }
+            lpf.z1 = x;
+            return x;
+        };
+
+        if (isMidSide)
+        {
+            const double dryM = (dryL + dryR) * kInvSqrt2;
+            const double dryS = (dryL - dryR) * kInvSqrt2;
+            const double keyM = (filtKeyL + filtKeyR) * kInvSqrt2;
+            const double keyS = (filtKeyL - filtKeyR) * kInvSqrt2;
+
+            const double keyDbM = updateGateChannel(gateCh[0], std::abs(keyM), midiOpen);
+            const double keyDbS = updateGateChannel(gateCh[1], std::abs(keyS), midiOpen);
+
+            const double gainLinM = nbundle::dsp::dbToLin(gateCh[0].currentGainDb);
+            const double gainLinS = nbundle::dsp::dbToLin(gateCh[1].currentGainDb);
+
+            const double outM = applyDynClose(dryM, gainLinM, dynCloseLpf[0]) * gainLinM;
+            const double outS = applyDynClose(dryS, gainLinS, dynCloseLpf[1]) * gainLinS;
+
+            wetL = (outM + outS) * kInvSqrt2 * smoothedOutGain;
+            wetR = (outM - outS) * kInvSqrt2 * smoothedOutGain;
+
+            keyDb = std::max(keyDbM, keyDbS);
+            dispGainDb = 0.5 * (gateCh[0].currentGainDb + gateCh[1].currentGainDb);
+            dispState = (gateCh[0].gateState == 1 || gateCh[1].gateState == 1)
+                            ? 1
+                            : std::max(gateCh[0].gateState, gateCh[1].gateState);
+        }
+        else if (isDualMono)
+        {
+            const double keyDbL = updateGateChannel(gateCh[0], std::abs(filtKeyL), midiOpen);
+            const double keyDbR = updateGateChannel(gateCh[1], std::abs(filtKeyR), midiOpen);
+
+            const double gainLinL = nbundle::dsp::dbToLin(gateCh[0].currentGainDb);
+            const double gainLinR = nbundle::dsp::dbToLin(gateCh[1].currentGainDb);
+
+            const double filteredL = applyDynClose(dryL, gainLinL, dynCloseLpf[0]);
+            const double filteredR = applyDynClose(dryR, gainLinR, dynCloseLpf[1]);
+
+            wetL = filteredL * gainLinL * smoothedOutGain;
+            wetR = filteredR * gainLinR * smoothedOutGain;
+
+            keyDb = std::max(keyDbL, keyDbR);
+            dispGainDb = 0.5 * (gateCh[0].currentGainDb + gateCh[1].currentGainDb);
+            dispState = (gateCh[0].gateState == 1 || gateCh[1].gateState == 1)
+                            ? 1
+                            : std::max(gateCh[0].gateState, gateCh[1].gateState);
+        }
+        else // LINKED (or mono)
+        {
+            const double detAbs = isStereo ? std::max(std::abs(filtKeyL), std::abs(filtKeyR)) : std::abs(filtKeyL);
+            keyDb = updateGateChannel(gateCh[0], detAbs, midiOpen);
+            gateCh[1] = gateCh[0];
+
+            const double gainLin = nbundle::dsp::dbToLin(gateCh[0].currentGainDb);
+            const double filteredL = applyDynClose(dryL, gainLin, dynCloseLpf[0]);
+            const double filteredR = isStereo ? applyDynClose(dryR, gainLin, dynCloseLpf[1]) : filteredL;
+
+            wetL = filteredL * gainLin * smoothedOutGain;
+            wetR = filteredR * gainLin * smoothedOutGain;
+
+            dispGainDb = gateCh[0].currentGainDb;
+            dispState = gateCh[0].gateState;
+        }
+
         lastKeyDb = keyDb;
+        lastDisplayGainDb = dispGainDb;
+        lastDisplayState = dispState;
 
-        // Gate / Expander state machine
-        double targetGainDb = 0.0;
-
-        if (mode == params::kUpwardExp)
+        // Sample-accurate MIDI Note Output on gate open/close
+        if (midiOut && midiMessages != nullptr)
         {
-            if (keyDb < threshDb && keyDb > -75.0)
+            const bool isGateOpen = (dispState != 0);
+            if (isGateOpen && !midiOutNoteActive)
             {
-                const double below = threshDb - keyDb;
-                double boost = std::min(upwardMaxBoostDb, below * 0.65);
-                if (keyDb < -65.0)
-                    boost *= std::clamp((keyDb + 75.0) / 10.0, 0.0, 1.0);
-                targetGainDb = boost;
-                gateState = 1; // BOOST / ACTIVE
+                const double normVel = std::clamp((keyDb + 48.0) / 48.0, 0.0, 1.0);
+                const int vel = std::clamp(static_cast<int>(std::lround(40.0 + normVel * 87.0)), 1, 127);
+                midiOutScratch.addEvent(juce::MidiMessage::noteOn(1, midiNote, static_cast<juce::uint8>(vel)), i);
+                midiOutNoteActive = true;
+                midiOutLastNote = midiNote;
             }
-            else
+            else if (!isGateOpen && midiOutNoteActive)
             {
-                targetGainDb = 0.0;
-                gateState = (keyDb >= threshDb) ? 1 : 0;
+                midiOutScratch.addEvent(juce::MidiMessage::noteOff(1, midiOutLastNote), i);
+                midiOutNoteActive = false;
             }
-        }
-        else
-        {
-            if (keyDb >= threshDb)
+            else if (midiOutNoteActive && midiNote != midiOutLastNote)
             {
-                gateState = 1; // OPEN
-                holdCounter = holdSamples;
-            }
-            else if (gateState == 1 || gateState == 2)
-            {
-                if (keyDb >= closeThreshDb)
-                {
-                    gateState = 1; // Inside hysteresis window: stay open
-                    holdCounter = holdSamples;
-                }
-                else if (holdCounter > 0)
-                {
-                    --holdCounter;
-                    gateState = 2; // HOLD
-                }
-                else
-                {
-                    gateState = 0; // CLOSED
-                }
-            }
-
-            if (mode == params::kGate)
-            {
-                targetGainDb = (gateState != 0) ? 0.0 : rangeFloorDb;
-            }
-            else if (mode == params::kExpander)
-            {
-                if (gateState != 0)
-                {
-                    targetGainDb = 0.0;
-                }
-                else
-                {
-                    const double below = std::max(0.0, closeThreshDb - keyDb);
-                    targetGainDb = std::max(rangeFloorDb, -below * 2.0); // 3:1 downward expansion
-                }
-            }
-            else // params::kDuckGate
-            {
-                targetGainDb = (gateState != 0) ? rangeFloorDb : 0.0;
+                midiOutScratch.addEvent(juce::MidiMessage::noteOff(1, midiOutLastNote), i);
+                const double normVel = std::clamp((keyDb + 48.0) / 48.0, 0.0, 1.0);
+                const int vel = std::clamp(static_cast<int>(std::lround(40.0 + normVel * 87.0)), 1, 127);
+                midiOutScratch.addEvent(juce::MidiMessage::noteOn(1, midiNote, static_cast<juce::uint8>(vel)), i);
+                midiOutLastNote = midiNote;
             }
         }
 
-        // Ballistics
-        double envCoeff = relCoeff;
-        if (mode == params::kDuckGate)
-            envCoeff = (targetGainDb < currentGainDb) ? attCoeff : relCoeff;
-        else
-            envCoeff = (targetGainDb > currentGainDb) ? attCoeff : relCoeff;
+        const double gatedL = dryL * (1.0 - smoothedMix) + wetL * smoothedMix;
+        const double gatedR = dryR * (1.0 - smoothedMix) + wetR * smoothedMix;
 
-        currentGainDb += envCoeff * (targetGainDb - currentGainDb);
+        // Click-free smoothed Delta and SC Listen crossfades
+        const double deltaL = dryL - gatedL;
+        const double deltaR = dryR - gatedR;
+        double procL = gatedL + smoothedDelta * (deltaL - gatedL);
+        double procR = gatedR + smoothedDelta * (deltaR - gatedR);
 
-        const double gainLin = nbundle::dsp::dbToLin(currentGainDb);
-
-        double filteredL = dryL;
-        double filteredR = dryR;
-        if (dynClose > 1.0e-4)
-        {
-            const double closeAmount = std::clamp((1.0 - std::clamp(gainLin, 0.0, 1.0)) * dynClose, 0.0, 1.0);
-            const double fc = std::clamp(20000.0 * std::pow(600.0 / 20000.0, closeAmount), 20.0, sr * 0.45);
-            const double lpfCoeff = 1.0 - std::exp(-nbundle::dsp::kTwoPi * fc / sr);
-            filteredL = dynCloseLpf[0].process(dryL, lpfCoeff);
-            filteredR = dynCloseLpf[1].process(dryR, lpfCoeff);
-        }
-        else
-        {
-            dynCloseLpf[0].z1 = dryL;
-            dynCloseLpf[1].z1 = dryR;
-        }
-
-        const double wetL = filteredL * gainLin * outGain;
-        const double wetR = filteredR * gainLin * outGain;
-
-        double procL = dryL * (1.0 - mix) + wetL * mix;
-        double procR = dryR * (1.0 - mix) + wetR * mix;
-
-        if (scListen)
-        {
-            procL = filtKeyL;
-            procR = filtKeyR;
-        }
-        else if (delta)
-        {
-            procL = dryL - procL;
-            procR = dryR - procR;
-        }
+        procL = procL + smoothedScListen * (filtKeyL - procL);
+        procR = procR + smoothedScListen * (filtKeyR - procR);
 
         const double outL = dryL * (1.0 - bypassBlend) + procL * bypassBlend;
         const double outR = dryR * (1.0 - bypassBlend) + procR * bypassBlend;
@@ -280,7 +569,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             historyRing[w % static_cast<uint32_t>(kHistorySize)] = {
                 std::clamp(blockInPeak, 0.0f, 1.0f),
                 std::clamp(blockOutPeak, 0.0f, 1.0f),
-                static_cast<float>(currentGainDb),
+                static_cast<float>(dispGainDb),
                 static_cast<float>(keyDb)
             };
             historyWriteIdx.store(w + 1, std::memory_order_release);
@@ -288,6 +577,25 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             blockOutPeak = 0.0f;
         }
     }
+
+    // Consume any remaining MIDI events whose samplePosition >= numSamples
+    if (hasMidiIn)
+    {
+        while (midiIt != midiEnd)
+        {
+            const auto msg = (*midiIt).getMessage();
+            if (msg.isNoteOn())
+                ++midiActiveNoteCount;
+            else if (msg.isNoteOff())
+                midiActiveNoteCount = std::max(0, midiActiveNoteCount - 1);
+            else if (msg.isAllNotesOff() || msg.isAllSoundOff())
+                midiActiveNoteCount = 0;
+            ++midiIt;
+        }
+    }
+
+    if (midiMessages != nullptr && !midiOutScratch.isEmpty())
+        midiMessages->addEvents(midiOutScratch, 0, numSamples, 0);
 
     const float meterDecay = 0.85f;
     meterInL  = std::max(maxInL,  meterInL  * meterDecay);
@@ -299,10 +607,10 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     atomicInRDb.store(static_cast<float>(nbundle::dsp::linToDb(meterInR)), std::memory_order_relaxed);
     atomicOutLDb.store(static_cast<float>(nbundle::dsp::linToDb(meterOutL)), std::memory_order_relaxed);
     atomicOutRDb.store(static_cast<float>(nbundle::dsp::linToDb(meterOutR)), std::memory_order_relaxed);
-    atomicGrDb.store(static_cast<float>(std::abs(currentGainDb)), std::memory_order_relaxed);
-    atomicSignedGainDb.store(static_cast<float>(currentGainDb), std::memory_order_relaxed);
+    atomicGrDb.store(static_cast<float>(std::abs(lastDisplayGainDb)), std::memory_order_relaxed);
+    atomicSignedGainDb.store(static_cast<float>(lastDisplayGainDb), std::memory_order_relaxed);
     atomicKeyDb.store(static_cast<float>(lastKeyDb), std::memory_order_relaxed);
-    atomicGateState.store(gateState, std::memory_order_relaxed);
+    atomicGateState.store(lastDisplayState, std::memory_order_relaxed);
     atomicScListen.store(scListen, std::memory_order_relaxed);
     atomicExtScActive.store(hasExtSc, std::memory_order_relaxed);
     atomicDelta.store(delta, std::memory_order_relaxed);

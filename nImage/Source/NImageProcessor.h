@@ -20,10 +20,13 @@ struct MeterSnapshot
     float outRDb { -72.0f };
     float overallCorr { 1.0f };
     float dynReduction { 0.0f };
+    float autoGainDb { 0.0f };
     std::array<float, 3> bandCorr { 1.0f, 1.0f, 1.0f };
     std::array<float, 3> bandWidth { 0.0f, 0.0f, 0.0f };
+    std::array<float, 3> bandCorrGuardGr { 0.0f, 0.0f, 0.0f };
     std::array<float, kGoniometerPoints> gonioX {};
     std::array<float, kGoniometerPoints> gonioY {};
+    int gonioWriteIdx { 0 };
     std::array<std::array<float, kHistorySize>, 3> bandWidthHistory {};
 };
 
@@ -84,20 +87,39 @@ private:
 
     // Parameter smoothers
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smStereoize;
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smHaasBlend;
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smDynWidth;
     std::array<juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear>, 3> smWidth;
     std::array<juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear>, 3> smPan;
     std::array<juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear>, 3> smSoloGain;
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smOutGain;
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smMonLL, smMonLR, smMonRL, smMonRR;
+    bool firstBlockAfterReset { true };
 
-    // Dynamic / Transient-Safe Width detector state
-    double fastEnv { 0.0 };
-    double slowEnv { 0.0 };
-    double dynGainEnv { 0.0 };
+    // Per-band Dynamic / Transient-Safe Width detector state
+    std::array<double, 3> fastEnv {};
+    std::array<double, 3> slowEnv {};
+    std::array<double, 3> dynGainEnv {};
     double fastEnvCoeff { 0.02 };
     double slowEnvCoeff { 0.001 };
     double dynAttCoeff { 0.1 };
     double dynRelCoeff { 0.005 };
+
+    // Per-band Correlation Guard (Auto Phase-Safe) state
+    std::array<double, 3> cgNum {}, cgL2 {}, cgR2 {}, cgM2 {}, cgS2 {};
+    std::array<double, 3> cgGainEnv { 1.0, 1.0, 1.0 };
+    double cgDetCoeff { 0.001 };
+    double cgAttCoeff { 0.01 };
+    double cgRelCoeff { 0.0005 };
+
+    // K-weighted RMS Auto-Gain state
+    nbundle::dsp::Biquad64 agInShelfL, agInShelfR, agInHpL, agInHpR;
+    nbundle::dsp::Biquad64 agOutShelfL, agOutShelfR, agOutHpL, agOutHpR;
+    double agInPow { 0.0 };
+    double agOutPow { 0.0 };
+    double agGainEnv { 1.0 };
+    double agEnvCoeff { 0.0001 };
+    double agGainCoeff { 0.0002 };
 
     // Metering state (audio thread)
     double corrEnvNum { 0.0 }, corrEnvL2 { 0.0 }, corrEnvR2 { 0.0 };
@@ -110,12 +132,15 @@ private:
     std::atomic<float> atOutRDb { -72.0f };
     std::atomic<float> atOverallCorr { 1.0f };
     std::atomic<float> atDynReduction { 0.0f };
+    std::atomic<float> atAutoGainDb { 0.0f };
     std::array<std::atomic<float>, 3> atBandCorr {};
     std::array<std::atomic<float>, 3> atBandWidth {};
+    std::array<std::atomic<float>, 3> atBandCorrGuardGr {};
 
     // Goniometer ring buffer
     std::array<std::atomic<float>, kGoniometerPoints> atGonioX {};
     std::array<std::atomic<float>, kGoniometerPoints> atGonioY {};
+    std::atomic<int> atGonioWriteIdx { 0 };
     int gonioDecimCounter { 0 };
     int gonioWriteIdx { 0 };
 

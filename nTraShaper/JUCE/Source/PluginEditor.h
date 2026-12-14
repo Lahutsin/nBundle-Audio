@@ -64,6 +64,7 @@ private:
     juce::TextButton slotBBtn { "B" };
     juce::TextButton undoBtn { "UNDO" };
     juce::TextButton redoBtn { "REDO" };
+    juce::ToggleButton extScBtn { "EXT SC" };
     juce::ToggleButton lookaheadBtn { "LOOK" };
     juce::ToggleButton deltaBtn { "DELTA" };
     juce::ToggleButton clipBtn { "CLIP" };
@@ -79,11 +80,15 @@ private:
     std::array<juce::Rectangle<int>, NTraShaper::params::kNumBands> bandCardRects;
     juce::Rectangle<int> outputCardRect;
 
-    // Crossover & Mode controls
+    // Crossover, Channel Mode & Detection controls
     std::array<juce::TextButton, NTraShaper::params::kModeCount> modeBtns;
+    std::array<juce::TextButton, NTraShaper::params::kChannelModeCount> chModeBtns;
     juce::Slider lowXoverSlider;
     juce::Slider highXoverSlider;
     juce::Slider speedSlider;
+    juce::Slider sustainSpeedSlider;
+    juce::Slider scHpfSlider;
+    juce::Slider scLpfSlider;
 
     // Per-band controls (Low / Mid / High)
     struct BandControls
@@ -104,12 +109,13 @@ private:
 
     // Output controls
     juce::Slider mixSlider;
+    juce::Slider clipCeilingSlider;
     juce::Slider outputSlider;
 
     // APVTS attachments
-    std::unique_ptr<ButtonAttachment> powerAtt, lookaheadAtt, deltaAtt, clipAtt, autoAtt;
-    std::unique_ptr<SliderAttachment> lowXoverAtt, highXoverAtt, speedAtt;
-    std::unique_ptr<SliderAttachment> mixAtt, outputAtt;
+    std::unique_ptr<ButtonAttachment> powerAtt, extScAtt, lookaheadAtt, deltaAtt, clipAtt, autoAtt;
+    std::unique_ptr<SliderAttachment> lowXoverAtt, highXoverAtt, speedAtt, sustainSpeedAtt, scHpfAtt, scLpfAtt;
+    std::unique_ptr<SliderAttachment> mixAtt, clipCeilingAtt, outputAtt;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NTraShaperAudioProcessorEditor)
 };

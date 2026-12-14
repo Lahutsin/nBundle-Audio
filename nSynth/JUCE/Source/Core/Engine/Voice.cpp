@@ -543,10 +543,17 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
             const int s = matrix.activeSlots[(size_t) k];
             if (matrix.slotOnLayer[(size_t) s])
                 continue;
-            const auto src = (ModSource) matrix.slots[(size_t) s].source;
+            const auto& slot = matrix.slots[(size_t) s];
+            const auto src = (ModSource) slot.source;
             if (src == ModSource::dds2 || (lfo1Hf && src == ModSource::lfo1))
                 audioRateMod = true;
-            const int destination = matrix.slots[(size_t) s].destination;
+            if (slot.viaSource >= 0)
+            {
+                const auto vsrc = (ModSource) slot.viaSource;
+                if (vsrc == ModSource::dds2 || (lfo1Hf && vsrc == ModSource::lfo1))
+                    audioRateMod = true;
+            }
+            const int destination = slot.destination;
             auto& position = destinationPosition[(size_t) destination];
             if (position < 0)
             {
@@ -593,6 +600,8 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
     d1s.altA = p.altA;
     d1s.altB = p.altB;
     d1s.mirrorDetune = side == Side::right;
+    d1s.waveScan = p.dds1WaveScan;
+    d1s.warpMode = p.dds1WarpMode;
 
     // The LFO1 rate (a pow() per sample) is only recomputed when its fader moves.
     const auto lfo1Wave = p.lfo1Wave;
@@ -676,7 +685,7 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
             for (int k = 0; k < slotCount; ++k)
             {
                 const auto& slot = matrix.slots[slotList[(size_t) k]];
-                offsets[(size_t) slotDestination[(size_t) k]] += slot.shape (modSources[(size_t) slot.source]) * slot.amount;
+                offsets[(size_t) slotDestination[(size_t) k]] += slot.evaluate (modSources.data());
             }
             for (int d = 0; d < destinationCount; ++d)
                 *destinationField[(size_t) d] = destinationRange[(size_t) d]->convertFrom0to1 (
@@ -776,6 +785,7 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
         const float detune = sDetune.next (e.pwDetune, smooth);
         d1s.detune = detune;
         d1s.morph = juce::jlimit (0.0f, 1.0f, morph + analog * 0.012f * tolerance.cutoff);
+        d1s.warp = sWarp.next (juce::jlimit (-1.0f, 1.0f, e.dds1Warp), smooth);
         const float pulseWidth = juce::jlimit (0.02f, 0.98f, 0.5f - 0.45f * (detune + pwm) + analog * 0.015f * tolerance.cutoff);
 
         const float cross = sCross.next (juce::jlimit (0.0f, 1.0f, e.crossMod), smooth);

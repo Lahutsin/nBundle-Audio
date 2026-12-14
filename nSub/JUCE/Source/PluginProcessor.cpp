@@ -22,12 +22,14 @@ void NSubAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
         2
     };
     dsp.prepare(spec);
+    safetyGuard.prepare(sampleRate);
     setLatencySamples(dsp.getLatencySamples());
 }
 
 void NSubAudioProcessor::releaseResources()
 {
     dsp.reset();
+    safetyGuard.reset();
 }
 
 bool NSubAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const

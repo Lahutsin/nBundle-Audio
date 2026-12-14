@@ -100,6 +100,7 @@ void SubOledDisplay::updateData(const NSub::MeterSnapshot& meters)
                                                           : (smoothHarmAct * 0.80f + meters.harmActivity * 0.20f);
     smoothSubDb   = smoothSubDb  * 0.65f + meters.subDb  * 0.35f;
     smoothHarmDb  = smoothHarmDb * 0.65f + meters.harmDb * 0.35f;
+    smoothPhaseCorr = smoothPhaseCorr * 0.70f + meters.phaseCorr * 0.30f;
     computeSpectra();
     repaint();
 }
@@ -125,9 +126,10 @@ void SubOledDisplay::paint(juce::Graphics& g)
     const bool soloLow   = loadBool(state, NSub::params::soloLow, false);
     const bool deltaOn   = loadBool(state, NSub::params::delta, false);
     const bool autoOn    = loadBool(state, NSub::params::autoGain, false);
+    const int subMode    = std::clamp(loadInt(state, NSub::params::subMode, 0), 0, 2);
 
     // Split OLED well into Spectrum Plot (left) + Activity Telemetry Panel (right)
-    const float rightPanelW = 148.0f;
+    const float rightPanelW = 162.0f;
     const auto plotOuter = full.withTrimmedRight(rightPanelW + 6.0f).reduced(10.0f, 8.0f);
     const auto plot = juce::Rectangle<float>(plotOuter.getX() + 26.0f,
                                              plotOuter.getY() + 18.0f,
@@ -359,10 +361,55 @@ void SubOledDisplay::paint(juce::Graphics& g)
 
     const float padX = side.getX() + 10.0f;
     const float wIn  = side.getWidth() - 20.0f;
-    drawActivityMeter({ padX, side.getY() + 28.0f, wIn, 34.0f }, "SUB OCT", bypassed ? 0.0f : smoothSubAct,
+    const juce::String subModeTag = (subMode == 0) ? "SUB / DIV" : ((subMode == 1) ? "SUB / PLL" : "SUB / RES");
+    drawActivityMeter({ padX, side.getY() + 24.0f, wIn, 32.0f }, subModeTag, bypassed ? 0.0f : smoothSubAct,
                       bypassed ? -60.0f : smoothSubDb, kCoral);
-    drawActivityMeter({ padX, side.getY() + 72.0f, wIn, 34.0f }, "HARMONICS", bypassed ? 0.0f : smoothHarmAct,
+    drawActivityMeter({ padX, side.getY() + 62.0f, wIn, 32.0f }, "HARMONICS", bypassed ? 0.0f : smoothHarmAct,
                       bypassed ? -60.0f : smoothHarmDb, kGold);
+
+    // Real-time Sub-to-Dry Phase Correlation Meter (-1.0 .. +1.0)
+    {
+        const float cy = side.getY() + 102.0f;
+        const float corr = bypassed ? 0.0f : std::clamp(smoothPhaseCorr, -1.0f, 1.0f);
+        const juce::Colour corrCol = (corr >= 0.20f) ? kEmerald : ((corr <= -0.15f) ? kCoral : kAmber);
+
+        g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
+        g.setColour(kTextMuted);
+        g.drawText("PHASE CORR", static_cast<int>(padX), static_cast<int>(cy),
+                   static_cast<int>(wIn * 0.62f), 13, juce::Justification::centredLeft);
+
+        g.setColour(bypassed ? kTextDim : corrCol.brighter(0.15f));
+        const juce::String corrTxt = (corr >= 0.0f ? "+" : "") + juce::String(corr, 2);
+        g.drawText(corrTxt, static_cast<int>(padX + wIn * 0.56f), static_cast<int>(cy),
+                   static_cast<int>(wIn * 0.44f), 13, juce::Justification::centredRight);
+
+        const auto bar = juce::Rectangle<float>(padX, cy + 16.0f, wIn, 14.0f);
+        g.setColour(kSurfaceWell);
+        g.fillRoundedRectangle(bar, 3.0f);
+        g.setColour(kCardBorder.withAlpha(0.6f));
+        g.drawRoundedRectangle(bar, 3.0f, 0.8f);
+
+        const float innerX = bar.getX() + 3.0f;
+        const float innerW = bar.getWidth() - 6.0f;
+        const float midX = innerX + innerW * 0.5f;
+        const float fillW = std::abs(corr) * (innerW * 0.5f);
+        if (fillW > 1.0f)
+        {
+            const float fx = (corr >= 0.0f) ? midX : (midX - fillW);
+            g.setColour(corrCol.withAlpha(0.85f));
+            g.fillRoundedRectangle(fx, bar.getY() + 2.5f, fillW, bar.getHeight() - 5.0f, 1.5f);
+        }
+
+        // Center 0 tick & -1 / +1 markers
+        g.setColour(kTextMuted.withAlpha(0.75f));
+        g.drawVerticalLine(static_cast<int>(std::round(midX)), bar.getY() + 1.5f, bar.getBottom() - 1.5f);
+
+        g.setFont(juce::Font(juce::FontOptions(7.5f, juce::Font::bold)));
+        g.setColour(kTextDim);
+        g.drawText("-1", static_cast<int>(padX), static_cast<int>(bar.getBottom() + 1.0f), 16, 10, juce::Justification::centredLeft);
+        g.drawText("0", static_cast<int>(midX - 8.0f), static_cast<int>(bar.getBottom() + 1.0f), 16, 10, juce::Justification::centred);
+        g.drawText("+1", static_cast<int>(padX + wIn - 18.0f), static_cast<int>(bar.getBottom() + 1.0f), 18, 10, juce::Justification::centredRight);
+    }
 
     // Status pills at bottom of telemetry strip
     auto drawStatusPill = [&](juce::Rectangle<float> r, const juce::String& label, bool active, juce::Colour col)
@@ -376,16 +423,16 @@ void SubOledDisplay::paint(juce::Graphics& g)
         g.drawText(label, r.toNearestInt(), juce::Justification::centred);
     };
 
-    const float pillY = side.getY() + 120.0f;
+    const float pillY = side.getY() + 150.0f;
     drawStatusPill({ padX, pillY, wIn, 20.0f },
                    subMono ? ("SUB MONO < " + nbundle::fmtFreq(xoverHz)) : "SUB STEREO",
                    subMono && !bypassed, kSky);
-    drawStatusPill({ padX, pillY + 25.0f, wIn, 20.0f },
+    drawStatusPill({ padX, pillY + 24.0f, wIn, 20.0f },
                    hpfOn ? ("HPF 24dB @ " + nbundle::fmtFreq(hpfHz)) : "HPF OFF",
                    hpfOn && !bypassed, kCyan);
 
     const juce::String agText = autoOn ? ("AUTO " + nbundle::fmtDb(snap.autoGainDb)) : "AUTO-GAIN OFF";
-    drawStatusPill({ padX, pillY + 50.0f, wIn, 20.0f }, agText, autoOn && !bypassed, kEmerald);
+    drawStatusPill({ padX, pillY + 48.0f, wIn, 20.0f }, agText, autoOn && !bypassed, kEmerald);
 }
 
 //==============================================================================
@@ -497,10 +544,37 @@ NSubAudioProcessorEditor::NSubAudioProcessorEditor(NSubAudioProcessor& p)
         sliderAttachments.push_back(std::make_unique<SliderAttachment>(apvts, paramId, s));
     };
 
+    auto setupModeBtn = [&](juce::TextButton& btn, int modeIdx)
+    {
+        btn.setClickingTogglesState(false);
+        btn.getProperties().set("accent", "e87b4a");
+        btn.getProperties().set("solidOn", true);
+        btn.onClick = [this, modeIdx]
+        {
+            nbundle::dsp::setParamPlain(processor.getState(), NSub::params::subMode, static_cast<float>(modeIdx));
+            refreshControlStates();
+        };
+        addAndMakeVisible(btn);
+    };
+    setupModeBtn(subModeDividerBtn, 0);
+    setupModeBtn(subModePllBtn,     1);
+    setupModeBtn(subModeResoBtn,    2);
+
     addKnob(xoverSlider,    NSub::params::xoverFreq,  "e87b4a", false, 80.0);
     addKnob(subLevelSlider, NSub::params::subLevel,   "e87b4a", false, 40.0);
     addKnob(subLpSlider,    NSub::params::subLp,      "e87b4a", false, 72.0);
     addKnob(subPhaseSlider, NSub::params::subPhase,   "e87b4a", false, 0.0);
+
+    autoPhaseBtn.setClickingTogglesState(false);
+    autoPhaseBtn.getProperties().set("accent", "eab354");
+    autoPhaseBtn.onClick = [this]
+    {
+        const auto m = processor.getDsp().getMeterSnapshot();
+        const float optDeg = std::round(std::clamp(m.optimalPhaseDeg, 0.0f, 360.0f));
+        nbundle::dsp::setParamPlain(processor.getState(), NSub::params::subPhase, optDeg);
+        refreshControlStates();
+    };
+    addAndMakeVisible(autoPhaseBtn);
 
     // Lower Deck: PSYCHOACOUSTIC HARMONICS
     addKnob(harmonicsSlider,  NSub::params::harmonics,  "eab354", false, 45.0);
@@ -508,8 +582,10 @@ NSubAudioProcessorEditor::NSubAudioProcessorEditor(NSubAudioProcessor& p)
     addKnob(harmCutoffSlider, NSub::params::harmCutoff, "eab354", false, 280.0);
 
     // Lower Deck: LOW-END CONTROL
-    addKnob(punchSlider,   NSub::params::punch,   "4ea8e8", false, 30.0);
-    addKnob(hpfFreqSlider, NSub::params::hpfFreq, "42b8d4", false, 28.0);
+    addKnob(punchSlider,    NSub::params::punch,    "4ea8e8", false, 30.0);
+    addKnob(subTightSlider, NSub::params::subTight, "4ea8e8", false, 0.0);
+    addKnob(origBassSlider, NSub::params::origBass, "eab354", false, 0.0);
+    addKnob(hpfFreqSlider,  NSub::params::hpfFreq,  "42b8d4", false, 28.0);
 
     subMonoBtn.getProperties().set("accent", "4ea8e8");
     addAndMakeVisible(subMonoBtn);
@@ -681,6 +757,12 @@ void NSubAudioProcessorEditor::refreshControlStates()
     const bool hpfEnabled = nbundle::dsp::loadBool(apvts, NSub::params::hpfOn, true);
     hpfFreqSlider.setEnabled(hpfEnabled && !bypassed);
 
+    const int subMode = std::clamp(nbundle::dsp::loadInt(apvts, NSub::params::subMode, 0), 0, 2);
+    subModeDividerBtn.setToggleState(subMode == 0, juce::dontSendNotification);
+    subModePllBtn.setToggleState(subMode == 1, juce::dontSendNotification);
+    subModeResoBtn.setToggleState(subMode == 2, juce::dontSendNotification);
+    autoPhaseBtn.setEnabled(!bypassed);
+
     slotABtn.setToggleState(!processor.isSlotBActive(), juce::dontSendNotification);
     slotBBtn.setToggleState(processor.isSlotBActive(), juce::dontSendNotification);
     copyABBtn.setButtonText(processor.isSlotBActive() ? "<" : ">");
@@ -733,9 +815,10 @@ void NSubAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawCard(g, outputCardRect,  "OUTPUT & MIX",             kEmerald);
 
     // Knob labels & formatted value readouts
+    const int subMode = std::clamp(nbundle::dsp::loadInt(processor.getState(), NSub::params::subMode, 0), 0, 2);
     nbundle::drawKnobReadout(g, xoverSlider,      "XOVER",     nbundle::fmtFreq(xoverSlider.getValue()));
     nbundle::drawKnobReadout(g, subLevelSlider,   "SUB LEVEL", nbundle::fmtPct(subLevelSlider.getValue()));
-    nbundle::drawKnobReadout(g, subLpSlider,      "SUB LP",    nbundle::fmtFreq(subLpSlider.getValue()));
+    nbundle::drawKnobReadout(g, subLpSlider,      subMode == 2 ? "RES FREQ" : "SUB LP", nbundle::fmtFreq(subLpSlider.getValue()));
     nbundle::drawKnobReadout(g, subPhaseSlider,   "PHASE",     fmtDeg(subPhaseSlider.getValue()));
 
     nbundle::drawKnobReadout(g, harmonicsSlider,  "HARMONICS", nbundle::fmtPct(harmonicsSlider.getValue()));
@@ -743,6 +826,8 @@ void NSubAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawKnobReadout(g, harmCutoffSlider, "CEILING",   nbundle::fmtFreq(harmCutoffSlider.getValue()));
 
     nbundle::drawKnobReadout(g, punchSlider,      "PUNCH",     nbundle::fmtPct(punchSlider.getValue()));
+    nbundle::drawKnobReadout(g, subTightSlider,   "SUB TIGHT", nbundle::fmtPct(subTightSlider.getValue()));
+    nbundle::drawKnobReadout(g, origBassSlider,   "ORIG BASS", nbundle::fmtDb(origBassSlider.getValue()));
     nbundle::drawKnobReadout(g, hpfFreqSlider,    "HPF FREQ",  nbundle::fmtFreq(hpfFreqSlider.getValue()));
 
     nbundle::drawKnobReadout(g, mixSlider,        "MIX",       nbundle::fmtPct(mixSlider.getValue()));
@@ -788,9 +873,9 @@ void NSubAudioProcessorEditor::resized()
     // Lower Deck (y = 324, h = 204)
     const int lowerY = upperY + upperH + 10;
     const int lowerH = kBaseHeight - lowerY - 12;
-    const int w1 = 276;
-    const int w2 = 276;
-    const int w3 = 264;
+    const int w1 = 294;
+    const int w2 = 250;
+    const int w3 = 294;
     const int w4 = kBaseWidth - pad * 2 - w1 - w2 - w3 - gap * 3;
 
     subCardRect     = { pad,                                lowerY, w1, lowerH };
@@ -798,7 +883,7 @@ void NSubAudioProcessorEditor::resized()
     controlCardRect = { harmCardRect.getRight() + gap,      lowerY, w3, lowerH };
     outputCardRect  = { controlCardRect.getRight() + gap,   lowerY, w4, lowerH };
 
-    const int knobSize = 68;
+    const int knobSize = 62;
     const int knobY = lowerY + 68;
 
     auto placeRow = [&](const juce::Rectangle<int>& card, std::initializer_list<juce::Slider*> sliders, int yPos, int size)
@@ -814,19 +899,33 @@ void NSubAudioProcessorEditor::resized()
         }
     };
 
-    // Sub Generator: 3 primary knobs + small PHASE alignment knob below
-    const int subKnobSize = 60;
-    const int subKnobY = lowerY + 46;
+    // Sub Generator: 3-mode selector bar + 3 primary knobs + PHASE knob & AUTO PHASE align button
+    const int modeY = lowerY + 26;
+    const int modeH = 18;
+    const int modeGap = 4;
+    const int modeW = (subCardRect.getWidth() - 20 - modeGap * 2) / 3;
+    subModeDividerBtn.setBounds(subCardRect.getX() + 10,                        modeY, modeW, modeH);
+    subModePllBtn.setBounds    (subCardRect.getX() + 10 + modeW + modeGap,      modeY, modeW, modeH);
+    subModeResoBtn.setBounds   (subCardRect.getX() + 10 + (modeW + modeGap) * 2, modeY, modeW, modeH);
+
+    const int subKnobSize = 50;
+    const int subKnobY = lowerY + 60;
     placeRow(subCardRect, { &xoverSlider, &subLevelSlider, &subLpSlider }, subKnobY, subKnobSize);
-    const int phaseKnobSize = 44;
-    const int phaseKnobY = lowerY + 140;
-    subPhaseSlider.setBounds(subCardRect.getCentreX() - phaseKnobSize / 2, phaseKnobY, phaseKnobSize, phaseKnobSize);
+
+    const int phaseKnobSize = 42;
+    const int phaseKnobY = lowerY + 143;
+    const int autoBtnW = 96;
+    const int pairGap = 16;
+    const int pairLeft = subCardRect.getCentreX() - (phaseKnobSize + pairGap + autoBtnW) / 2;
+    subPhaseSlider.setBounds(pairLeft, phaseKnobY, phaseKnobSize, phaseKnobSize);
+    autoPhaseBtn.setBounds(pairLeft + phaseKnobSize + pairGap, phaseKnobY + 9, autoBtnW, 24);
 
     placeRow(harmCardRect, { &harmonicsSlider, &oddEvenSlider, &harmCutoffSlider }, knobY, knobSize);
 
-    // Low-End Control: 2 knobs on upper row + 2 crisp toggle pills below
-    const int ctrlKnobY = lowerY + 52;
-    placeRow(controlCardRect, { &punchSlider, &hpfFreqSlider }, ctrlKnobY, knobSize);
+    // Low-End Control: 4 knobs on upper row + 2 crisp toggle pills below
+    const int ctrlKnobSize = 54;
+    const int ctrlKnobY = lowerY + 62;
+    placeRow(controlCardRect, { &punchSlider, &subTightSlider, &origBassSlider, &hpfFreqSlider }, ctrlKnobY, ctrlKnobSize);
     const int pillW = (controlCardRect.getWidth() - 30) / 2;
     const int pillY = lowerY + lowerH - 36;
     subMonoBtn.setBounds(controlCardRect.getX() + 10, pillY, pillW, 24);

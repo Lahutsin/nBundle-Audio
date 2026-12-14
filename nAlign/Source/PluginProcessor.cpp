@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include <cmath>
 
 NAlignAudioProcessor::NAlignAudioProcessor()
     : AudioProcessor(BusesProperties()
@@ -13,11 +14,24 @@ NAlignAudioProcessor::NAlignAudioProcessor()
     slotBState = apvts.copyState();
 }
 
+NAlignAudioProcessor::~NAlignAudioProcessor()
+{
+    cancelPendingUpdate();
+}
+
+int NAlignAudioProcessor::computeLatencySamples() const noexcept
+{
+    const bool pdcOn = nbundle::dsp::loadBool(const_cast<juce::AudioProcessorValueTreeState&>(apvts),
+                                              NAlign::params::kPdcMode, false);
+    return pdcOn ? static_cast<int>(std::round(0.020 * activeSampleRate)) : 0;
+}
+
 void NAlignAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
     activeSampleRate = std::max(8000.0, sampleRate);
     dsp.prepare(activeSampleRate, samplesPerBlock);
     safetyGuard.prepare(activeSampleRate);
+    latencyReporter.reportImmediate(computeLatencySamples());
 }
 
 void NAlignAudioProcessor::releaseResources()
@@ -48,6 +62,8 @@ void NAlignAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
 {
     juce::ScopedNoDenormals noDenormals;
 
+    latencyReporter.report(computeLatencySamples());
+
     auto mainBuf = getBusBuffer(buffer, true, 0);
     const juce::AudioBuffer<float>* scPtr = nullptr;
     juce::AudioBuffer<float> scBuf;
@@ -63,6 +79,28 @@ void NAlignAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
 
     dsp.process(mainBuf, apvts, scPtr);
     safetyGuard.process(mainBuf);
+
+    float trackedMs = 0.0f;
+    if (dsp.consumeAutoTrackParamUpdate(trackedMs))
+    {
+        pendingAutoTrackMs.store(trackedMs, std::memory_order_relaxed);
+        autoTrackUpdatePending.store(true, std::memory_order_release);
+        triggerAsyncUpdate();
+    }
+}
+
+void NAlignAudioProcessor::handleAsyncUpdate()
+{
+    flushPendingAutoTrackToState();
+}
+
+void NAlignAudioProcessor::flushPendingAutoTrackToState()
+{
+    if (autoTrackUpdatePending.exchange(false, std::memory_order_acq_rel))
+    {
+        const float nextDelay = pendingAutoTrackMs.load(std::memory_order_relaxed);
+        nbundle::dsp::setParamPlain(apvts, NAlign::params::kDelayMs, std::clamp(nextDelay, -20.0f, 20.0f));
+    }
 }
 
 void NAlignAudioProcessor::applyAutoAlign()
@@ -71,10 +109,33 @@ void NAlignAudioProcessor::applyAutoAlign()
     if (!m.detectorValid)
         return;
 
+    // Preserve full sub-sample precision: split into coarse delayMs (0.01 ms) + residual fineSamples
+    const double totalMs = std::clamp(static_cast<double>(m.suggestedDelayMs), -20.0, 20.0);
+    const double coarseMs = std::clamp(std::round(totalMs * 100.0) * 0.01, -20.0, 20.0);
+    const double residualMs = totalMs - coarseMs;
+    const double sr = std::max(8000.0, m.sampleRate);
+    const double residualSamples = std::clamp(residualMs * (sr * 0.001), -50.0, 50.0);
+
     undoManager.beginNewTransaction("Auto Align");
-    nbundle::dsp::setParamPlain(apvts, NAlign::params::kDelayMs, std::clamp(m.suggestedDelayMs, -20.0f, 20.0f));
-    nbundle::dsp::setParamPlain(apvts, NAlign::params::kFineSamples, 0.0f);
+    nbundle::dsp::setParamPlain(apvts, NAlign::params::kDelayMs, static_cast<float>(coarseMs));
+    nbundle::dsp::setParamPlain(apvts, NAlign::params::kFineSamples, static_cast<float>(residualSamples));
     nbundle::dsp::setParamPlain(apvts, NAlign::params::kInvert, m.suggestedPolarity ? 1.0f : 0.0f);
+}
+
+void NAlignAudioProcessor::applyAutoPhase()
+{
+    const double phaseFreq = static_cast<double>(nbundle::dsp::loadFloat(apvts, NAlign::params::kPhaseFreq, 250.0f));
+    const double delayMs = static_cast<double>(nbundle::dsp::loadFloat(apvts, NAlign::params::kDelayMs, 0.0f));
+    const double fineSamples = static_cast<double>(nbundle::dsp::loadFloat(apvts, NAlign::params::kFineSamples, 0.0f));
+
+    float bestPhaseDeg = 0.0f;
+    bool bestInvert = false;
+    if (!dsp.computeOptimalPhase(phaseFreq, delayMs, fineSamples, bestPhaseDeg, bestInvert))
+        return;
+
+    undoManager.beginNewTransaction("Auto Phase");
+    nbundle::dsp::setParamPlain(apvts, NAlign::params::kPhaseDeg, bestPhaseDeg);
+    nbundle::dsp::setParamPlain(apvts, NAlign::params::kInvert, bestInvert ? 1.0f : 0.0f);
 }
 
 void NAlignAudioProcessor::setCurrentProgram(int index)

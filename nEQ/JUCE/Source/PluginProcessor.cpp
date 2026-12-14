@@ -4,12 +4,13 @@
 NEQAudioProcessor::NEQAudioProcessor()
     : juce::AudioProcessor(BusesProperties()
                                .withInput("Input", juce::AudioChannelSet::stereo(), true)
-                               .withOutput("Output", juce::AudioChannelSet::stereo(), true))
+                               .withOutput("Output", juce::AudioChannelSet::stereo(), true)
+                               .withInput("Sidechain", juce::AudioChannelSet::stereo(), false))
     , apvts(*this, &undoManager, "neq_params", NEQ::params::createLayout())
 {
     slotAState = apvts.copyState();
     slotBState = apvts.copyState();
-    setLatencySamples(0);
+    latencyReporter.reportImmediate(0);
 }
 
 void NEQAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
@@ -18,16 +19,17 @@ void NEQAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     juce::dsp::ProcessSpec spec;
     spec.sampleRate = sampleRate;
     spec.maximumBlockSize = static_cast<juce::uint32>(samplesPerBlock);
-    spec.numChannels = static_cast<juce::uint32>(juce::jmax(1, getTotalNumOutputChannels()));
+    spec.numChannels = static_cast<juce::uint32>(juce::jmax(1, getMainBusNumOutputChannels()));
     dsp.prepare(spec);
+    safetyGuard.prepare(sampleRate);
 
-    lastReportedLatency = dsp.getLatencySamples();
-    setLatencySamples(lastReportedLatency);
+    latencyReporter.reportImmediate(dsp.getLatencySamples());
 }
 
 void NEQAudioProcessor::releaseResources()
 {
     dsp.reset();
+    safetyGuard.reset();
 }
 
 bool NEQAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
@@ -38,7 +40,17 @@ bool NEQAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
     if (mainInput != mainOutput)
         return false;
 
-    return mainInput == juce::AudioChannelSet::mono() || mainInput == juce::AudioChannelSet::stereo();
+    if (mainInput != juce::AudioChannelSet::mono() && mainInput != juce::AudioChannelSet::stereo())
+        return false;
+
+    if (layouts.inputBuses.size() > 1)
+    {
+        const auto sc = layouts.getChannelSet(true, 1);
+        if (!sc.isDisabled() && sc != juce::AudioChannelSet::mono() && sc != juce::AudioChannelSet::stereo())
+            return false;
+    }
+
+    return true;
 }
 
 void NEQAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
@@ -46,18 +58,28 @@ void NEQAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     juce::ignoreUnused(midiMessages);
     juce::ScopedNoDenormals noDenormals;
 
-    for (int channel = getTotalNumInputChannels(); channel < getTotalNumOutputChannels(); ++channel)
-        buffer.clear(channel, 0, buffer.getNumSamples());
+    auto mainBuffer = getBusBuffer(buffer, false, 0);
+    const int mainInCh = getMainBusNumInputChannels();
+    const int mainOutCh = mainBuffer.getNumChannels();
+    for (int channel = mainInCh; channel < mainOutCh; ++channel)
+        mainBuffer.clear(channel, 0, mainBuffer.getNumSamples());
 
-    dsp.process(buffer, apvts);
-    safetyGuard.process(buffer);
-
-    const int newLatency = dsp.getLatencySamples();
-    if (newLatency != lastReportedLatency)
+    const juce::AudioBuffer<float>* sidechainPtr = nullptr;
+    juce::AudioBuffer<float> scBuffer;
+    if (getBusCount(true) > 1)
     {
-        lastReportedLatency = newLatency;
-        setLatencySamples(newLatency);
+        if (auto* scBus = getBus(true, 1); scBus != nullptr && scBus->isEnabled())
+        {
+            scBuffer = getBusBuffer(buffer, true, 1);
+            if (scBuffer.getNumChannels() > 0 && scBuffer.getNumSamples() == mainBuffer.getNumSamples())
+                sidechainPtr = &scBuffer;
+        }
     }
+
+    dsp.process(mainBuffer, apvts, sidechainPtr);
+    safetyGuard.process(mainBuffer);
+
+    latencyReporter.report(dsp.getLatencySamples());
 }
 
 juce::AudioProcessorEditor* NEQAudioProcessor::createEditor()

@@ -11,7 +11,7 @@ public:
     void runTest() override
     {
         beginTest ("registry sizes are the documented ones");
-        expectEquals ((int) getLayerParamSpecs().size(), 220);
+        expectEquals ((int) getLayerParamSpecs().size(), 231);
         expectEquals ((int) getLayerParamSpecs().size(), (int) kLayerParamCount);
         expectEquals ((int) getPerformanceParamSpecs().size(), 15);
 
@@ -29,7 +29,7 @@ public:
             }
             for (auto& spec : getPerformanceParamSpecs())
                 expect (s.getParameter (perfParamId (spec.suffix)) != nullptr, spec.suffix);
-            expectEquals (proc.getParameters().size(), 2 * 220 + 15);
+            expectEquals (proc.getParameters().size(), 2 * 231 + 15);
 
             // Each parameter version follows every older one (host parameter order).
             int newestVersion = 1;
@@ -73,6 +73,11 @@ public:
         expectEquals (choices (pid::filter2EnvSource), toInt (EnvSource::env2) + 1);
         expectEquals (choices (pid::distType), toInt (DistortionType::crush) + 1);
         expectEquals (choices (pid::compKey), toInt (CompressorKey::otherLayer) + 1);
+        expectEquals (choices (pid::dds1WaveScan), toInt (Dds1WaveScan::scan16) + 1);
+        expectEquals (choices (pid::dds1WarpMode), toInt (Dds1WarpMode::sync) + 1);
+        expectEquals (choices (pid::monoPriority), toInt (MonoPriority::high) + 1);
+        expectEquals (choices (pid::arpMode), toInt (ArpMode::chord) + 1);
+        expectEquals (choices (pid::arpDivision), toInt (ArpDivision::d1_1) + 1);
 
         beginTest ("every continuous layer parameter has a snapshot field the matrix can modulate");
         {
@@ -94,8 +99,8 @@ public:
             }
         }
 
-        beginTest ("sequencer, arpeggiator and oversampling selection are gone");
-        for (auto* removed : { "arp_on", "arp_mode", "arp_range", "clk_div", "swing", "seq_slot", "delay_send", "delay_time" })
+        beginTest ("legacy removed parameters remain absent");
+        for (auto* removed : { "arp_on", "arp_range", "clk_div", "swing", "seq_slot", "delay_send", "delay_time" })
             expect (findLayerSpec (removed) == nullptr, removed);
         for (auto& spec : getPerformanceParamSpecs())
             expect (juce::String (spec.suffix) != "quality");

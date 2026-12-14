@@ -396,6 +396,148 @@ int main(int argc, char* argv[])
                   << ", stepAfter=" << stepAfter << " -> " << (pass ? "PASS" : "FAIL") << "\n";
     }
 
+    // Gate 8: 4-Pole ZDF Ladder Self-Oscillation @ 100% Resonance (finite & active on silence)
+    {
+        NFilterAudioProcessor proc;
+        proc.prepareToPlay(kSr, kBlock);
+        auto& st = proc.getState();
+        setParam(st, NFilter::params::kPower, 1.0f);
+        setParam(st, NFilter::params::kFilterMode, 0.0f); // LP 24dB Ladder
+        setParam(st, NFilter::params::kCutoff, 800.0f);
+        setParam(st, NFilter::params::kResonance, 100.0f);
+        setParam(st, NFilter::params::kDrive, 20.0f);
+        setParam(st, NFilter::params::kMix, 100.0f);
+        setParam(st, NFilter::params::kLfoDepth, 0.0f);
+        setParam(st, NFilter::params::kEnvDepth, 0.0f);
+        setParam(st, NFilter::params::kStepDepth, 0.0f);
+
+        juce::AudioBuffer<float> buf(2, kBlock);
+        juce::MidiBuffer midi;
+        bool finite = true;
+        double lastRms = 0.0;
+        for (int blk = 0; blk < 40; ++blk)
+        {
+            buf.clear();
+            proc.processBlock(buf, midi);
+            finite = finite && checkFinite(buf);
+            lastRms = bufferRms(buf);
+        }
+        const bool pass = finite && (lastRms > 0.02) && (lastRms < 2.0);
+        allPass = allPass && pass;
+        std::cout << "[Gate 8] LP24 Self-Oscillation @ 100% Res: finite=" << (finite ? "YES" : "NO")
+                  << ", rms=" << std::fixed << std::setprecision(4) << lastRms
+                  << " -> " << (pass ? "PASS" : "FAIL") << "\n";
+    }
+
+    // Gate 9: Click-free powerOn bypass crossfade
+    {
+        NFilterAudioProcessor proc;
+        proc.prepareToPlay(kSr, kBlock);
+        auto& st = proc.getState();
+        setParam(st, NFilter::params::kPower, 1.0f);
+        setParam(st, NFilter::params::kFilterMode, 0.0f);
+        setParam(st, NFilter::params::kCutoff, 250.0f);
+        setParam(st, NFilter::params::kMix, 100.0f);
+        setParam(st, NFilter::params::kLfoDepth, 0.0f);
+
+        juce::AudioBuffer<float> buf(2, kBlock);
+        juce::MidiBuffer midi;
+        double ph = 0.0;
+        for (int blk = 0; blk < 6; ++blk)
+        {
+            fillSine(buf, 440.0, 0.5, kSr, ph);
+            proc.processBlock(buf, midi);
+        }
+        float prevSample = buf.getSample(0, kBlock - 1);
+        setParam(st, NFilter::params::kPower, 0.0f);
+        fillSine(buf, 440.0, 0.5, kSr, ph);
+        proc.processBlock(buf, midi);
+        const bool finite = checkFinite(buf);
+        float maxDelta = 0.0f;
+        for (int i = 0; i < kBlock; ++i)
+        {
+            const float cur = buf.getSample(0, i);
+            maxDelta = std::max(maxDelta, std::abs(cur - prevSample));
+            prevSample = cur;
+        }
+        // Max delta of 440Hz sine @ 0.5 amp is ~0.029; click-free crossfade keeps maxDelta < 0.08
+        const bool pass = finite && (maxDelta < 0.08f);
+        allPass = allPass && pass;
+        std::cout << "[Gate 9] Click-Free Bypass Crossfade: maxDelta=" << std::fixed << std::setprecision(4)
+                  << maxDelta << " -> " << (pass ? "PASS" : "FAIL") << "\n";
+    }
+
+    // Gate 10: Polymetric Step Length (5 steps)
+    {
+        NFilterAudioProcessor proc;
+        proc.prepareToPlay(kSr, kBlock);
+        auto& st = proc.getState();
+        setParam(st, NFilter::params::kPower, 1.0f);
+        setParam(st, NFilter::params::kStepSync, 0.0f);
+        setParam(st, NFilter::params::kStepRate, 20.0f);
+        setParam(st, NFilter::params::kStepLength, 5.0f);
+        setParam(st, NFilter::params::kStepSmooth, 50.0f);
+
+        juce::AudioBuffer<float> buf(2, kBlock);
+        juce::MidiBuffer midi;
+        int maxStepSeen = 0;
+        for (int blk = 0; blk < 40; ++blk)
+        {
+            buf.clear();
+            proc.processBlock(buf, midi);
+            maxStepSeen = std::max(maxStepSeen, proc.getDsp().getMeterSnapshot().stepIndex);
+        }
+        const bool pass = (maxStepSeen == 4);
+        allPass = allPass && pass;
+        std::cout << "[Gate 10] Polymetric Step Length (5): maxStepSeen=" << maxStepSeen
+                  << " -> " << (pass ? "PASS" : "FAIL") << "\n";
+    }
+
+    // Gate 11: MIDI Key-Tracking & MIDI Retrigger
+    {
+        NFilterAudioProcessor proc;
+        proc.prepareToPlay(kSr, kBlock);
+        auto& st = proc.getState();
+        setParam(st, NFilter::params::kPower, 1.0f);
+        setParam(st, NFilter::params::kCutoff, 1000.0f);
+        setParam(st, NFilter::params::kSpread, 0.0f);
+        setParam(st, NFilter::params::kLfoDepth, 0.0f);
+        setParam(st, NFilter::params::kEnvDepth, 0.0f);
+        setParam(st, NFilter::params::kStepDepth, 0.0f);
+        setParam(st, NFilter::params::kStepSync, 0.0f);
+        setParam(st, NFilter::params::kStepRate, 16.0f);
+        setParam(st, NFilter::params::kMidiTrack, 100.0f);
+        setParam(st, NFilter::params::kMidiRetrig, 1.0f);
+
+        juce::AudioBuffer<float> buf(2, kBlock);
+        juce::MidiBuffer midi;
+        for (int blk = 0; blk < 20; ++blk)
+        {
+            buf.clear();
+            proc.processBlock(buf, midi);
+        }
+        const int stepBefore = proc.getDsp().getMeterSnapshot().stepIndex;
+
+        // Send MIDI Note-On C5 (72 = +12 st -> +1 octave -> ~2000 Hz)
+        midi.addEvent(juce::MidiMessage::noteOn(1, 72, (juce::uint8) 100), 0);
+        buf.clear();
+        proc.processBlock(buf, midi);
+        const int stepAfter = proc.getDsp().getMeterSnapshot().stepIndex;
+
+        midi.clear();
+        for (int blk = 0; blk < 4; ++blk)
+        {
+            buf.clear();
+            proc.processBlock(buf, midi);
+        }
+        const float trackedFc = proc.getDsp().getMeterSnapshot().modCutoffL;
+        const bool pass = (stepBefore > 0) && (stepAfter == 0) && (trackedFc > 1900.0f && trackedFc < 2100.0f);
+        allPass = allPass && pass;
+        std::cout << "[Gate 11] MIDI Key-Track & Retrig: stepBefore=" << stepBefore
+                  << ", stepAfter=" << stepAfter << ", trackedFc=" << std::fixed << std::setprecision(1)
+                  << trackedFc << " Hz -> " << (pass ? "PASS" : "FAIL") << "\n";
+    }
+
     std::cout << "Overall: " << (allPass ? "ALL GATES PASSED" : "FAILED") << "\n";
     return allPass ? 0 : 1;
 }

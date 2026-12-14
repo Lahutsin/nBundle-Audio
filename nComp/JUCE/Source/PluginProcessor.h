@@ -107,7 +107,7 @@ private:
     std::atomic<float> transferInputDb { -60.0f };
     std::atomic<float> transferOutputDb { -60.0f };
     std::atomic<float> transferReductionDb { 0.0f };
-    std::atomic<int> lastReportedLatency { -1 };
+    nbundle::dsp::AsyncLatencyReporter latencyReporter { *this };
 
     std::array<juce::ValueTree, 2> abSlots;
     int currentABSlot { 0 };

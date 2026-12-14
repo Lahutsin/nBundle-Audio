@@ -37,6 +37,12 @@ void VerbOledDisplay::updateData(const NVerb::MeterSnapshot& meters)
     repaint();
 }
 
+juce::Rectangle<float> VerbOledDisplay::getPlotArea() const noexcept
+{
+    const auto bounds = getLocalBounds().toFloat().reduced(0.5f);
+    return bounds.reduced(14.0f, 26.0f).withTrimmedBottom(4.0f);
+}
+
 float VerbOledDisplay::freqToX(float freqHz, juce::Rectangle<float> plot) const noexcept
 {
     constexpr float fMin = 20.0f;
@@ -46,10 +52,203 @@ float VerbOledDisplay::freqToX(float freqHz, juce::Rectangle<float> plot) const 
     return plot.getX() + norm * plot.getWidth();
 }
 
+float VerbOledDisplay::xToFreq(float x, juce::Rectangle<float> plot) const noexcept
+{
+    const float norm = juce::jlimit(0.0f, 1.0f, (x - plot.getX()) / std::max(1.0f, plot.getWidth()));
+    return 20.0f * std::pow(1000.0f, norm);
+}
+
 float VerbOledDisplay::dbToY(float db, juce::Rectangle<float> plot, float minDb, float maxDb) const noexcept
 {
     const float norm = juce::jlimit(0.0f, 1.0f, (db - minDb) / (maxDb - minDb));
     return plot.getBottom() - norm * plot.getHeight();
+}
+
+juce::Point<float> VerbOledDisplay::getHandlePosition(EqHandle handle, juce::Rectangle<float> plot) const noexcept
+{
+    auto& state = processor.getState();
+    const float dampHz      = getParamPlain(state, NVerb::params::dampFreq, 6800.0f);
+    const float hpfHz       = getParamPlain(state, NVerb::params::hpfFreq, 85.0f);
+    const float lpfHz       = getParamPlain(state, NVerb::params::lpfFreq, 12500.0f);
+    const float lowShelfDb  = getParamPlain(state, NVerb::params::lowShelfDb, 0.0f);
+    const float highShelfDb = getParamPlain(state, NVerb::params::highShelfDb, 0.0f);
+    const float sr          = static_cast<float>(processor.getActiveSampleRate());
+
+    float fHz = 1000.0f;
+    switch (handle)
+    {
+        case kHandleHpf:       fHz = hpfHz; break;
+        case kHandleLowShelf:  fHz = static_cast<float>(NVerb::Processor::kLowShelfHz); break;
+        case kHandleHighShelf: fHz = static_cast<float>(NVerb::Processor::kHighShelfHz); break;
+        case kHandleLpf:       fHz = lpfHz; break;
+        default: break;
+    }
+
+    const float respDb = NVerb::Processor::computeTailResponseDb(
+        fHz, hpfHz, lpfHz, lowShelfDb, highShelfDb, dampHz, sr);
+    return { freqToX(fHz, plot), dbToY(respDb, plot, kEqMinDb, kEqMaxDb) };
+}
+
+VerbOledDisplay::EqHandle VerbOledDisplay::hitTestHandle(juce::Point<float> pos, juce::Rectangle<float> plot) const noexcept
+{
+    constexpr std::array<EqHandle, 4> kHandles {
+        kHandleHpf, kHandleLowShelf, kHandleHighShelf, kHandleLpf
+    };
+
+    EqHandle best = kHandleNone;
+    float bestDist = 16.0f;
+    for (EqHandle h : kHandles)
+    {
+        const float d = pos.getDistanceFrom(getHandlePosition(h, plot));
+        if (d < bestDist)
+        {
+            bestDist = d;
+            best = h;
+        }
+    }
+    return best;
+}
+
+const char* VerbOledDisplay::getParamIdForHandle(EqHandle handle) const noexcept
+{
+    switch (handle)
+    {
+        case kHandleHpf:       return NVerb::params::hpfFreq;
+        case kHandleLowShelf:  return NVerb::params::lowShelfDb;
+        case kHandleHighShelf: return NVerb::params::highShelfDb;
+        case kHandleLpf:       return NVerb::params::lpfFreq;
+        default:               return nullptr;
+    }
+}
+
+void VerbOledDisplay::updateCursorForHandle(EqHandle handle)
+{
+    switch (handle)
+    {
+        case kHandleHpf:
+        case kHandleLpf:
+            setMouseCursor(juce::MouseCursor::LeftRightResizeCursor);
+            break;
+        case kHandleLowShelf:
+        case kHandleHighShelf:
+            setMouseCursor(juce::MouseCursor::UpDownResizeCursor);
+            break;
+        default:
+            setMouseCursor(juce::MouseCursor::NormalCursor);
+            break;
+    }
+}
+
+void VerbOledDisplay::mouseMove(const juce::MouseEvent& e)
+{
+    const auto plot = getPlotArea();
+    const EqHandle nextHover = plot.expanded(14.0f).contains(e.position)
+                                   ? hitTestHandle(e.position, plot)
+                                   : kHandleNone;
+    if (nextHover != hoverHandle)
+    {
+        hoverHandle = nextHover;
+        updateCursorForHandle(hoverHandle);
+        repaint();
+    }
+}
+
+void VerbOledDisplay::mouseExit(const juce::MouseEvent&)
+{
+    if (activeHandle == kHandleNone && hoverHandle != kHandleNone)
+    {
+        hoverHandle = kHandleNone;
+        updateCursorForHandle(kHandleNone);
+        repaint();
+    }
+}
+
+void VerbOledDisplay::mouseDown(const juce::MouseEvent& e)
+{
+    const auto plot = getPlotArea();
+    if (!plot.expanded(14.0f).contains(e.position))
+        return;
+
+    const EqHandle hit = hitTestHandle(e.position, plot);
+    if (hit == kHandleNone)
+        return;
+
+    const char* paramId = getParamIdForHandle(hit);
+    if (paramId == nullptr)
+        return;
+
+    auto* param = processor.getState().getParameter(paramId);
+    if (param == nullptr)
+        return;
+
+    activeHandle = hit;
+    hoverHandle = hit;
+    activeParam = param;
+    dragStartY = e.position.y;
+    dragStartPlain = getParamPlain(processor.getState(), paramId, 0.0f);
+    activeParam->beginChangeGesture();
+    updateCursorForHandle(activeHandle);
+    repaint();
+}
+
+void VerbOledDisplay::mouseDrag(const juce::MouseEvent& e)
+{
+    if (activeHandle == kHandleNone || activeParam == nullptr)
+        return;
+
+    const auto plot = getPlotArea();
+    float newVal = dragStartPlain;
+
+    if (activeHandle == kHandleHpf)
+    {
+        newVal = juce::jlimit(20.0f, 800.0f, xToFreq(e.position.x, plot));
+    }
+    else if (activeHandle == kHandleLpf)
+    {
+        newVal = juce::jlimit(1000.0f, 20000.0f, xToFreq(e.position.x, plot));
+    }
+    else if (activeHandle == kHandleLowShelf || activeHandle == kHandleHighShelf)
+    {
+        const float dbPerPx = (kEqMaxDb - kEqMinDb) / std::max(1.0f, plot.getHeight());
+        newVal = juce::jlimit(-12.0f, 12.0f, dragStartPlain + (dragStartY - e.position.y) * dbPerPx * 1.35f);
+    }
+
+    activeParam->setValueNotifyingHost(activeParam->convertTo0to1(newVal));
+    repaint();
+}
+
+void VerbOledDisplay::mouseUp(const juce::MouseEvent& e)
+{
+    if (activeParam != nullptr)
+    {
+        activeParam->endChangeGesture();
+        activeParam = nullptr;
+    }
+    activeHandle = kHandleNone;
+
+    const auto plot = getPlotArea();
+    hoverHandle = plot.expanded(14.0f).contains(e.position)
+                      ? hitTestHandle(e.position, plot)
+                      : kHandleNone;
+    updateCursorForHandle(hoverHandle);
+    repaint();
+}
+
+void VerbOledDisplay::mouseDoubleClick(const juce::MouseEvent& e)
+{
+    const auto plot = getPlotArea();
+    const EqHandle hit = hitTestHandle(e.position, plot);
+    const char* paramId = getParamIdForHandle(hit);
+    if (paramId == nullptr)
+        return;
+
+    if (auto* param = processor.getState().getParameter(paramId))
+    {
+        param->beginChangeGesture();
+        param->setValueNotifyingHost(param->getDefaultValue());
+        param->endChangeGesture();
+        repaint();
+    }
 }
 
 void VerbOledDisplay::paint(juce::Graphics& g)
@@ -82,7 +281,7 @@ void VerbOledDisplay::paint(juce::Graphics& g)
     const bool  isFrozen    = getParamPlain(state, NVerb::params::freeze, 0.0f) >= 0.5f;
     const float sr          = static_cast<float>(processor.getActiveSampleRate());
 
-    const auto plot = bounds.reduced(14.0f, 26.0f).withTrimmedBottom(4.0f);
+    const auto plot = getPlotArea();
 
     // Subtle grid: frequency verticals & dB horizontals
     constexpr std::array<float, 6> kGridFreqs { 50.0f, 100.0f, 250.0f, 1000.0f, 4000.0f, 12000.0f };
@@ -178,8 +377,8 @@ void VerbOledDisplay::paint(juce::Graphics& g)
 
     // 3. Analytical Tail EQ (HPF + LPF + Low/High Shelf) + Damping Response Curve (Sapphire/Sky overlay)
     {
-        constexpr float eqMinDb = -28.0f;
-        constexpr float eqMaxDb = 12.0f;
+        constexpr float eqMinDb = kEqMinDb;
+        constexpr float eqMaxDb = kEqMaxDb;
 
         // Subtle 0 dB reference line for Tail EQ
         const float yZero = dbToY(0.0f, plot, eqMinDb, eqMaxDb);
@@ -202,24 +401,90 @@ void VerbOledDisplay::paint(juce::Graphics& g)
         g.setColour(kSky.withAlpha(0.92f));
         g.strokePath(eqPath, juce::PathStrokeType(1.9f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
-        // Frequency markers for HPF, DAMP, LPF
-        auto drawMarker = [&](float fHz, juce::Colour col, const juce::String& tag) {
+        // Passive damping contour reference marker
+        {
+            const float mx = freqToX(dampHz, plot);
+            const float respDb = NVerb::Processor::computeTailResponseDb(
+                dampHz, hpfHz, lpfHz, lowShelfDb, highShelfDb, dampHz, sr);
+            const float my = dbToY(respDb, plot, eqMinDb, eqMaxDb);
+            g.setColour(kCoral.withAlpha(0.35f));
+            const float dash[2] = { 3.0f, 3.0f };
+            g.drawDashedLine(juce::Line<float>(mx, plot.getY(), mx, plot.getBottom()), dash, 2, 1.0f);
+            g.setColour(kCoral.withAlpha(0.85f));
+            g.fillEllipse(mx - 2.8f, my - 2.8f, 5.6f, 5.6f);
+            g.setFont(juce::Font(juce::FontOptions(8.0f, juce::Font::bold)));
+            g.drawText("DAMP", juce::roundToInt(mx) - 20, juce::roundToInt(plot.getY()) + 2, 40, 11, juce::Justification::centred);
+        }
+
+        // Interactive draggable Tail EQ nodes (HPF, Low Shelf, High Shelf, LPF)
+        auto drawEqNode = [&](EqHandle handle, float fHz, juce::Colour col, const juce::String& tag, const juce::String& valText, bool drawVerticalGuide)
+        {
             const float mx = freqToX(fHz, plot);
             const float respDb = NVerb::Processor::computeTailResponseDb(
                 fHz, hpfHz, lpfHz, lowShelfDb, highShelfDb, dampHz, sr);
             const float my = dbToY(respDb, plot, eqMinDb, eqMaxDb);
-            g.setColour(col.withAlpha(0.45f));
-            const float dash[2] = { 3.0f, 3.0f };
-            g.drawDashedLine(juce::Line<float>(mx, plot.getY(), mx, plot.getBottom()), dash, 2, 1.0f);
-            g.setColour(col);
-            g.fillEllipse(mx - 3.5f, my - 3.5f, 7.0f, 7.0f);
+
+            const bool isActive = (activeHandle == handle);
+            const bool isHover  = (hoverHandle == handle) || isActive;
+
+            if (drawVerticalGuide)
+            {
+                g.setColour(col.withAlpha(isHover ? 0.65f : 0.40f));
+                const float dash[2] = { 3.0f, 3.0f };
+                g.drawDashedLine(juce::Line<float>(mx, plot.getY(), mx, plot.getBottom()), dash, 2, 1.0f);
+            }
+            else if (isHover)
+            {
+                g.setColour(col.withAlpha(0.35f));
+                g.drawVerticalLine(juce::roundToInt(mx), plot.getY(), plot.getBottom());
+            }
+
+            if (isHover)
+            {
+                g.setColour(col.withAlpha(isActive ? 0.34f : 0.22f));
+                g.fillEllipse(mx - 10.0f, my - 10.0f, 20.0f, 20.0f);
+            }
+
+            const float r = isHover ? 5.2f : 4.2f;
+            g.setColour(kSurfaceWell);
+            g.fillEllipse(mx - r - 1.2f, my - r - 1.2f, (r + 1.2f) * 2.0f, (r + 1.2f) * 2.0f);
+            g.setColour(isActive ? col.brighter(0.25f) : col);
+            g.fillEllipse(mx - r, my - r, r * 2.0f, r * 2.0f);
+            if (isHover)
+            {
+                g.setColour(kTextMain.withAlpha(0.90f));
+                g.drawEllipse(mx - r - 1.0f, my - r - 1.0f, (r + 1.0f) * 2.0f, (r + 1.0f) * 2.0f, 1.1f);
+            }
+
             g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
-            g.drawText(tag, juce::roundToInt(mx) - 22, juce::roundToInt(plot.getY()) + 2, 44, 11, juce::Justification::centred);
+            g.setColour(isHover ? col.brighter(0.2f) : col.withAlpha(0.90f));
+            if (drawVerticalGuide)
+                g.drawText(tag, juce::roundToInt(mx) - 22, juce::roundToInt(plot.getY()) + 2, 44, 11, juce::Justification::centred);
+            else
+                g.drawText(tag, juce::roundToInt(mx) - 18, juce::roundToInt(my) - 18, 36, 11, juce::Justification::centred);
+
+            if (isHover)
+            {
+                const juce::String tip = tag + " " + valText;
+                const float tipW = 68.0f;
+                const float tipH = 15.0f;
+                const float tipX = juce::jlimit(plot.getX() + 2.0f, plot.getRight() - tipW - 2.0f, mx - tipW * 0.5f);
+                const float tipY = (my > plot.getY() + 26.0f) ? (my - 24.0f) : (my + 12.0f);
+                const juce::Rectangle<float> pill(tipX, tipY, tipW, tipH);
+                g.setColour(kBgObsidian.withAlpha(0.92f));
+                g.fillRoundedRectangle(pill, 3.5f);
+                g.setColour(col.withAlpha(0.85f));
+                g.drawRoundedRectangle(pill, 3.5f, 1.0f);
+                g.setColour(kTextMain);
+                g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
+                g.drawText(tip, pill.toNearestInt(), juce::Justification::centred);
+            }
         };
 
-        drawMarker(hpfHz,  kSky,   "HPF");
-        drawMarker(dampHz, kCoral, "DAMP");
-        drawMarker(lpfHz,  kGold,  "LPF");
+        drawEqNode(kHandleHpf,       hpfHz,                                          kSky,   "HPF", nbundle::fmtFreq(hpfHz), true);
+        drawEqNode(kHandleLowShelf,  static_cast<float>(NVerb::Processor::kLowShelfHz),  kCoral, "LS",  nbundle::fmtDb(lowShelfDb, true), false);
+        drawEqNode(kHandleHighShelf, static_cast<float>(NVerb::Processor::kHighShelfHz), kCyan,  "HS",  nbundle::fmtDb(highShelfDb, true), false);
+        drawEqNode(kHandleLpf,       lpfHz,                                          kGold,  "LPF", nbundle::fmtFreq(lpfHz), true);
     }
 
     // Header telemetry bar inside OLED
@@ -407,6 +672,7 @@ NVerbAudioProcessorEditor::NVerbAudioProcessorEditor(NVerbAudioProcessor& p)
     redoBtn.onClick   = [this] { processor.getUndoManager().redo(); };
 
     attachToggle(freezeBtn,  NVerb::params::freeze,  "42b8d4", true);
+    attachToggle(mixLockBtn, NVerb::params::mixLock, "42c288", false);
     attachToggle(killDryBtn, NVerb::params::killDry, "e87b4a", false);
     scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4); };
 
@@ -433,12 +699,15 @@ NVerbAudioProcessorEditor::NVerbAudioProcessorEditor(NVerbAudioProcessor& p)
     attachSlider(sizeSlider,      NVerb::params::size,         "eab354", false, 100.0);
     attachSlider(diffusionSlider, NVerb::params::diffusion,    "42c288", false, 78.0);
     attachSlider(dampFreqSlider,  NVerb::params::dampFreq,     "e87b4a", false, 6800.0);
+    attachSlider(erLevelSlider,   NVerb::params::erLevel,      "eab354", false, 50.0);
+    attachSlider(bassMultSlider,  NVerb::params::bassMult,     "e87b4a", true,  1.0);
 
     // Bottom Row: Mod & Ducking
     attachSlider(modRateSlider,     NVerb::params::modRate,     "c78cff", false, 0.75);
     attachSlider(modDepthSlider,    NVerb::params::modDepth,    "c78cff", false, 32.0);
     attachSlider(duckAmountSlider,  NVerb::params::duckAmount,  "f0a038", false, 0.0);
     attachSlider(duckReleaseSlider, NVerb::params::duckRelease, "f0a038", false, 180.0);
+    attachToggle(extScBtn,          NVerb::params::extSc,       "f0a038", false);
 
     // Bottom Row: Tail EQ
     attachSlider(hpfFreqSlider,   NVerb::params::hpfFreq,     "4ea8e8", false, 85.0);
@@ -447,8 +716,9 @@ NVerbAudioProcessorEditor::NVerbAudioProcessorEditor(NVerbAudioProcessor& p)
     attachSlider(highShelfSlider, NVerb::params::highShelfDb, "42b8d4", true,  0.0);
 
     // Bottom Row: Output & Mix
-    attachSlider(widthSlider, NVerb::params::width, "4ea8e8", true,  100.0);
-    attachSlider(mixSlider,   NVerb::params::mix,   "42c288", false, 32.0);
+    attachSlider(widthSlider,      NVerb::params::width,      "4ea8e8", true,  100.0);
+    attachSlider(outputGainSlider, NVerb::params::outputGain, "eab354", true,  0.0);
+    attachSlider(mixSlider,        NVerb::params::mix,        "42c288", false, 32.0);
 
     // Unified Overlay Preset Browser (added last so it renders on top)
     {
@@ -647,20 +917,21 @@ void NVerbAudioProcessorEditor::resized()
 
     powerBtn.setBounds(134, hy, 28, hh);
 
-    prevPresetBtn.setBounds(172, hy, 24, hh);
-    presetDisplay.setBounds(198, hy, 270, hh);
-    nextPresetBtn.setBounds(470, hy, 24, hh);
-    savePresetBtn.setBounds(498, hy, 48, hh);
+    prevPresetBtn.setBounds(170, hy, 24, hh);
+    presetDisplay.setBounds(196, hy, 264, hh);
+    nextPresetBtn.setBounds(462, hy, 24, hh);
+    savePresetBtn.setBounds(490, hy, 46, hh);
 
-    slotABtn.setBounds(558, hy, 24, hh);
-    copyABBtn.setBounds(584, hy, 22, hh);
-    slotBBtn.setBounds(608, hy, 24, hh);
+    slotABtn.setBounds(546, hy, 24, hh);
+    copyABBtn.setBounds(572, hy, 22, hh);
+    slotBBtn.setBounds(596, hy, 24, hh);
 
-    undoBtn.setBounds(644, hy, 48, hh);
-    redoBtn.setBounds(694, hy, 48, hh);
+    undoBtn.setBounds(630, hy, 44, hh);
+    redoBtn.setBounds(676, hy, 44, hh);
 
-    freezeBtn.setBounds(760, hy, 72, hh);
-    killDryBtn.setBounds(838, hy, 76, hh);
+    freezeBtn.setBounds(734, hy, 68, hh);
+    mixLockBtn.setBounds(808, hy, 76, hh);
+    killDryBtn.setBounds(890, hy, 74, hh);
 
     scaleBtn.setBounds(kBaseWidth - 12 - 52, hy, 52, hh);
 
@@ -683,38 +954,43 @@ void NVerbAudioProcessorEditor::resized()
     meterBridge.setBounds(meterCardBounds.withTrimmedTop(24).reduced(4, 4));
 
     // Bottom Row (y = 268..548, h = 280) — 4 well-spaced cards
-    spaceCardBounds   = { 12,  268, 368, 280 };
-    modDuckCardBounds = { 390, 268, 234, 280 };
-    tailEqCardBounds  = { 634, 268, 234, 280 };
-    outputCardBounds  = { 878, 268, 190, 280 };
+    spaceCardBounds   = { 12,  268, 386, 280 };
+    modDuckCardBounds = { 408, 268, 218, 280 };
+    tailEqCardBounds  = { 636, 268, 218, 280 };
+    outputCardBounds  = { 864, 268, 204, 280 };
 
-    // Card 1: Algorithm & Space (5 knobs: top row 3, bottom row 2)
+    // Card 1: Algorithm & Space (7 knobs: top row 3, bottom row 4)
     {
         const int topY  = spaceCardBounds.getY() + 48;
-        const int botY  = spaceCardBounds.getY() + 174;
-        const int ksTop = 74;
-        const int ksBot = 68;
+        const int botY  = spaceCardBounds.getY() + 178;
+        const int ksTop = 70;
+        const int ksBot = 62;
 
-        const int colW = spaceCardBounds.getWidth() / 3;
-        const int c0 = spaceCardBounds.getX() + colW / 2;
-        const int c1 = spaceCardBounds.getX() + colW + colW / 2;
-        const int c2 = spaceCardBounds.getX() + 2 * colW + colW / 2;
+        const int colW3 = spaceCardBounds.getWidth() / 3;
+        const int c0 = spaceCardBounds.getX() + colW3 / 2;
+        const int c1 = spaceCardBounds.getX() + colW3 + colW3 / 2;
+        const int c2 = spaceCardBounds.getX() + 2 * colW3 + colW3 / 2;
 
         decaySlider.setBounds(c0 - ksTop / 2, topY, ksTop, ksTop);
         preDelaySlider.setBounds(c1 - ksTop / 2, topY, ksTop, ksTop);
-        preDelaySyncBtn.setBounds(c1 - 24, topY + ksTop + 18, 48, 18);
+        preDelaySyncBtn.setBounds(c1 - 24, topY + ksTop + 18, 48, 17);
         sizeSlider.setBounds(c2 - ksTop / 2, topY, ksTop, ksTop);
 
-        const int b0 = spaceCardBounds.getX() + spaceCardBounds.getWidth() / 3;
-        const int b1 = spaceCardBounds.getX() + (2 * spaceCardBounds.getWidth()) / 3;
+        const int colW4 = spaceCardBounds.getWidth() / 4;
+        const int b0 = spaceCardBounds.getX() + colW4 / 2;
+        const int b1 = spaceCardBounds.getX() + colW4 + colW4 / 2;
+        const int b2 = spaceCardBounds.getX() + 2 * colW4 + colW4 / 2;
+        const int b3 = spaceCardBounds.getX() + 3 * colW4 + colW4 / 2;
         diffusionSlider.setBounds(b0 - ksBot / 2, botY, ksBot, ksBot);
         dampFreqSlider.setBounds(b1 - ksBot / 2, botY, ksBot, ksBot);
+        erLevelSlider.setBounds(b2 - ksBot / 2, botY, ksBot, ksBot);
+        bassMultSlider.setBounds(b3 - ksBot / 2, botY, ksBot, ksBot);
     }
 
     // Helper for 2x2 knob cards
     auto layout2x2 = [](juce::Rectangle<int> card, juce::Slider& tl, juce::Slider& tr, juce::Slider& bl, juce::Slider& br)
     {
-        const int ks = 68;
+        const int ks = 66;
         const int topY = card.getY() + 50;
         const int botY = card.getY() + 174;
         const int cL = card.getX() + card.getWidth() / 4 + 2;
@@ -727,14 +1003,21 @@ void NVerbAudioProcessorEditor::resized()
     };
 
     layout2x2(modDuckCardBounds, modRateSlider, modDepthSlider, duckAmountSlider, duckReleaseSlider);
+    extScBtn.setBounds(modDuckCardBounds.getRight() - 62, modDuckCardBounds.getY() + 6, 54, 18);
+
     layout2x2(tailEqCardBounds,  hpfFreqSlider, lpfFreqSlider,  lowShelfSlider,   highShelfSlider);
 
-    // Card 4: Output & Mix (2 centered knobs stacked vertically)
+    // Card 4: Output & Mix (top row: Width + Output Gain, bottom row: hero Mix)
     {
-        const int ks = 74;
+        const int ksTop = 64;
+        const int ksBot = 74;
+        const int cL = outputCardBounds.getX() + outputCardBounds.getWidth() / 4 + 2;
+        const int cR = outputCardBounds.getX() + (3 * outputCardBounds.getWidth()) / 4 - 2;
         const int cx = outputCardBounds.getCentreX();
-        widthSlider.setBounds(cx - ks / 2, outputCardBounds.getY() + 48, ks, ks);
-        mixSlider.setBounds(cx - ks / 2,   outputCardBounds.getY() + 170, ks, ks);
+
+        widthSlider.setBounds(cL - ksTop / 2, outputCardBounds.getY() + 50, ksTop, ksTop);
+        outputGainSlider.setBounds(cR - ksTop / 2, outputCardBounds.getY() + 50, ksTop, ksTop);
+        mixSlider.setBounds(cx - ksBot / 2, outputCardBounds.getY() + 170, ksBot, ksBot);
     }
 
     if (presetBrowser)
@@ -774,6 +1057,8 @@ void NVerbAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawKnobReadout(g, sizeSlider,      "SIZE",      nbundle::fmtPct(sizeSlider.getValue()));
     nbundle::drawKnobReadout(g, diffusionSlider, "DIFFUSION", nbundle::fmtPct(diffusionSlider.getValue()));
     nbundle::drawKnobReadout(g, dampFreqSlider,  "DAMPING",   nbundle::fmtFreq(dampFreqSlider.getValue()));
+    nbundle::drawKnobReadout(g, erLevelSlider,   "ER LEVEL",  nbundle::fmtPct(erLevelSlider.getValue()));
+    nbundle::drawKnobReadout(g, bassMultSlider,  "BASS RT60", juce::String(bassMultSlider.getValue(), 2) + "x");
 
     // Knob Readouts: Mod & Ducking
     nbundle::drawKnobReadout(g, modRateSlider,     "MOD RATE",  fmtHz(modRateSlider.getValue()));
@@ -788,6 +1073,7 @@ void NVerbAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawKnobReadout(g, highShelfSlider, "HIGH SHELF", nbundle::fmtDb(highShelfSlider.getValue(), true));
 
     // Knob Readouts: Output & Mix
-    nbundle::drawKnobReadout(g, widthSlider, "WIDTH", nbundle::fmtPct(widthSlider.getValue()));
-    nbundle::drawKnobReadout(g, mixSlider,   "MIX",   killDryBtn.getToggleState() ? "100% WET" : nbundle::fmtPct(mixSlider.getValue()));
+    nbundle::drawKnobReadout(g, widthSlider,      "WIDTH",  nbundle::fmtPct(widthSlider.getValue()));
+    nbundle::drawKnobReadout(g, outputGainSlider, "OUTPUT", nbundle::fmtDb(outputGainSlider.getValue(), true));
+    nbundle::drawKnobReadout(g, mixSlider,        "MIX",    killDryBtn.getToggleState() ? "100% WET" : nbundle::fmtPct(mixSlider.getValue()));
 }

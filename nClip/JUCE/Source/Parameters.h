@@ -24,6 +24,17 @@ inline constexpr const char* outputGain   = "output_gain";
 inline constexpr const char* autoGain     = "auto_gain";
 inline constexpr const char* delta        = "delta";
 
+inline constexpr const char* strictCeiling = "strict_ceiling";
+inline constexpr const char* gainLink      = "gain_link";
+inline constexpr const char* stereoMode    = "stereo_mode";
+inline constexpr const char* mbCurve       = "mb_curve";
+inline constexpr const char* lowSolo       = "low_solo";
+inline constexpr const char* midSolo       = "mid_solo";
+inline constexpr const char* highSolo      = "high_solo";
+inline constexpr const char* lowBypass     = "low_bypass";
+inline constexpr const char* midBypass     = "mid_bypass";
+inline constexpr const char* highBypass    = "high_bypass";
+
 inline constexpr int kModeCount = 5;
 inline constexpr std::array<const char*, kModeCount> kModeNames {
     "HARD", "SOFT", "TUBE", "CUBIC", "MULTIBAND"
@@ -35,6 +46,19 @@ inline constexpr std::array<const char*, kModeCount> kModeShortNames {
 inline constexpr int kOsCount = 4;
 inline constexpr std::array<const char*, kOsCount> kOsNames {
     "1x", "2x", "4x", "8x"
+};
+
+inline constexpr int kStereoModeCount = 3;
+inline constexpr std::array<const char*, kStereoModeCount> kStereoModeNames {
+    "L/R", "M/S", "LINKED"
+};
+inline constexpr std::array<const char*, kStereoModeCount> kStereoModeShortNames {
+    "L/R", "M/S", "LINK"
+};
+
+inline constexpr int kMbCurveCount = 4;
+inline constexpr std::array<const char*, kMbCurveCount> kMbCurveNames {
+    "HARD", "SOFT", "TUBE", "CUBIC"
 };
 
 inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
@@ -97,6 +121,38 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
 
     p.push_back(std::make_unique<juce::AudioParameterBool>(
         juce::ParameterID { delta, 1 }, "Delta", false));
+
+    p.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID { strictCeiling, 1 }, "Strict Ceiling", true));
+
+    p.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID { gainLink, 1 }, "Gain Link", false));
+
+    p.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID { stereoMode, 1 }, "Stereo Mode",
+        juce::StringArray { "L/R", "M/S", "LINKED" }, 0));
+
+    p.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID { mbCurve, 1 }, "Multiband Curve",
+        juce::StringArray { "HARD", "SOFT", "TUBE", "CUBIC" }, 0));
+
+    p.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID { lowSolo, 1 }, "Low Solo", false));
+
+    p.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID { midSolo, 1 }, "Mid Solo", false));
+
+    p.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID { highSolo, 1 }, "High Solo", false));
+
+    p.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID { lowBypass, 1 }, "Low Bypass", false));
+
+    p.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID { midBypass, 1 }, "Mid Bypass", false));
+
+    p.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID { highBypass, 1 }, "High Bypass", false));
 
     return { p.begin(), p.end() };
 }

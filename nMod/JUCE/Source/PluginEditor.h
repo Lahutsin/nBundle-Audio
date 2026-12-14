@@ -72,7 +72,9 @@ private:
     // Card 1: MODE & LFO
     std::array<juce::TextButton, NMod::params::kModeCount> modeBtns;
     std::array<juce::TextButton, NMod::params::kVoicesCount> voicesBtns;
+    std::array<juce::TextButton, NMod::params::kLfoShapeCount> lfoShapeBtns;
     juce::ToggleButton tzfBtn { "TZF" };
+    juce::ToggleButton harmTremBtn { "HARM" };
     juce::Slider rateSlider;
     juce::Slider syncDivSlider;
     juce::Slider spreadSlider;
@@ -83,6 +85,7 @@ private:
     juce::Slider envSlider;
 
     // Card 3: ANALOG TONE
+    juce::Slider centerFreqSlider;
     juce::Slider warmthSlider;
     juce::Slider hpfSlider;
 
@@ -96,10 +99,10 @@ private:
     juce::String currentUserPresetPath;
 
     // APVTS attachments
-    std::unique_ptr<ButtonAttachment> powerAtt, syncAtt, tzfAtt;
+    std::unique_ptr<ButtonAttachment> powerAtt, syncAtt, tzfAtt, harmTremAtt;
     std::unique_ptr<SliderAttachment> rateAtt, syncDivAtt, spreadAtt;
     std::unique_ptr<SliderAttachment> depthAtt, feedbackAtt, envAtt;
-    std::unique_ptr<SliderAttachment> warmthAtt, hpfAtt;
+    std::unique_ptr<SliderAttachment> centerFreqAtt, warmthAtt, hpfAtt;
     std::unique_ptr<SliderAttachment> widthAtt, mixAtt, outputAtt;
 
     // Cached layout rects for paint()
@@ -108,6 +111,7 @@ private:
     juce::Rectangle<int> analogToneCardRect;
     juce::Rectangle<int> outputMixCardRect;
     juce::Rectangle<int> voicesLabelRect;
+    juce::Rectangle<int> lfoShapeLabelRect;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NModAudioProcessorEditor)
 };

@@ -17,6 +17,8 @@ public:
     void paint(juce::Graphics& g) override;
 
 private:
+    void paintSpectrumMode(juce::Graphics& g, const juce::Rectangle<float>& bounds);
+    void paintHistoryMode(juce::Graphics& g, const juce::Rectangle<float>& bounds);
     float getTargetCenterDb(float freqHz, int targetIdx, float slopeDbPerOct) const noexcept;
     NMeterAudioProcessor& processor;
     NMeter::VisualSnapshot visual;
@@ -45,6 +47,9 @@ public:
 
     void paint(juce::Graphics&) override;
     void resized() override;
+    void mouseDown(const juce::MouseEvent& e) override;
+    void mouseDrag(const juce::MouseEvent& e) override;
+    void mouseUp(const juce::MouseEvent& e) override;
     void refreshVisualsNow();
 
 private:
@@ -54,6 +59,7 @@ private:
     void syncDynamicControls();
     void promptLoadReferenceFile();
     void promptSaveUserPreset();
+    void seekRefBarFromX(int mouseX);
     juce::File getUserPresetsDir() const;
 
     NMeterAudioProcessor& processor;
@@ -77,23 +83,31 @@ private:
     nbundle::MeterBridge meterBridge;
 
     // Card 1: Loudness & Dynamics
+    std::array<juce::TextButton, 5> deliveryPresetBtns;
     juce::Slider targetLufsKnob;
+    juce::TextButton tpCeilingBtn { "TP -1.0" };
 
     // Card 2: Reference Player
     juce::TextButton loadRefBtn { "LOAD REF" };
     juce::ToggleButton refAbBtn { "REF A/B" };
     juce::ToggleButton refPlayBtn { "PLAY" };
     juce::ToggleButton refLoopBtn { "LOOP" };
+    juce::ToggleButton refSyncBtn { "SYNC" };
     juce::ToggleButton refMatchBtn { "MATCH" };
     juce::ToggleButton showRefSpecBtn { "SPEC" };
+    juce::TextButton refSetABtn { "SET A" };
+    juce::TextButton refSetBBtn { "SET B" };
+    juce::TextButton refClrLoopBtn { "CLR" };
     juce::Slider refGainKnob;
 
     // Card 3: Monitor Check
     std::array<juce::TextButton, NMeter::params::kAuditionBandCount> auditionBtns;
     std::array<juce::TextButton, NMeter::params::kTonalTargetCount> tonalBtns;
-    juce::TextButton slopeBtn { "4.5 dB/oct" };
+    juce::TextButton slopeBtn { "4.5 dB" };
     juce::TextButton speedBtn { "MED" };
     juce::ToggleButton peakHoldBtn { "HOLD" };
+    juce::ToggleButton msSpecBtn { "M/S" };
+    juce::TextButton historyBtn { "HIST" };
 
     // Attachments
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> powerAtt;
@@ -101,17 +115,20 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> refAbAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> refPlayAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> refLoopAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> refSyncAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> refMatchAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> showRefSpecAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> refGainAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> peakHoldAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> msSpecAtt;
 
-    // Cached card rects for paint()
+    // Cached card rects for paint() and mouse interaction
     juce::Rectangle<int> cardLoudness;
     juce::Rectangle<int> cardRefPlayer;
     juce::Rectangle<int> cardMonitor;
     juce::Rectangle<int> refTrackBarRect;
     juce::Rectangle<int> refStatusBoxRect;
+    bool scrubbingRefBar { false };
 
     NMeter::MeterSnapshot latestMeters;
     NMeter::VisualSnapshot latestVisual;

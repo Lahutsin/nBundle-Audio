@@ -55,16 +55,27 @@ struct ModSlot
     float amount { 0.0f };    // -1..1 of the destination's normalised range
     float curve { 0.0f };     // -1..1: bends the source response, 0 = linear
     bool bipolar { false };   // the 0..1 source swings -1..1 around the parameter value
+    int viaSource { -1 };     // auxiliary depth modifier (ModSource, -1 = None)
+    float viaAmount { 1.0f }; // 0..1 scaling of viaSource
 
     bool isActive() const noexcept { return source >= 0 && destination >= 0 && ! juce::exactlyEqual (amount, 0.0f); }
     bool isEmpty() const noexcept { return source < 0 || destination < 0; }
     bool operator== (const ModSlot& o) const noexcept
     {
         return source == o.source && destination == o.destination && juce::exactlyEqual (amount, o.amount)
-            && juce::exactlyEqual (curve, o.curve) && bipolar == o.bipolar;
+            && juce::exactlyEqual (curve, o.curve) && bipolar == o.bipolar
+            && viaSource == o.viaSource && juce::exactlyEqual (viaAmount, o.viaAmount);
     }
     // Source value (0..1) after curve and polarity: the factor `amount` is multiplied with.
     float shape (float sourceValue) const noexcept;
+    // Evaluates this slot against the current source array, applying optional VIA scaling.
+    float evaluate (const float* sources) const noexcept
+    {
+        const float depth = viaSource >= 0
+                          ? amount * (juce::jlimit (0.0f, 1.0f, sources[(size_t) viaSource]) * viaAmount)
+                          : amount;
+        return shape (sources[(size_t) source]) * depth;
+    }
 };
 
 // Multi-segment envelope / drawable LFO shape: points from x = 0 to x = 1, y 0..1. `curve` bends
@@ -145,7 +156,8 @@ public:
     ModSlot getSlot (int index) const noexcept;
     // Adds a route, or updates the amount of an existing slot with the same source and
     // destination. Returns the slot index, -1 when the route is invalid or all slots are used.
-    int addRoute (ModSource source, int destination, float amount, bool bipolar = false, float curve = 0.0f);
+    int addRoute (ModSource source, int destination, float amount, bool bipolar = false, float curve = 0.0f,
+                  int viaSource = -1, float viaAmount = 1.0f);
     bool setSlot (int index, const ModSlot& slot);
     void removeSlot (int index);
     void clearSource (ModSource source);

@@ -69,8 +69,10 @@ private:
     juce::TextButton slotBBtn { "B" };
     juce::TextButton undoBtn { "UNDO" };
     juce::TextButton redoBtn { "REDO" };
+    juce::ToggleButton pdcModeBtn { "ZERO LAT" };
     juce::TextButton autoAlignBtn { "AUTO ALIGN" };
-    juce::ToggleButton autoTrackBtn { "AUTO TRACK" };
+    juce::TextButton autoPhaseBtn { "AUTO PHASE" };
+    juce::ToggleButton autoTrackBtn { "TRACK" };
     juce::TextButton resetBtn { "RESET" };
     juce::TextButton scaleBtn { "100%" };
 
@@ -78,13 +80,17 @@ private:
     std::unique_ptr<AlignOledDisplay> oledDisplay;
     nbundle::MeterBridge meterBridge;
 
-    // Card 1: Time & Polarity
+    // Card 1: Time, Polarity & Detector
     std::array<juce::TextButton, NAlign::params::kModeCount> modeBtns;
+    juce::TextButton detectModeBtn { "GCC-PHAT" };
     juce::ToggleButton invertBtn { "INVERT 180" };
     juce::Slider delayMsSlider;
     juce::Slider fineSamplesSlider;
+    juce::Slider focusHpfSlider;
+    juce::Slider focusLpfSlider;
 
-    // Card 2: Phase Rotation & Output
+    // Card 2: Phase Rotation, Monitor & Output
+    std::array<juce::TextButton, NAlign::params::kMonitorModeCount> monitorBtns;
     juce::Slider phaseDegSlider;
     juce::Slider phaseFreqSlider;
     juce::Slider lowPhaseDegSlider;
@@ -94,10 +100,13 @@ private:
 
     // Attachments
     std::unique_ptr<ButtonAttachment> powerAtt;
+    std::unique_ptr<ButtonAttachment> pdcModeAtt;
     std::unique_ptr<ButtonAttachment> autoTrackAtt;
     std::unique_ptr<ButtonAttachment> invertAtt;
     std::unique_ptr<SliderAttachment> delayMsAtt;
     std::unique_ptr<SliderAttachment> fineSamplesAtt;
+    std::unique_ptr<SliderAttachment> focusHpfAtt;
+    std::unique_ptr<SliderAttachment> focusLpfAtt;
     std::unique_ptr<SliderAttachment> phaseDegAtt;
     std::unique_ptr<SliderAttachment> phaseFreqAtt;
     std::unique_ptr<SliderAttachment> lowPhaseDegAtt;

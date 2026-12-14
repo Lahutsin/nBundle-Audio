@@ -4,6 +4,139 @@
 
 namespace NClip
 {
+//==============================================================================
+// Closed-form ADAA1 Clipper (HARD quadratic knee, SOFT C1 tanh, CUBIC C1)
+//==============================================================================
+double Processor::AdaaClipper::evalHard(double u, double kneeNorm) noexcept
+{
+    const double au = std::abs(u);
+    const double w = kneeNorm * 0.50;
+    if (w < 1.0e-4)
+        return std::clamp(u, -1.0, 1.0);
+
+    const double t = 1.0 - w;
+    if (au <= t)
+        return u;
+    if (au >= 1.0 + w)
+        return (u >= 0.0) ? 1.0 : -1.0;
+
+    const double d = au - t;
+    const double y = t + d - (d * d) / (4.0 * w);
+    return (u >= 0.0) ? y : -y;
+}
+
+double Processor::AdaaClipper::antiHard(double u, double kneeNorm) noexcept
+{
+    const double au = std::abs(u);
+    const double w = kneeNorm * 0.50;
+    if (w < 1.0e-4)
+        return (au <= 1.0) ? (0.5 * au * au) : (au - 0.5);
+
+    const double t = 1.0 - w;
+    if (au <= t)
+        return 0.5 * au * au;
+    if (au < 1.0 + w)
+    {
+        const double d = au - t;
+        return 0.5 * au * au - (d * d * d) / (12.0 * w);
+    }
+    return au - 0.5 - (w * w) / 6.0;
+}
+
+double Processor::AdaaClipper::evalSoft(double u, double kneeNorm) noexcept
+{
+    const double au = std::abs(u);
+    const double t = 1.0 - (0.18 + 0.72 * kneeNorm);
+    if (au <= t)
+        return u;
+
+    const double span = std::max(1.0e-4, 1.0 - t);
+    const double y = t + span * std::tanh((au - t) / span);
+    return (u >= 0.0) ? y : -y;
+}
+
+double Processor::AdaaClipper::antiSoft(double u, double kneeNorm) noexcept
+{
+    const double au = std::abs(u);
+    const double t = 1.0 - (0.18 + 0.72 * kneeNorm);
+    if (au <= t)
+        return 0.5 * au * au;
+
+    const double span = std::max(1.0e-4, 1.0 - t);
+    const double d = au - t;
+    return 0.5 * t * t + t * d + span * span * nbundle::dsp::AdaaTanh::logCoshSafe(d / span);
+}
+
+double Processor::AdaaClipper::evalCubic(double u, double kneeNorm) noexcept
+{
+    const double au = std::abs(u);
+    const double t = 0.75 * (1.0 - kneeNorm);
+    if (au <= t)
+        return u;
+
+    const double span = std::max(1.0e-4, 1.0 - t);
+    const double s = (au - t) / span;
+    const double yNorm = (s < 1.5) ? (s - (4.0 / 27.0) * s * s * s) : 1.0;
+    const double y = t + span * yNorm;
+    return (u >= 0.0) ? y : -y;
+}
+
+double Processor::AdaaClipper::antiCubic(double u, double kneeNorm) noexcept
+{
+    const double au = std::abs(u);
+    const double t = 0.75 * (1.0 - kneeNorm);
+    if (au <= t)
+        return 0.5 * au * au;
+
+    const double span = std::max(1.0e-4, 1.0 - t);
+    const double d = au - t;
+    const double s = d / span;
+    if (s < 1.5)
+    {
+        const double s2 = s * s;
+        return 0.5 * t * t + t * d + span * span * (0.5 * s2 - (1.0 / 27.0) * s2 * s2);
+    }
+
+    const double fEdge = 0.5 * t * t + 1.5 * t * span + 0.9375 * span * span;
+    return fEdge + (au - (t + 1.5 * span));
+}
+
+double Processor::AdaaClipper::process(double u, int curve, double kneeNorm) noexcept
+{
+    auto eval = [&](double v) noexcept -> double
+    {
+        if (curve == 1) return evalSoft(v, kneeNorm);
+        if (curve == 3) return evalCubic(v, kneeNorm);
+        return evalHard(v, kneeNorm);
+    };
+    auto anti = [&](double v) noexcept -> double
+    {
+        if (curve == 1) return antiSoft(v, kneeNorm);
+        if (curve == 3) return antiCubic(v, kneeNorm);
+        return antiHard(v, kneeNorm);
+    };
+
+    if (!initialized)
+    {
+        initialized = true;
+        xPrev = u;
+        return std::clamp(eval(u), -1.0, 1.0);
+    }
+
+    const double dx = u - xPrev;
+    double y = 0.0;
+    if (std::abs(dx) < 1.0e-4)
+        y = eval(0.5 * (u + xPrev));
+    else
+        y = (anti(u) - anti(xPrev)) / dx;
+
+    xPrev = u;
+    return std::clamp(y, -1.0, 1.0);
+}
+
+//==============================================================================
+// Processor
+//==============================================================================
 Processor::Processor()
 {
     using FilterType = juce::dsp::Oversampling<double>::FilterType;
@@ -34,7 +167,19 @@ void Processor::prepare(const juce::dsp::ProcessSpec& spec)
         kWeightOut[static_cast<size_t>(ch)].prepare(sampleRate);
     }
 
+    bypassStep = 1.0 / std::max(1.0, 0.010 * sampleRate); // ~10 ms linear crossfade
     samplesPerFrame = std::max(64, static_cast<int>(std::round(sampleRate / 60.0)));
+
+    // Initialize reported latency for the active oversampling factor
+    juce::dsp::Oversampling<double>* initOs = nullptr;
+    int initFactor = 1;
+    if (activeOsIndex == 1)      { initOs = os2x.get(); initFactor = 2; }
+    else if (activeOsIndex == 2) { initOs = os4x.get(); initFactor = 4; }
+    else if (activeOsIndex == 3) { initOs = os8x.get(); initFactor = 8; }
+    const double initLat = (initOs != nullptr ? static_cast<double>(initOs->getLatencyInSamples()) : 0.0)
+                           + 0.5 / static_cast<double>(initFactor);
+    currentLatency.store(static_cast<int>(std::lround(initLat)), std::memory_order_relaxed);
+
     reset();
 }
 
@@ -48,13 +193,26 @@ void Processor::reset()
     {
         std::fill(dryDelayBuf[static_cast<size_t>(ch)].begin(), dryDelayBuf[static_cast<size_t>(ch)].end(), 0.0);
         std::fill(preClipDelayBuf[static_cast<size_t>(ch)].begin(), preClipDelayBuf[static_cast<size_t>(ch)].end(), 0.0);
-        tubeSat[static_cast<size_t>(ch)].reset();
-        dcBlocker[static_cast<size_t>(ch)].reset();
+        mainClip[static_cast<size_t>(ch)].reset();
+        for (int b = 0; b < 3; ++b)
+            mbClip[static_cast<size_t>(b)][static_cast<size_t>(ch)].reset();
         crossover[static_cast<size_t>(ch)].reset();
         kWeightIn[static_cast<size_t>(ch)].reset();
         kWeightOut[static_cast<size_t>(ch)].reset();
+        truePeakFir[static_cast<size_t>(ch)].reset();
     }
 
+    mainPrevL = 0.0;
+    mainPrevR = 0.0;
+    mainPrevPeak = 0.0;
+    mainLinkedInit = false;
+    mbPrevL.fill(0.0);
+    mbPrevR.fill(0.0);
+    mbPrevPeak.fill(0.0);
+    mbLinkedInit.fill(false);
+
+    ispGain = 1.0;
+    bypassMix = 0.0;
     delayWritePos = 0;
     lastOsSr = 0.0;
     lastLowXover = -1.0;
@@ -125,103 +283,109 @@ void Processor::updateCrossoversIfNeeded(double osSr, double lowHz, double highH
         for (int ch = 0; ch < 2; ++ch)
         {
             crossover[static_cast<size_t>(ch)].setCrossovers(osSr, lowHz, highHz);
-            dcBlocker[static_cast<size_t>(ch)].prepare(osSr, 5.0);
+            mainClip[static_cast<size_t>(ch)].prepareDc(osSr);
+            for (int b = 0; b < 3; ++b)
+                mbClip[static_cast<size_t>(b)][static_cast<size_t>(ch)].prepareDc(osSr);
         }
     }
 }
 
 double Processor::clipHardKnee(double u, double kneeNorm) const noexcept
 {
-    const double au = std::abs(u);
-    const double w = kneeNorm * 0.50; // 0..0.50 knee width
-    if (w < 1.0e-4)
-        return std::clamp(u, -1.0, 1.0);
-
-    const double t = 1.0 - w;
-    if (au <= t)
-        return u;
-    if (au >= 1.0 + w)
-        return (u >= 0.0) ? 1.0 : -1.0;
-
-    const double d = au - t;
-    const double y = t + d - (d * d) / (4.0 * w);
-    return (u >= 0.0) ? y : -y;
+    return AdaaClipper::evalHard(u, kneeNorm);
 }
 
 double Processor::clipSoftKnee(double u, double kneeNorm) const noexcept
 {
-    const double au = std::abs(u);
-    // Linear region shrinks as knee increases; smooth C1 tanh shoulder asymptotically approaches 1.0
-    const double t = 1.0 - (0.18 + 0.72 * kneeNorm); // 0.82 down to 0.10
-    if (au <= t)
-        return u;
-
-    const double span = std::max(1.0e-4, 1.0 - t);
-    const double y = t + span * std::tanh((au - t) / span);
-    return (u >= 0.0) ? y : -y;
+    return AdaaClipper::evalSoft(u, kneeNorm);
 }
 
 double Processor::clipCubicKnee(double u, double kneeNorm) const noexcept
 {
-    const double au = std::abs(u);
-    // Classic C1 cubic soft clipper: y = u - (4/27) u^3 for |u| < 1.5, clamped to 1.0 above.
-    // Knee smoothly controls linear zone threshold t in [0.0 .. 0.75].
-    const double t = 0.75 * (1.0 - kneeNorm);
-    if (au <= t)
-        return u;
-
-    const double span = std::max(1.0e-4, 1.0 - t);
-    const double s = (au - t) / span; // normalized excess above t
-    double yNorm = 1.0;
-    if (s < 1.5)
-        yNorm = s - (4.0 / 27.0) * s * s * s;
-
-    const double y = t + span * yNorm;
-    return (u >= 0.0) ? y : -y;
+    return AdaaClipper::evalCubic(u, kneeNorm);
 }
 
-double Processor::clipSampleSingle(double x, int ch, int mode, double ceilingLin, double kneeNorm) noexcept
+double Processor::clipChannelCurve(double x, ChannelClipper& st, int curve, double ceilingLin, double kneeNorm) noexcept
 {
     const double invCeil = 1.0 / std::max(1.0e-5, ceilingLin);
     const double u = x * invCeil;
     double y = u;
 
-    switch (mode)
+    if (curve == 2) // TUBE (asymmetric warm triode via ADAA1 tanh + DC blocker + safety catch)
     {
-        case 0: // HARD
-            y = clipHardKnee(u, kneeNorm);
-            break;
-
-        case 1: // SOFT
-            y = clipSoftKnee(u, kneeNorm);
-            break;
-
-        case 2: // TUBE (asymmetric warm triode via ADAA1 tanh + DC blocker + safety catch)
-        {
-            const double bias = 0.10 + 0.18 * kneeNorm;
-            const double drv = 1.0 + 0.35 * kneeNorm;
-            // Normalize small-signal slope: d/du [tanh(drv*u + bias)]|_{u=0} = drv * sech^2(bias)
-            const double tb = std::tanh(bias);
-            const double sech2 = std::max(0.25, 1.0 - tb * tb);
-            const double normScale = 1.0 / (drv * sech2);
-            double raw = tubeSat[static_cast<size_t>(ch)].process(u * drv, bias) * normScale;
-            // Gentle asymmetric compression & DC removal
-            raw = dcBlocker[static_cast<size_t>(ch)].process(raw);
-            // Smooth ceiling catch so tube mode stays strictly within ceiling
-            y = clipSoftKnee(raw, 0.25);
-            break;
-        }
-
-        case 3: // CUBIC
-            y = clipCubicKnee(u, kneeNorm);
-            break;
-
-        default:
-            y = clipHardKnee(u, kneeNorm);
-            break;
+        const double bias = 0.10 + 0.18 * kneeNorm;
+        const double drv = 1.0 + 0.35 * kneeNorm;
+        const double tb = std::tanh(bias);
+        const double sech2 = std::max(0.25, 1.0 - tb * tb);
+        const double normScale = 1.0 / (drv * sech2);
+        double raw = st.tubeSat.process(u * drv, bias) * normScale;
+        raw = st.dcBlocker.process(raw);
+        y = AdaaClipper::evalSoft(raw, 0.25);
+    }
+    else
+    {
+        y = st.adaa.process(u, curve, kneeNorm);
     }
 
     return std::clamp(y, -1.0, 1.0) * ceilingLin;
+}
+
+void Processor::clipStereoPair(double xL, double xR, std::array<ChannelClipper, 2>& st,
+                               double& prevL, double& prevR, double& prevPeak, bool& linkedInit,
+                               int curve, int stereoMode, double ceilingLin, double kneeNorm,
+                               double& outL, double& outR) noexcept
+{
+    if (stereoMode == 1) // M/S
+    {
+        const double mid = 0.5 * (xL + xR);
+        const double side = 0.5 * (xL - xR);
+        const double mOut = clipChannelCurve(mid, st[0], curve, ceilingLin, kneeNorm);
+        const double sOut = clipChannelCurve(side, st[1], curve, ceilingLin, kneeNorm);
+        outL = mOut + sOut;
+        outR = mOut - sOut;
+        return;
+    }
+
+    if (stereoMode == 2) // LINKED (stereo-linked peak clipping)
+    {
+        const double peak = std::max(std::abs(xL), std::abs(xR));
+        if (!linkedInit)
+        {
+            linkedInit = true;
+            prevL = xL;
+            prevR = xR;
+            prevPeak = peak;
+        }
+
+        const double midL = 0.5 * (xL + prevL);
+        const double midR = 0.5 * (xR + prevR);
+        const double midPeak = 0.5 * (peak + prevPeak);
+        prevL = xL;
+        prevR = xR;
+        prevPeak = peak;
+
+        const double invCeil = 1.0 / std::max(1.0e-5, ceilingLin);
+        double clippedPeak = 0.0;
+        if (curve == 2) // TUBE symmetric envelope via ADAA1 tanh
+        {
+            const double drv = 1.0 + 0.35 * kneeNorm;
+            const double raw = st[0].tubeSat.process((peak * invCeil) * drv, 0.0) / drv;
+            clippedPeak = AdaaClipper::evalSoft(raw, 0.25) * ceilingLin;
+        }
+        else
+        {
+            clippedPeak = st[0].adaa.process(peak * invCeil, curve, kneeNorm) * ceilingLin;
+        }
+
+        const double g = (midPeak > 1.0e-9) ? std::min(1.0, std::abs(clippedPeak) / midPeak) : 1.0;
+        outL = midL * g;
+        outR = midR * g;
+        return;
+    }
+
+    // Default: L/R independent
+    outL = clipChannelCurve(xL, st[0], curve, ceilingLin, kneeNorm);
+    outR = clipChannelCurve(xR, st[1], curve, ceilingLin, kneeNorm);
 }
 
 void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorValueTreeState& state)
@@ -233,21 +397,31 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
     if (numSamples <= 0 || numCh <= 0)
         return;
 
-    const bool bypassed  = loadBool(state, params::bypass, false);
-    const int  mode      = std::clamp(loadInt(state, params::clipMode, 0), 0, params::kModeCount - 1);
-    const int  osIndex   = std::clamp(loadInt(state, params::oversampling, 2), 0, params::kOsCount - 1);
-    const double driveDb = static_cast<double>(loadFloat(state, params::inputDrive, 0.0f));
-    const double ceilDb  = static_cast<double>(loadFloat(state, params::ceiling, -0.3f));
-    const double kneePct = static_cast<double>(loadFloat(state, params::knee, 15.0f));
-    const double lowDrvDb  = static_cast<double>(loadFloat(state, params::lowDrive, 0.0f));
-    const double midDrvDb  = static_cast<double>(loadFloat(state, params::midDrive, 0.0f));
-    const double highDrvDb = static_cast<double>(loadFloat(state, params::highDrive, 0.0f));
-    const double lowXHz    = static_cast<double>(loadFloat(state, params::lowXover, 160.0f));
-    const double highXHz   = static_cast<double>(loadFloat(state, params::highXover, 3200.0f));
-    const double mixVal    = std::clamp(static_cast<double>(loadFloat(state, params::mix, 100.0f)) * 0.01, 0.0, 1.0);
-    const double outDb     = static_cast<double>(loadFloat(state, params::outputGain, 0.0f));
-    const bool autoGainOn  = loadBool(state, params::autoGain, false);
-    const bool deltaOn     = loadBool(state, params::delta, false);
+    const bool bypassed       = loadBool(state, params::bypass, false);
+    const int  mode           = std::clamp(loadInt(state, params::clipMode, 0), 0, params::kModeCount - 1);
+    const int  osIndex        = std::clamp(loadInt(state, params::oversampling, 2), 0, params::kOsCount - 1);
+    const double driveDb      = static_cast<double>(loadFloat(state, params::inputDrive, 0.0f));
+    const double ceilDb       = static_cast<double>(loadFloat(state, params::ceiling, -0.3f));
+    const double kneePct      = static_cast<double>(loadFloat(state, params::knee, 15.0f));
+    const double lowDrvDb     = static_cast<double>(loadFloat(state, params::lowDrive, 0.0f));
+    const double midDrvDb     = static_cast<double>(loadFloat(state, params::midDrive, 0.0f));
+    const double highDrvDb    = static_cast<double>(loadFloat(state, params::highDrive, 0.0f));
+    const double lowXHz       = static_cast<double>(loadFloat(state, params::lowXover, 160.0f));
+    const double highXHz      = static_cast<double>(loadFloat(state, params::highXover, 3200.0f));
+    const double mixVal       = std::clamp(static_cast<double>(loadFloat(state, params::mix, 100.0f)) * 0.01, 0.0, 1.0);
+    const double outDb        = static_cast<double>(loadFloat(state, params::outputGain, 0.0f));
+    const bool autoGainOn     = loadBool(state, params::autoGain, false);
+    const bool deltaOn        = loadBool(state, params::delta, false);
+    const bool strictCeilOn   = loadBool(state, params::strictCeiling, true);
+    const bool gainLinkOn     = loadBool(state, params::gainLink, false);
+    const int  stereoMode     = std::clamp(loadInt(state, params::stereoMode, 0), 0, params::kStereoModeCount - 1);
+    const int  mbCurve        = std::clamp(loadInt(state, params::mbCurve, 0), 0, params::kMbCurveCount - 1);
+    const bool lowSoloOn      = loadBool(state, params::lowSolo, false);
+    const bool midSoloOn      = loadBool(state, params::midSolo, false);
+    const bool highSoloOn     = loadBool(state, params::highSolo, false);
+    const bool lowBypassOn    = loadBool(state, params::lowBypass, false);
+    const bool midBypassOn    = loadBool(state, params::midBypass, false);
+    const bool highBypassOn   = loadBool(state, params::highBypass, false);
 
     // Handle oversampling switch cleanly
     if (osIndex != activeOsIndex)
@@ -258,10 +432,15 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         os8x->reset();
         for (int ch = 0; ch < 2; ++ch)
         {
-            tubeSat[static_cast<size_t>(ch)].reset();
-            dcBlocker[static_cast<size_t>(ch)].reset();
+            mainClip[static_cast<size_t>(ch)].reset();
+            for (int b = 0; b < 3; ++b)
+                mbClip[static_cast<size_t>(b)][static_cast<size_t>(ch)].reset();
             crossover[static_cast<size_t>(ch)].reset();
+            truePeakFir[static_cast<size_t>(ch)].reset();
         }
+        mainLinkedInit = false;
+        mbLinkedInit.fill(false);
+        ispGain = 1.0;
     }
 
     juce::dsp::Oversampling<double>* activeOs = nullptr;
@@ -270,59 +449,35 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
     else if (activeOsIndex == 2) { activeOs = os4x.get(); osFactor = 4; }
     else if (activeOsIndex == 3) { activeOs = os8x.get(); osFactor = 8; }
 
-    const double exactLatency = (activeOs != nullptr && !bypassed)
-                                    ? static_cast<double>(activeOs->getLatencyInSamples())
-                                    : 0.0;
+    // Keep exactLatency constant across bypass so PDC never shifts and bypass stays phase/latency-aligned
+    const double osLatency = (activeOs != nullptr)
+                                 ? static_cast<double>(activeOs->getLatencyInSamples())
+                                 : 0.0;
+    const double exactLatency = osLatency + 0.5 / static_cast<double>(osFactor); // +0.5 OS sample for ADAA1
     const int latencySamples = static_cast<int>(std::lround(exactLatency));
     currentLatency.store(latencySamples, std::memory_order_relaxed);
 
     if (workBuffer.getNumSamples() < numSamples)
         workBuffer.setSize(2, numSamples, false, false, true);
 
-    // Measure raw input peaks and copy into workBuffer (double) + fill dry/preClip delay lines
     double blkInPeakL = 0.0, blkInPeakR = 0.0;
     const double targetDriveLin = dbToLin(driveDb);
     const double targetCeilLin  = dbToLin(ceilDb);
-    const double targetOutLin   = dbToLin(outDb);
+    const double effectiveOutDb = outDb - ((gainLinkOn && !autoGainOn) ? driveDb : 0.0);
+    const double targetOutLin   = dbToLin(effectiveOutDb);
     const double targetLowLin   = dbToLin(lowDrvDb);
     const double targetMidLin   = dbToLin(midDrvDb);
     const double targetHighLin  = dbToLin(highDrvDb);
-    const double kneeNorm       = std::clamp(kneePct * 0.01, 0.0, 1.0);
+    const double targetKneeNorm = std::clamp(kneePct * 0.01, 0.0, 1.0);
     const double smoothAlpha    = 1.0 - std::exp(-1.0 / (0.008 * sampleRate));
 
-    if (bypassed)
-    {
-        for (int i = 0; i < numSamples; ++i)
-        {
-            const double inL = static_cast<double>(buffer.getSample(0, i));
-            const double inR = (numCh > 1) ? static_cast<double>(buffer.getSample(1, i)) : inL;
-            blkInPeakL = std::max(blkInPeakL, std::abs(inL));
-            blkInPeakR = std::max(blkInPeakR, std::abs(inR));
-
-            const float pk = static_cast<float>(std::max(std::abs(inL), std::abs(inR)));
-            accPrePeak = std::max(accPrePeak, pk);
-            accPostPeak = std::max(accPostPeak, pk);
-            if (++frameSampleCount >= samplesPerFrame)
-            {
-                const int wp = historyWritePos.load(std::memory_order_relaxed);
-                historyRing[static_cast<size_t>(wp)] = { accPrePeak, accPostPeak, 0.0f, static_cast<float>(targetCeilLin) };
-                historyWritePos.store((wp + 1) % kHistorySize, std::memory_order_release);
-                frameSampleCount = 0;
-                accPrePeak = 0.0f;
-                accPostPeak = 0.0f;
-                accClipDb = 0.0f;
-            }
-        }
-        atomInPeakDbL.store(static_cast<float>(linToDb(blkInPeakL)), std::memory_order_relaxed);
-        atomInPeakDbR.store(static_cast<float>(linToDb(blkInPeakR)), std::memory_order_relaxed);
-        atomOutPeakDbL.store(static_cast<float>(linToDb(blkInPeakL)), std::memory_order_relaxed);
-        atomOutPeakDbR.store(static_cast<float>(linToDb(blkInPeakR)), std::memory_order_relaxed);
-        atomClipDb.store(0.0f, std::memory_order_relaxed);
-        atomLowClipDb.store(0.0f, std::memory_order_relaxed);
-        atomMidClipDb.store(0.0f, std::memory_order_relaxed);
-        atomHighClipDb.store(0.0f, std::memory_order_relaxed);
-        return;
-    }
+    const bool anySolo = lowSoloOn || midSoloOn || highSoloOn;
+    const double targetLowSolo  = (!anySolo || lowSoloOn)  ? 1.0 : 0.0;
+    const double targetMidSolo  = (!anySolo || midSoloOn)  ? 1.0 : 0.0;
+    const double targetHighSolo = (!anySolo || highSoloOn) ? 1.0 : 0.0;
+    const double targetLowByp   = lowBypassOn  ? 1.0 : 0.0;
+    const double targetMidByp   = midBypassOn  ? 1.0 : 0.0;
+    const double targetHighByp  = highBypassOn ? 1.0 : 0.0;
 
     // Populate workBuffer with driven signal and store dry + driven in delay buffers
     const int baseWritePos = delayWritePos;
@@ -352,7 +507,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
     }
     delayWritePos = (baseWritePos + numSamples) & delayMask;
 
-    // Update crossovers / DC blocker for oversampled sample rate
+    // Update crossovers / DC blockers for oversampled sample rate
     const double osSr = sampleRate * static_cast<double>(osFactor);
     updateCrossoversIfNeeded(osSr, lowXHz, highXHz);
 
@@ -369,48 +524,91 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         for (size_t i = 0; i < n; ++i)
         {
             smoothCeilingLin += osSmoothAlpha * (targetCeilLin - smoothCeilingLin);
+            smoothKneeNorm   += osSmoothAlpha * (targetKneeNorm - smoothKneeNorm);
             smoothLowDrv     += osSmoothAlpha * (targetLowLin  - smoothLowDrv);
             smoothMidDrv     += osSmoothAlpha * (targetMidLin  - smoothMidDrv);
             smoothHighDrv    += osSmoothAlpha * (targetHighLin - smoothHighDrv);
+            smoothLowSolo    += osSmoothAlpha * (targetLowSolo  - smoothLowSolo);
+            smoothMidSolo    += osSmoothAlpha * (targetMidSolo  - smoothMidSolo);
+            smoothHighSolo   += osSmoothAlpha * (targetHighSolo - smoothHighSolo);
+            smoothLowBypass  += osSmoothAlpha * (targetLowByp   - smoothLowBypass);
+            smoothMidBypass  += osSmoothAlpha * (targetMidByp   - smoothMidBypass);
+            smoothHighBypass += osSmoothAlpha * (targetHighByp  - smoothHighBypass);
 
-            for (size_t ch = 0; ch < chs; ++ch)
+            const double xL = blk.getSample(0, static_cast<int>(i));
+            const double xR = (chs > 1) ? blk.getSample(1, static_cast<int>(i)) : xL;
+            double yL = xL;
+            double yR = xR;
+
+            if (mode == 4) // MULTIBAND 3-band LR4 with selectable curve & per-band Solo/Bypass
             {
-                const double x = blk.getSample(static_cast<int>(ch), static_cast<int>(i));
-                double y = x;
+                double loL = 0.0, miL = 0.0, hiL = 0.0;
+                double loR = 0.0, miR = 0.0, hiR = 0.0;
+                crossover[0].process(xL, loL, miL, hiL);
+                crossover[1].process(xR, loR, miR, hiR);
 
-                if (mode == 4) // MULTIBAND 3-band LR4
+                const double loInL = loL * smoothLowDrv,  loInR = loR * smoothLowDrv;
+                const double miInL = miL * smoothMidDrv,  miInR = miR * smoothMidDrv;
+                const double hiInL = hiL * smoothHighDrv, hiInR = hiR * smoothHighDrv;
+
+                double loClipL = 0.0, loClipR = 0.0;
+                double miClipL = 0.0, miClipR = 0.0;
+                double hiClipL = 0.0, hiClipR = 0.0;
+
+                clipStereoPair(loInL, loInR, mbClip[0], mbPrevL[0], mbPrevR[0], mbPrevPeak[0], mbLinkedInit[0],
+                               mbCurve, stereoMode, smoothCeilingLin, smoothKneeNorm, loClipL, loClipR);
+                clipStereoPair(miInL, miInR, mbClip[1], mbPrevL[1], mbPrevR[1], mbPrevPeak[1], mbLinkedInit[1],
+                               mbCurve, stereoMode, smoothCeilingLin, smoothKneeNorm, miClipL, miClipR);
+                clipStereoPair(hiInL, hiInR, mbClip[2], mbPrevL[2], mbPrevR[2], mbPrevPeak[2], mbLinkedInit[2],
+                               mbCurve, stereoMode, smoothCeilingLin, smoothKneeNorm, hiClipL, hiClipR);
+
+                // Phase-coherent 0.5-sample delayed unclipped pass for bypassed bands
+                const double loPassL = mbClip[0][0].processHalfDelay(loL);
+                const double loPassR = mbClip[0][1].processHalfDelay(loR);
+                const double miPassL = mbClip[1][0].processHalfDelay(miL);
+                const double miPassR = mbClip[1][1].processHalfDelay(miR);
+                const double hiPassL = mbClip[2][0].processHalfDelay(hiL);
+                const double hiPassR = mbClip[2][1].processHalfDelay(hiR);
+
+                const double loOutL = loClipL * (1.0 - smoothLowBypass)  + loPassL * smoothLowBypass;
+                const double loOutR = loClipR * (1.0 - smoothLowBypass)  + loPassR * smoothLowBypass;
+                const double miOutL = miClipL * (1.0 - smoothMidBypass)  + miPassL * smoothMidBypass;
+                const double miOutR = miClipR * (1.0 - smoothMidBypass)  + miPassR * smoothMidBypass;
+                const double hiOutL = hiClipL * (1.0 - smoothHighBypass) + hiPassL * smoothHighBypass;
+                const double hiOutR = hiClipR * (1.0 - smoothHighBypass) + hiPassR * smoothHighBypass;
+
+                if (!lowBypassOn)
                 {
-                    double lo = 0.0, mi = 0.0, hi = 0.0;
-                    crossover[ch].process(x, lo, mi, hi);
-
-                    const double loIn = lo * smoothLowDrv;
-                    const double miIn = mi * smoothMidDrv;
-                    const double hiIn = hi * smoothHighDrv;
-
-                    // Independent per-band soft-knee clipping
-                    const double invC = 1.0 / std::max(1.0e-5, smoothCeilingLin);
-                    const double loOut = clipHardKnee(loIn * invC, kneeNorm) * smoothCeilingLin;
-                    const double miOut = clipHardKnee(miIn * invC, kneeNorm) * smoothCeilingLin;
-                    const double hiOut = clipHardKnee(hiIn * invC, kneeNorm) * smoothCeilingLin;
-
-                    blkLowInPk   = std::max(blkLowInPk,   std::abs(loIn));
-                    blkLowOutPk  = std::max(blkLowOutPk,  std::abs(loOut));
-                    blkMidInPk   = std::max(blkMidInPk,   std::abs(miIn));
-                    blkMidOutPk  = std::max(blkMidOutPk,  std::abs(miOut));
-                    blkHighInPk  = std::max(blkHighInPk,  std::abs(hiIn));
-                    blkHighOutPk = std::max(blkHighOutPk, std::abs(hiOut));
-
-                    // Sum bands and apply transparent safety catch at ceiling
-                    const double summed = loOut + miOut + hiOut;
-                    y = clipHardKnee(summed * invC, kneeNorm * 0.35) * smoothCeilingLin;
+                    blkLowInPk  = std::max({ blkLowInPk,  std::abs(loInL),  std::abs(loInR) });
+                    blkLowOutPk = std::max({ blkLowOutPk, std::abs(loOutL), std::abs(loOutR) });
                 }
-                else
+                if (!midBypassOn)
                 {
-                    y = clipSampleSingle(x, static_cast<int>(ch), mode, smoothCeilingLin, kneeNorm);
+                    blkMidInPk  = std::max({ blkMidInPk,  std::abs(miInL),  std::abs(miInR) });
+                    blkMidOutPk = std::max({ blkMidOutPk, std::abs(miOutL), std::abs(miOutR) });
+                }
+                if (!highBypassOn)
+                {
+                    blkHighInPk  = std::max({ blkHighInPk,  std::abs(hiInL),  std::abs(hiInR) });
+                    blkHighOutPk = std::max({ blkHighOutPk, std::abs(hiOutL), std::abs(hiOutR) });
                 }
 
-                blk.setSample(static_cast<int>(ch), static_cast<int>(i), y);
+                // Sum solo-weighted bands and apply transparent safety catch at ceiling
+                const double sumL = loOutL * smoothLowSolo + miOutL * smoothMidSolo + hiOutL * smoothHighSolo;
+                const double sumR = loOutR * smoothLowSolo + miOutR * smoothMidSolo + hiOutR * smoothHighSolo;
+                const double invC = 1.0 / std::max(1.0e-5, smoothCeilingLin);
+                yL = AdaaClipper::evalHard(sumL * invC, smoothKneeNorm * 0.35) * smoothCeilingLin;
+                yR = AdaaClipper::evalHard(sumR * invC, smoothKneeNorm * 0.35) * smoothCeilingLin;
             }
+            else
+            {
+                clipStereoPair(xL, xR, mainClip, mainPrevL, mainPrevR, mainPrevPeak, mainLinkedInit,
+                               mode, stereoMode, smoothCeilingLin, smoothKneeNorm, yL, yR);
+            }
+
+            blk.setSample(0, static_cast<int>(i), yL);
+            if (chs > 1)
+                blk.setSample(1, static_cast<int>(i), yR);
         }
     };
 
@@ -426,9 +624,11 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         processClipBlock(baseBlock);
     }
 
-    // Post-clip stage: Fractional-latency-aligned Delta / Mix / K-Weighted Auto-Gain / Output Gain / Metering & OLED History
-    const double kAlpha = 1.0 - std::exp(-1.0 / (0.35 * sampleRate));
-    const double agSlew = 1.0 - std::exp(-1.0 / (0.06 * sampleRate));
+    // Post-clip stage: Strict Ceiling ISP Guard, Fractional-latency-aligned Delta/Mix,
+    // K-Weighted Auto-Gain, Gain Link, Output Gain, Smooth Latency-Aligned Bypass & Metering
+    const double kAlpha      = 1.0 - std::exp(-1.0 / (0.35 * sampleRate));
+    const double agSlew      = 1.0 - std::exp(-1.0 / (0.06 * sampleRate));
+    const double ispRelAlpha = 1.0 - std::exp(-1.0 / (0.025 * sampleRate));
 
     const int delayInt = static_cast<int>(std::floor(exactLatency));
     const double delayFrac = exactLatency - static_cast<double>(delayInt);
@@ -457,17 +657,53 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         smoothMix    += smoothAlpha * (mixVal - smoothMix);
         smoothOutLin += smoothAlpha * (targetOutLin - smoothOutLin);
 
+        // Smooth ~10 ms linear crossfade for bypass
+        if (bypassed)
+            bypassMix = std::min(1.0, bypassMix + bypassStep);
+        else
+            bypassMix = std::max(0.0, bypassMix - bypassStep);
+
         const int rpBase = baseWritePos + i - delayInt;
         const double dryL = readFracDelay(dryDelayBuf[0], rpBase);
         const double dryR = readFracDelay(dryDelayBuf[1], rpBase);
         const double preL = readFracDelay(preClipDelayBuf[0], rpBase);
         const double preR = readFracDelay(preClipDelayBuf[1], rpBase);
 
-        const double postL = wL[i];
-        const double postR = wR[i];
+        double postL = wL[i];
+        double postR = wR[i];
 
-        const double prePk  = std::max(std::abs(preL), std::abs(preR));
-        const double postPk = std::max(std::abs(postL), std::abs(postR));
+        // Post-OS Strict Ceiling ISP Guard: catches linear-phase FIR downsampling overshoot cleanly
+        const double tpL = truePeakFir[0].processSample(postL);
+        const double tpR = truePeakFir[1].processSample(postR);
+        if (strictCeilOn)
+        {
+            const double ceilLim = std::max(1.0e-5, smoothCeilingLin);
+            const double tpMax = std::max({ tpL, tpR, std::abs(postL), std::abs(postR) });
+            if (tpMax > ceilLim)
+            {
+                const double req = ceilLim / std::max(1.0e-6, tpMax);
+                if (req < ispGain)
+                    ispGain = req;
+            }
+            else if (ispGain < 1.0)
+            {
+                ispGain += ispRelAlpha * (1.0 - ispGain);
+                if (ispGain > 0.9999)
+                    ispGain = 1.0;
+            }
+            postL = std::clamp(postL * ispGain, -ceilLim, ceilLim);
+            postR = std::clamp(postR * ispGain, -ceilLim, ceilLim);
+        }
+        else if (ispGain < 1.0)
+        {
+            ispGain += ispRelAlpha * (1.0 - ispGain);
+            if (ispGain > 0.9999)
+                ispGain = 1.0;
+        }
+
+        const double dryPk  = std::max(std::abs(dryL), std::abs(dryR));
+        const double prePk  = bypassed ? dryPk : std::max(std::abs(preL), std::abs(preR));
+        const double postPk = bypassed ? dryPk : std::max(std::abs(postL), std::abs(postR));
         blkPrePeak  = std::max(blkPrePeak, prePk);
         blkPostPeak = std::max(blkPostPeak, postPk);
 
@@ -488,19 +724,21 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
             targetAgLin = std::clamp(std::sqrt(autoInPower / autoOutPower), dbToLin(-24.0), dbToLin(12.0));
         smoothAutoGainLin += agSlew * (targetAgLin - smoothAutoGainLin);
 
-        double outL = 0.0, outR = 0.0;
+        double wetL = 0.0, wetR = 0.0;
         if (deltaOn)
         {
-            // Clipped peaks only: difference between fractional-latency-aligned driven input and clipped output
-            outL = preL - postL;
-            outR = preR - postR;
+            wetL = preL - postL;
+            wetR = preR - postR;
         }
         else
         {
             const double gain = smoothOutLin * (autoGainOn ? smoothAutoGainLin : 1.0);
-            outL = mixedL * gain;
-            outR = mixedR * gain;
+            wetL = mixedL * gain;
+            wetR = mixedR * gain;
         }
+
+        const double outL = wetL * (1.0 - bypassMix) + dryL * bypassMix;
+        const double outR = wetR * (1.0 - bypassMix) + dryR * bypassMix;
 
         blkOutPeakL = std::max(blkOutPeakL, std::abs(outL));
         blkOutPeakR = std::max(blkOutPeakR, std::abs(outR));
@@ -515,7 +753,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
 
         if (++frameSampleCount >= samplesPerFrame)
         {
-            const float frameClipDb = (accPrePeak > accPostPeak && accPrePeak > 1.0e-4f)
+            const float frameClipDb = (!bypassed && accPrePeak > accPostPeak && accPrePeak > 1.0e-4f)
                                           ? static_cast<float>(std::max(0.0, linToDb(accPrePeak) - linToDb(std::max(1.0e-5f, accPostPeak))))
                                           : 0.0f;
             const int wp = historyWritePos.load(std::memory_order_relaxed);
@@ -533,29 +771,28 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         }
     }
 
-    const double blkClipDb = (blkPrePeak > blkPostPeak && blkPrePeak > 1.0e-4)
+    const double blkClipDb = (!bypassed && blkPrePeak > blkPostPeak && blkPrePeak > 1.0e-4)
                                  ? std::max(0.0, linToDb(blkPrePeak) - linToDb(std::max(1.0e-5, blkPostPeak)))
                                  : 0.0;
-    const double blkLowClipDb  = (blkLowInPk  > blkLowOutPk  && blkLowInPk  > 1.0e-4) ? std::max(0.0, linToDb(blkLowInPk)  - linToDb(std::max(1.0e-5, blkLowOutPk)))  : 0.0;
-    const double blkMidClipDb  = (blkMidInPk  > blkMidOutPk  && blkMidInPk  > 1.0e-4) ? std::max(0.0, linToDb(blkMidInPk)  - linToDb(std::max(1.0e-5, blkMidOutPk)))  : 0.0;
-    const double blkHighClipDb = (blkHighInPk > blkHighOutPk && blkHighInPk > 1.0e-4) ? std::max(0.0, linToDb(blkHighInPk) - linToDb(std::max(1.0e-5, blkHighOutPk))) : 0.0;
+    const double blkLowClipDb  = (!bypassed && blkLowInPk  > blkLowOutPk  && blkLowInPk  > 1.0e-4) ? std::max(0.0, linToDb(blkLowInPk)  - linToDb(std::max(1.0e-5, blkLowOutPk)))  : 0.0;
+    const double blkMidClipDb  = (!bypassed && blkMidInPk  > blkMidOutPk  && blkMidInPk  > 1.0e-4) ? std::max(0.0, linToDb(blkMidInPk)  - linToDb(std::max(1.0e-5, blkMidOutPk)))  : 0.0;
+    const double blkHighClipDb = (!bypassed && blkHighInPk > blkHighOutPk && blkHighInPk > 1.0e-4) ? std::max(0.0, linToDb(blkHighInPk) - linToDb(std::max(1.0e-5, blkHighOutPk))) : 0.0;
 
     atomInPeakDbL.store(static_cast<float>(linToDb(blkInPeakL)), std::memory_order_relaxed);
     atomInPeakDbR.store(static_cast<float>(linToDb(blkInPeakR)), std::memory_order_relaxed);
     atomOutPeakDbL.store(static_cast<float>(linToDb(blkOutPeakL)), std::memory_order_relaxed);
     atomOutPeakDbR.store(static_cast<float>(linToDb(blkOutPeakR)), std::memory_order_relaxed);
 
-    // Smooth decay hold for live CLIP & per-band clip readouts so transient hits are clearly readable
     const float prevClip = atomClipDb.load(std::memory_order_relaxed);
-    atomClipDb.store(std::max(static_cast<float>(blkClipDb), prevClip * 0.92f), std::memory_order_relaxed);
+    atomClipDb.store(bypassed ? 0.0f : std::max(static_cast<float>(blkClipDb), prevClip * 0.92f), std::memory_order_relaxed);
 
     const float prevMax = atomMaxClipDb.load(std::memory_order_relaxed);
-    if (static_cast<float>(blkClipDb) > prevMax)
+    if (!bypassed && static_cast<float>(blkClipDb) > prevMax)
         atomMaxClipDb.store(static_cast<float>(blkClipDb), std::memory_order_relaxed);
 
-    atomAutoGainDb.store(static_cast<float>(autoGainOn ? linToDb(smoothAutoGainLin) : 0.0), std::memory_order_relaxed);
-    atomLowClipDb.store(std::max(static_cast<float>(blkLowClipDb),  atomLowClipDb.load(std::memory_order_relaxed)  * 0.93f), std::memory_order_relaxed);
-    atomMidClipDb.store(std::max(static_cast<float>(blkMidClipDb),  atomMidClipDb.load(std::memory_order_relaxed)  * 0.93f), std::memory_order_relaxed);
-    atomHighClipDb.store(std::max(static_cast<float>(blkHighClipDb), atomHighClipDb.load(std::memory_order_relaxed) * 0.93f), std::memory_order_relaxed);
+    atomAutoGainDb.store(static_cast<float>((!bypassed && autoGainOn) ? linToDb(smoothAutoGainLin) : 0.0), std::memory_order_relaxed);
+    atomLowClipDb.store(bypassed  ? 0.0f : std::max(static_cast<float>(blkLowClipDb),  atomLowClipDb.load(std::memory_order_relaxed)  * 0.93f), std::memory_order_relaxed);
+    atomMidClipDb.store(bypassed  ? 0.0f : std::max(static_cast<float>(blkMidClipDb),  atomMidClipDb.load(std::memory_order_relaxed)  * 0.93f), std::memory_order_relaxed);
+    atomHighClipDb.store(bypassed ? 0.0f : std::max(static_cast<float>(blkHighClipDb), atomHighClipDb.load(std::memory_order_relaxed) * 0.93f), std::memory_order_relaxed);
 }
 } // namespace NClip

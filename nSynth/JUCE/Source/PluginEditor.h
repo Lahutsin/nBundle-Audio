@@ -121,8 +121,19 @@ private:
         int limTicks { 0 };
     };
 
+    struct LiveOscilloscope final : public juce::Component,
+                                    public juce::SettableTooltipClient
+    {
+        void pull (const nsynth::SynthEngine& engine) noexcept;
+        void paint (juce::Graphics& g) override;
+
+        std::array<float, nsynth::SynthEngine::kScopeSize> samples {};
+        bool active { false };
+    };
+
     juce::Label title, subtitle, voiceMeter, layerHint;
     StereoMeter outputMeter;
+    LiveOscilloscope oscilloscope;
     PresetDisplay presetDisplay;
     juce::TextButton prevPreset { "<" }, nextPreset { ">" }, savePreset { "SAVE" };
     juce::TextButton upperSelect { "UPPER" }, lowerSelect { "LOWER" };

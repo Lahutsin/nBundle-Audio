@@ -43,9 +43,9 @@ public:
     const NConv::Processor& getDsp() const noexcept { return dsp; }
     double getActiveSampleRate() const noexcept { return activeSampleRate; }
 
-    // Custom IR
-    bool loadCustomIr(const juce::File& file, juce::String& errorOut);
-    void selectBuiltInIr(int irBankIndex);
+    // Custom IR (Slot A & Slot B)
+    bool loadCustomIr(const juce::File& file, juce::String& errorOut, bool slotB = false);
+    void selectBuiltInIr(int irBankIndex, bool slotB = false);
 
     // Presets
     juce::String getCurrentPresetName() const;

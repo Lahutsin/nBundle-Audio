@@ -17,13 +17,25 @@ public:
     void updateData(const NDouble::MeterSnapshot& meters);
     void paint(juce::Graphics& g) override;
     void resized() override;
+    void mouseMove(const juce::MouseEvent& e) override;
+    void mouseDown(const juce::MouseEvent& e) override;
+    void mouseDrag(const juce::MouseEvent& e) override;
+    void mouseUp(const juce::MouseEvent& e) override;
+    void mouseDoubleClick(const juce::MouseEvent& e) override;
 
     std::function<void(int)> onVoiceModeClicked;
 
 private:
+    juce::Rectangle<float> getCloudZone() const noexcept;
+    juce::Point<float> getVoiceNodePos(int voiceIndex, const juce::Rectangle<float>& cloudZone) const noexcept;
+    int hitTestVoiceNode(juce::Point<float> pos) const noexcept;
+    void resetVoice(int voiceIndex);
+
     NDoubleAudioProcessor& processor;
     NDouble::MeterSnapshot latestMeters {};
     std::array<std::pair<float, float>, NDouble::Processor::kScopePoints> scopeHistory {};
+    int hoveredVoice { -1 };
+    int draggedVoice { -1 };
 
     std::array<juce::TextButton, NDouble::params::kVoiceModeCount> voiceModeBtns;
 };
@@ -89,12 +101,14 @@ private:
     juce::ComboBox preSyncDivBox;
     juce::Slider modulationSlider;
     juce::Slider formantSpreadSlider;
+    juce::ToggleButton formantLockBtn { "VOCAL LOCK" };
 
     // Card 2: Tone & Master
     juce::Slider hpfSlider;
     juce::Slider lpfSlider;
     juce::Slider widthSlider;
     juce::Slider duckSlider;
+    juce::Slider sibGuardSlider;
     juce::Slider mixSlider;
     juce::Slider outputSlider;
 
@@ -102,9 +116,10 @@ private:
     std::unique_ptr<ButtonAttachment> powerAtt;
     std::unique_ptr<ButtonAttachment> killDryAtt;
     std::unique_ptr<ButtonAttachment> preSyncAtt;
+    std::unique_ptr<ButtonAttachment> formantLockAtt;
     std::unique_ptr<ComboBoxAttachment> harmonyAtt, preSyncDivAtt;
     std::unique_ptr<SliderAttachment> detuneAtt, delaySpreadAtt, preDelayAtt, modulationAtt, formantSpreadAtt;
-    std::unique_ptr<SliderAttachment> hpfAtt, lpfAtt, widthAtt, duckAtt, mixAtt, outputAtt;
+    std::unique_ptr<SliderAttachment> hpfAtt, lpfAtt, widthAtt, duckAtt, sibGuardAtt, mixAtt, outputAtt;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NDoubleAudioProcessorEditor)
 };

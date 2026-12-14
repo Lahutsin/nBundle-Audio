@@ -139,6 +139,7 @@ private:
     juce::TextButton slotBBtn { "B" };
     juce::TextButton undoBtn { "UNDO" };
     juce::TextButton redoBtn { "REDO" };
+    juce::ToggleButton scListenBtn { "SC LISTEN" };
     juce::ToggleButton deltaBtn { "DELTA" };
     juce::ToggleButton clipBtn { "CLIP" };
     juce::ToggleButton autoGainBtn { "AUTO" };
@@ -203,12 +204,15 @@ private:
     // Module 4: Gate / Expander
     juce::ToggleButton gateInBtn { "ON" };
     juce::ToggleButton gateExpBtn { "EXP" };
+    juce::TextButton gateExpRatioBtn { "2:1" };
     juce::ToggleButton gateInvBtn { "DUCK" };
     juce::Slider gateThreshSlider;
     juce::Slider gateRangeSlider;
     juce::Slider gateAttackSlider;
+    juce::Slider gateLookaheadSlider;
     juce::Slider gateHoldSlider;
     juce::Slider gateReleaseSlider;
+    juce::Slider gateHysteresisSlider;
 
     // Module 5: 4-Band Console EQ
     juce::ToggleButton eqInBtn { "ON" };
@@ -218,12 +222,14 @@ private:
 
     juce::ToggleButton lfEnableBtn { "ON" };
     juce::ToggleButton lfBellBtn { "BELL" };
+    juce::TextButton lfPlaceBtn { "ST" };
     juce::Slider lfGainSlider;
     juce::Slider lfFreqSlider;
     juce::Slider lfDynThreshSlider;
     juce::Slider lfDynRangeSlider;
 
     juce::ToggleButton lmfEnableBtn { "ON" };
+    juce::TextButton lmfPlaceBtn { "ST" };
     juce::Slider lmfGainSlider;
     juce::Slider lmfFreqSlider;
     juce::Slider lmfQSlider;
@@ -231,6 +237,7 @@ private:
     juce::Slider lmfDynRangeSlider;
 
     juce::ToggleButton hmfEnableBtn { "ON" };
+    juce::TextButton hmfPlaceBtn { "ST" };
     juce::Slider hmfGainSlider;
     juce::Slider hmfFreqSlider;
     juce::Slider hmfQSlider;
@@ -239,6 +246,7 @@ private:
 
     juce::ToggleButton hfEnableBtn { "ON" };
     juce::ToggleButton hfBellBtn { "BELL" };
+    juce::TextButton hfPlaceBtn { "ST" };
     juce::Slider hfGainSlider;
     juce::Slider hfFreqSlider;
     juce::Slider hfDynThreshSlider;

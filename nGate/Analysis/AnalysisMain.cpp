@@ -441,5 +441,256 @@ int main(int argc, char* argv[])
              std::to_string(cpuPct) + "% CPU (" + std::to_string(elapsedSec * 1000.0) + " ms for 2.0s audio)");
     }
 
+    // Gate 9: PDC Lookahead Latency Reporting
+    {
+        NGateAudioProcessor proc;
+        auto& st = proc.getState();
+        setParam(st, NGate::params::kLookahead, 5.0f); // 5 ms @ 48 kHz = 240 samples
+        proc.prepareToPlay(48000.0, 512);
+        const int lat5ms = proc.getLatencySamples();
+
+        setParam(st, NGate::params::kLookahead, 0.0f);
+        proc.prepareToPlay(48000.0, 512);
+        const int lat0ms = proc.getLatencySamples();
+
+        gate("PDC Reports Lookahead Latency",
+             lat5ms == 240 && lat0ms == 0,
+             "lat5ms=" + std::to_string(lat5ms) + ", lat0ms=" + std::to_string(lat0ms));
+    }
+
+    // Gate 10: Mono-in / Stereo-out copies processed channel 0 to channel 1
+    {
+        NGateAudioProcessor proc;
+        juce::AudioProcessor::BusesLayout layout;
+        layout.inputBuses.add(juce::AudioChannelSet::mono());
+        layout.inputBuses.add(juce::AudioChannelSet::disabled());
+        layout.outputBuses.add(juce::AudioChannelSet::stereo());
+        const bool layoutOk = proc.setBusesLayout(layout);
+        proc.prepareToPlay(48000.0, 512);
+        auto& st = proc.getState();
+        setParam(st, NGate::params::kThreshold, -40.0f);
+        setParam(st, NGate::params::kLookahead, 0.0f);
+        setParam(st, NGate::params::kAttack, 0.1f);
+
+        juce::AudioBuffer<float> buf(2, 512);
+        juce::MidiBuffer midi;
+        for (int b = 0; b < 6; ++b)
+        {
+            for (int i = 0; i < 512; ++i)
+            {
+                const float s = 0.4f * std::sin(2.0f * juce::MathConstants<float>::pi * 220.0f * static_cast<float>(i) / 48000.0f);
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, 99.0f); // Stale sentinel on ch 1
+            }
+            proc.processBlock(buf, midi);
+        }
+
+        double maxDiff = 0.0;
+        for (int i = 0; i < 512; ++i)
+            maxDiff = std::max(maxDiff, static_cast<double>(std::abs(buf.getSample(0, i) - buf.getSample(1, i))));
+
+        gate("Mono-In / Stereo-Out Duplicates Ch0 Cleanly",
+             layoutOk && maxDiff < 1.0e-6 && checkFinite(buf),
+             "layoutOk=" + std::to_string(layoutOk) + ", maxDiff=" + std::to_string(maxDiff));
+    }
+
+    // Gate 11: Expander Ratio & Knee control attenuation curve
+    {
+        auto measureExpander = [&](float ratio, float knee)
+        {
+            NGateAudioProcessor proc;
+            proc.prepareToPlay(48000.0, 512);
+            auto& st = proc.getState();
+            setParam(st, NGate::params::kMode, 1.0f); // EXPANDER
+            setParam(st, NGate::params::kThreshold, -20.0f);
+            setParam(st, NGate::params::kHysteresis, 0.0f);
+            setParam(st, NGate::params::kRange, -60.0f);
+            setParam(st, NGate::params::kRatio, ratio);
+            setParam(st, NGate::params::kKnee, knee);
+            setParam(st, NGate::params::kAttack, 0.5f);
+            setParam(st, NGate::params::kHold, 0.0f);
+            setParam(st, NGate::params::kRelease, 15.0f);
+            setParam(st, NGate::params::kLookahead, 0.0f);
+
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            double rms = 0.0;
+            for (int b = 0; b < 24; ++b)
+            {
+                for (int i = 0; i < 512; ++i)
+                {
+                    const float s = 0.03f * std::sin(2.0f * juce::MathConstants<float>::pi * 220.0f * static_cast<float>(i) / 48000.0f); // ~-30.5 dBFS
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                }
+                proc.processBlock(buf, midi);
+                rms = bufferRms(buf);
+            }
+            return rms;
+        };
+
+        const double r2Hard = measureExpander(2.0f, 0.0f);
+        const double r6Hard = measureExpander(6.0f, 0.0f);
+        const double r6Soft = measureExpander(6.0f, 18.0f);
+
+        gate("Expander Ratio & Soft Knee Affect Curve",
+             r6Hard < r2Hard * 0.5 && r6Soft > r6Hard * 1.5,
+             "r2Hard=" + std::to_string(r2Hard) + ", r6Hard=" + std::to_string(r6Hard) + ", r6Soft=" + std::to_string(r6Soft));
+    }
+
+    // Gate 12: 24 dB/oct Sidechain Filter + True Bypass at Extremes
+    {
+        auto measureScStopband = [&](float slopeIdx, float hpfHz, float lpfHz, double testFreqHz)
+        {
+            NGateAudioProcessor proc;
+            proc.prepareToPlay(48000.0, 512);
+            auto& st = proc.getState();
+            setParam(st, NGate::params::kScListen, 1.0f);
+            setParam(st, NGate::params::kScSlope, slopeIdx);
+            setParam(st, NGate::params::kScHpf, hpfHz);
+            setParam(st, NGate::params::kScLpf, lpfHz);
+
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            double ph = 0.0, rms = 0.0;
+            for (int b = 0; b < 16; ++b)
+            {
+                for (int i = 0; i < 512; ++i)
+                {
+                    const float s = 0.5f * std::sin(2.0f * juce::MathConstants<float>::pi * static_cast<float>(testFreqHz * ph / 48000.0));
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                    ph += 1.0;
+                }
+                proc.processBlock(buf, midi);
+                rms = bufferRms(buf);
+            }
+            return rms;
+        };
+
+        const double slope12 = measureScStopband(0.0f, 1000.0f, 20000.0f, 250.0);
+        const double slope24 = measureScStopband(1.0f, 1000.0f, 20000.0f, 250.0);
+        const double bypassLow = measureScStopband(1.0f, 20.0f, 20000.0f, 25.0);
+
+        gate("SC 24 dB/oct Steeper & Clean Bypass at Extremes",
+             slope24 < slope12 * 0.25 && bypassLow > 0.34,
+             "12dB=" + std::to_string(slope12) + ", 24dB=" + std::to_string(slope24) + ", bypass25Hz=" + std::to_string(bypassLow));
+    }
+
+    // Gate 13: Stereo Mode DUAL-MONO gates L and R independently
+    {
+        NGateAudioProcessor proc;
+        proc.prepareToPlay(48000.0, 512);
+        auto& st = proc.getState();
+        setParam(st, NGate::params::kMode, 0.0f);
+        setParam(st, NGate::params::kStereoMode, 1.0f); // DUAL-MONO
+        setParam(st, NGate::params::kThreshold, -20.0f);
+        setParam(st, NGate::params::kHysteresis, 2.0f);
+        setParam(st, NGate::params::kRange, -60.0f);
+        setParam(st, NGate::params::kAttack, 0.2f);
+        setParam(st, NGate::params::kHold, 0.0f);
+        setParam(st, NGate::params::kRelease, 15.0f);
+        setParam(st, NGate::params::kLookahead, 0.0f);
+
+        juce::AudioBuffer<float> buf(2, 512);
+        juce::MidiBuffer midi;
+        double rmsL = 0.0, rmsR = 0.0;
+        for (int b = 0; b < 24; ++b)
+        {
+            for (int i = 0; i < 512; ++i)
+            {
+                const float phase = 2.0f * juce::MathConstants<float>::pi * 220.0f * static_cast<float>(i) / 48000.0f;
+                buf.setSample(0, i, 0.5f * std::sin(phase));   // Loud L (-6 dBFS -> OPEN)
+                buf.setSample(1, i, 0.01f * std::sin(phase));  // Quiet R (-40 dBFS -> CLOSED)
+            }
+            proc.processBlock(buf, midi);
+            double sumL = 0.0, sumR = 0.0;
+            for (int i = 0; i < 512; ++i)
+            {
+                sumL += buf.getSample(0, i) * buf.getSample(0, i);
+                sumR += buf.getSample(1, i) * buf.getSample(1, i);
+            }
+            rmsL = std::sqrt(sumL / 512.0);
+            rmsR = std::sqrt(sumR / 512.0);
+        }
+        gate("DUAL-MONO Gates L/R Independently",
+             rmsL > 0.30 && rmsR < 0.0005,
+             "rmsL=" + std::to_string(rmsL) + ", rmsR=" + std::to_string(rmsR));
+    }
+
+    // Gate 14: MIDI Trigger Input & MIDI Note Output
+    {
+        NGateAudioProcessor proc;
+        proc.prepareToPlay(48000.0, 512);
+        auto& st = proc.getState();
+        setParam(st, NGate::params::kMode, 0.0f);
+        setParam(st, NGate::params::kRange, -60.0f);
+        setParam(st, NGate::params::kAttack, 0.2f);
+        setParam(st, NGate::params::kHold, 0.0f);
+        setParam(st, NGate::params::kRelease, 15.0f);
+        setParam(st, NGate::params::kLookahead, 0.0f);
+        setParam(st, NGate::params::kMidiTrigger, 1.0f);
+        setParam(st, NGate::params::kMidiOut, 1.0f);
+        setParam(st, NGate::params::kMidiNote, 36.0f);
+
+        juce::AudioBuffer<float> buf(2, 512);
+        auto fillAudio = [&]()
+        {
+            for (int i = 0; i < 512; ++i)
+            {
+                const float s = 0.4f * std::sin(2.0f * juce::MathConstants<float>::pi * 220.0f * static_cast<float>(i) / 48000.0f);
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+        };
+
+        // Closed before MIDI note-on
+        double closedRms = 0.0;
+        for (int b = 0; b < 16; ++b)
+        {
+            juce::MidiBuffer midi;
+            fillAudio();
+            proc.processBlock(buf, midi);
+            closedRms = bufferRms(buf);
+        }
+
+        // Send MIDI Note-On (note 60) -> should open gate and emit MIDI Note-On (note 36)
+        bool emittedNoteOn = false;
+        double openRms = 0.0;
+        for (int b = 0; b < 8; ++b)
+        {
+            juce::MidiBuffer midi;
+            if (b == 0)
+                midi.addEvent(juce::MidiMessage::noteOn(1, 60, static_cast<juce::uint8>(100)), 0);
+            fillAudio();
+            proc.processBlock(buf, midi);
+            for (const auto meta : midi)
+                if (meta.getMessage().isNoteOn() && meta.getMessage().getNoteNumber() == 36)
+                    emittedNoteOn = true;
+            openRms = bufferRms(buf);
+        }
+
+        // Send MIDI Note-Off (note 60) -> should close gate and emit MIDI Note-Off (note 36)
+        bool emittedNoteOff = false;
+        double closedAfterRms = 0.0;
+        for (int b = 0; b < 16; ++b)
+        {
+            juce::MidiBuffer midi;
+            if (b == 0)
+                midi.addEvent(juce::MidiMessage::noteOff(1, 60), 0);
+            fillAudio();
+            proc.processBlock(buf, midi);
+            for (const auto meta : midi)
+                if (meta.getMessage().isNoteOff() && meta.getMessage().getNoteNumber() == 36)
+                    emittedNoteOff = true;
+            closedAfterRms = bufferRms(buf);
+        }
+
+        gate("MIDI Trigger Input & MIDI Note Output",
+             closedRms < 0.01 && openRms > 0.25 && closedAfterRms < 0.01 && emittedNoteOn && emittedNoteOff,
+             "closed=" + std::to_string(closedRms) + ", open=" + std::to_string(openRms)
+             + ", noteOn=" + std::to_string(emittedNoteOn) + ", noteOff=" + std::to_string(emittedNoteOff));
+    }
+
     return failures == 0 ? 0 : 1;
 }

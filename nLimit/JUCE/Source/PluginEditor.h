@@ -91,6 +91,7 @@ private:
 
     // Main visualizers
     std::unique_ptr<LimiterOledDisplay> oledDisplay;
+    juce::TextButton lufsTargetBtn { "TGT: OFF" };
     LimiterMeterBridge meterBridge;
 
     // Algorithm & Output Card
@@ -98,12 +99,14 @@ private:
     juce::ToggleButton truePeakBtn { "TRUE PEAK" };
     juce::ToggleButton autoRelBtn { "AUTO REL" };
     std::array<juce::TextButton, NLimit::params::kDitherCount> ditherBtns;
+    std::array<juce::TextButton, NLimit::params::kDitherShapeCount> ditherShapeBtns;
 
     // Limiter Knobs
     juce::Slider inputGainSlider;
     juce::Slider ceilingSlider;
     juce::Slider punchSlider;
     juce::Slider linkSlider;
+    juce::Slider transientLinkSlider;
     juce::Slider lookaheadSlider;
     juce::Slider attackSlider;
     juce::Slider releaseSlider;

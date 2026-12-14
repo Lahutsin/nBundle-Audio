@@ -30,6 +30,16 @@ juce::String fmtMsBal(double v)
     if (iv < 0)  return "M " + juce::String(-iv) + "%";
     return "S " + juce::String(iv) + "%";
 }
+
+juce::String fmtPreHpf(double hz)
+{
+    return (hz <= 20.5) ? "OFF" : nbundle::fmtFreq(hz);
+}
+
+juce::String fmtPostLpf(double hz)
+{
+    return (hz >= 19950.0) ? "OFF" : nbundle::fmtFreq(hz);
+}
 } // namespace
 
 // ============================================================================
@@ -80,9 +90,17 @@ void SatOledDisplay::paint(juce::Graphics& g)
     const bool midSolo  = nbundle::dsp::loadBool(st, NSat::params::midSolo, false);
     const bool highSolo = nbundle::dsp::loadBool(st, NSat::params::highSolo, false);
     const float biasN   = getPlain(st, NSat::params::bias, 12.0f) * 0.01f;
+    const float sagPct  = getPlain(st, NSat::params::sag, 0.0f);
     const float wowPct  = getPlain(st, NSat::params::wowFlutter, 8.0f);
     const float toneDb  = getPlain(st, NSat::params::tone, 0.0f);
     const float msBal   = getPlain(st, NSat::params::msBalance, 0.0f);
+    const float preHpf  = getPlain(st, NSat::params::preHpf, 20.0f);
+    const float postLpf = getPlain(st, NSat::params::postLpf, 20000.0f);
+    const std::array<int, 3> bandModels {
+        nbundle::dsp::loadInt(st, NSat::params::lowModel, 0),
+        nbundle::dsp::loadInt(st, NSat::params::midModel, 0),
+        nbundle::dsp::loadInt(st, NSat::params::highModel, 0)
+    };
     const int osIdx     = juce::jlimit(0, NSat::params::kOsCount - 1, nbundle::dsp::loadInt(st, NSat::params::oversampling, 1));
 
     auto inner = getLocalBounds().reduced(10, 8);
@@ -185,10 +203,12 @@ void SatOledDisplay::paint(juce::Graphics& g)
 
         // Compact telemetry pills on right of top row
         g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
-        const juce::String telem = juce::String("OS ") + NSat::params::kOsNames[static_cast<size_t>(osIdx)]
+        juce::String telem = juce::String("OS ") + NSat::params::kOsNames[static_cast<size_t>(osIdx)]
+            + "   |   SAG " + nbundle::fmtPct(sagPct)
             + "   |   TILT " + nbundle::fmtDb(toneDb)
-            + "   |   " + fmtMsBal(msBal)
-            + "   |   WOW " + nbundle::fmtPct(wowPct);
+            + "   |   " + fmtMsBal(msBal);
+        if (wowPct > 0.5f)
+            telem += "   |   WOW " + nbundle::fmtPct(wowPct);
         g.setColour(kTextMuted);
         g.drawText(telem, topRow, juce::Justification::centredRight);
 
@@ -264,13 +284,16 @@ void SatOledDisplay::paint(juce::Graphics& g)
             g.setColour(col.withAlpha(0.90f * zoneAlpha));
             g.drawLine(x0 + 1.0f, drvY, x1 - 1.0f, drvY, 2.2f);
 
-            // Band label + drive % pill
+            // Band label + drive % + optional model override pill
             if (x1 - x0 > 56.0f)
             {
                 g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
                 g.setColour(col.withAlpha(0.95f * zoneAlpha));
-                const juce::String tag = juce::String(bandNames[static_cast<size_t>(idx)])
+                const int bm = bandModels[static_cast<size_t>(idx)];
+                juce::String tag = juce::String(bandNames[static_cast<size_t>(idx)])
                     + (bypassed ? " [BYP]" : (" " + nbundle::fmtPct(drv * 100.0)));
+                if (bm > 0 && bm < NSat::params::kBandModelCount && (x1 - x0) > 110.0f)
+                    tag += juce::String(" | ") + NSat::params::kBandModelNames[static_cast<size_t>(bm)];
                 g.drawText(tag, static_cast<int>(x0) + 4, static_cast<int>(plot.getY()) + 4,
                            static_cast<int>(x1 - x0) - 8, 13, juce::Justification::centred);
             }
@@ -305,6 +328,21 @@ void SatOledDisplay::paint(juce::Graphics& g)
         else
         {
             drawBandZone(1, plot.getX(), plot.getRight());
+        }
+
+        // Subtle Pre-HPF / Post-LPF Tone Guard cutoff markers when active
+        const float guardDash[2] { 3.0f, 3.0f };
+        if (preHpf > 20.5f)
+        {
+            const float xHpf = freqToX(preHpf);
+            g.setColour(kCyan.withAlpha(0.75f));
+            g.drawDashedLine({ xHpf, plot.getY() + 2.0f, xHpf, plot.getBottom() - 2.0f }, guardDash, 2, 1.2f);
+        }
+        if (postLpf < 19950.0f)
+        {
+            const float xLpf = freqToX(postLpf);
+            g.setColour(kSky.withAlpha(0.75f));
+            g.drawDashedLine({ xLpf, plot.getY() + 2.0f, xLpf, plot.getBottom() - 2.0f }, guardDash, 2, 1.2f);
         }
 
         g.setColour(kBorderLight.withAlpha(0.55f));
@@ -420,11 +458,15 @@ NSatAudioProcessorEditor::NSatAudioProcessorEditor(NSatAudioProcessor& p)
     };
 
     bindKnob(biasSlider, NSat::params::bias,       "eab354", true,  12.0);
+    bindKnob(sagSlider,  NSat::params::sag,        "e87b4a", false,  0.0);
     bindKnob(wowSlider,  NSat::params::wowFlutter, "c78cff", false,  8.0);
     bindKnob(toneSlider, NSat::params::tone,       "4ea8e8", true,   0.0);
     bindKnob(msSlider,   NSat::params::msBalance,  "42b8d4", true,   0.0);
 
     // Low Band
+    lowModelBtn.getProperties().set("accent", "e87b4a");
+    lowModelBtn.onClick = [this] { showBandModelMenu(NSat::params::lowModel, lowModelBtn); };
+    addAndMakeVisible(lowModelBtn);
     bindKnob(lowDriveSlider, NSat::params::lowDrive, "e87b4a", false,  32.0);
     bindKnob(lowLevelSlider, NSat::params::lowLevel, "e87b4a", true,    0.0);
     bindKnob(lowXoverSlider, NSat::params::lowXover, "e87b4a", false, 220.0);
@@ -436,6 +478,9 @@ NSatAudioProcessorEditor::NSatAudioProcessorEditor(NSatAudioProcessor& p)
     buttonAttachments.push_back(std::make_unique<ButtonAttachment>(st, NSat::params::lowBypass, lowBypassBtn));
 
     // Mid Band
+    midModelBtn.getProperties().set("accent", "eab354");
+    midModelBtn.onClick = [this] { showBandModelMenu(NSat::params::midModel, midModelBtn); };
+    addAndMakeVisible(midModelBtn);
     bindKnob(midDriveSlider, NSat::params::midDrive, "eab354", false, 38.0);
     bindKnob(midLevelSlider, NSat::params::midLevel, "eab354", true,   0.0);
     midSoloBtn.getProperties().set("accent", "eab354");
@@ -446,6 +491,9 @@ NSatAudioProcessorEditor::NSatAudioProcessorEditor(NSatAudioProcessor& p)
     buttonAttachments.push_back(std::make_unique<ButtonAttachment>(st, NSat::params::midBypass, midBypassBtn));
 
     // High Band
+    highModelBtn.getProperties().set("accent", "4ea8e8");
+    highModelBtn.onClick = [this] { showBandModelMenu(NSat::params::highModel, highModelBtn); };
+    addAndMakeVisible(highModelBtn);
     bindKnob(highDriveSlider, NSat::params::highDrive, "4ea8e8", false,   25.0);
     bindKnob(highLevelSlider, NSat::params::highLevel, "4ea8e8", true,     0.0);
     bindKnob(highXoverSlider, NSat::params::highXover, "4ea8e8", false, 3200.0);
@@ -456,9 +504,11 @@ NSatAudioProcessorEditor::NSatAudioProcessorEditor(NSatAudioProcessor& p)
     buttonAttachments.push_back(std::make_unique<ButtonAttachment>(st, NSat::params::highSolo, highSoloBtn));
     buttonAttachments.push_back(std::make_unique<ButtonAttachment>(st, NSat::params::highBypass, highBypassBtn));
 
-    // Master
-    bindKnob(mixSlider,    NSat::params::mix,    "42c288", false, 100.0);
-    bindKnob(outputSlider, NSat::params::output, "42c288", true,    0.0);
+    // Master & Tone Guard
+    bindKnob(preHpfSlider,  NSat::params::preHpf,  "42b8d4", false,    20.0);
+    bindKnob(postLpfSlider, NSat::params::postLpf, "4ea8e8", false, 20000.0);
+    bindKnob(mixSlider,     NSat::params::mix,     "42c288", false,   100.0);
+    bindKnob(outputSlider,  NSat::params::output,  "42c288", true,      0.0);
 
     // Overlay Preset Browser (added last so it renders on top)
     {
@@ -616,6 +666,30 @@ void NSatAudioProcessorEditor::updatePresetDisplay()
     }
 }
 
+void NSatAudioProcessorEditor::showBandModelMenu(const char* paramId, juce::TextButton& anchor)
+{
+    const int cur = juce::jlimit(0, NSat::params::kBandModelCount - 1,
+                                 nbundle::dsp::loadInt(processor.getState(), paramId, 0));
+    juce::PopupMenu menu;
+    menu.setLookAndFeel(&lookAndFeel);
+    for (int i = 0; i < NSat::params::kBandModelCount; ++i)
+    {
+        const juce::String label = (i == 0) ? "GLOBAL (Follow Main)" : NSat::params::kBandModelNames[static_cast<size_t>(i)];
+        menu.addItem(i + 1, label, true, i == cur);
+    }
+
+    auto safeThis = juce::Component::SafePointer<NSatAudioProcessorEditor>(this);
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&anchor).withMinimumWidth(anchor.getWidth()),
+                       [safeThis, paramId](int res)
+                       {
+                           if (safeThis != nullptr && res > 0)
+                           {
+                               setPlain(safeThis->processor.getState(), paramId, static_cast<float>(res - 1));
+                               safeThis->refreshControlStates();
+                           }
+                       });
+}
+
 void NSatAudioProcessorEditor::refreshControlStates()
 {
     auto& st = processor.getState();
@@ -627,13 +701,26 @@ void NSatAudioProcessorEditor::refreshControlStates()
     const int osIdx = juce::jlimit(0, NSat::params::kOsCount - 1, nbundle::dsp::loadInt(st, NSat::params::oversampling, 1));
     osBtn.setButtonText(NSat::params::kOsNames[static_cast<size_t>(osIdx)]);
 
+    auto updateBandModelBtn = [&](juce::TextButton& btn, const char* paramId)
+    {
+        const int bm = juce::jlimit(0, NSat::params::kBandModelCount - 1, nbundle::dsp::loadInt(st, paramId, 0));
+        btn.setButtonText(bm == 0 ? "MODEL: GLOBAL"
+                                  : (juce::String("MODEL: ") + NSat::params::kBandModelNames[static_cast<size_t>(bm)]));
+        btn.setToggleState(bm != 0, juce::dontSendNotification);
+    };
+    updateBandModelBtn(lowModelBtn,  NSat::params::lowModel);
+    updateBandModelBtn(midModelBtn,  NSat::params::midModel);
+    updateBandModelBtn(highModelBtn, NSat::params::highModel);
+
     const bool mbOn = nbundle::dsp::loadBool(st, NSat::params::multiband, true);
+    lowModelBtn.setEnabled(mbOn);
     lowDriveSlider.setEnabled(mbOn);
     lowLevelSlider.setEnabled(mbOn);
     lowXoverSlider.setEnabled(mbOn);
     lowSoloBtn.setEnabled(mbOn);
     lowBypassBtn.setEnabled(mbOn);
 
+    highModelBtn.setEnabled(mbOn);
     highDriveSlider.setEnabled(mbOn);
     highLevelSlider.setEnabled(mbOn);
     highXoverSlider.setEnabled(mbOn);
@@ -720,16 +807,16 @@ void NSatAudioProcessorEditor::resized()
             modelBtns[static_cast<size_t>(i + 4)].setBounds(mx + i * (bw + gap), modelCardRect.getY() + 58, bw, bh);
         multibandBtn.setBounds(mx + 3 * (bw + gap), modelCardRect.getY() + 58, bw, bh);
 
-        // 2x2 Analog Character Knobs (50x50)
-        const int col1X = modelCardRect.getX() + 74;
-        const int col2X = modelCardRect.getX() + 222;
-        const int row1Y = modelCardRect.getY() + 114;
-        const int row2Y = modelCardRect.getY() + 200;
+        // Analog Character Knobs: Row 1 (BIAS, SAG, WOW/FLUT), Row 2 (TONE, M/S BAL)
+        const int r1Y = modelCardRect.getY() + 112;
+        const int r2Y = modelCardRect.getY() + 196;
 
-        biasSlider.setBounds(col1X - 25, row1Y, 50, 50);
-        wowSlider.setBounds(col2X - 25,  row1Y, 50, 50);
-        toneSlider.setBounds(col1X - 25, row2Y, 50, 50);
-        msSlider.setBounds(col2X - 25,   row2Y, 50, 50);
+        biasSlider.setBounds(modelCardRect.getX() + 52  - 23, r1Y, 46, 46);
+        sagSlider.setBounds (modelCardRect.getX() + 148 - 23, r1Y, 46, 46);
+        wowSlider.setBounds (modelCardRect.getX() + 244 - 23, r1Y, 46, 46);
+
+        toneSlider.setBounds(modelCardRect.getX() + 96  - 23, r2Y, 46, 46);
+        msSlider.setBounds  (modelCardRect.getX() + 200 - 23, r2Y, 46, 46);
     }
 
     // Inside LOW BAND card
@@ -737,10 +824,11 @@ void NSatAudioProcessorEditor::resized()
         const int cx = lowCardRect.getCentreX();
         lowSoloBtn.setBounds(lowCardRect.getRight() - 54, lowCardRect.getY() + 7, 22, 19);
         lowBypassBtn.setBounds(lowCardRect.getRight() - 29, lowCardRect.getY() + 7, 22, 19);
+        lowModelBtn.setBounds(lowCardRect.getX() + 12, lowCardRect.getY() + 30, lowCardRect.getWidth() - 24, 19);
 
-        lowDriveSlider.setBounds(cx - 32, lowCardRect.getY() + 48, 64, 64);
-        lowLevelSlider.setBounds(lowCardRect.getX() + 22, lowCardRect.getY() + 158, 50, 50);
-        lowXoverSlider.setBounds(lowCardRect.getRight() - 72, lowCardRect.getY() + 158, 50, 50);
+        lowDriveSlider.setBounds(cx - 28, lowCardRect.getY() + 68, 56, 56);
+        lowLevelSlider.setBounds(lowCardRect.getX() + 22, lowCardRect.getY() + 164, 48, 48);
+        lowXoverSlider.setBounds(lowCardRect.getRight() - 70, lowCardRect.getY() + 164, 48, 48);
     }
 
     // Inside MID BAND card
@@ -748,9 +836,10 @@ void NSatAudioProcessorEditor::resized()
         const int cx = midCardRect.getCentreX();
         midSoloBtn.setBounds(midCardRect.getRight() - 54, midCardRect.getY() + 7, 22, 19);
         midBypassBtn.setBounds(midCardRect.getRight() - 29, midCardRect.getY() + 7, 22, 19);
+        midModelBtn.setBounds(midCardRect.getX() + 12, midCardRect.getY() + 30, midCardRect.getWidth() - 24, 19);
 
-        midDriveSlider.setBounds(cx - 34, midCardRect.getY() + 46, 68, 68);
-        midLevelSlider.setBounds(cx - 27, midCardRect.getY() + 156, 54, 54);
+        midDriveSlider.setBounds(cx - 30, midCardRect.getY() + 66, 60, 60);
+        midLevelSlider.setBounds(cx - 26, midCardRect.getY() + 162, 52, 52);
     }
 
     // Inside HIGH BAND card
@@ -758,17 +847,22 @@ void NSatAudioProcessorEditor::resized()
         const int cx = highCardRect.getCentreX();
         highSoloBtn.setBounds(highCardRect.getRight() - 54, highCardRect.getY() + 7, 22, 19);
         highBypassBtn.setBounds(highCardRect.getRight() - 29, highCardRect.getY() + 7, 22, 19);
+        highModelBtn.setBounds(highCardRect.getX() + 12, highCardRect.getY() + 30, highCardRect.getWidth() - 24, 19);
 
-        highDriveSlider.setBounds(cx - 32, highCardRect.getY() + 48, 64, 64);
-        highLevelSlider.setBounds(highCardRect.getX() + 22, highCardRect.getY() + 158, 50, 50);
-        highXoverSlider.setBounds(highCardRect.getRight() - 72, highCardRect.getY() + 158, 50, 50);
+        highDriveSlider.setBounds(cx - 28, highCardRect.getY() + 68, 56, 56);
+        highLevelSlider.setBounds(highCardRect.getX() + 22, highCardRect.getY() + 164, 48, 48);
+        highXoverSlider.setBounds(highCardRect.getRight() - 70, highCardRect.getY() + 164, 48, 48);
     }
 
-    // Inside MASTER card
+    // Inside MASTER card (Tone Guard + Mix/Output)
     {
-        const int cx = masterCardRect.getCentreX();
-        mixSlider.setBounds(cx - 32, masterCardRect.getY() + 48, 64, 64);
-        outputSlider.setBounds(cx - 28, masterCardRect.getY() + 152, 56, 56);
+        const int col1X = masterCardRect.getX() + 48;
+        const int col2X = masterCardRect.getX() + 134;
+        preHpfSlider.setBounds (col1X - 23, masterCardRect.getY() + 46, 46, 46);
+        postLpfSlider.setBounds(col2X - 23, masterCardRect.getY() + 46, 46, 46);
+
+        mixSlider.setBounds    (col1X - 25, masterCardRect.getY() + 144, 50, 50);
+        outputSlider.setBounds (col2X - 25, masterCardRect.getY() + 144, 50, 50);
     }
 
     if (presetBrowser)
@@ -799,14 +893,18 @@ void NSatAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawCard(g, highCardRect,   "HIGH BAND",      kSky);
     nbundle::drawCard(g, masterCardRect, "MASTER",         kEmerald);
 
-    // Subtle divider inside MODEL & ANALOG between buttons and analog knobs
+    // Subtle dividers inside MODEL & ANALOG and MASTER
     g.setColour(kCardBorder.withAlpha(0.75f));
-    g.drawHorizontalLine(modelCardRect.getY() + 92,
+    g.drawHorizontalLine(modelCardRect.getY() + 90,
                          static_cast<float>(modelCardRect.getX() + 10),
                          static_cast<float>(modelCardRect.getRight() - 10));
+    g.drawHorizontalLine(masterCardRect.getY() + 116,
+                         static_cast<float>(masterCardRect.getX() + 10),
+                         static_cast<float>(masterCardRect.getRight() - 10));
 
     // Knob readouts: MODEL & ANALOG
     nbundle::drawKnobReadout(g, biasSlider, "BIAS",     fmtSignedPct(biasSlider.getValue()));
+    nbundle::drawKnobReadout(g, sagSlider,  "SAG",      nbundle::fmtPct(sagSlider.getValue()));
     nbundle::drawKnobReadout(g, wowSlider,  "WOW/FLUT", nbundle::fmtPct(wowSlider.getValue()));
     nbundle::drawKnobReadout(g, toneSlider, "TONE",     nbundle::fmtDb(toneSlider.getValue()));
     nbundle::drawKnobReadout(g, msSlider,   "M/S BAL",  fmtMsBal(msSlider.getValue()));
@@ -825,9 +923,11 @@ void NSatAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawKnobReadout(g, highLevelSlider, "LEVEL", nbundle::fmtDb(highLevelSlider.getValue()));
     nbundle::drawKnobReadout(g, highXoverSlider, "XOVER", nbundle::fmtFreq(highXoverSlider.getValue()));
 
-    // Knob readouts: MASTER
-    nbundle::drawKnobReadout(g, mixSlider,    "MIX",    nbundle::fmtPct(mixSlider.getValue()));
-    nbundle::drawKnobReadout(g, outputSlider, "OUTPUT", nbundle::fmtDb(outputSlider.getValue()));
+    // Knob readouts: MASTER & TONE GUARD
+    nbundle::drawKnobReadout(g, preHpfSlider,  "PRE HPF",  fmtPreHpf(preHpfSlider.getValue()));
+    nbundle::drawKnobReadout(g, postLpfSlider, "POST LPF", fmtPostLpf(postLpfSlider.getValue()));
+    nbundle::drawKnobReadout(g, mixSlider,     "MIX",      nbundle::fmtPct(mixSlider.getValue()));
+    nbundle::drawKnobReadout(g, outputSlider,  "OUTPUT",   nbundle::fmtDb(outputSlider.getValue()));
 
     // Per-band saturation activity LED bars at bottom of Low / Mid / High cards
     auto drawBandActivityBar = [&](const juce::Rectangle<int>& card, float satNorm, juce::Colour col, bool enabled)

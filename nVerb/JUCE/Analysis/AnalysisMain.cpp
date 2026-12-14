@@ -416,6 +416,162 @@ int main(int argc, char* argv[])
               "100Hz +6dB=" + std::to_string(lowDelta).substr(0, 4) + " dB, 8kHz -6dB=" + std::to_string(hiDelta).substr(0, 5) + " dB");
     }
 
+    // 8. Mono-to-Stereo Layout Support & External Sidechain Ducking
+    {
+        NVerbAudioProcessor::BusesLayout m2s;
+        m2s.inputBuses.add(juce::AudioChannelSet::mono());
+        m2s.inputBuses.add(juce::AudioChannelSet::stereo());
+        m2s.outputBuses.add(juce::AudioChannelSet::stereo());
+        const bool m2sOk = proc.isBusesLayoutSupported(m2s);
+
+        // External sidechain ducking: quiet main signal + loud sidechain signal -> strong ducking when extSc=ON
+        proc.setCurrentProgram(proc.getNumPrograms() - 1);
+        setParam(state, NVerb::params::decay, 2.5f);
+        setParam(state, NVerb::params::preDelay, 0.0f);
+        setParam(state, NVerb::params::duckAmount, 100.0f);
+        setParam(state, NVerb::params::duckRelease, 120.0f);
+        setParam(state, NVerb::params::extSc, 1.0f);
+        setParam(state, NVerb::params::killDry, 1.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+
+        juce::AudioBuffer<float> mainBuf(2, blockSize);
+        juce::AudioBuffer<float> scBuf(2, blockSize);
+        for (int blk = 0; blk < 40; ++blk)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const double t = static_cast<double>(blk * blockSize + i) / sr;
+                const float mainX = static_cast<float>(0.02 * std::sin(2.0 * juce::MathConstants<double>::pi * 440.0 * t));
+                const float scX   = static_cast<float>(0.65 * std::sin(2.0 * juce::MathConstants<double>::pi * 120.0 * t));
+                mainBuf.setSample(0, i, mainX);
+                mainBuf.setSample(1, i, mainX);
+                scBuf.setSample(0, i, scX);
+                scBuf.setSample(1, i, scX);
+            }
+            dsp.process(mainBuf, state, 120.0, &scBuf);
+        }
+        const float extGr = dsp.getMeterSnapshot().duckGrDb;
+        check("Mono-to-Stereo + Ext Sidechain Ducking", m2sOk && extGr > 12.0f,
+              "m2s=" + std::string(m2sOk ? "yes" : "no") + ", extScGR=" + std::to_string(extGr).substr(0, 5) + " dB");
+    }
+
+    // 9. Mix Lock & Output Gain
+    {
+        setParam(state, NVerb::params::mix, 67.5f);
+        setParam(state, NVerb::params::mixLock, 1.0f);
+        proc.setCurrentProgram(0);
+        const float mixAfter0 = nbundle::dsp::loadFloat(state, NVerb::params::mix, 0.0f);
+        proc.setCurrentProgram(2);
+        const float mixAfter2 = nbundle::dsp::loadFloat(state, NVerb::params::mix, 0.0f);
+        setParam(state, NVerb::params::mixLock, 0.0f);
+        const bool lockOk = std::abs(mixAfter0 - 67.5f) < 0.2f && std::abs(mixAfter2 - 67.5f) < 0.2f;
+
+        auto measureGainOut = [&](float outDb) {
+            proc.setCurrentProgram(proc.getNumPrograms() - 1);
+            setParam(state, NVerb::params::mix, 0.0f);
+            setParam(state, NVerb::params::outputGain, outDb);
+            juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+            dsp.prepare(spec);
+            juce::AudioBuffer<float> buf(2, blockSize);
+            double sq = 0.0;
+            for (int blk = 0; blk < 12; ++blk)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float x = 0.25f * std::sin(0.05f * static_cast<float>(blk * blockSize + i));
+                    buf.setSample(0, i, x);
+                    buf.setSample(1, i, x);
+                }
+                dsp.process(buf, state, 120.0);
+                if (blk == 11)
+                    for (int i = 0; i < blockSize; ++i)
+                        sq += static_cast<double>(buf.getSample(0, i)) * static_cast<double>(buf.getSample(0, i));
+            }
+            return toDb(std::sqrt(sq / blockSize));
+        };
+        const double g0 = measureGainOut(0.0f);
+        const double g6 = measureGainOut(6.0f);
+        const double gainDelta = g6 - g0;
+        check("Mix Lock & Output Gain (+6 dB)", lockOk && gainDelta > 5.5 && gainDelta < 6.5,
+              "lock=" + std::string(lockOk ? "yes" : "no") + ", +6dB delta=" + std::to_string(gainDelta).substr(0, 4) + " dB");
+    }
+
+    // 10. ER Level & Bass Decay Multiplier (LF RT60)
+    {
+        auto measureErEarlyRms = [&](float erPct) {
+            proc.setCurrentProgram(proc.getNumPrograms() - 1);
+            setParam(state, NVerb::params::mode, static_cast<float>(NVerb::params::kRoom));
+            setParam(state, NVerb::params::preDelay, 0.0f);
+            setParam(state, NVerb::params::erLevel, erPct);
+            setParam(state, NVerb::params::killDry, 1.0f);
+            juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+            dsp.prepare(spec);
+            juce::AudioBuffer<float> buf(2, blockSize);
+            double sq = 0.0;
+            for (int blk = 0; blk < 6; ++blk)
+            {
+                buf.clear();
+                if (blk == 0) { buf.setSample(0, 0, 0.9f); buf.setSample(1, 0, 0.9f); }
+                dsp.process(buf, state, 120.0);
+                if (blk >= 1 && blk <= 3)
+                    for (int i = 0; i < blockSize; ++i)
+                        sq += static_cast<double>(buf.getSample(0, i)) * static_cast<double>(buf.getSample(0, i));
+            }
+            return toDb(std::sqrt(sq / (3 * blockSize)));
+        };
+        const double er0   = measureErEarlyRms(0.0f);
+        const double er100 = measureErEarlyRms(100.0f);
+
+        auto measureBassTailDb = [&](float bMult) {
+            proc.setCurrentProgram(proc.getNumPrograms() - 1);
+            setParam(state, NVerb::params::mode, static_cast<float>(NVerb::params::kHall));
+            setParam(state, NVerb::params::decay, 1.6f);
+            setParam(state, NVerb::params::bassMult, bMult);
+            setParam(state, NVerb::params::preDelay, 0.0f);
+            setParam(state, NVerb::params::hpfFreq, 20.0f);
+            setParam(state, NVerb::params::killDry, 1.0f);
+            juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+            dsp.prepare(spec);
+            juce::AudioBuffer<float> buf(2, blockSize);
+            double sq = 0.0;
+            int cnt = 0;
+            bool finite = true;
+            for (int blk = 0; blk < 80; ++blk)
+            {
+                buf.clear();
+                if (blk < 6)
+                {
+                    for (int i = 0; i < blockSize; ++i)
+                    {
+                        const double t = static_cast<double>(blk * blockSize + i) / sr;
+                        const float x = static_cast<float>(0.45 * std::sin(2.0 * juce::MathConstants<double>::pi * 90.0 * t));
+                        buf.setSample(0, i, x);
+                        buf.setSample(1, i, x);
+                    }
+                }
+                dsp.process(buf, state, 120.0);
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float y = buf.getSample(0, i);
+                    if (!std::isfinite(y)) finite = false;
+                    if (blk >= 55 && blk < 75)
+                    {
+                        sq += static_cast<double>(y) * static_cast<double>(y);
+                        ++cnt;
+                    }
+                }
+            }
+            return finite ? toDb(std::sqrt(sq / std::max(1, cnt))) : -999.0;
+        };
+        const double bassShort = measureBassTailDb(0.5f);
+        const double bassLong  = measureBassTailDb(2.0f);
+        check("ER Level & Bass Mult (LF RT60)",
+              (er100 > er0 + 2.0) && (bassLong > bassShort + 8.0),
+              "ER100-ER0=" + std::to_string(er100 - er0).substr(0, 4) + " dB, Bass2x-0.5x=" + std::to_string(bassLong - bassShort).substr(0, 5) + " dB");
+    }
+
     std::cout << "\nSummary: " << (failures == 0 ? "ALL GATES PASSED" : (std::to_string(failures) + " FAILED")) << "\n";
     return failures;
 }

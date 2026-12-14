@@ -7,11 +7,18 @@
 
 namespace NTraShaper::params
 {
-inline constexpr const char* power      = "power";
-inline constexpr const char* mode       = "mode";       // 0 = Single, 1 = 3-Band
-inline constexpr const char* lowXover   = "lowXover";   // 60 .. 600 Hz
-inline constexpr const char* highXover  = "highXover";  // 1200 .. 8000 Hz
-inline constexpr const char* speed      = "speed";      // 0 .. 100 %
+inline constexpr const char* power        = "power";
+inline constexpr const char* mode         = "mode";         // 0 = Single, 1 = 3-Band
+inline constexpr const char* channelMode  = "channelMode";  // 0 = Stereo, 1 = M-S, 2 = Dual-Mono
+inline constexpr const char* lowXover     = "lowXover";     // 60 .. 600 Hz
+inline constexpr const char* highXover    = "highXover";    // 1200 .. 8000 Hz
+inline constexpr const char* speed        = "speed";        // 0 .. 100 % (Attack Speed)
+inline constexpr const char* sustainSpeed = "sustainSpeed"; // 0 .. 100 % (Sustain Speed)
+
+// Detection / Sidechain
+inline constexpr const char* extSc        = "extSc";        // External sidechain toggle
+inline constexpr const char* scHpf        = "scHpf";        // 20 .. 1000 Hz (20 Hz = off)
+inline constexpr const char* scLpf        = "scLpf";        // 1000 .. 20000 Hz (20 kHz = off)
 
 // Per-band parameters (Band 0 = Low / Fullband, Band 1 = Mid, Band 2 = High)
 inline constexpr const char* lowAttack   = "lowAttack";
@@ -33,17 +40,20 @@ inline constexpr const char* highSolo    = "highSolo";
 inline constexpr const char* highMute    = "highMute";
 
 // Output stage
-inline constexpr const char* lookahead  = "lookahead";
-inline constexpr const char* softClip   = "softClip";
-inline constexpr const char* autoGain   = "autoGain";
-inline constexpr const char* delta      = "delta";
-inline constexpr const char* mix        = "mix";        // 0 .. 100 %
-inline constexpr const char* output     = "output";     // -12 .. +12 dB
+inline constexpr const char* lookahead   = "lookahead";
+inline constexpr const char* softClip    = "softClip";
+inline constexpr const char* clipCeiling = "clipCeiling"; // -12 .. 0 dBFS
+inline constexpr const char* autoGain    = "autoGain";
+inline constexpr const char* delta       = "delta";
+inline constexpr const char* mix         = "mix";         // 0 .. 100 %
+inline constexpr const char* output      = "output";      // -12 .. +12 dB
 
 inline constexpr int kNumBands = 3;
 inline constexpr int kModeCount = 2;
+inline constexpr int kChannelModeCount = 3;
 
 inline constexpr std::array<const char*, kModeCount> kModeNames { "SINGLE", "3-BAND" };
+inline constexpr std::array<const char*, kChannelModeCount> kChannelModeNames { "STEREO", "M-S", "DUAL" };
 
 inline constexpr std::array<const char*, kNumBands> kAttackIds  { lowAttack,  midAttack,  highAttack };
 inline constexpr std::array<const char*, kNumBands> kSustainIds { lowSustain, midSustain, highSustain };
@@ -54,14 +64,17 @@ inline constexpr std::array<const char*, kNumBands> kMuteIds    { lowMute,    mi
 inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
 {
     std::vector<std::unique_ptr<juce::RangedAudioParameter>> p;
-    p.reserve(29);
+    p.reserve(36);
 
     auto pctRange = juce::NormalisableRange<float>(-100.0f, 100.0f, 0.1f);
     auto uniPctRange = juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f);
     auto gainRange = juce::NormalisableRange<float>(-12.0f, 12.0f, 0.05f);
+    auto clipCeilRange = juce::NormalisableRange<float>(-12.0f, 0.0f, 0.1f);
 
     auto lowXoverRange = juce::NormalisableRange<float>(60.0f, 600.0f, 0.5f, 0.45f);
     auto highXoverRange = juce::NormalisableRange<float>(1200.0f, 8000.0f, 1.0f, 0.45f);
+    auto scHpfRange = juce::NormalisableRange<float>(20.0f, 1000.0f, 0.5f, 0.40f);
+    auto scLpfRange = juce::NormalisableRange<float>(1000.0f, 20000.0f, 1.0f, 0.40f);
 
     p.push_back(std::make_unique<juce::AudioParameterBool>(
         juce::ParameterID(power, 1), "Power", true));
@@ -69,6 +82,10 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
     p.push_back(std::make_unique<juce::AudioParameterChoice>(
         juce::ParameterID(mode, 1), "Mode",
         juce::StringArray { "Single", "3-Band" }, 1));
+
+    p.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID(channelMode, 1), "Channel Mode",
+        juce::StringArray { "Stereo", "M-S", "Dual-Mono" }, 0));
 
     p.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID(lowXover, 1), "Low Xover", lowXoverRange, 180.0f));
@@ -78,6 +95,18 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
 
     p.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID(speed, 1), "Speed", uniPctRange, 55.0f));
+
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID(sustainSpeed, 1), "Sustain Speed", uniPctRange, 55.0f));
+
+    p.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID(extSc, 1), "Ext Sidechain", false));
+
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID(scHpf, 1), "SC HPF", scHpfRange, 20.0f));
+
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID(scLpf, 1), "SC LPF", scLpfRange, 20000.0f));
 
     const std::array<const char*, kNumBands> bandPrefix { "Low ", "Mid ", "High " };
     for (int b = 0; b < kNumBands; ++b)
@@ -100,6 +129,9 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
 
     p.push_back(std::make_unique<juce::AudioParameterBool>(
         juce::ParameterID(softClip, 1), "Soft Clip", true));
+
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID(clipCeiling, 1), "Clip Ceiling", clipCeilRange, -0.3f));
 
     p.push_back(std::make_unique<juce::AudioParameterBool>(
         juce::ParameterID(autoGain, 1), "Auto-Gain", false));

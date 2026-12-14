@@ -18,6 +18,10 @@ inline constexpr const char* refLoop      = "refLoop";
 inline constexpr const char* refMatch     = "refMatch";
 inline constexpr const char* refGain      = "refGain";
 inline constexpr const char* showRefSpec  = "showRefSpec";
+inline constexpr const char* tpCeiling    = "tpCeiling";
+inline constexpr const char* displayMode  = "displayMode";
+inline constexpr const char* refSync      = "refSync";
+inline constexpr const char* showMsSpec   = "showMsSpec";
 
 inline constexpr int kTonalTargetCount = 5;
 inline constexpr std::array<const char*, kTonalTargetCount> kTonalTargetNames {
@@ -37,6 +41,19 @@ inline constexpr std::array<const char*, kSpeedCount> kSpeedNames {
 inline constexpr int kAuditionBandCount = 6;
 inline constexpr std::array<const char*, kAuditionBandCount> kAuditionBandNames {
     "FULL", "LOW", "MID", "HIGH", "MONO", "SIDE"
+};
+
+inline constexpr int kTpCeilingCount = 3;
+inline constexpr std::array<const char*, kTpCeilingCount> kTpCeilingNames {
+    "-1.0 dBTP", "-2.0 dBTP", "-0.3 dBTP"
+};
+inline constexpr std::array<float, kTpCeilingCount> kTpCeilingValues {
+    -1.0f, -2.0f, -0.3f
+};
+
+inline constexpr int kDisplayModeCount = 2;
+inline constexpr std::array<const char*, kDisplayModeCount> kDisplayModeNames {
+    "SPECTRUM", "HISTORY"
 };
 
 inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
@@ -87,6 +104,20 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
 
     p.push_back(std::make_unique<juce::AudioParameterBool>(
         juce::ParameterID { showRefSpec, 1 }, "Show Ref Spectrum", true));
+
+    p.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID { tpCeiling, 1 }, "True Peak Ceiling",
+        juce::StringArray { "-1.0 dBTP", "-2.0 dBTP", "-0.3 dBTP" }, 0));
+
+    p.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID { displayMode, 1 }, "Display Mode",
+        juce::StringArray { "SPECTRUM", "HISTORY" }, 0));
+
+    p.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID { refSync, 1 }, "Reference DAW Sync", false));
+
+    p.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID { showMsSpec, 1 }, "M/S Spectrum Overlay", false));
 
     return { p.begin(), p.end() };
 }

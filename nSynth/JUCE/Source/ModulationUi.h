@@ -106,7 +106,7 @@ private:
     nsynth::ModSlot shown;
     int shownMsegCount { -1 };
     bool updating { false };
-    juce::ComboBox sourceBox, destinationBox;
+    juce::ComboBox sourceBox, viaBox, destinationBox;
     juce::Slider amount { juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight };
     juce::Slider curve { juce::Slider::RotaryHorizontalVerticalDrag, juce::Slider::NoTextBox };
     juce::TextButton polarity { "UNI" }, removeButton { "X" };

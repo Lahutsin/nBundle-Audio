@@ -26,7 +26,7 @@ DeEssOledDisplay::DeEssOledDisplay(NDeEssAudioProcessor& proc)
 void DeEssOledDisplay::updateData(const NDeEss::MeterSnapshot& meters)
 {
     latestMeters = meters;
-    processor.getDsp().copySpectrum(spectrum);
+    processor.getDspMutable().updateSpectrumOnUiThread(spectrum);
     repaint();
 }
 
@@ -92,11 +92,14 @@ void DeEssOledDisplay::paint(juce::Graphics& g)
 
     auto& state = processor.getState();
     const int mode       = std::clamp(nbundle::dsp::loadInt(state, NDeEss::params::mode, 0), 0, NDeEss::params::kModeCount - 1);
+    const int chMode     = std::clamp(nbundle::dsp::loadInt(state, NDeEss::params::channelMode, 0), 0, NDeEss::params::kChCount - 1);
     const float freqHz   = nbundle::dsp::loadFloat(state, NDeEss::params::freq, 6500.0f);
     const float widthQ   = nbundle::dsp::loadFloat(state, NDeEss::params::width, 1.6f);
     const float maxRange = nbundle::dsp::loadFloat(state, NDeEss::params::range, 12.0f);
     const bool relOn     = nbundle::dsp::loadBool(state, NDeEss::params::relative, true);
     const bool deltaOn   = nbundle::dsp::loadBool(state, NDeEss::params::delta, false);
+    const bool scListen  = nbundle::dsp::loadBool(state, NDeEss::params::scListen, false);
+    const bool extScOn   = nbundle::dsp::loadBool(state, NDeEss::params::extSc, false);
     const bool bypassed  = nbundle::dsp::loadBool(state, NDeEss::params::bypass, false);
 
     // ---- Top HUD Bar inside OLED ----
@@ -119,8 +122,20 @@ void DeEssOledDisplay::paint(juce::Graphics& g)
         ? "RESONANCE 16-BAND"
         : juce::String(NDeEss::params::kModeNames[static_cast<size_t>(mode)]);
     pillX = drawPill(pillX, 9.0f, modeLabel, bypassed ? kTextDim : kGold);
-    pillX = drawPill(pillX, 9.0f, relOn ? "AUTO RELATIVE" : "ABSOLUTE THRESH", relOn ? kSky : kTextMuted);
-    if (deltaOn)
+
+    if (chMode != NDeEss::params::kChStereo)
+        pillX = drawPill(pillX, 9.0f, NDeEss::params::kChannelModeNames[static_cast<size_t>(chMode)], kGoldBright);
+
+    const juce::String relLabel = relOn
+        ? (mode == NDeEss::params::kVocal ? "VOICED GUARD" : "AUTO RELATIVE")
+        : "ABSOLUTE THRESH";
+    pillX = drawPill(pillX, 9.0f, relLabel, relOn ? kSky : kTextMuted);
+
+    if (extScOn)
+        pillX = drawPill(pillX, 9.0f, "EXT SC", kSky);
+    if (scListen)
+        pillX = drawPill(pillX, 9.0f, "SC LISTEN", kGoldBright);
+    else if (deltaOn)
         pillX = drawPill(pillX, 9.0f, "DELTA LISTEN", kCoral);
 
     // Top-right telemetry readouts
@@ -412,6 +427,17 @@ NDeEssAudioProcessorEditor::NDeEssAudioProcessorEditor(NDeEssAudioProcessor& p)
     redoBtn.onClick = [this] { processor.getUndoManager().redo(); };
     addAndMakeVisible(redoBtn);
 
+    extScBtn.getProperties().set("accent", "4ea8e8");
+    extScBtn.setTooltip("Key detector from optional stereo external sidechain input");
+    addAndMakeVisible(extScBtn);
+    buttonAttachments.push_back(std::make_unique<ButtonAttachment>(state, NDeEss::params::extSc, extScBtn));
+
+    scListenBtn.getProperties().set("accent", "eab354");
+    scListenBtn.getProperties().set("solidOn", true);
+    scListenBtn.setTooltip("Audition detector bandpass signal to sweep Frequency & Width");
+    addAndMakeVisible(scListenBtn);
+    buttonAttachments.push_back(std::make_unique<ButtonAttachment>(state, NDeEss::params::scListen, scListenBtn));
+
     deltaBtn.getProperties().set("accent", "e87b4a");
     deltaBtn.getProperties().set("solidOn", true);
     deltaBtn.setTooltip("Audition only the removed sibilance & resonances");
@@ -419,7 +445,7 @@ NDeEssAudioProcessorEditor::NDeEssAudioProcessorEditor(NDeEssAudioProcessor& p)
     buttonAttachments.push_back(std::make_unique<ButtonAttachment>(state, NDeEss::params::delta, deltaBtn));
 
     autoBtn.getProperties().set("accent", "4ea8e8");
-    autoBtn.setTooltip("Relative/Auto Threshold: tracks sibilance relative to broadband vocal RMS");
+    autoBtn.setTooltip("Relative/Auto Threshold with Voiced/Sibilance formant guard in VOCAL mode");
     addAndMakeVisible(autoBtn);
     buttonAttachments.push_back(std::make_unique<ButtonAttachment>(state, NDeEss::params::relative, autoBtn));
 
@@ -441,6 +467,22 @@ NDeEssAudioProcessorEditor::NDeEssAudioProcessorEditor(NDeEssAudioProcessor& p)
         btn.onClick = [this, m]
         {
             nbundle::dsp::setParamPlain(processor.getState(), NDeEss::params::mode, static_cast<float>(m));
+            refreshControlStates();
+        };
+        addAndMakeVisible(btn);
+    }
+
+    // ---- Lower Deck: Channel Mode Buttons (STEREO / MID / SIDE / DUAL) ----
+    for (int c = 0; c < NDeEss::params::kChCount; ++c)
+    {
+        auto& btn = chModeBtns[static_cast<size_t>(c)];
+        btn.setButtonText(NDeEss::params::kChannelModeShortNames[static_cast<size_t>(c)]);
+        btn.getProperties().set("accent", c == NDeEss::params::kChStereo ? "eab354" : "4ea8e8");
+        btn.getProperties().set("solidOn", true);
+        btn.setTooltip("Stereo / Mid / Side / Dual-Mono processing mode");
+        btn.onClick = [this, c]
+        {
+            nbundle::dsp::setParamPlain(processor.getState(), NDeEss::params::channelMode, static_cast<float>(c));
             refreshControlStates();
         };
         addAndMakeVisible(btn);
@@ -626,6 +668,7 @@ void NDeEssAudioProcessorEditor::refreshControlStates()
     auto& state = processor.getState();
     const bool bypassed = nbundle::dsp::loadBool(state, NDeEss::params::bypass, false);
     const int mode = std::clamp(nbundle::dsp::loadInt(state, NDeEss::params::mode, 0), 0, NDeEss::params::kModeCount - 1);
+    const int chMode = std::clamp(nbundle::dsp::loadInt(state, NDeEss::params::channelMode, 0), 0, NDeEss::params::kChCount - 1);
 
     powerBtn.setToggleState(!bypassed, juce::dontSendNotification);
     slotABtn.setToggleState(!processor.isSlotBActive(), juce::dontSendNotification);
@@ -633,6 +676,9 @@ void NDeEssAudioProcessorEditor::refreshControlStates()
 
     for (int m = 0; m < NDeEss::params::kModeCount; ++m)
         modeBtns[static_cast<size_t>(m)].setToggleState(m == mode, juce::dontSendNotification);
+
+    for (int c = 0; c < NDeEss::params::kChCount; ++c)
+        chModeBtns[static_cast<size_t>(c)].setToggleState(c == chMode, juce::dontSendNotification);
 
     undoBtn.setEnabled(processor.getUndoManager().canUndo());
     redoBtn.setEnabled(processor.getUndoManager().canRedo());
@@ -660,20 +706,22 @@ void NDeEssAudioProcessorEditor::resized()
 
     powerBtn.setBounds(182, hy, 30, hh);
 
-    prevPresetBtn.setBounds(222, hy, 24, hh);
-    presetDisplay.setBounds(249, hy, 332, hh);
-    nextPresetBtn.setBounds(584, hy, 24, hh);
-    savePresetBtn.setBounds(612, hy, 48, hh);
+    prevPresetBtn.setBounds(220, hy, 24, hh);
+    presetDisplay.setBounds(247, hy, 230, hh);
+    nextPresetBtn.setBounds(480, hy, 24, hh);
+    savePresetBtn.setBounds(508, hy, 44, hh);
 
-    slotABtn.setBounds(672, hy, 26, hh);
-    copyABBtn.setBounds(700, hy, 22, hh);
-    slotBBtn.setBounds(724, hy, 26, hh);
+    slotABtn.setBounds(560, hy, 24, hh);
+    copyABBtn.setBounds(586, hy, 20, hh);
+    slotBBtn.setBounds(608, hy, 24, hh);
 
-    undoBtn.setBounds(760, hy, 48, hh);
-    redoBtn.setBounds(812, hy, 48, hh);
+    undoBtn.setBounds(640, hy, 44, hh);
+    redoBtn.setBounds(688, hy, 44, hh);
 
-    deltaBtn.setBounds(870, hy, 58, hh);
-    autoBtn.setBounds(934, hy, 54, hh);
+    extScBtn.setBounds(740, hy, 56, hh);
+    scListenBtn.setBounds(801, hy, 72, hh);
+    deltaBtn.setBounds(878, hy, 54, hh);
+    autoBtn.setBounds(937, hy, 50, hh);
     scaleBtn.setBounds(996, hy, 52, hh);
 
     // Upper Deck (y = 58..318, h = 260)
@@ -692,12 +740,17 @@ void NDeEssAudioProcessorEditor::resized()
         const int bw = 55;
         const int bgap = 4;
         for (int m = 0; m < NDeEss::params::kModeCount; ++m)
-            modeBtns[static_cast<size_t>(m)].setBounds(bx0 + m * (bw + bgap), focusCardRect.getY() + 30, bw, 24);
+            modeBtns[static_cast<size_t>(m)].setBounds(bx0 + m * (bw + bgap), focusCardRect.getY() + 28, bw, 22);
 
-        const int ky = focusCardRect.getY() + 94;
-        const int ks = 62;
-        freqSlider.setBounds(focusCardRect.getX() + 56, ky, ks, ks);
-        widthSlider.setBounds(focusCardRect.getX() + 192, ky, ks, ks);
+        const int ky = focusCardRect.getY() + 74;
+        const int ks = 56;
+        freqSlider.setBounds(focusCardRect.getX() + 58, ky, ks, ks);
+        widthSlider.setBounds(focusCardRect.getX() + 196, ky, ks, ks);
+
+        const int cbw = 69;
+        const int cbgap = 5;
+        for (int c = 0; c < NDeEss::params::kChCount; ++c)
+            chModeBtns[static_cast<size_t>(c)].setBounds(bx0 + c * (cbw + cbgap), focusCardRect.getBottom() - 30, cbw, 22);
     }
 
     // Card 2: DETECTION (3 knobs)
@@ -802,9 +855,12 @@ void NDeEssAudioProcessorEditor::paint(juce::Graphics& g)
     };
 
     const juce::String detFoot = (mode == NDeEss::params::kResonance)
-        ? ("16-BAND NOTCH Q " + juce::String(2.4f + 6.6f * sharpPct * 0.01f, 1) + (relOn ? "  |  AUTO" : "  |  ABS"))
-        : (relOn ? "RELATIVE RMS TRACKING" : "ABSOLUTE LEVEL TRACKING");
-    drawCardFoot(detectionCardRect, detFoot, mode == NDeEss::params::kResonance ? kSky : kTextMuted);
+        ? ("16-BAND NORM Q " + juce::String(2.4f + 6.6f * sharpPct * 0.01f, 1) + (relOn ? "  |  AUTO" : "  |  ABS"))
+        : (mode == NDeEss::params::kVocal && relOn)
+            ? "VOICED / SIBILANCE FORMANT GUARD"
+            : (relOn ? "RELATIVE RMS TRACKING" : "ABSOLUTE LEVEL TRACKING");
+    drawCardFoot(detectionCardRect, detFoot,
+                 (mode == NDeEss::params::kResonance || (mode == NDeEss::params::kVocal && relOn)) ? kSky : kTextMuted);
 
     const int latSmp = processor.getDsp().getLatencySamples();
     drawCardFoot(dynamicsCardRect,

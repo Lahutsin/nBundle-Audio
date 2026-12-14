@@ -18,10 +18,25 @@ inline constexpr const char* kLowXoverHz  = "lowXoverHz";  // 60 .. 400 Hz LR2 c
 inline constexpr const char* kMix         = "mix";         // 0 .. 100 %
 inline constexpr const char* kTrimDb      = "trimDb";      // -12 .. +12 dB
 inline constexpr const char* kAutoTrack   = "autoTrack";   // continuous auto-tracking
+inline constexpr const char* kPdcMode     = "pdcMode";     // false = ZERO LAT, true = PDC +/-20ms
+inline constexpr const char* kDetectMode  = "detectMode";  // 0 = GCC-PHAT, 1 = BROADBAND
+inline constexpr const char* kFocusHpf    = "focusHpf";    // 20 .. 500 Hz detector HPF
+inline constexpr const char* kFocusLpf    = "focusLpf";    // 200 .. 20000 Hz detector LPF
+inline constexpr const char* kMonitorMode = "monitorMode"; // 0 = TARGET, 1 = SUM, 2 = REF, 3 = DIFF
 
 inline constexpr int kModeCount = 2;
 inline const std::array<const char*, kModeCount> kModeNames {
     "STEREO L/R", "EXT SIDECHAIN"
+};
+
+inline constexpr int kDetectModeCount = 2;
+inline const std::array<const char*, kDetectModeCount> kDetectModeNames {
+    "GCC-PHAT", "BROADBAND"
+};
+
+inline constexpr int kMonitorModeCount = 4;
+inline const std::array<const char*, kMonitorModeCount> kMonitorModeNames {
+    "TARGET", "SUM (R+T)", "REF", "DIFF"
 };
 
 inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
@@ -59,6 +74,11 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
     addFloat(kMix,         "Mix",            0.0f,  100.0f,  0.1f,  1.0f, 100.0f);
     addFloat(kTrimDb,      "Trim",          -12.0f, 12.0f,   0.1f,  1.0f, 0.0f);
     addBool(kAutoTrack,    "Auto Track",     false);
+    addBool(kPdcMode,      "PDC Mode",       false);
+    addChoice(kDetectMode, "Detect Mode",    juce::StringArray { "GCC-PHAT", "BROADBAND" }, 0);
+    addFloat(kFocusHpf,    "Focus HPF",     20.0f,  500.0f,  1.0f,  0.45f, 20.0f);
+    addFloat(kFocusLpf,    "Focus LPF",    200.0f, 20000.0f, 1.0f,  0.35f, 20000.0f);
+    addChoice(kMonitorMode,"Monitor Mode",   juce::StringArray { "TARGET", "SUM (R+T)", "REF", "DIFF" }, 0);
 
     return { layout.begin(), layout.end() };
 }

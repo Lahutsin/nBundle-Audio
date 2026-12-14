@@ -419,6 +419,173 @@ int main(int argc, char* argv[])
               "CPU=" + std::to_string(cpuPct).substr(0, 5) + "% of real-time");
     }
 
+    // 8. DELTA Mode with +6 dB Input Gain (below ceiling -> must null dry*inputGain)
+    {
+        proc.setCurrentProgram(0);
+        setParam(state, NLimit::params::inputGain, 6.0f);
+        setParam(state, NLimit::params::ceiling, 0.0f);
+        setParam(state, NLimit::params::truePeak, 1.0f);
+        setParam(state, NLimit::params::oversampling, 2.0f);
+        setParam(state, NLimit::params::delta, 1.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        double phase = 0.0;
+        const double inc = 2.0 * juce::MathConstants<double>::pi * 1000.0 / sr;
+        double inPow = 0.0, resPow = 0.0;
+        bool finiteOk = true;
+
+        for (int blk = 0; blk < 60; ++blk)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float x = static_cast<float>(0.15 * std::sin(phase)); // +6 dB = 0.30, well below 0 dB ceiling
+                buf.setSample(0, i, x);
+                buf.setSample(1, i, x);
+                if (blk >= 25) inPow += static_cast<double>(x) * static_cast<double>(x);
+                phase += inc;
+            }
+            dsp.process(buf, state);
+            if (blk >= 25)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float y = buf.getSample(0, i);
+                    if (!std::isfinite(y)) finiteOk = false;
+                    resPow += static_cast<double>(y) * static_cast<double>(y);
+                }
+            }
+        }
+        const double nullDb = 10.0 * std::log10(std::max(1.0e-18, resPow / std::max(1.0e-18, inPow)));
+        check("DELTA Null w/ +6 dB Gain (y - d*gain)", finiteOk && nullDb < -45.0,
+              "Delta residual=" + std::to_string(nullDb).substr(0, 6) + " dB");
+    }
+
+    // 9. Pre-Limiter 5 Hz DC Blocker
+    {
+        proc.setCurrentProgram(0);
+        setParam(state, NLimit::params::inputGain, 0.0f);
+        setParam(state, NLimit::params::ceiling, 0.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        double maxAbs = 0.0;
+        for (int blk = 0; blk < 50; ++blk) // ~0.53 s
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                buf.setSample(0, i, 0.4f);
+                buf.setSample(1, i, -0.4f);
+            }
+            dsp.process(buf, state);
+            if (blk >= 45)
+                for (int i = 0; i < blockSize; ++i)
+                    maxAbs = std::max(maxAbs, static_cast<double>(std::abs(buf.getSample(0, i))));
+        }
+        const double dcDb = linToDb(maxAbs);
+        check("Pre-Limiter 5 Hz DC Blocker", dcDb < -35.0,
+              "Residual DC=" + std::to_string(dcDb).substr(0, 6) + " dBFS");
+    }
+
+    // 10. Dither Noise Shaping (AGGRESSIVE) + Auto-Blanking on Digital Silence (>500 ms)
+    {
+        proc.setCurrentProgram(0);
+        setParam(state, NLimit::params::dither, 1.0f);      // 16-BIT
+        setParam(state, NLimit::params::ditherShape, 2.0f); // AGGRESSIVE
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        bool finiteOk = true;
+        double activeNoise = 0.0;
+        double silentNoise = 0.0;
+
+        // First 10 blocks: low-level signal (dither active)
+        for (int blk = 0; blk < 10; ++blk)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float x = 0.01f * std::sin(0.1f * static_cast<float>(i));
+                buf.setSample(0, i, x);
+                buf.setSample(1, i, x);
+            }
+            dsp.process(buf, state);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float y = buf.getSample(0, i);
+                if (!std::isfinite(y)) finiteOk = false;
+                activeNoise = std::max(activeNoise, static_cast<double>(std::abs(y)));
+            }
+        }
+
+        // Next 70 blocks (~0.75 s) of pure digital silence -> auto-blanking must silence dither
+        for (int blk = 0; blk < 70; ++blk)
+        {
+            buf.clear();
+            dsp.process(buf, state);
+            if (blk >= 65)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float yL = buf.getSample(0, i);
+                    const float yR = buf.getSample(1, i);
+                    if (!std::isfinite(yL) || !std::isfinite(yR)) finiteOk = false;
+                    silentNoise = std::max(silentNoise, static_cast<double>(std::max(std::abs(yL), std::abs(yR))));
+                }
+            }
+        }
+        check("Dither Shaping + Silence Auto-Blanking", finiteOk && activeNoise > 0.005 && silentNoise < 1.0e-7,
+              "Silent max=" + std::to_string(silentNoise));
+    }
+
+    // 11. Separate Transient Link (0%) vs Release Link (100%)
+    {
+        proc.setCurrentProgram(0);
+        setParam(state, NLimit::params::inputGain, 0.0f);
+        setParam(state, NLimit::params::ceiling, -6.0f);
+        setParam(state, NLimit::params::channelLink, 100.0f);   // Release Link 100%
+        setParam(state, NLimit::params::transientLink, 0.0f);   // Transient Link 0%
+        setParam(state, NLimit::params::lookahead, 2.0f);
+        setParam(state, NLimit::params::attack, 0.5f);
+        setParam(state, NLimit::params::release, 150.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        double phase = 0.0;
+        const double inc = 2.0 * juce::MathConstants<double>::pi * 500.0 / sr;
+        double rPeakDuringLHit = 0.0;
+        double lPeakDuringLHit = 0.0;
+
+        for (int blk = 0; blk < 20; ++blk)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                // Short loud burst on L during block 10, steady -12 dBFS sine on R
+                const float xL = (blk == 10 && i < 128) ? static_cast<float>(0.95 * std::sin(phase)) : 0.0f;
+                const float xR = static_cast<float>(0.25 * std::sin(phase));
+                buf.setSample(0, i, xL);
+                buf.setSample(1, i, xR);
+                phase += inc;
+            }
+            dsp.process(buf, state);
+            if (blk == 10 || blk == 11)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    lPeakDuringLHit = std::max(lPeakDuringLHit, static_cast<double>(std::abs(buf.getSample(0, i))));
+                    rPeakDuringLHit = std::max(rPeakDuringLHit, static_cast<double>(std::abs(buf.getSample(1, i))));
+                }
+            }
+        }
+        // L should be clamped near -6 dBFS (~0.50), while R (0.25) should stay uncrushed (> 0.22)
+        const bool pass = (lPeakDuringLHit <= 0.52 && rPeakDuringLHit >= 0.22);
+        check("Transient Link 0% / Release Link 100%", pass,
+              "L_pk=" + std::to_string(lPeakDuringLHit).substr(0, 5) + ", R_pk=" + std::to_string(rPeakDuringLHit).substr(0, 5));
+    }
+
     std::cout << "\nSummary: " << (failures == 0 ? "ALL GATES PASSED" : (std::to_string(failures) + " FAILED")) << "\n";
     return failures;
 }

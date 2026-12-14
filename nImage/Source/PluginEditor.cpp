@@ -207,14 +207,17 @@ void ImageOledDisplay::paint(juce::Graphics& g)
     g.drawText("M", static_cast<int>(gc.x - 8),         static_cast<int>(gc.y - gr - 13),   16, 12, juce::Justification::centred);
     g.drawText("S", static_cast<int>(gc.x + gr + 3),    static_cast<int>(gc.y - 6),         12, 12, juce::Justification::centred);
 
-    // Plot Goniometer Lissajous points
-    for (int i = 0; i < NImage::MeterSnapshot::kGoniometerPoints; ++i)
+    // Plot Goniometer Lissajous points oldest -> newest using distance to gonioWriteIdx
+    const int nGonio = NImage::MeterSnapshot::kGoniometerPoints;
+    const int writeIdx = ((latestMeters.gonioWriteIdx % nGonio) + nGonio) % nGonio;
+    for (int step = 0; step < nGonio; ++step)
     {
-        const float gx = latestMeters.gonioX[static_cast<size_t>(i)];
-        const float gy = latestMeters.gonioY[static_cast<size_t>(i)];
+        const int idx = (writeIdx + step) % nGonio;
+        const float gx = latestMeters.gonioX[static_cast<size_t>(idx)];
+        const float gy = latestMeters.gonioY[static_cast<size_t>(idx)];
         const float px = gc.x + std::clamp(gx, -1.1f, 1.1f) * gr * 0.92f;
         const float py = gc.y - std::clamp(gy, -1.1f, 1.1f) * gr * 0.92f;
-        const float age = static_cast<float>(i) / static_cast<float>(NImage::MeterSnapshot::kGoniometerPoints);
+        const float age = static_cast<float>((idx - writeIdx + nGonio) % nGonio) / static_cast<float>(nGonio - 1);
         g.setColour(kGold.withAlpha(0.22f + 0.65f * age));
         g.fillEllipse(px - 1.5f, py - 1.5f, 3.0f, 3.0f);
     }
@@ -235,6 +238,9 @@ void ImageOledDisplay::paint(juce::Graphics& g)
     const bool mmOn = nbundle::dsp::loadBool(processor.getState(), NImage::params::kMonoMaker, false);
     const float mmFreq = nbundle::dsp::loadFloat(processor.getState(), NImage::params::kMonoMakerFreq, 100.0f);
     const bool monoCheckOn = nbundle::dsp::loadBool(processor.getState(), NImage::params::kMonoCheck, false);
+    const int monModeRaw = std::clamp(nbundle::dsp::loadInt(processor.getState(), NImage::params::kMonitorMode, 0), 0, 5);
+    const int effectiveMonMode = (monModeRaw == 0 && monoCheckOn) ? 1 : monModeRaw;
+    const int corrGuardIdx = std::clamp(nbundle::dsp::loadInt(processor.getState(), NImage::params::kCorrGuard, 0), 0, 3);
 
     // Header row inside Right Section
     g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
@@ -242,14 +248,16 @@ void ImageOledDisplay::paint(juce::Graphics& g)
     g.drawText("3-BAND STEREO WIDTH & PHASE CORRELATION",
                static_cast<int>(rightArea.getX()), static_cast<int>(rightArea.getY() + 2), 245, 14, juce::Justification::centredLeft);
 
-    if (monoCheckOn)
+    if (effectiveMonMode != 0)
     {
+        static const char* kMonBadges[6] = { "", "MONO CHECK", "SIDE ONLY", "LEFT ONLY", "RIGHT ONLY", "L-R SWAP" };
+        const juce::Colour kMonCols[6] = { kGold, kRedAlert, juce::Colour(0xffc78cff), kSky, kSky, juce::Colour(0xfff0a038) };
         const juce::Rectangle<float> badge(rightArea.getX() + 248.0f, rightArea.getY() + 1.5f, 82.0f, 15.0f);
-        g.setColour(kRedAlert);
+        g.setColour(kMonCols[effectiveMonMode]);
         g.fillRoundedRectangle(badge, 3.0f);
-        g.setColour(juce::Colours::white);
+        g.setColour(effectiveMonMode == 1 ? juce::Colours::white : kBgObsidian);
         g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
-        g.drawText("MONO CHECK", badge.toNearestInt(), juce::Justification::centred);
+        g.drawText(kMonBadges[effectiveMonMode], badge.toNearestInt(), juce::Justification::centred);
     }
 
     g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
@@ -400,10 +408,11 @@ void ImageOledDisplay::paint(juce::Graphics& g)
 
         // Correlation Bar (-1 .. +1)
         const float corr = latestMeters.bandCorr[static_cast<size_t>(band)];
+        const bool guardActive = (corrGuardIdx > 0) && (latestMeters.bandCorrGuardGr[static_cast<size_t>(band)] > 0.02f);
         const juce::Rectangle<float> corrLabelRect(card.getX() + 8.0f, card.getBottom() - 38.0f, card.getWidth() - 16.0f, 12.0f);
         g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
-        g.setColour(kTextMuted);
-        g.drawText("CORRELATION", corrLabelRect.toNearestInt(), juce::Justification::centredLeft);
+        g.setColour(guardActive ? kGold : kTextMuted);
+        g.drawText(guardActive ? "GUARD ACTIVE" : "CORRELATION", corrLabelRect.toNearestInt(), juce::Justification::centredLeft);
         g.setColour(corr >= 0.0f ? kEmerald : kRedAlert);
         g.drawText((corr >= 0.0f ? "+" : "") + juce::String(corr, 2), corrLabelRect.toNearestInt(), juce::Justification::centredRight);
 
@@ -419,6 +428,14 @@ void ImageOledDisplay::paint(juce::Graphics& g)
 
         g.setColour(kTextDim);
         g.drawVerticalLine(static_cast<int>(midX), corrBar.getY(), corrBar.getBottom());
+
+        if (corrGuardIdx > 0)
+        {
+            static constexpr float kCgThresholds[4] = { 0.0f, 0.0f, 0.2f, 0.4f };
+            const float threshX = midX + kCgThresholds[corrGuardIdx] * (corrBar.getWidth() * 0.5f);
+            g.setColour(kGold);
+            g.fillRect(threshX - 0.75f, corrBar.getY() - 1.0f, 1.5f, corrBar.getHeight() + 2.0f);
+        }
 
         // -1, 0, +1 ticks
         g.setFont(juce::Font(juce::FontOptions(7.5f)));
@@ -488,10 +505,22 @@ NImageAudioProcessorEditor::NImageAudioProcessorEditor(NImageAudioProcessor& p)
     addAndMakeVisible(undoBtn);
     addAndMakeVisible(redoBtn);
 
-    monoCheckBtn.getProperties().set("accent", "e05252");
-    monoCheckBtn.getProperties().set("solidOn", true);
-    monoCheckAtt = std::make_unique<ButtonAttachment>(apvts, NImage::params::kMonoCheck, monoCheckBtn);
-    addAndMakeVisible(monoCheckBtn);
+    static const char* kMonLabels[6]  = { "ST", "MONO", "SIDE", "L", "R", "SWAP" };
+    static const char* kMonAccents[6] = { "eab354", "e05252", "c78cff", "4ea8e8", "4ea8e8", "f0a038" };
+    for (int i = 0; i < 6; ++i)
+    {
+        auto& btn = monitorBtns[static_cast<size_t>(i)];
+        btn.setButtonText(kMonLabels[i]);
+        btn.getProperties().set("accent", kMonAccents[i]);
+        btn.getProperties().set("solidOn", i != 0);
+        btn.onClick = [this, i]
+        {
+            nbundle::dsp::setParamPlain(processor.getState(), NImage::params::kMonitorMode, static_cast<float>(i));
+            nbundle::dsp::setParamPlain(processor.getState(), NImage::params::kMonoCheck, 0.0f);
+            refreshControlStates();
+        };
+        addAndMakeVisible(btn);
+    }
 
     scaleBtn.onClick = [this] { applyUiScale((scaleIndex + 1) % 4); };
     addAndMakeVisible(scaleBtn);
@@ -518,6 +547,15 @@ NImageAudioProcessorEditor::NImageAudioProcessorEditor(NImageAudioProcessor& p)
     monoMakerAtt = std::make_unique<ButtonAttachment>(apvts, NImage::params::kMonoMaker, monoMakerBtn);
     addAndMakeVisible(monoMakerBtn);
 
+    stereoizeModeBtn.getProperties().set("accent", "c78cff");
+    stereoizeModeBtn.onClick = [this]
+    {
+        const int cur = nbundle::dsp::loadInt(processor.getState(), NImage::params::kStereoizeMode, 0);
+        nbundle::dsp::setParamPlain(processor.getState(), NImage::params::kStereoizeMode, cur == 0 ? 1.0f : 0.0f);
+        refreshControlStates();
+    };
+    addAndMakeVisible(stereoizeModeBtn);
+
     xoverLowAtt      = std::make_unique<SliderAttachment>(apvts, NImage::params::kXoverLow,      xoverLowSlider);
     xoverHighAtt     = std::make_unique<SliderAttachment>(apvts, NImage::params::kXoverHigh,     xoverHighSlider);
     monoMakerFreqAtt = std::make_unique<SliderAttachment>(apvts, NImage::params::kMonoMakerFreq, monoMakerFreqSlider);
@@ -537,6 +575,25 @@ NImageAudioProcessorEditor::NImageAudioProcessorEditor(NImageAudioProcessor& p)
     addAndMakeVisible(midWidthSlider);  addAndMakeVisible(midPanSlider);  addAndMakeVisible(midSoloBtn);
     addAndMakeVisible(highWidthSlider); addAndMakeVisible(highPanSlider); addAndMakeVisible(highSoloBtn);
     addAndMakeVisible(outputSlider);
+
+    autoGainBtn.getProperties().set("accent", "eab354");
+    autoGainAtt = std::make_unique<ButtonAttachment>(apvts, NImage::params::kAutoGain, autoGainBtn);
+    addAndMakeVisible(autoGainBtn);
+
+    static const char* kCgLabels[4] = { "OFF", "0.0", "+0.2", "+0.4" };
+    for (int i = 0; i < 4; ++i)
+    {
+        auto& btn = corrGuardBtns[static_cast<size_t>(i)];
+        btn.setButtonText(kCgLabels[i]);
+        btn.getProperties().set("accent", i == 0 ? "eab354" : "42c288");
+        btn.getProperties().set("solidOn", i != 0);
+        btn.onClick = [this, i]
+        {
+            nbundle::dsp::setParamPlain(processor.getState(), NImage::params::kCorrGuard, static_cast<float>(i));
+            refreshControlStates();
+        };
+        addAndMakeVisible(btn);
+    }
 
     lowSoloBtn.getProperties().set("accent", "e87b4a");
     midSoloBtn.getProperties().set("accent", "4ea8e8");
@@ -713,6 +770,22 @@ void NImageAudioProcessorEditor::refreshControlStates()
 
     const bool mmOn = monoMakerBtn.getToggleState();
     monoMakerFreqSlider.setEnabled(mmOn);
+
+    auto& st = processor.getState();
+    const bool monoCheckOn = nbundle::dsp::loadBool(st, NImage::params::kMonoCheck, false);
+    const int monModeRaw = std::clamp(nbundle::dsp::loadInt(st, NImage::params::kMonitorMode, 0), 0, 5);
+    const int effectiveMonMode = (monModeRaw == 0 && monoCheckOn) ? 1 : monModeRaw;
+    for (int i = 0; i < 6; ++i)
+        monitorBtns[static_cast<size_t>(i)].setToggleState(i == effectiveMonMode, juce::dontSendNotification);
+
+    const int stMode = std::clamp(nbundle::dsp::loadInt(st, NImage::params::kStereoizeMode, 0), 0, 1);
+    stereoizeModeBtn.setButtonText(stMode == 0 ? "CLASSIC" : "CLEAN AP");
+    stereoizeModeBtn.setToggleState(stMode == 1, juce::dontSendNotification);
+
+    const int cgIdx = std::clamp(nbundle::dsp::loadInt(st, NImage::params::kCorrGuard, 0), 0, 3);
+    for (int i = 0; i < 4; ++i)
+        corrGuardBtns[static_cast<size_t>(i)].setToggleState(i == cgIdx, juce::dontSendNotification);
+
     repaint();
 }
 
@@ -733,18 +806,24 @@ void NImageAudioProcessorEditor::resized()
 {
     // Header (y=0..48)
     powerBtn.setBounds(142, 11, 28, 26);
-    prevPresetBtn.setBounds(180, 11, 26, 26);
-    presetDisplay.setBounds(208, 10, 274, 28);
-    nextPresetBtn.setBounds(484, 11, 26, 26);
-    savePresetBtn.setBounds(516, 11, 48, 26);
+    prevPresetBtn.setBounds(176, 11, 24, 26);
+    presetDisplay.setBounds(202, 10, 230, 28);
+    nextPresetBtn.setBounds(434, 11, 24, 26);
+    savePresetBtn.setBounds(464, 11, 44, 26);
 
-    slotABtn.setBounds(582, 11, 26, 26);
-    copyABBtn.setBounds(610, 11, 22, 26);
-    slotBBtn.setBounds(634, 11, 26, 26);
-    undoBtn.setBounds(674, 11, 48, 26);
-    redoBtn.setBounds(724, 11, 48, 26);
-    monoCheckBtn.setBounds(846, 11, 60, 26);
-    scaleBtn.setBounds(916, 11, 52, 26);
+    slotABtn.setBounds(518, 11, 24, 26);
+    copyABBtn.setBounds(544, 11, 20, 26);
+    slotBBtn.setBounds(566, 11, 24, 26);
+    undoBtn.setBounds(598, 11, 44, 26);
+    redoBtn.setBounds(644, 11, 44, 26);
+
+    // Monitor Audition Strip: ST | MONO | SIDE | L | R | SWAP
+    const int monX[6] = { 698, 734, 778, 818, 844, 870 };
+    const int monW[6] = {  34,  42,  38,  24,  24,  40 };
+    for (int i = 0; i < 6; ++i)
+        monitorBtns[static_cast<size_t>(i)].setBounds(monX[i], 11, monW[i], 26);
+
+    scaleBtn.setBounds(918, 11, 50, 26);
 
     // Upper Deck (y=56..266)
     if (oledDisplay)
@@ -761,6 +840,7 @@ void NImageAudioProcessorEditor::resized()
     placeKnob(xoverHighSlider,     248, 326, 48);
     monoMakerBtn.setBounds(24, 412, 88, 20);
     placeKnob(monoMakerFreqSlider, 68,  456, 44);
+    stereoizeModeBtn.setBounds(126, 412, 88, 20);
     placeKnob(stereoizeSlider,     170, 448, 48);
     placeKnob(dynWidthSlider,      272, 448, 48);
 
@@ -777,7 +857,13 @@ void NImageAudioProcessorEditor::resized()
     placeKnob(highWidthSlider, 721, 354, 46);
     placeKnob(highPanSlider,   721, 454, 46);
 
-    placeKnob(outputSlider,    880, 400, 56);
+    // MASTER sub-panel (x=804..956, y=304..534)
+    autoGainBtn.setBounds(814, 333, 132, 22);
+    placeKnob(outputSlider,    880, 376, 52);
+    corrGuardBtns[0].setBounds(814, 468, 64, 22);
+    corrGuardBtns[1].setBounds(882, 468, 64, 22);
+    corrGuardBtns[2].setBounds(814, 494, 64, 22);
+    corrGuardBtns[3].setBounds(882, 494, 64, 22);
 
     if (presetBrowser)
         presetBrowser->setBounds(0, 0, kBaseW, kBaseH);
@@ -832,4 +918,8 @@ void NImageAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawKnobReadout(g, highWidthSlider, "WIDTH",   nbundle::fmtPct(highWidthSlider.getValue()));
     nbundle::drawKnobReadout(g, highPanSlider,   "BALANCE", fmtBalance(highPanSlider.getValue()));
     nbundle::drawKnobReadout(g, outputSlider,    "OUTPUT",  nbundle::fmtDb(outputSlider.getValue()));
+
+    g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
+    g.setColour(kTextMuted);
+    g.drawText("CORR GUARD", 814, 452, 132, 13, juce::Justification::centred);
 }

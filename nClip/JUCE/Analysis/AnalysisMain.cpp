@@ -280,6 +280,179 @@ int main(int argc, char* argv[])
               "CPU=" + std::to_string(cpuPct).substr(0, 5) + "% of real-time");
     }
 
+    // 5. Strict Ceiling Post-OS Guard (-1.0 dBFS @ +12 dB drive, zero overshoot & finite)
+    {
+        bool strictOk = true;
+        bool allFinite = true;
+        double worstPeakDb = -100.0;
+        for (int m = 0; m < NClip::params::kModeCount; ++m)
+        {
+            proc.setCurrentProgram(0);
+            setParam(state, NClip::params::clipMode, static_cast<float>(m));
+            setParam(state, NClip::params::inputDrive, 12.0f);
+            setParam(state, NClip::params::ceiling, -1.0f);
+            setParam(state, NClip::params::strictCeiling, 1.0f);
+            setParam(state, NClip::params::oversampling, 2.0f); // 4x
+
+            juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+            dsp.prepare(spec);
+            juce::AudioBuffer<float> buf(2, blockSize);
+            double ph = 0.0;
+            double pk = 0.0;
+            for (int blk = 0; blk < 30; ++blk)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float x = static_cast<float>(0.65 * std::sin(ph) + 0.35 * std::sin(ph * 7.3));
+                    buf.setSample(0, i, x);
+                    buf.setSample(1, i, -x * 0.8f);
+                    ph += 2.0 * juce::MathConstants<double>::pi * 440.0 / sr;
+                }
+                dsp.process(buf, state);
+                for (int ch = 0; ch < 2; ++ch)
+                    for (int i = 0; i < blockSize; ++i)
+                    {
+                        const float s = buf.getSample(ch, i);
+                        if (!std::isfinite(s)) allFinite = false;
+                        if (blk >= 10) pk = std::max(pk, static_cast<double>(std::abs(s)));
+                    }
+            }
+            const double pkDb = linToDb(pk);
+            worstPeakDb = std::max(worstPeakDb, pkDb);
+            if (pkDb > -0.95) strictOk = false;
+        }
+        check("Strict Ceiling Post-OS Guard (-1.0 dBFS)", strictOk && allFinite,
+              "Worst peak=" + std::to_string(worstPeakDb).substr(0, 6) + " dBFS, finite=" + (allFinite ? "yes" : "NO"));
+    }
+
+    // 6. Latency-Aligned Bypass (PDC constant across bypass)
+    {
+        proc.setCurrentProgram(0);
+        setParam(state, NClip::params::oversampling, 2.0f); // 4x
+        setParam(state, NClip::params::bypass, 0.0f);
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        buf.clear();
+        dsp.process(buf, state);
+        const int activeLat = dsp.getLatencySamples();
+
+        setParam(state, NClip::params::bypass, 1.0f);
+        for (int b = 0; b < 4; ++b)
+            dsp.process(buf, state);
+        const int bypassLat = dsp.getLatencySamples();
+
+        check("Latency-Aligned Bypass (PDC Constant)", activeLat > 0 && activeLat == bypassLat,
+              "Active=" + std::to_string(activeLat) + " smp, Bypass=" + std::to_string(bypassLat) + " smp");
+    }
+
+    // 7. Static Gain Link (1:1 inverse compensation)
+    {
+        proc.setCurrentProgram(0);
+        setParam(state, NClip::params::inputDrive, 6.0f);
+        setParam(state, NClip::params::ceiling, 0.0f);
+        setParam(state, NClip::params::knee, 0.0f);
+        setParam(state, NClip::params::gainLink, 1.0f);
+        setParam(state, NClip::params::autoGain, 0.0f);
+        setParam(state, NClip::params::oversampling, 0.0f); // 1x
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        double ph = 0.0;
+        const double inc = 2.0 * juce::MathConstants<double>::pi * 440.0 / sr;
+        double inPk = 0.0, outPk = 0.0;
+        for (int blk = 0; blk < 20; ++blk)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float x = static_cast<float>(0.15 * std::sin(ph));
+                buf.setSample(0, i, x);
+                buf.setSample(1, i, x);
+                if (blk >= 10) inPk = std::max(inPk, static_cast<double>(std::abs(x)));
+                ph += inc;
+            }
+            dsp.process(buf, state);
+            if (blk >= 10)
+                for (int i = 0; i < blockSize; ++i)
+                    outPk = std::max(outPk, static_cast<double>(std::abs(buf.getSample(0, i))));
+        }
+        const double diffDb = std::abs(linToDb(outPk) - linToDb(inPk));
+        check("Static Gain Link (1:1 Inverse Comp)", diffDb < 0.2,
+              "In/Out diff=" + std::to_string(diffDb).substr(0, 5) + " dB");
+    }
+
+    // 8. Stereo LINKED / M-S + Multiband Solo/Bypass & Curves
+    {
+        bool ok = true;
+        // 8a. LINKED mode preserves L/R gain ratio when L clips
+        proc.setCurrentProgram(0);
+        setParam(state, NClip::params::clipMode, 0.0f);
+        setParam(state, NClip::params::stereoMode, 2.0f); // LINKED
+        setParam(state, NClip::params::inputDrive, 12.0f);
+        setParam(state, NClip::params::ceiling, -1.0f);
+        setParam(state, NClip::params::oversampling, 1.0f); // 2x
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        double ph = 0.0;
+        double pkL = 0.0, pkR = 0.0;
+        for (int blk = 0; blk < 20; ++blk)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float s = static_cast<float>(std::sin(ph));
+                buf.setSample(0, i, 0.6f * s);
+                buf.setSample(1, i, 0.3f * s); // exact 2:1 ratio
+                ph += 2.0 * juce::MathConstants<double>::pi * 440.0 / sr;
+            }
+            dsp.process(buf, state);
+            if (blk >= 10)
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    pkL = std::max(pkL, static_cast<double>(std::abs(buf.getSample(0, i))));
+                    pkR = std::max(pkR, static_cast<double>(std::abs(buf.getSample(1, i))));
+                }
+        }
+        const double ratio = pkL / std::max(1.0e-6, pkR);
+        if (std::abs(ratio - 2.0) > 0.1) ok = false;
+
+        // 8b. Multiband Low Solo attenuates 6 kHz tone, and all 4 MB curves + M/S produce finite audio
+        double soloAttenDb = 0.0;
+        for (int curve = 0; curve < NClip::params::kMbCurveCount; ++curve)
+        {
+            proc.setCurrentProgram(2); // Multiband
+            setParam(state, NClip::params::mbCurve, static_cast<float>(curve));
+            setParam(state, NClip::params::stereoMode, 1.0f); // M/S
+            setParam(state, NClip::params::lowSolo, 1.0f);
+            setParam(state, NClip::params::lowXover, 160.0f);
+            dsp.prepare(spec);
+            double hiPk = 0.0;
+            for (int blk = 0; blk < 15; ++blk)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float s = static_cast<float>(0.4 * std::sin(2.0 * juce::MathConstants<double>::pi * 6000.0 * (blk * blockSize + i) / sr));
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s * 0.7f);
+                }
+                dsp.process(buf, state);
+                for (int ch = 0; ch < 2; ++ch)
+                    for (int i = 0; i < blockSize; ++i)
+                    {
+                        const float v = buf.getSample(ch, i);
+                        if (!std::isfinite(v)) ok = false;
+                        if (blk >= 8 && ch == 0) hiPk = std::max(hiPk, static_cast<double>(std::abs(v)));
+                    }
+            }
+            if (curve == 0) soloAttenDb = linToDb(hiPk / 0.4);
+        }
+        if (soloAttenDb > -24.0) ok = false;
+
+        check("Stereo LINKED/M-S + MB Solo & Curves", ok,
+              "LINKED ratio=" + std::to_string(ratio).substr(0, 4) + " (exp 2.0), LowSolo@6kHz=" + std::to_string(soloAttenDb).substr(0, 6) + " dB");
+    }
+
     std::cout << "\nSummary: " << (failures == 0 ? "ALL GATES PASSED" : (std::to_string(failures) + " FAILED")) << "\n";
     return failures;
 }

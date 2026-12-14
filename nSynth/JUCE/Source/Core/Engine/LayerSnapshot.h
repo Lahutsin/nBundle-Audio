@@ -5,7 +5,7 @@
 
 namespace nsynth
 {
-inline constexpr size_t kLayerParamCount = 220;
+inline constexpr size_t kLayerParamCount = 231;
 
 // MSEG settings default: the first value for MSEG 1, the second for every other one.
 template <typename T>
@@ -127,6 +127,19 @@ struct LayerSnapshot
     float phaserRate { 0.4f }, phaserDepth { 0.6f }, phaserFeedback { 0.4f }, phaserMix { 0.5f };
     bool flangerOn { false };
     float flangerRate { 0.25f }, flangerDepth { 0.6f }, flangerFeedback { 0.5f }, flangerMix { 0.5f };
+
+    // ---- version 5 -----------------------------------------------------------------------
+    Dds1WaveScan dds1WaveScan { Dds1WaveScan::off };
+    Dds1WarpMode dds1WarpMode { Dds1WarpMode::bend };
+    float dds1Warp { 0.0f };
+    MonoPriority monoPriority { MonoPriority::last };
+    bool arpEnabled { false };
+    bool arpLatch { false };
+    ArpMode arpMode { ArpMode::up };
+    int arpOctaves { 1 };
+    ArpDivision arpDivision { ArpDivision::d1_8 };
+    float arpGate { 0.70f };
+    float arpSwing { 0.0f };
 
     // The float field holding continuous layer parameter `specIndex` (getLayerParamSpecs() order),
     // nullptr for choice, int and bool parameters. Used to apply modulation to any parameter.

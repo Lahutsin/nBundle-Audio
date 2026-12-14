@@ -262,12 +262,210 @@ int main(int argc, char* argv[])
         setParam(state, NTraShaper::params::lookahead, 0.0f);
         generateDrumPattern(buf, sr, 0);
         proc.processBlock(buf, midi);
-        const int latOff = proc.getLatencySamples();
+        const int latOff = proc.getDsp().getLatencySamples();
 
         const bool ok = (latOn == 72) && (latOff == 0) && (deltaDb < -80.0);
         check("1.5ms Lookahead Latency & Delta Null", ok,
               "latOn=" + std::to_string(latOn) + " smp, latOff=" + std::to_string(latOff)
               + " smp, delta=" + std::to_string(deltaDb) + " dB");
+    }
+
+    // 6. Click-free Lookahead toggle on steady 440 Hz sine
+    {
+        proc.prepareToPlay(sr, blockSize);
+        proc.setCurrentProgram(static_cast<int>(NTraShaper::presets::kFactoryPresets.size()) - 1);
+        setParam(state, NTraShaper::params::mode, 0.0f);
+        setParam(state, NTraShaper::params::lookahead, 1.0f);
+        setParam(state, NTraShaper::params::softClip, 0.0f);
+
+        juce::AudioBuffer<float> buf(2, blockSize);
+        juce::MidiBuffer midi;
+        float prevSample = 0.0f;
+        float maxStep = 0.0f;
+        for (int blk = 0; blk < 12; ++blk)
+        {
+            if (blk == 5)
+                setParam(state, NTraShaper::params::lookahead, 0.0f);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const double t = static_cast<double>(blk * blockSize + i) / sr;
+                const float s = static_cast<float>(0.5 * std::sin(2.0 * juce::MathConstants<double>::pi * 440.0 * t));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            proc.processBlock(buf, midi);
+            if (blk >= 4)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float cur = buf.getSample(0, i);
+                    if (blk > 4 || i > 0)
+                        maxStep = std::max(maxStep, std::abs(cur - prevSample));
+                    prevSample = cur;
+                }
+            }
+        }
+        // 440 Hz sine at 0.5 amp has natural max step ~0.029; click-free 10ms crossfade stays well below 0.15
+        check("Click-Free Lookahead Toggle", maxStep < 0.15f, "Max sample step = " + std::to_string(maxStep));
+    }
+
+    // 7. Detection SC HPF blocks sub-bass from false-triggering attack
+    {
+        auto runSubBurst = [&](float scHpfHz) -> float
+        {
+            proc.prepareToPlay(sr, blockSize);
+            proc.setCurrentProgram(static_cast<int>(NTraShaper::presets::kFactoryPresets.size()) - 1);
+            setParam(state, NTraShaper::params::mode, 0.0f);
+            setParam(state, NTraShaper::params::lowAttack, 90.0f);
+            setParam(state, NTraShaper::params::softClip, 0.0f);
+            setParam(state, NTraShaper::params::scHpf, scHpfHz);
+
+            juce::AudioBuffer<float> buf(2, blockSize);
+            juce::MidiBuffer midi;
+            float maxOut = 0.0f;
+            for (int blk = 0; blk < 16; ++blk)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const int idx = blk * blockSize + i;
+                    const double t = static_cast<double>(idx) / sr;
+                    double env = 0.0;
+                    if (idx >= 512)
+                    {
+                        const double localT = static_cast<double>(idx - 512) / sr;
+                        // Smooth realistic 45 Hz sub-bass kick envelope (no 1-sample click)
+                        env = 0.5 * std::exp(-localT * 8.0) * (1.0 - std::exp(-localT * 180.0));
+                    }
+                    const float s = static_cast<float>(env * std::sin(2.0 * juce::MathConstants<double>::pi * 45.0 * t));
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                }
+                proc.processBlock(buf, midi);
+                for (int i = 0; i < blockSize; ++i)
+                    maxOut = std::max(maxOut, std::abs(buf.getSample(0, i)));
+            }
+            return maxOut;
+        };
+
+        const float pkOff = runSubBurst(20.0f);
+        const float pkHpf = runSubBurst(500.0f);
+        check("SC HPF Blocks 45Hz False Trigger", pkHpf < pkOff * 0.65f,
+              "HPF=OFF pk=" + std::to_string(pkOff) + ", HPF=500Hz pk=" + std::to_string(pkHpf));
+    }
+
+    // 8. Stereo Channel Modes: Dual-Mono & M-S independence
+    {
+        auto measureRWithL = [&](bool loudL, float chMode) -> float
+        {
+            proc.prepareToPlay(sr, blockSize);
+            proc.setCurrentProgram(static_cast<int>(NTraShaper::presets::kFactoryPresets.size()) - 1);
+            setParam(state, NTraShaper::params::mode, 0.0f);
+            setParam(state, NTraShaper::params::channelMode, chMode);
+            setParam(state, NTraShaper::params::lowAttack, 90.0f);
+            setParam(state, NTraShaper::params::softClip, 0.0f);
+
+            juce::AudioBuffer<float> buf(2, blockSize);
+            juce::MidiBuffer midi;
+            float maxR = 0.0f;
+            for (int blk = 0; blk < 20; ++blk)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const int idx = blk * blockSize + i;
+                    const double t = static_cast<double>(idx) / sr;
+                    const double envL = loudL ? ((idx % 2048 < 300) ? 0.5 : 0.0) : 0.0;
+                    const double sL = envL * std::sin(2.0 * juce::MathConstants<double>::pi * 800.0 * t);
+                    const double sR = 0.20 * std::sin(2.0 * juce::MathConstants<double>::pi * 600.0 * t);
+                    if (chMode == 1.0f)
+                    {
+                        // M-S test: Mid gets burst (sL), Side gets steady tone (sR)
+                        buf.setSample(0, i, static_cast<float>(sL + sR));
+                        buf.setSample(1, i, static_cast<float>(sL - sR));
+                    }
+                    else
+                    {
+                        buf.setSample(0, i, static_cast<float>(sL));
+                        buf.setSample(1, i, static_cast<float>(sR));
+                    }
+                }
+                proc.processBlock(buf, midi);
+                if (blk >= 8)
+                {
+                    for (int i = 0; i < blockSize; ++i)
+                    {
+                        const float val = (chMode == 1.0f)
+                            ? 0.5f * (buf.getSample(0, i) - buf.getSample(1, i)) // Side component
+                            : buf.getSample(1, i);                               // R component
+                        maxR = std::max(maxR, std::abs(val));
+                    }
+                }
+            }
+            return maxR;
+        };
+
+        const float dualQuietL = measureRWithL(false, 2.0f);
+        const float dualLoudL  = measureRWithL(true,  2.0f);
+        const float msQuietM   = measureRWithL(false, 1.0f);
+        const float msLoudM    = measureRWithL(true,  1.0f);
+
+        const float dualDiff = std::abs(dualLoudL - dualQuietL);
+        const float msDiff   = std::abs(msLoudM - msQuietM);
+        check("Dual-Mono & M-S Channel Isolation", dualDiff < 1.0e-4f && msDiff < 1.0e-4f,
+              "dualDiff=" + std::to_string(dualDiff) + ", msDiff=" + std::to_string(msDiff));
+    }
+
+    // 9. Adjustable Soft Clip Ceiling (-6.0 dBFS)
+    {
+        proc.prepareToPlay(sr, blockSize);
+        proc.setCurrentProgram(0);
+        setParam(state, NTraShaper::params::softClip, 1.0f);
+        setParam(state, NTraShaper::params::clipCeiling, -6.0f);
+        setParam(state, NTraShaper::params::output, 12.0f);
+
+        juce::AudioBuffer<float> buf(2, blockSize);
+        juce::MidiBuffer midi;
+        float maxOut = 0.0f;
+        for (int blk = 0; blk < 20; ++blk)
+        {
+            generateDrumPattern(buf, sr, blk * blockSize);
+            proc.processBlock(buf, midi);
+            for (int i = 0; i < blockSize; ++i)
+                maxOut = std::max(maxOut, std::abs(buf.getSample(0, i)));
+        }
+        const double maxDb = 20.0 * std::log10(std::max(1.0e-7f, maxOut));
+        check("Adjustable Clip Ceiling (-6.0 dBFS)", maxDb <= -5.9 && maxDb > -8.5,
+              "Max peak = " + std::to_string(maxDb) + " dBFS");
+    }
+
+    // 10. External Sidechain triggering via Processor::process()
+    {
+        NTraShaper::Processor dsp;
+        dsp.prepare(sr, blockSize);
+        proc.setCurrentProgram(static_cast<int>(NTraShaper::presets::kFactoryPresets.size()) - 1);
+        setParam(state, NTraShaper::params::mode, 0.0f);
+        setParam(state, NTraShaper::params::lowAttack, 90.0f);
+        setParam(state, NTraShaper::params::extSc, 1.0f);
+        setParam(state, NTraShaper::params::softClip, 0.0f);
+
+        juce::AudioBuffer<float> mainBuf(2, blockSize);
+        juce::AudioBuffer<float> scBuf(2, blockSize);
+        float maxOut = 0.0f;
+        for (int blk = 0; blk < 20; ++blk)
+        {
+            generateDrumPattern(scBuf, sr, blk * blockSize);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const double t = static_cast<double>(blk * blockSize + i) / sr;
+                const float pad = static_cast<float>(0.25 * std::sin(2.0 * juce::MathConstants<double>::pi * 440.0 * t));
+                mainBuf.setSample(0, i, pad);
+                mainBuf.setSample(1, i, pad);
+            }
+            dsp.process(mainBuf, state, &scBuf);
+            if (blk >= 6)
+                for (int i = 0; i < blockSize; ++i)
+                    maxOut = std::max(maxOut, std::abs(mainBuf.getSample(0, i)));
+        }
+        check("External Sidechain Trigger", maxOut > 0.38f, "Steady 0.25 pad boosted to " + std::to_string(maxOut));
     }
 
     std::cout << "\nResult: " << (failures == 0 ? "ALL PASSED" : std::to_string(failures) + " FAILED") << "\n";

@@ -343,7 +343,194 @@ int main(int argc, char* argv[])
               "0+180 cancel=" + std::to_string(cancelDb).substr(0, 6) + " dB, 90d mag delta=" + std::to_string(levelDiffDb).substr(0, 4) + " dB");
     }
 
-    // 6. CPU Headroom Benchmark
+    // 6. Phase-Matched DELTA Null & Parallel Mix=50% Zero Phase Notch at xoverFreq
+    {
+        auto runXoverTone = [&](bool useDelta, float mixPct) -> double
+        {
+            proc.setCurrentProgram(0);
+            setParam(state, NSub::params::xoverFreq, 80.0f);
+            setParam(state, NSub::params::subLevel, 0.0f);
+            setParam(state, NSub::params::harmonics, 0.0f);
+            setParam(state, NSub::params::punch, 0.0f);
+            setParam(state, NSub::params::subTight, 0.0f);
+            setParam(state, NSub::params::origBass, 0.0f);
+            setParam(state, NSub::params::subMono, 0.0f);
+            setParam(state, NSub::params::hpfOn, 0.0f);
+            setParam(state, NSub::params::soloLow, 0.0f);
+            setParam(state, NSub::params::autoGain, 0.0f);
+            setParam(state, NSub::params::delta, useDelta ? 1.0f : 0.0f);
+            setParam(state, NSub::params::mix, mixPct);
+
+            juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+            dsp.prepare(spec);
+            juce::AudioBuffer<float> buf(2, blockSize);
+            double ph = 0.0, inSq = 0.0, outSq = 0.0;
+            for (int blk = 0; blk < 40; ++blk)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float x = static_cast<float>(0.4 * std::sin(ph));
+                    buf.setSample(0, i, x);
+                    buf.setSample(1, i, x);
+                    if (blk >= 15) inSq += static_cast<double>(x) * static_cast<double>(x);
+                    ph += nbundle::dsp::kTwoPi * 80.0 / sr;
+                }
+                dsp.process(buf, state);
+                if (blk >= 15)
+                    for (int i = 0; i < blockSize; ++i)
+                        outSq += static_cast<double>(buf.getSample(0, i)) * static_cast<double>(buf.getSample(0, i));
+            }
+            return 10.0 * std::log10(std::max(1.0e-18, outSq / std::max(1.0e-18, inSq)));
+        };
+
+        const double deltaNullDb = runXoverTone(true, 100.0f);
+        const double mix50Db     = runXoverTone(false, 50.0f);
+        check("DELTA Null & Mix=50% No Phase Notch", deltaNullDb < -80.0 && std::abs(mix50Db) < 0.15,
+              "DELTA=" + std::to_string(deltaNullDb).substr(0, 6) + " dB, Mix50=" + std::to_string(mix50Db).substr(0, 5) + " dB");
+    }
+
+    // 7. PLL SYNTH & RESONATOR Sub Engines
+    {
+        auto testEngine = [&](int modeIdx, float targetHz, float subLpHz) -> std::pair<bool, double>
+        {
+            proc.setCurrentProgram(0);
+            setParam(state, NSub::params::xoverFreq, 90.0f);
+            setParam(state, NSub::params::subMode, static_cast<float>(modeIdx));
+            setParam(state, NSub::params::subLevel, 80.0f);
+            setParam(state, NSub::params::subLp, subLpHz);
+            setParam(state, NSub::params::harmonics, 0.0f);
+            setParam(state, NSub::params::hpfOn, 0.0f);
+            setParam(state, NSub::params::soloLow, 1.0f);
+            setParam(state, NSub::params::autoGain, 0.0f);
+
+            juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+            dsp.prepare(spec);
+            juce::AudioBuffer<float> buf(2, blockSize);
+            std::vector<double> captured;
+            captured.reserve(40 * blockSize);
+            double ph = 0.0;
+            bool allFinite = true;
+            for (int blk = 0; blk < 60; ++blk)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float x = static_cast<float>(0.45 * std::sin(ph));
+                    buf.setSample(0, i, x);
+                    buf.setSample(1, i, x);
+                    ph += nbundle::dsp::kTwoPi * 60.0 / sr;
+                }
+                dsp.process(buf, state);
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const float y = buf.getSample(0, i);
+                    if (!std::isfinite(y)) allFinite = false;
+                    if (blk >= 20) captured.push_back(static_cast<double>(y));
+                }
+            }
+            return { allFinite, measureTonePower(captured, sr, targetHz) };
+        };
+
+        const auto [pllFin, pll30Db]   = testEngine(1, 30.0f, 60.0f);
+        const auto [resoFin, reso60Db] = testEngine(2, 60.0f, 60.0f);
+        check("PLL SYNTH (30Hz) & RESONATOR (60Hz)", pllFin && resoFin && pll30Db > -24.0 && reso60Db > -24.0,
+              "PLL=" + std::to_string(pll30Db).substr(0, 6) + " dBFS, RESO=" + std::to_string(reso60Db).substr(0, 6) + " dBFS");
+    }
+
+    // 8. Real-Time Phase Correlation + 1-Click AUTO PHASE Alignment
+    {
+        proc.setCurrentProgram(0);
+        setParam(state, NSub::params::xoverFreq, 90.0f);
+        setParam(state, NSub::params::subMode, 2.0f); // RESONATOR at 60 Hz for exact same-band alignment check
+        setParam(state, NSub::params::subLevel, 80.0f);
+        setParam(state, NSub::params::subLp, 60.0f);
+        setParam(state, NSub::params::subPhase, 180.0f); // Deliberately inverted
+        setParam(state, NSub::params::harmonics, 0.0f);
+        setParam(state, NSub::params::hpfOn, 0.0f);
+        setParam(state, NSub::params::autoGain, 0.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        double ph = 0.0;
+        for (int blk = 0; blk < 40; ++blk)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float x = static_cast<float>(0.45 * std::sin(ph));
+                buf.setSample(0, i, x);
+                buf.setSample(1, i, x);
+                ph += nbundle::dsp::kTwoPi * 60.0 / sr;
+            }
+            dsp.process(buf, state);
+        }
+        const auto beforeSnap = dsp.getMeterSnapshot();
+        setParam(state, NSub::params::subPhase, std::round(beforeSnap.optimalPhaseDeg));
+        for (int blk = 0; blk < 50; ++blk)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float x = static_cast<float>(0.45 * std::sin(ph));
+                buf.setSample(0, i, x);
+                buf.setSample(1, i, x);
+                ph += nbundle::dsp::kTwoPi * 60.0 / sr;
+            }
+            dsp.process(buf, state);
+        }
+        const auto afterSnap = dsp.getMeterSnapshot();
+        check("AUTO PHASE Align & Phase Correlation", beforeSnap.phaseCorr < -0.5f && afterSnap.phaseCorr > 0.85f,
+              "before=" + std::to_string(beforeSnap.phaseCorr).substr(0, 5)
+              + " -> solved=" + std::to_string(static_cast<int>(std::round(beforeSnap.optimalPhaseDeg)))
+              + " deg -> after=" + std::to_string(afterSnap.phaseCorr).substr(0, 5));
+    }
+
+    // 9. Orig Bass Trim (-12 dB) & Sub Tight (no high-band pumping)
+    {
+        proc.setCurrentProgram(0);
+        setParam(state, NSub::params::xoverFreq, 90.0f);
+        setParam(state, NSub::params::subLevel, 0.0f);
+        setParam(state, NSub::params::harmonics, 80.0f);
+        setParam(state, NSub::params::punch, 0.0f);
+        setParam(state, NSub::params::origBass, -12.0f);
+        setParam(state, NSub::params::subTight, 80.0f);
+        setParam(state, NSub::params::hpfOn, 0.0f);
+        setParam(state, NSub::params::soloLow, 0.0f);
+        setParam(state, NSub::params::autoGain, 0.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        std::vector<double> captured;
+        captured.reserve(30 * blockSize);
+        double phLo = 0.0, phHi = 0.0;
+        bool allFinite = true;
+        for (int blk = 0; blk < 50; ++blk)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float x = static_cast<float>(0.45 * std::sin(phLo) + 0.25 * std::sin(phHi));
+                buf.setSample(0, i, x);
+                buf.setSample(1, i, x);
+                phLo += nbundle::dsp::kTwoPi * 55.0 / sr;
+                phHi += nbundle::dsp::kTwoPi * 1000.0 / sr;
+            }
+            dsp.process(buf, state);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float y = buf.getSample(0, i);
+                if (!std::isfinite(y)) allFinite = false;
+                if (blk >= 20) captured.push_back(static_cast<double>(y));
+            }
+        }
+        const double hiOutDb = measureTonePower(captured, sr, 1000.0);
+        const double hiInDb  = 20.0 * std::log10(0.25);
+        const double hiDelta = std::abs(hiOutDb - hiInDb);
+        const double loOutDb = measureTonePower(captured, sr, 55.0);
+        const double loInDb  = 20.0 * std::log10(0.45);
+        check("Orig Bass Trim & Sub Tight (Highs Clean)", allFinite && hiDelta < 0.25 && (loOutDb < loInDb - 6.0),
+              "1kHz delta=" + std::to_string(hiDelta).substr(0, 4) + " dB, 55Hz trim=" + std::to_string(loOutDb - loInDb).substr(0, 5) + " dB");
+    }
+
+    // 10. CPU Headroom Benchmark
     {
         proc.setCurrentProgram(1);
         juce::dsp::ProcessSpec spec { sr, blockSize, 2 };

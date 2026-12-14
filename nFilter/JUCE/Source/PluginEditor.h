@@ -100,6 +100,7 @@ private:
     juce::Slider spreadSlider;
     juce::Slider mixSlider;
     juce::Slider outputSlider;
+    juce::Slider midiTrackSlider;
 
     // Card 2: Modulation Matrix
     std::array<juce::TextButton, NFilter::params::kLfoShapeCount> lfoShapeBtns;
@@ -115,11 +116,15 @@ private:
 
     juce::ToggleButton stepSyncBtn { "STEP SYNC" };
     juce::ComboBox stepSyncDivBox;
+    juce::ComboBox stepLengthBox;
     juce::Slider stepRateSlider;
     juce::Slider stepDepthSlider;
+    juce::Slider stepSmoothSlider;
 
     juce::ToggleButton trigResetBtn { "TRIG RST" };
     juce::Slider trigThreshSlider;
+    juce::ToggleButton extScBtn { "EXT SC" };
+    juce::ToggleButton midiRetrigBtn { "MIDI" };
 
     // Attachments
     std::unique_ptr<ButtonAttachment> powerAtt;
@@ -133,6 +138,7 @@ private:
     std::unique_ptr<SliderAttachment> spreadAtt;
     std::unique_ptr<SliderAttachment> mixAtt;
     std::unique_ptr<SliderAttachment> outputAtt;
+    std::unique_ptr<SliderAttachment> midiTrackAtt;
 
     std::unique_ptr<ButtonAttachment> lfoSyncAtt;
     std::unique_ptr<ComboAttachment>  lfoSyncDivAtt;
@@ -148,9 +154,12 @@ private:
     std::unique_ptr<ComboAttachment>  stepSyncDivAtt;
     std::unique_ptr<SliderAttachment> stepRateAtt;
     std::unique_ptr<SliderAttachment> stepDepthAtt;
+    std::unique_ptr<SliderAttachment> stepSmoothAtt;
 
     std::unique_ptr<ButtonAttachment> trigResetAtt;
     std::unique_ptr<SliderAttachment> trigThreshAtt;
+    std::unique_ptr<ButtonAttachment> extScAtt;
+    std::unique_ptr<ButtonAttachment> midiRetrigAtt;
 
     static constexpr int kBaseW = 1140;
     static constexpr int kBaseH = 600;

@@ -9,19 +9,35 @@ inline constexpr const char* kPower     = "power";
 inline constexpr const char* kIrBank    = "irBank";
 inline constexpr const char* kIrBankB   = "irBankB";
 inline constexpr const char* kIrBlend   = "irBlend";
-inline constexpr const char* kPreDelay  = "preDelay";
-inline constexpr const char* kIrTrim    = "irTrim";
-inline constexpr const char* kIrStretch = "irStretch";
-inline constexpr const char* kDecay     = "decay";
-inline constexpr const char* kReverse   = "reverse";
-inline constexpr const char* kHpf       = "hpf";
-inline constexpr const char* kLpf       = "lpf";
-inline constexpr const char* kWidth     = "width";
-inline constexpr const char* kTailMod   = "tailMod";
-inline constexpr const char* kDuck      = "duck";
-inline constexpr const char* kMix       = "mix";
-inline constexpr const char* kKillDry   = "killDry";
-inline constexpr const char* kOutput    = "output";
+inline constexpr const char* kPreDelay     = "preDelay";
+inline constexpr const char* kPreDelaySync = "preDelaySync";
+inline constexpr const char* kPreDelayDiv  = "preDelayDiv";
+inline constexpr const char* kIrStart      = "irStart";
+inline constexpr const char* kIrTrim       = "irTrim";
+inline constexpr const char* kIrAttack     = "irAttack";
+inline constexpr const char* kIrStretch    = "irStretch";
+inline constexpr const char* kDecay        = "decay";
+inline constexpr const char* kReverse      = "reverse";
+inline constexpr const char* kHpf          = "hpf";
+inline constexpr const char* kLpf          = "lpf";
+inline constexpr const char* kWidth        = "width";
+inline constexpr const char* kTailMod      = "tailMod";
+inline constexpr const char* kDuck         = "duck";
+inline constexpr const char* kExtSc        = "extSc";
+inline constexpr const char* kMix          = "mix";
+inline constexpr const char* kMixLock      = "mixLock";
+inline constexpr const char* kKillDry      = "killDry";
+inline constexpr const char* kOutput       = "output";
+
+inline constexpr int kPreDelayDivCount = 10;
+
+inline const std::array<const char*, kPreDelayDivCount> kPreDelayDivNames {
+    "1/64", "1/32", "1/16T", "1/16", "1/8T", "1/16D", "1/8", "1/4T", "1/8D", "1/4"
+};
+
+inline constexpr std::array<double, kPreDelayDivCount> kPreDelayDivBeats {
+    0.0625, 0.125, 1.0 / 6.0, 0.25, 1.0 / 3.0, 0.375, 0.5, 2.0 / 3.0, 0.75, 1.0
+};
 
 inline constexpr int kIrBankCount = 8;
 
@@ -80,20 +96,31 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
         addChoice(kIrBankB, "IR Bank B", irChoices, 2); // EMT Plate
     }
 
-    addFloat(kIrBlend,   "IR Blend",   0.0f,    100.0f,   0.5f,  1.0f, 0.0f);
-    addFloat(kPreDelay,  "Pre-Delay",  0.0f,    250.0f,   0.1f,  0.60f, 12.0f);
-    addFloat(kIrTrim,    "IR Length",  10.0f,   100.0f,   0.5f,  1.0f,  100.0f);
-    addFloat(kIrStretch, "IR Stretch", 0.5f,    2.0f,     0.01f, 1.0f,  1.0f);
-    addFloat(kDecay,     "Decay",      10.0f,   100.0f,   0.5f,  1.0f,  100.0f);
-    addBool (kReverse,   "Reverse IR", false);
-    addFloat(kHpf,       "HPF",        20.0f,   800.0f,   1.0f,  0.40f, 60.0f);
-    addFloat(kLpf,       "LPF",        1000.0f, 20000.0f, 1.0f,  0.40f, 14000.0f);
-    addFloat(kWidth,     "Width",      0.0f,    200.0f,   0.5f,  1.0f,  100.0f);
-    addFloat(kTailMod,   "Tail Mod",   0.0f,    100.0f,   0.5f,  1.0f,  0.0f);
-    addFloat(kDuck,      "Ducking",    0.0f,    100.0f,   0.5f,  1.0f,  0.0f);
-    addFloat(kMix,       "Mix",        0.0f,    100.0f,   0.5f,  1.0f,  38.0f);
-    addBool (kKillDry,   "Kill Dry",   false);
-    addFloat(kOutput,    "Output",    -12.0f,   12.0f,    0.1f,  1.0f,  0.0f);
+    addFloat(kIrBlend,      "IR Blend",       0.0f,    100.0f,   0.5f,  1.0f,  0.0f);
+    addFloat(kPreDelay,     "Pre-Delay",      0.0f,    250.0f,   0.1f,  0.60f, 12.0f);
+    addBool (kPreDelaySync, "Pre-Delay Sync", false);
+    {
+        juce::StringArray divChoices;
+        for (auto* s : kPreDelayDivNames)
+            divChoices.add(s);
+        addChoice(kPreDelayDiv, "Pre-Delay Div", divChoices, 3); // 1/16
+    }
+    addFloat(kIrStart,      "IR Start",       0.0f,    50.0f,    0.5f,  1.0f,  0.0f);
+    addFloat(kIrTrim,       "IR Length",      10.0f,   100.0f,   0.5f,  1.0f,  100.0f);
+    addFloat(kIrAttack,     "IR Attack",      0.0f,    200.0f,   0.5f,  0.60f, 0.0f);
+    addFloat(kIrStretch,    "IR Stretch",     0.5f,    2.0f,     0.01f, 1.0f,  1.0f);
+    addFloat(kDecay,        "Decay",          10.0f,   100.0f,   0.5f,  1.0f,  100.0f);
+    addBool (kReverse,      "Reverse IR",     false);
+    addFloat(kHpf,          "HPF",            20.0f,   800.0f,   1.0f,  0.40f, 60.0f);
+    addFloat(kLpf,          "LPF",            1000.0f, 20000.0f, 1.0f,  0.40f, 14000.0f);
+    addFloat(kWidth,        "Width",          0.0f,    200.0f,   0.5f,  1.0f,  100.0f);
+    addFloat(kTailMod,      "Tail Mod",       0.0f,    100.0f,   0.5f,  1.0f,  0.0f);
+    addFloat(kDuck,         "Ducking",        0.0f,    100.0f,   0.5f,  1.0f,  0.0f);
+    addBool (kExtSc,        "Ext Sidechain",  false);
+    addFloat(kMix,          "Mix",            0.0f,    100.0f,   0.5f,  1.0f,  38.0f);
+    addBool (kMixLock,      "Mix Lock",       false);
+    addBool (kKillDry,      "Kill Dry",       false);
+    addFloat(kOutput,       "Output",        -12.0f,   12.0f,    0.1f,  1.0f,  0.0f);
 
     return { layout.begin(), layout.end() };
 }

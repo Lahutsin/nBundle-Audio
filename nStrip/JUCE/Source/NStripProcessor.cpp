@@ -32,6 +32,17 @@ inline int loadInt(juce::AudioProcessorValueTreeState& state, const char* id, in
 {
     return static_cast<int>(std::lround(loadFloat(state, id, static_cast<float>(defVal))));
 }
+
+inline bool bandAppliesToChannel(int placement, int ch, int numChannels) noexcept
+{
+    if (numChannels <= 1)
+        return placement != params::eqPlaceSide;
+    if (placement == params::eqPlaceMid)
+        return ch == 0;
+    if (placement == params::eqPlaceSide)
+        return ch == 1;
+    return true;
+}
 } // namespace
 
 // ============================================================================
@@ -421,10 +432,15 @@ void Processor::prepare(const juce::dsp::ProcessSpec& spec)
         scOversamplers[i]->initProcessing(static_cast<size_t>(maxBlockSize));
     }
 
-    dryDelayCapacity = std::max(4096, maxBlockSize * 4);
-    dryDelayBuf.setSize(2, dryDelayCapacity);
-    dryScratch.setSize(2, maxBlockSize);
-    scScratch.setSize(2, maxBlockSize);
+    dryDelayCapacity = std::max(8192, maxBlockSize * 4 + static_cast<int>(std::ceil(sampleRate * 0.006)) + 512);
+    scratchCapacity  = std::max(4096, maxBlockSize * 2);
+    dryDelayBuf.setSize(2, dryDelayCapacity, false, true, false);
+    dryScratch.setSize(2, scratchCapacity, false, true, false);
+    scScratch.setSize(2, scratchCapacity, false, true, false);
+
+    const int maxLookaheadOs = static_cast<int>(std::ceil(sampleRate * 0.006 * 8.0)) + 256;
+    gateDelayCapacity = std::max(16384, maxLookaheadOs);
+    gateDelayBuf.setSize(4, gateDelayCapacity, false, true, false);
 
     for (int ch = 0; ch < 2; ++ch)
     {
@@ -451,6 +467,8 @@ void Processor::reset()
 
     dryDelayBuf.clear();
     dryDelayWritePos = 0;
+    gateDelayBuf.clear();
+    gateDelayWritePos = 0;
 
     for (int ch = 0; ch < 2; ++ch)
     {
@@ -464,15 +482,15 @@ void Processor::reset()
         kWeightOut[ch].reset();
     }
 
-    compEnvFast = 0.0;
-    compEnvSlow = 0.0;
-    compRmsPower = 0.0;
-    compGainSmooth = 1.0;
-    compFbGain = 1.0;
-    gateEnv = 0.0;
-    gateGainSmooth = 1.0;
-    gateHoldCounter = 0;
-    gateIsOpen = false;
+    compEnvFast.fill(0.0);
+    compEnvSlow.fill(0.0);
+    compRmsPower.fill(0.0);
+    compGainSmooth.fill(1.0);
+    compFbGain.fill(1.0);
+    gateEnv.fill(0.0);
+    gateGainSmooth.fill(1.0);
+    gateHoldCounter.fill(0);
+    gateIsOpen.fill(false);
     eqDynEnv.fill(0.0);
     eqDynGainSmooth.fill(0.0);
     for (auto& m : meterEqDynGain)
@@ -709,7 +727,7 @@ double Processor::evaluatePreampTransfer(double inputSample,
 // ============================================================================
 // Filters & 4-Band Console EQ Design
 // ============================================================================
-void Processor::updateFiltersAndEq(double osRate, juce::AudioProcessorValueTreeState& state, bool analogTol) noexcept
+void Processor::updateFiltersAndEq(double osRate, juce::AudioProcessorValueTreeState& state, bool analogTol, int numChannels) noexcept
 {
     const bool hpfOn   = loadBool(state, params::hpfEnable, false);
     const double hpfF  = loadFloat(state, params::hpfFreq, 30.0f);
@@ -728,21 +746,25 @@ void Processor::updateFiltersAndEq(double osRate, juce::AudioProcessorValueTreeS
 
     const bool lfOn    = loadBool(state, params::lfEnable, true);
     const bool lfBel   = loadBool(state, params::lfBell, false);
+    const int lfPl     = std::clamp(loadInt(state, params::lfPlacement, 0), 0, 2);
     const double lfG   = loadFloat(state, params::lfGain, 0.0f) * scale;
     const double lfF   = loadFloat(state, params::lfFreq, 80.0f);
 
     const bool lmfOn   = loadBool(state, params::lmfEnable, true);
+    const int lmfPl    = std::clamp(loadInt(state, params::lmfPlacement, 0), 0, 2);
     const double lmfG  = loadFloat(state, params::lmfGain, 0.0f) * scale;
     const double lmfF  = loadFloat(state, params::lmfFreq, 500.0f);
     const double lmfQ  = loadFloat(state, params::lmfQ, 1.0f);
 
     const bool hmfOn   = loadBool(state, params::hmfEnable, true);
+    const int hmfPl    = std::clamp(loadInt(state, params::hmfPlacement, 0), 0, 2);
     const double hmfG  = loadFloat(state, params::hmfGain, 0.0f) * scale;
     const double hmfF  = loadFloat(state, params::hmfFreq, 2500.0f);
     const double hmfQ  = loadFloat(state, params::hmfQ, 1.0f);
 
     const bool hfOn    = loadBool(state, params::hfEnable, true);
     const bool hfBel   = loadBool(state, params::hfBell, false);
+    const int hfPl     = std::clamp(loadInt(state, params::hfPlacement, 0), 0, 2);
     const double hfG   = loadFloat(state, params::hfGain, 0.0f) * scale;
     const double hfF   = loadFloat(state, params::hfFreq, 8000.0f);
 
@@ -795,10 +817,10 @@ void Processor::updateFiltersAndEq(double osRate, juce::AudioProcessorValueTreeS
         if (!hfBel) designSecondOrderHpf(fc.eqDynDet[3], osRate, hfF, 0.7071);
         else        designDetectorBandpass(fc.eqDynDet[3], osRate, hfF, 1.0);
 
-        designEqBandForChannel(ch, 0, osRate, voicing, analogTol, lfOn,  lfBel, lfF,  1.0,  lfG  + eqDynGainSmooth[0]);
-        designEqBandForChannel(ch, 1, osRate, voicing, analogTol, lmfOn, true,  lmfF, lmfQ, lmfG + eqDynGainSmooth[1]);
-        designEqBandForChannel(ch, 2, osRate, voicing, analogTol, hmfOn, true,  hmfF, hmfQ, hmfG + eqDynGainSmooth[2]);
-        designEqBandForChannel(ch, 3, osRate, voicing, analogTol, hfOn,  hfBel, hfF,  1.0,  hfG  + eqDynGainSmooth[3]);
+        designEqBandForChannel(ch, 0, osRate, voicing, analogTol, lfOn  && bandAppliesToChannel(lfPl,  ch, numChannels), lfBel, lfF,  1.0,  lfG  + eqDynGainSmooth[0]);
+        designEqBandForChannel(ch, 1, osRate, voicing, analogTol, lmfOn && bandAppliesToChannel(lmfPl, ch, numChannels), true,  lmfF, lmfQ, lmfG + eqDynGainSmooth[1]);
+        designEqBandForChannel(ch, 2, osRate, voicing, analogTol, hmfOn && bandAppliesToChannel(hmfPl, ch, numChannels), true,  hmfF, hmfQ, hmfG + eqDynGainSmooth[2]);
+        designEqBandForChannel(ch, 3, osRate, voicing, analogTol, hfOn  && bandAppliesToChannel(hfPl,  ch, numChannels), hfBel, hfF,  1.0,  hfG  + eqDynGainSmooth[3]);
     }
 }
 
@@ -961,10 +983,25 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     juce::ScopedNoDenormals noDenormals;
 
     const int numChannels = std::min(2, buffer.getNumChannels());
-    const int numSamples  = buffer.getNumSamples();
-    if (numChannels <= 0 || numSamples <= 0)
+    const int totalSamples = buffer.getNumSamples();
+    if (numChannels <= 0 || totalSamples <= 0)
         return;
 
+    const int maxChunk = std::max(1, std::min(maxBlockSize, scratchCapacity));
+    for (int offset = 0; offset < totalSamples; offset += maxChunk)
+    {
+        const int chunkLen = std::min(maxChunk, totalSamples - offset);
+        processChunk(buffer, externalSidechain, offset, chunkLen, numChannels, state);
+    }
+}
+
+void Processor::processChunk(juce::AudioBuffer<float>& buffer,
+                             const juce::AudioBuffer<float>* externalSidechain,
+                             int startSample,
+                             int numSamples,
+                             int numChannels,
+                             juce::AudioProcessorValueTreeState& state)
+{
     const int osIdx = std::clamp(loadInt(state, params::oversampling, 1), 0, 3);
     if (osIdx != currentOsIndex)
     {
@@ -974,24 +1011,34 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             oversamplers[osIdx]->reset();
             scOversamplers[osIdx]->reset();
         }
+        gateDelayBuf.clear();
+        gateDelayWritePos = 0;
     }
 
-    const int latency = (osIdx > 0 && oversamplers[osIdx])
-                            ? static_cast<int>(std::lround(oversamplers[osIdx]->getLatencyInSamples()))
-                            : 0;
+    const int osLatency = (osIdx > 0 && oversamplers[osIdx])
+                              ? static_cast<int>(std::lround(oversamplers[osIdx]->getLatencyInSamples()))
+                              : 0;
+    const bool gateInNow = loadBool(state, params::gateIn, false);
+    const double gateLookMs = gateInNow
+                                  ? std::clamp(static_cast<double>(loadFloat(state, params::gateLookahead, 0.0f)), 0.0, 5.0)
+                                  : 0.0;
+    const int gateLookBase = (gateLookMs > 0.01)
+                                 ? static_cast<int>(std::lround(gateLookMs * 0.001 * sampleRate))
+                                 : 0;
+    const int osFactor = 1 << osIdx;
+    const int gateLookOs = std::min(gateLookBase * osFactor, std::max(0, gateDelayCapacity - 1));
+    const int latency = std::min(osLatency + gateLookBase, std::max(0, dryDelayCapacity - 1));
     reportedLatencySamples.store(latency, std::memory_order_relaxed);
 
     // Measure input peaks, feed Pre-RTA, and push to latency-aligned dry delay buffer
     float peakInL = 0.0f, peakInR = 0.0f;
     int rtaIdx = rtaWriteIndex.load(std::memory_order_relaxed);
 
-    if (dryScratch.getNumSamples() < numSamples)
-        dryScratch.setSize(2, numSamples, false, false, true);
-
     for (int i = 0; i < numSamples; ++i)
     {
-        const float inL = buffer.getSample(0, i);
-        const float inR = (numChannels > 1) ? buffer.getSample(1, i) : inL;
+        const int srcIdx = startSample + i;
+        const float inL = buffer.getSample(0, srcIdx);
+        const float inR = (numChannels > 1) ? buffer.getSample(1, srcIdx) : inL;
 
         peakInL = std::max(peakInL, std::abs(inL));
         peakInR = std::max(peakInR, std::abs(inR));
@@ -1008,44 +1055,43 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         if (++dryDelayWritePos >= dryDelayCapacity) dryDelayWritePos = 0;
     }
 
-    // Prepare external sidechain scratch if used
+    // Prepare external sidechain scratch if used (pre-allocated in prepare(), zero audio-thread alloc)
     const bool useExtSc = loadBool(state, params::extSc, false)
                           && externalSidechain != nullptr
                           && externalSidechain->getNumChannels() > 0
-                          && externalSidechain->getNumSamples() >= numSamples;
+                          && externalSidechain->getNumSamples() >= (startSample + numSamples);
     if (useExtSc)
     {
-        if (scScratch.getNumSamples() < numSamples)
-            scScratch.setSize(2, numSamples, false, false, true);
         const int scChs = externalSidechain->getNumChannels();
         for (int i = 0; i < numSamples; ++i)
         {
-            const float sL = externalSidechain->getSample(0, i);
-            const float sR = (scChs > 1) ? externalSidechain->getSample(1, i) : sL;
+            const int srcIdx = startSample + i;
+            const float sL = externalSidechain->getSample(0, srcIdx);
+            const float sR = (scChs > 1) ? externalSidechain->getSample(1, srcIdx) : sL;
             scScratch.setSample(0, i, sL);
             scScratch.setSample(1, i, sR);
         }
     }
 
     // Run oversampled DSP chain
+    float* mainPtrs[2] = { buffer.getWritePointer(0, startSample),
+                           numChannels > 1 ? buffer.getWritePointer(1, startSample) : buffer.getWritePointer(0, startSample) };
     if (osIdx == 0)
     {
-        float* ptrs[2] = { buffer.getWritePointer(0),
-                           numChannels > 1 ? buffer.getWritePointer(1) : buffer.getWritePointer(0) };
         const float* scPtrs[2] = { useExtSc ? scScratch.getReadPointer(0) : nullptr,
                                    useExtSc ? scScratch.getReadPointer(1) : nullptr };
-        processOversampledBlock(ptrs, useExtSc ? scPtrs : nullptr, numChannels, numSamples, sampleRate, state);
+        processOversampledBlock(mainPtrs, useExtSc ? scPtrs : nullptr, numChannels, numSamples, sampleRate, osIdx, gateLookOs, state);
     }
     else
     {
         auto& os = *oversamplers[osIdx];
-        juce::dsp::AudioBlock<float> mainBlock(buffer.getArrayOfWritePointers(),
+        juce::dsp::AudioBlock<float> mainBlock(mainPtrs,
                                                static_cast<size_t>(numChannels),
                                                static_cast<size_t>(numSamples));
         auto osBlock = os.processSamplesUp(mainBlock);
 
         const int osSamples = static_cast<int>(osBlock.getNumSamples());
-        const double osRate = sampleRate * static_cast<double>(1 << osIdx);
+        const double osRate = sampleRate * static_cast<double>(osFactor);
         float* ptrs[2] = { osBlock.getChannelPointer(0),
                            numChannels > 1 ? osBlock.getChannelPointer(1) : osBlock.getChannelPointer(0) };
 
@@ -1055,20 +1101,21 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             juce::dsp::AudioBlock<float> scBlock(scScratch.getArrayOfWritePointers(), 2, static_cast<size_t>(numSamples));
             auto scOsBlock = scOs.processSamplesUp(scBlock);
             const float* scPtrs[2] = { scOsBlock.getChannelPointer(0), scOsBlock.getChannelPointer(1) };
-            processOversampledBlock(ptrs, scPtrs, numChannels, osSamples, osRate, state);
+            processOversampledBlock(ptrs, scPtrs, numChannels, osSamples, osRate, osIdx, gateLookOs, state);
         }
         else
         {
-            processOversampledBlock(ptrs, nullptr, numChannels, osSamples, osRate, state);
+            processOversampledBlock(ptrs, nullptr, numChannels, osSamples, osRate, osIdx, gateLookOs, state);
         }
 
         os.processSamplesDown(mainBlock);
     }
 
-    // Base-rate post-processing: ITU-R BS.1770-4 1:1 Auto-Gain, Output Trim, Global Mix, Bypass, Delta
+    // Base-rate post-processing: ITU-R BS.1770-4 1:1 Auto-Gain, Output Trim, Global Mix, Bypass, Delta, SC Listen
     const bool active       = loadBool(state, params::stripIn, true);
     const bool autoG        = loadBool(state, params::autoGain, false);
     const bool deltaOn      = loadBool(state, params::delta, false);
+    const bool scListenOn   = loadBool(state, params::scListen, false);
     const double mixTgt     = loadFloat(state, params::globalMix, 100.0f) * 0.01;
     const double outFaderTg = dbToLin(loadFloat(state, params::outputGain, 0.0f));
     const double bypTgt     = active ? 1.0 : 0.0;
@@ -1084,6 +1131,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
 
     for (int i = 0; i < numSamples; ++i)
     {
+        const int dstIdx = startSample + i;
         smoothGlobalMix += smoothCoeff * (mixTgt - smoothGlobalMix);
         smoothBypassMix += smoothCoeff * (bypTgt - smoothBypassMix);
         smoothOutGain   += smoothCoeff * (outFaderTg - smoothOutGain);
@@ -1091,57 +1139,63 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
 
         const double dryL = dryScratch.getSample(0, i);
         const double dryR = dryScratch.getSample(1, i);
-        const double rawWetL = static_cast<double>(buffer.getSample(0, i));
-        const double rawWetR = static_cast<double>((numChannels > 1) ? buffer.getSample(1, i) : buffer.getSample(0, i));
+        const double rawWetL = static_cast<double>(buffer.getSample(0, dstIdx));
+        const double rawWetR = static_cast<double>((numChannels > 1) ? buffer.getSample(1, dstIdx) : buffer.getSample(0, dstIdx));
 
-        // Sample-by-sample K-weighted perceptual loudness tracking on latency-aligned dry vs wet
-        const double kRefL = kWeightIn[0].process(dryL);
-        const double kRefR = kWeightIn[1].process(dryR);
-        const double kWetL = kWeightOut[0].process(rawWetL);
-        const double kWetR = kWeightOut[1].process(rawWetR);
+        double outL = rawWetL;
+        double outR = rawWetR;
 
-        const double refP = 0.5 * (kRefL * kRefL + kRefR * kRefR);
-        const double wetP = 0.5 * (kWetL * kWetL + kWetR * kWetR);
-
-        autoInPower  += ((refP > autoInPower)  ? autoPwrAtkCoeff : autoPwrRelCoeff) * (refP - autoInPower);
-        autoOutPower += ((wetP > autoOutPower) ? autoPwrAtkCoeff : autoPwrRelCoeff) * (wetP - autoOutPower);
-
-        double targetAutoLin = autoGainLin;
-        if (autoInPower > kSilencePower && autoOutPower > kSilencePower)
+        if (!scListenOn)
         {
-            targetAutoLin = std::clamp(std::sqrt((autoInPower + kFloorPower) / std::max(autoOutPower, kFloorPower)),
-                                       kMinAutoLin, kMaxAutoLin);
+            // Sample-by-sample K-weighted perceptual loudness tracking on latency-aligned dry vs wet
+            const double kRefL = kWeightIn[0].process(dryL);
+            const double kRefR = kWeightIn[1].process(dryR);
+            const double kWetL = kWeightOut[0].process(rawWetL);
+            const double kWetR = kWeightOut[1].process(rawWetR);
+
+            const double refP = 0.5 * (kRefL * kRefL + kRefR * kRefR);
+            const double wetP = 0.5 * (kWetL * kWetL + kWetR * kWetR);
+
+            autoInPower  += ((refP > autoInPower)  ? autoPwrAtkCoeff : autoPwrRelCoeff) * (refP - autoInPower);
+            autoOutPower += ((wetP > autoOutPower) ? autoPwrAtkCoeff : autoPwrRelCoeff) * (wetP - autoOutPower);
+
+            double targetAutoLin = autoGainLin;
+            if (autoInPower > kSilencePower && autoOutPower > kSilencePower)
+            {
+                targetAutoLin = std::clamp(std::sqrt((autoInPower + kFloorPower) / std::max(autoOutPower, kFloorPower)),
+                                           kMinAutoLin, kMaxAutoLin);
+            }
+            else if (autoInPower <= kSilencePower && autoOutPower <= kSilencePower)
+            {
+                targetAutoLin = 1.0;
+            }
+
+            const double folC = (targetAutoLin > autoGainLin) ? autoFolAtkCoeff : autoFolRelCoeff;
+            autoGainLin += folC * (targetAutoLin - autoGainLin);
+
+            // Click-free blend between unity (AUTO off) and full 1:1 K-weighted match (AUTO on)
+            const double effAutoG = 1.0 + autoGainBlend * (autoGainLin - 1.0);
+            const double wetL = rawWetL * effAutoG * smoothOutGain;
+            const double wetR = rawWetR * effAutoG * smoothOutGain;
+
+            outL = dryL + (wetL - dryL) * smoothGlobalMix;
+            outR = dryR + (wetR - dryR) * smoothGlobalMix;
+
+            if (deltaOn)
+            {
+                outL = outL - dryL;
+                outR = outR - dryR;
+            }
+            else
+            {
+                outL = dryL + (outL - dryL) * smoothBypassMix;
+                outR = dryR + (outR - dryR) * smoothBypassMix;
+            }
         }
-        else if (autoInPower <= kSilencePower && autoOutPower <= kSilencePower)
-        {
-            targetAutoLin = 1.0;
-        }
 
-        const double folC = (targetAutoLin > autoGainLin) ? autoFolAtkCoeff : autoFolRelCoeff;
-        autoGainLin += folC * (targetAutoLin - autoGainLin);
-
-        // Click-free blend between unity (AUTO off) and full 1:1 K-weighted match (AUTO on)
-        const double effAutoG = 1.0 + autoGainBlend * (autoGainLin - 1.0);
-        const double wetL = rawWetL * effAutoG * smoothOutGain;
-        const double wetR = rawWetR * effAutoG * smoothOutGain;
-
-        double outL = dryL + (wetL - dryL) * smoothGlobalMix;
-        double outR = dryR + (wetR - dryR) * smoothGlobalMix;
-
-        if (deltaOn)
-        {
-            outL = outL - dryL;
-            outR = outR - dryR;
-        }
-        else
-        {
-            outL = dryL + (outL - dryL) * smoothBypassMix;
-            outR = dryR + (outR - dryR) * smoothBypassMix;
-        }
-
-        buffer.setSample(0, i, static_cast<float>(outL));
+        buffer.setSample(0, dstIdx, static_cast<float>(outL));
         if (numChannels > 1)
-            buffer.setSample(1, i, static_cast<float>(outR));
+            buffer.setSample(1, dstIdx, static_cast<float>(outR));
 
         peakOutL = std::max(peakOutL, static_cast<float>(std::abs(outL)));
         peakOutR = std::max(peakOutR, static_cast<float>(std::abs(outR)));
@@ -1173,6 +1227,8 @@ void Processor::processOversampledBlock(float* const* data,
                                         int numChannels,
                                         int numSamples,
                                         double osRate,
+                                        int osIdx,
+                                        int gateLookaheadOsSamples,
                                         juce::AudioProcessorValueTreeState& state)
 {
     // Load parameters once per block
@@ -1190,6 +1246,7 @@ void Processor::processOversampledBlock(float* const* data,
     const bool isEqPreDyn   = loadBool(state, params::eqPreDyn, false);
     const bool isFiltToSc   = loadBool(state, params::filtToSc, false);
     const bool isEqToSc     = loadBool(state, params::eqToSc, false);
+    const bool isScListen   = loadBool(state, params::scListen, false);
     const bool isEqIn       = loadBool(state, params::eqIn, true);
     const bool isMsMode     = loadBool(state, params::msMode, false);
     const bool isAnalog     = loadBool(state, params::analogMode, false);
@@ -1211,19 +1268,22 @@ void Processor::processOversampledBlock(float* const* data,
 
     const bool isGateIn     = loadBool(state, params::gateIn, false);
     const bool isExpander   = loadBool(state, params::gateExpMode, true);
+    const int gExpRatioIdx  = std::clamp(loadInt(state, params::gateExpRatio, 0), 0, 1);
+    const double gExpSlope  = (gExpRatioIdx == 1) ? 3.0 : 1.0; // 4:1 -> 3 dB/dB, 2:1 -> 1 dB/dB
     const bool isGateInv    = loadBool(state, params::gateInvert, false);
     const double gThresh    = loadFloat(state, params::gateThresh, -42.0f);
     const double gRange     = loadFloat(state, params::gateRange, 20.0f);
     const double gAtkMs     = loadFloat(state, params::gateAttack, 0.5f);
     const double gHoldMs    = loadFloat(state, params::gateHold, 40.0f);
     const double gRelMs     = loadFloat(state, params::gateRelease, 250.0f);
+    const double gHystDb    = std::clamp(static_cast<double>(loadFloat(state, params::gateHysteresis, 3.0f)), 0.0, 12.0);
 
     const double outDrvNorm = loadFloat(state, params::outDrive, 12.0f) * 0.01;
     const bool isSoftClip   = loadBool(state, params::softClip, false);
 
     // Update filter & preamp voicing coefficients
     updatePreampVoicing(osRate, pModel, isLine, pImp, isAnalog);
-    updateFiltersAndEq(osRate, state, isAnalog);
+    updateFiltersAndEq(osRate, state, isAnalog, numChannels);
     outDcBlocker[0].prepare(osRate, 5.0);
     outDcBlocker[1].prepare(osRate, 5.0);
 
@@ -1335,6 +1395,18 @@ void Processor::processOversampledBlock(float* const* data,
         loadFloat(state, params::hmfDynRange, 0.0f),
         loadFloat(state, params::hfDynRange, 0.0f)
     };
+    const std::array<int, 4> bandPlace {
+        std::clamp(loadInt(state, params::lfPlacement, 0), 0, 2),
+        std::clamp(loadInt(state, params::lmfPlacement, 0), 0, 2),
+        std::clamp(loadInt(state, params::hmfPlacement, 0), 0, 2),
+        std::clamp(loadInt(state, params::hfPlacement, 0), 0, 2)
+    };
+    const bool anyBandMsPlacement = (numChannels > 1)
+        && (bandPlace[0] != params::eqPlaceStereo
+            || bandPlace[1] != params::eqPlaceStereo
+            || bandPlace[2] != params::eqPlaceStereo
+            || bandPlace[3] != params::eqPlaceStereo);
+
     static constexpr std::array<double, 4> kDynAtkMs { 22.0, 14.0, 8.0, 5.0 };
     static constexpr std::array<double, 4> kDynRelMs { 180.0, 130.0, 95.0, 70.0 };
     std::array<double, 4> dynAtkCoeff {}, dynRelCoeff {};
@@ -1347,21 +1419,50 @@ void Processor::processOversampledBlock(float* const* data,
             anyDynEqActive = true;
     }
 
+    // Sample-rate-invariant Dynamic EQ smoothing & update cadence across 1x/2x/4x/8x OS
+    const double dynGainSmoothCoeff = 1.0 - std::exp(-1.0 / (osRate * 0.0015)); // 1.5 ms
+    const double dynEnvIdleDecay    = std::exp(-1.0 / (osRate * 0.010));        // 10 ms
+    const double dynGainIdleDecay   = std::exp(-1.0 / (osRate * 0.005));        // 5 ms
+    const int eqUpdateMask          = (16 << std::clamp(osIdx, 0, 3)) - 1;      // ~0.33 ms cadence
+
     auto applyEq = [&](double& sL, double& sR, int sampleIdx) {
         if (!isEqIn) return;
 
+        // If any band uses M or S placement while global M/S is off, encode to M/S for EQ stage
+        const bool localMsWrap = (!isMsMode && anyBandMsPlacement && numChannels > 1);
+        if (localMsWrap)
+        {
+            const double m = 0.7071067811865475 * (sL + sR);
+            const double s = 0.7071067811865475 * (sL - sR);
+            sL = m;
+            sR = s;
+        }
+
         if (anyDynEqActive)
         {
-            const bool updateCoeffsNow = ((sampleIdx & 15) == 0);
+            const bool updateCoeffsNow = ((sampleIdx & eqUpdateMask) == 0);
             for (int b = 0; b < 4; ++b)
             {
                 const size_t bi = static_cast<size_t>(b);
                 double targetDynDb = 0.0;
                 if (bandEn[bi] && std::abs(bandDynRng[bi]) >= 0.05)
                 {
-                    const double dL = std::abs(filterCh[0].eqDynDet[bi].process(sL));
-                    const double dR = std::abs(filterCh[1].eqDynDet[bi].process(sR));
-                    const double det = std::max(dL, dR);
+                    double det = 0.0;
+                    if (bandPlace[bi] == params::eqPlaceMid)
+                    {
+                        det = std::abs(filterCh[0].eqDynDet[bi].process(sL));
+                    }
+                    else if (bandPlace[bi] == params::eqPlaceSide && numChannels > 1)
+                    {
+                        det = std::abs(filterCh[1].eqDynDet[bi].process(sR));
+                    }
+                    else
+                    {
+                        const double dL = std::abs(filterCh[0].eqDynDet[bi].process(sL));
+                        const double dR = std::abs(filterCh[1].eqDynDet[bi].process(sR));
+                        det = std::max(dL, dR);
+                    }
+
                     const double coeff = (det > eqDynEnv[bi]) ? dynAtkCoeff[bi] : dynRelCoeff[bi];
                     eqDynEnv[bi] = coeff * eqDynEnv[bi] + (1.0 - coeff) * det;
 
@@ -1381,16 +1482,20 @@ void Processor::processOversampledBlock(float* const* data,
                 }
                 else
                 {
-                    eqDynEnv[bi] *= 0.995;
+                    eqDynEnv[bi] *= dynEnvIdleDecay;
                 }
 
-                eqDynGainSmooth[bi] += 0.015 * (targetDynDb - eqDynGainSmooth[bi]);
+                eqDynGainSmooth[bi] += dynGainSmoothCoeff * (targetDynDb - eqDynGainSmooth[bi]);
 
                 if (updateCoeffsNow)
                 {
                     const double totalG = bandStaticG[bi] + eqDynGainSmooth[bi];
-                    designEqBandForChannel(0, b, osRate, eqVoicingVal, isAnalog, bandEn[bi], bandBell[bi], bandFreq[bi], bandQ[bi], totalG);
-                    designEqBandForChannel(1, b, osRate, eqVoicingVal, isAnalog, bandEn[bi], bandBell[bi], bandFreq[bi], bandQ[bi], totalG);
+                    designEqBandForChannel(0, b, osRate, eqVoicingVal, isAnalog,
+                                           bandEn[bi] && bandAppliesToChannel(bandPlace[bi], 0, numChannels),
+                                           bandBell[bi], bandFreq[bi], bandQ[bi], totalG);
+                    designEqBandForChannel(1, b, osRate, eqVoicingVal, isAnalog,
+                                           bandEn[bi] && bandAppliesToChannel(bandPlace[bi], 1, numChannels),
+                                           bandBell[bi], bandFreq[bi], bandQ[bi], totalG);
                 }
             }
         }
@@ -1398,8 +1503,8 @@ void Processor::processOversampledBlock(float* const* data,
         {
             for (int b = 0; b < 4; ++b)
             {
-                eqDynEnv[static_cast<size_t>(b)] *= 0.995;
-                eqDynGainSmooth[static_cast<size_t>(b)] *= 0.99;
+                eqDynEnv[static_cast<size_t>(b)] *= dynEnvIdleDecay;
+                eqDynGainSmooth[static_cast<size_t>(b)] *= dynGainIdleDecay;
             }
         }
 
@@ -1418,6 +1523,14 @@ void Processor::processOversampledBlock(float* const* data,
         sR = filterCh[1].eqBands[3].process(sR);
         sR = filterCh[1].hfShoulderDip.process(sR);
         sR = filterCh[1].airShelf.process(sR);
+
+        if (localMsWrap)
+        {
+            const double m = sL;
+            const double s = sR;
+            sL = 0.7071067811865475 * (m + s);
+            sR = 0.7071067811865475 * (m - s);
+        }
     };
 
     double blockMaxCompGr = 0.0;
@@ -1478,6 +1591,13 @@ void Processor::processOversampledBlock(float* const* data,
         // Sidechain tap (External SC or Internal)
         double scL = (scData != nullptr) ? static_cast<double>(scData[0][i]) : sL;
         double scR = (scData != nullptr) ? static_cast<double>(scData[1][i]) : sR;
+        if (scData != nullptr && isMsMode && numChannels > 1)
+        {
+            const double m = 0.7071067811865475 * (scL + scR);
+            const double s = 0.7071067811865475 * (scL - scR);
+            scL = m;
+            scR = s;
+        }
 
         // --------------------------------------------------------------------
         // STAGE 2: Input Filters (Audio Path or Sidechain Path)
@@ -1511,133 +1631,197 @@ void Processor::processOversampledBlock(float* const* data,
         const double detScL = filterCh[0].scTilt.process(filterCh[0].scHpf.process(scL));
         const double detScR = filterCh[1].scTilt.process(filterCh[1].scHpf.process(scR));
 
-        // 4a. Gate / Expander
+        // Optional Gate Lookahead delay line (delays audio & comp key together so gate looks ahead
+        // without misaligning compressor detection)
+        double compScL = detScL;
+        double compScR = detScR;
+        if (isGateIn && gateLookaheadOsSamples > 0)
+        {
+            gateDelayBuf.setSample(0, gateDelayWritePos, static_cast<float>(sL));
+            gateDelayBuf.setSample(1, gateDelayWritePos, static_cast<float>(sR));
+            gateDelayBuf.setSample(2, gateDelayWritePos, static_cast<float>(detScL));
+            gateDelayBuf.setSample(3, gateDelayWritePos, static_cast<float>(detScR));
+            int readPos = gateDelayWritePos - gateLookaheadOsSamples;
+            if (readPos < 0) readPos += gateDelayCapacity;
+            sL      = static_cast<double>(gateDelayBuf.getSample(0, readPos));
+            sR      = static_cast<double>(gateDelayBuf.getSample(1, readPos));
+            compScL = static_cast<double>(gateDelayBuf.getSample(2, readPos));
+            compScR = static_cast<double>(gateDelayBuf.getSample(3, readPos));
+            if (++gateDelayWritePos >= gateDelayCapacity) gateDelayWritePos = 0;
+        }
+
+        const bool unlinkedMsDyn = (isMsMode && numChannels > 1);
+
+        // 4a. Gate / Expander (unlinked Mid & Side in M/S mode, stereo-linked in Stereo mode)
         if (isGateIn)
         {
-            const double gateDet = std::max(std::abs(detScL), std::abs(detScR));
-            const double gEnvCoeff = (gateDet > gateEnv) ? gAtkCoeff : gRelCoeff;
-            gateEnv += gEnvCoeff * (gateDet - gateEnv);
-            const double gateDb = linToDb(gateEnv);
+            auto processGateCh = [&](int ch, double gateDet) {
+                const size_t ci = static_cast<size_t>(ch);
+                const double gEnvCoeff = (gateDet > gateEnv[ci]) ? gAtkCoeff : gRelCoeff;
+                gateEnv[ci] += gEnvCoeff * (gateDet - gateEnv[ci]);
+                const double gateDb = linToDb(gateEnv[ci]);
 
-            // Hysteresis (±1.5 dB) to eliminate chatter
-            if (!gateIsOpen && gateDb >= gThresh)
-            {
-                gateIsOpen = true;
-                gateHoldCounter = gHoldSamples;
-            }
-            else if (gateIsOpen)
-            {
-                if (gateDb >= (gThresh - 1.5))
-                    gateHoldCounter = gHoldSamples;
-                else if (gateHoldCounter > 0)
-                    --gateHoldCounter;
+                // Configurable hysteresis (0..12 dB, default 3 dB) to eliminate chatter
+                if (!gateIsOpen[ci] && gateDb >= gThresh)
+                {
+                    gateIsOpen[ci] = true;
+                    gateHoldCounter[ci] = gHoldSamples;
+                }
+                else if (gateIsOpen[ci])
+                {
+                    if (gateDb >= (gThresh - gHystDb))
+                        gateHoldCounter[ci] = gHoldSamples;
+                    else if (gateHoldCounter[ci] > 0)
+                        --gateHoldCounter[ci];
+                    else
+                        gateIsOpen[ci] = false;
+                }
+
+                double targetGateGrDb = 0.0;
+                if (isExpander)
+                {
+                    // Smooth downward expander (2:1 or 4:1)
+                    if (gateDb < gThresh)
+                        targetGateGrDb = std::min(gRange, (gThresh - gateDb) * gExpSlope);
+                }
                 else
-                    gateIsOpen = false;
-            }
+                {
+                    targetGateGrDb = gateIsOpen[ci] ? 0.0 : gRange;
+                }
 
-            double targetGateGrDb = 0.0;
-            if (isExpander)
+                if (isGateInv)
+                    targetGateGrDb = gRange - targetGateGrDb; // Inverse / Duck mode
+
+                const double targetGateLin = dbToLin(-targetGateGrDb);
+                const double gSmCoeff = (targetGateLin > gateGainSmooth[ci]) ? gAtkCoeff : gRelCoeff;
+                gateGainSmooth[ci] += gSmCoeff * (targetGateLin - gateGainSmooth[ci]);
+            };
+
+            if (unlinkedMsDyn)
             {
-                // Smooth 2:1 downward expander
-                if (gateDb < gThresh)
-                    targetGateGrDb = std::min(gRange, (gThresh - gateDb) * 1.0); // 2:1 slope = 1 dB GR per 1 dB below thresh
+                processGateCh(0, std::abs(detScL));
+                processGateCh(1, std::abs(detScR));
             }
             else
             {
-                targetGateGrDb = gateIsOpen ? 0.0 : gRange;
+                processGateCh(0, std::max(std::abs(detScL), std::abs(detScR)));
+                gateEnv[1]         = gateEnv[0];
+                gateIsOpen[1]      = gateIsOpen[0];
+                gateHoldCounter[1] = gateHoldCounter[0];
+                gateGainSmooth[1]  = gateGainSmooth[0];
             }
 
-            if (isGateInv)
-                targetGateGrDb = gRange - targetGateGrDb; // Inverse / Duck mode
-
-            const double targetGateLin = dbToLin(-targetGateGrDb);
-            const double gSmCoeff = (targetGateLin > gateGainSmooth) ? gAtkCoeff : gRelCoeff;
-            gateGainSmooth += gSmCoeff * (targetGateLin - gateGainSmooth);
-
-            sL *= gateGainSmooth;
-            sR *= gateGainSmooth;
-            blockMaxGateGr = std::max(blockMaxGateGr, -linToDb(gateGainSmooth));
+            sL *= gateGainSmooth[0];
+            sR *= gateGainSmooth[1];
+            const double gateGrNow = std::max(-linToDb(gateGainSmooth[0]), -linToDb(gateGainSmooth[1]));
+            blockMaxGateGr = std::max(blockMaxGateGr, gateGrNow);
         }
         else
         {
-            gateGainSmooth = 1.0;
+            gateGainSmooth[0] = 1.0;
+            gateGainSmooth[1] = 1.0;
         }
 
-        // 4b. Compressor (FB-VCA / FF-BUS / SMOOTH)
+        // 4b. Compressor (FB-VCA / FF-BUS / DIODE / OPT-SM; unlinked Mid & Side in M/S mode)
         if (isCompIn)
         {
             const double preCompL = sL;
             const double preCompR = sR;
             blockMaxCompIn = std::max(blockMaxCompIn, std::max(std::abs(preCompL), std::abs(preCompR)));
 
-            // Feedback VCA & Diode-Bridge sense post-GR signal; FF-BUS & OPT-SM sense feed-forward
             const bool isFeedback = (cMode == params::compVintFb || cMode == params::compDiode);
-            const double fbScale = isFeedback ? compFbGain : 1.0;
-            const double cDetL = detScL * fbScale;
-            const double cDetR = detScR * fbScale;
-
-            // PEAK vs RMS detection (RMS also always used in OPT-SM)
             const double rmsCoeff = 1.0 - std::exp(-1.0 / (osRate * 0.012));
-            const double instPwr = 0.5 * (cDetL * cDetL + cDetR * cDetR);
-            compRmsPower += rmsCoeff * (instPwr - compRmsPower);
+            const double effKnee  = (cMode == params::compDiode) ? std::max(cKnee, 6.0) : cKnee;
 
-            const double cDet = (cDetRms || cMode == params::compOptSm)
-                                    ? std::sqrt(std::max(1.0e-18, compRmsPower))
-                                    : std::max(std::abs(cDetL), std::abs(cDetR));
+            auto processCompCh = [&](int ch, double peakDet, double instPwr) -> double {
+                const size_t ci = static_cast<size_t>(ch);
+                compRmsPower[ci] += rmsCoeff * (instPwr - compRmsPower[ci]);
 
-            // Dual-stage envelope detector (fast transient + slow program)
-            compEnvFast += ((cDet > compEnvFast) ? cAtkCoeff : cRelFastC) * (cDet - compEnvFast);
-            compEnvSlow += ((cDet > compEnvSlow) ? (cAtkCoeff * 0.25) : cRelSlowC) * (cDet - compEnvSlow);
+                const double cDet = (cDetRms || cMode == params::compOptSm)
+                                        ? std::sqrt(std::max(1.0e-18, compRmsPower[ci]))
+                                        : peakDet;
 
-            const double envLevel = cAutoRel ? std::max(compEnvFast, compEnvSlow) : compEnvFast;
-            const double envDb = linToDb(envLevel);
+                compEnvFast[ci] += ((cDet > compEnvFast[ci]) ? cAtkCoeff : cRelFastC) * (cDet - compEnvFast[ci]);
+                compEnvSlow[ci] += ((cDet > compEnvSlow[ci]) ? (cAtkCoeff * 0.25) : cRelSlowC) * (cDet - compEnvSlow[ci]);
 
-            // Soft-knee gain computer (Diode-Bridge adds naturally rounder knee)
-            const double effKnee = (cMode == params::compDiode) ? std::max(cKnee, 6.0) : cKnee;
-            const double over = envDb - cThresh;
-            double grDb = 0.0;
-            if (effKnee > 0.05 && over > -0.5 * effKnee && over < 0.5 * effKnee)
+                const double envLevel = cAutoRel ? std::max(compEnvFast[ci], compEnvSlow[ci]) : compEnvFast[ci];
+                const double envDb = linToDb(envLevel);
+
+                const double over = envDb - cThresh;
+                double grDb = 0.0;
+                if (effKnee > 0.05 && over > -0.5 * effKnee && over < 0.5 * effKnee)
+                {
+                    const double xk = over + 0.5 * effKnee;
+                    grDb = ((1.0 - 1.0 / cRatio) * xk * xk) / (2.0 * effKnee);
+                }
+                else if (over >= 0.5 * effKnee)
+                {
+                    grDb = over * (1.0 - 1.0 / cRatio);
+                }
+
+                if (cMode == params::compVintFb)
+                    grDb = std::min(32.0, grDb * 1.08);
+                else if (cMode == params::compDiode)
+                    grDb = std::min(32.0, grDb * 1.04);
+
+                const double targetCompLin = dbToLin(-grDb);
+                compGainSmooth[ci] += cSmoothC * (targetCompLin - compGainSmooth[ci]);
+                compFbGain[ci] = compGainSmooth[ci];
+                return grDb;
+            };
+
+            double grDbL = 0.0;
+            double grDbR = 0.0;
+            if (unlinkedMsDyn)
             {
-                const double xk = over + 0.5 * effKnee;
-                grDb = ((1.0 - 1.0 / cRatio) * xk * xk) / (2.0 * effKnee);
+                const double cDetL = compScL * (isFeedback ? compFbGain[0] : 1.0);
+                const double cDetR = compScR * (isFeedback ? compFbGain[1] : 1.0);
+                grDbL = processCompCh(0, std::abs(cDetL), cDetL * cDetL);
+                grDbR = processCompCh(1, std::abs(cDetR), cDetR * cDetR);
             }
-            else if (over >= 0.5 * effKnee)
+            else
             {
-                grDb = over * (1.0 - 1.0 / cRatio);
+                const double fbScale = isFeedback ? compFbGain[0] : 1.0;
+                const double cDetL = compScL * fbScale;
+                const double cDetR = compScR * fbScale;
+                grDbL = processCompCh(0, std::max(std::abs(cDetL), std::abs(cDetR)), 0.5 * (cDetL * cDetL + cDetR * cDetR));
+                grDbR = grDbL;
+                compRmsPower[1]   = compRmsPower[0];
+                compEnvFast[1]    = compEnvFast[0];
+                compEnvSlow[1]    = compEnvSlow[0];
+                compGainSmooth[1] = compGainSmooth[0];
+                compFbGain[1]     = compFbGain[0];
             }
 
-            if (cMode == params::compVintFb)
-                grDb = std::min(32.0, grDb * 1.08);
-            else if (cMode == params::compDiode)
-                grDb = std::min(32.0, grDb * 1.04);
-
-            const double targetCompLin = dbToLin(-grDb);
-            compGainSmooth += cSmoothC * (targetCompLin - compGainSmooth);
-            compFbGain = compGainSmooth;
-
-            double wetCompL = preCompL * compGainSmooth * cMakeupLin;
-            double wetCompR = preCompR * compGainSmooth * cMakeupLin;
+            double wetCompL = preCompL * compGainSmooth[0] * cMakeupLin;
+            double wetCompR = preCompR * compGainSmooth[1] * cMakeupLin;
 
             // Diode-Bridge topology adds subtle warm Class-A diode harmonic glue proportional to GR
             if (cMode == params::compDiode)
             {
-                const double grNorm = std::clamp(grDb / 18.0, 0.0, 1.0);
-                const double kDiode = 0.55 + grNorm * 0.85;
-                wetCompL = diodeCompAdaa[0].process(wetCompL * kDiode, 0.06 * grNorm) / kDiode;
-                wetCompR = diodeCompAdaa[1].process(wetCompR * kDiode, 0.06 * grNorm) / kDiode;
+                const double grNormL = std::clamp(grDbL / 18.0, 0.0, 1.0);
+                const double kDiodeL = 0.55 + grNormL * 0.85;
+                wetCompL = diodeCompAdaa[0].process(wetCompL * kDiodeL, 0.06 * grNormL) / kDiodeL;
+
+                const double grNormR = std::clamp(grDbR / 18.0, 0.0, 1.0);
+                const double kDiodeR = 0.55 + grNormR * 0.85;
+                wetCompR = diodeCompAdaa[1].process(wetCompR * kDiodeR, 0.06 * grNormR) / kDiodeR;
             }
 
             // Parallel compression mix right inside the channel strip
             sL = preCompL + (wetCompL - preCompL) * smoothCompMix;
             sR = preCompR + (wetCompR - preCompR) * smoothCompMix;
 
-            blockMaxCompGr  = std::max(blockMaxCompGr, -linToDb(compGainSmooth));
+            const double compGrNow = std::max(-linToDb(compGainSmooth[0]), -linToDb(compGainSmooth[1]));
+            blockMaxCompGr  = std::max(blockMaxCompGr, compGrNow);
             blockMaxCompOut = std::max(blockMaxCompOut, std::max(std::abs(sL), std::abs(sR)));
         }
         else
         {
-            compGainSmooth = 1.0;
-            compFbGain = 1.0;
+            compGainSmooth[0] = 1.0;
+            compGainSmooth[1] = 1.0;
+            compFbGain[0] = 1.0;
+            compFbGain[1] = 1.0;
         }
 
         // --------------------------------------------------------------------
@@ -1694,13 +1878,28 @@ void Processor::processOversampledBlock(float* const* data,
             sR = softClipAdaa[1].process(sR / ceilLin, 0.0) * ceilLin;
         }
 
+        if (isScListen)
+        {
+            double scOutL = detScL;
+            double scOutR = detScR;
+            if (isMsMode && numChannels > 1)
+            {
+                scOutL = 0.7071067811865475 * (detScL + detScR);
+                scOutR = 0.7071067811865475 * (detScL - detScR);
+            }
+            // Safety soft-limit sidechain audition cleanly at -0.45 dBFS
+            constexpr double scCeil = 0.95;
+            sL = std::tanh(scOutL / scCeil) * scCeil;
+            sR = std::tanh(scOutR / scCeil) * scCeil;
+        }
+
         data[0][i] = static_cast<float>(sL);
         if (numChannels > 1)
             data[1][i] = static_cast<float>(sR);
 
         // Dynamics scrolling history ring buffer (~32 Hz)
-        histPeakComp = std::max(histPeakComp, static_cast<float>(-linToDb(compGainSmooth)));
-        histPeakGate = std::max(histPeakGate, static_cast<float>(-linToDb(gateGainSmooth)));
+        histPeakComp = std::max(histPeakComp, static_cast<float>(std::max(-linToDb(compGainSmooth[0]), -linToDb(compGainSmooth[1]))));
+        histPeakGate = std::max(histPeakGate, static_cast<float>(std::max(-linToDb(gateGainSmooth[0]), -linToDb(gateGainSmooth[1]))));
         if (++histSampleAccum >= histStride)
         {
             histSampleAccum = 0;
