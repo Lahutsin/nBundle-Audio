@@ -1,0 +1,33 @@
+# CMake & C++ build directories
+build/
+**/build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+Makefile
+cmake_install.cmake
+*.o
+*.obj
+*.a
+*.dylib
+*.so
+*.dll
+*.exe
+
+# Built plugin bundles (publish via Releases instead)
+*.vst3/
+*.component/
+*.clap/
+*.aaxplugin/
+
+# macOS & IDE clutter
+.DS_Store
+.AppleDouble
+.LSOverride
+*.xcuserstate
+xcuserdata/
+.vscode/
+.idea/
+*.user
+*.swp
+*~
