@@ -17,13 +17,21 @@ public:
     void updateData(const NDelay::MeterSnapshot& meters);
     void paint(juce::Graphics& g) override;
 
+    void mouseDown(const juce::MouseEvent& e) override;
+    void mouseDrag(const juce::MouseEvent& e) override;
+    void mouseUp(const juce::MouseEvent& e) override;
+
 private:
+    juce::Rectangle<float> getMainPlotRect() const noexcept;
+
     NDelayAudioProcessor& processor;
     NDelay::MeterSnapshot snap {};
+    std::array<float, NDelay::Processor::kWaveformBins> loopWaveform {};
     float animPhase    { 0.0f };
     float smoothDuckGr { 0.0f };
     float smoothWetL   { 0.0f };
     float smoothWetR   { 0.0f };
+    int   dragHandle   { 0 }; // 0=none, 1=trimStart, 2=trimEnd
 };
 
 class NDelayAudioProcessorEditor : public juce::AudioProcessorEditor,
@@ -44,16 +52,27 @@ private:
     void timerCallback() override;
     void applyUiScale(int newScaleIndex, bool persist = true);
     void savePresetDialog();
+    void saveLoopWavDialog();
+    void loadLoopWavDialog();
     void updatePresetDisplay();
     void refreshControlStates();
     void handleTapTempo();
+    void updateHoverAndAudition();
+    void restoreAudition();
     static juce::File getUserPresetDir();
+    static juce::File getUserLoopDir();
 
     NDelayAudioProcessor& processor;
     nbundle::LookAndFeel lookAndFeel;
     int scaleIndex { 1 }; // 0=75%, 1=100%, 2=125%, 3=150%
     NDelay::MeterSnapshot currentMeters {};
     std::unique_ptr<juce::FileChooser> fileChooser;
+
+    // Hover Help & Hover Audition state
+    juce::String helpStripText { "Hover any control for details  |  Cmd+Opt Hover: Audition Neutral" };
+    juce::String auditionParamId;
+    float        auditionSavedPlain { 0.0f };
+    bool         auditionActive     { false };
 
     // Header bar
     juce::ToggleButton powerBtn;
@@ -73,65 +92,118 @@ private:
     std::unique_ptr<DelayOledDisplay> oledDisplay;
     nbundle::MeterBridge meterBridge;
 
+    // Performance Strip: LOOPER & SAMPLER
+    juce::ToggleButton loopMuteBtn   { "MUTE" };
+    juce::ToggleButton loopRevBtn    { "REV" };
+    juce::ToggleButton loopSnapBtn   { "SNAP" };
+    juce::TextButton   trigPadBtn    { "TRIG PAD" };
+    juce::ToggleButton trigSoloBtn   { "LAYER" };
+    juce::ToggleButton trigFxBtn     { "FX" };
+    juce::ToggleButton loopCutRelBtn { "CUT REL" };
+    juce::ToggleButton gridLockBtn   { "GRID" };
+    juce::TextButton   gridDivBtn    { "1/16" };
+    juce::TextButton   loadLoopBtn   { "LOAD" };
+    juce::TextButton   saveLoopBtn   { "SAVE WAV" };
+    juce::ToggleButton throwModeBtn  { "THROW" };
+    juce::TextButton   throwHoldBtn  { "SEND" };
+    juce::ToggleButton tapeBrakeBtn  { "BRAKE" };
+
+    juce::Slider loopPitchSlider;
+    juce::Slider loopTuneSlider;
+    juce::Slider trigGainSlider;
+    juce::Slider loopTrimStartSlider;
+    juce::Slider loopTrimEndSlider;
+
     // Card 1: MODE & TIME
     std::array<juce::TextButton, NDelay::params::kModeCount> modeBtns;
     juce::ToggleButton syncBtn { "SYNC" };
     juce::ToggleButton linkBtn { "LINK" };
     juce::ToggleButton pingPongBtn { "P-PONG" };
     juce::TextButton   tapBtn { "TAP" };
+    juce::TextButton   multiplyBtn { "1X" };
     juce::TextButton   timeModeBtn { "REPITCH" };
     juce::TextButton   tapPatternBtn { "SINGLE" };
+    juce::ToggleButton primeStepsBtn { "PRIME" };
+    juce::ToggleButton liveRevBtn    { "LIVE REV" };
+    juce::TextButton   sendShapeBtn  { "IN: FULL" };
     juce::Slider timeLSlider;
     juce::Slider timeRSlider;
     juce::Slider divLSlider;
     juce::Slider divRSlider;
     juce::Slider offsetSlider;
+    juce::Slider delayAdjustSlider;
+    juce::Slider tapWarpSlider;
 
     // Tap tempo history (hi-res ms timestamps)
     std::array<double, 4> tapHistoryMs {};
     int tapCount { 0 };
 
     // Card 2: FEEDBACK & TONE
-    juce::TextButton pitchFbBtn { "PITCH: OFF" };
+    juce::TextButton   routingAlgoBtn { "PARALLEL" };
+    juce::TextButton   pitchFbBtn { "PITCH: OFF" };
+    juce::ToggleButton fbLinkBtn { "FB LNK" };
+    juce::ToggleButton cleanFirstBtn { "CLEAN 1ST" };
+    juce::TextButton   phaseInvBtn { "PHASE: 0" };
     juce::Slider feedbackSlider;
+    juce::Slider fbRSlider;
     juce::Slider crossFbSlider;
     juce::Slider driveSlider;
     juce::Slider hpfSlider;
     juce::Slider lpfSlider;
+    juce::Slider filterQSlider;
     juce::Slider diffusionSlider;
 
     // Card 3: MOD & DUCKING
     juce::ToggleButton extScBtn { "EXT SC" };
+    juce::TextButton   extScModeBtn { "SC: DUCK" };
+    juce::TextButton   modShapeBtn { "SHAPE: SINE" };
+    juce::ToggleButton modSyncBtn { "VCO SYNC" };
     juce::Slider modRateSlider;
+    juce::Slider modDivSlider;
     juce::Slider modDepthSlider;
     juce::Slider duckSlider;
     juce::Slider duckThrSlider;
     juce::Slider duckRelSlider;
+    juce::Slider envToLpfSlider;
 
     // Card 4: OUTPUT & MIX
     juce::ToggleButton msModeBtn { "L/R" };
+    juce::ToggleButton bypassKeepBtn { "TAIL" };
+    juce::ToggleButton muteLBtn { "MUTE L" };
+    juce::ToggleButton muteRBtn { "MUTE R" };
+    juce::ToggleButton killDryBtn { "KILL" };
+    juce::ToggleButton mixLockBtn { "LOCK" };
+    juce::Slider panLSlider;
+    juce::Slider panRSlider;
     juce::Slider widthSlider;
     juce::Slider outputSlider;
     juce::Slider mixSlider;
-    juce::ToggleButton killDryBtn { "KILL DRY" };
-    juce::ToggleButton mixLockBtn { "MIX LOCK" };
 
     // Overlay Preset Browser (added last)
     std::unique_ptr<nbundle::PresetBrowser> presetBrowser;
     juce::String currentUserPresetPath;
 
     // APVTS attachments
-    std::unique_ptr<ButtonAttachment> powerAtt, syncAtt, linkAtt, pingPongAtt, freezeAtt, extScAtt, killDryAtt, mixLockAtt, msModeAtt;
-    std::unique_ptr<SliderAttachment> timeLAtt, timeRAtt, divLAtt, divRAtt, offsetAtt;
-    std::unique_ptr<SliderAttachment> feedbackAtt, crossFbAtt, driveAtt, hpfAtt, lpfAtt, diffusionAtt;
-    std::unique_ptr<SliderAttachment> modRateAtt, modDepthAtt, duckAtt, duckThrAtt, duckRelAtt;
-    std::unique_ptr<SliderAttachment> widthAtt, outputAtt, mixAtt;
+    std::unique_ptr<ButtonAttachment> powerAtt, syncAtt, linkAtt, pingPongAtt, freezeAtt, primeStepsAtt, liveRevAtt;
+    std::unique_ptr<ButtonAttachment> fbLinkAtt, cleanFirstAtt;
+    std::unique_ptr<ButtonAttachment> extScAtt, modSyncAtt;
+    std::unique_ptr<ButtonAttachment> killDryAtt, mixLockAtt, msModeAtt, bypassKeepAtt, muteLAtt, muteRAtt;
+    std::unique_ptr<ButtonAttachment> loopMuteAtt, loopRevAtt, loopSnapAtt, loopCutRelAtt, trigSoloAtt, trigFxAtt, gridLockAtt;
+    std::unique_ptr<ButtonAttachment> throwModeAtt, tapeBrakeAtt;
+
+    std::unique_ptr<SliderAttachment> timeLAtt, timeRAtt, divLAtt, divRAtt, offsetAtt, delayAdjustAtt, tapWarpAtt;
+    std::unique_ptr<SliderAttachment> feedbackAtt, fbRAtt, crossFbAtt, driveAtt, hpfAtt, lpfAtt, filterQAtt, diffusionAtt;
+    std::unique_ptr<SliderAttachment> modRateAtt, modDivAtt, modDepthAtt, duckAtt, duckThrAtt, duckRelAtt, envToLpfAtt;
+    std::unique_ptr<SliderAttachment> panLAtt, panRAtt, widthAtt, outputAtt, mixAtt;
+    std::unique_ptr<SliderAttachment> loopPitchAtt, loopTuneAtt, trigGainAtt, loopTrimStartAtt, loopTrimEndAtt;
 
     // Cached card rects for paint()
+    juce::Rectangle<int> looperCardRect;
     juce::Rectangle<int> modeTimeCardRect;
     juce::Rectangle<int> feedbackToneCardRect;
     juce::Rectangle<int> modDuckCardRect;
     juce::Rectangle<int> outputMixCardRect;
+    juce::Rectangle<int> helpStripRect;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NDelayAudioProcessorEditor)
 };

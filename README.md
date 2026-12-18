@@ -1,6 +1,6 @@
 # nBundle-Audio
 
-A suite of **23 studio audio plugins** for mixing, mastering, vocal production, sound design, and metering, unified under an **Obsidian & Champagne Gold** visual design.
+A suite of **24 studio audio plugins** for mixing, mastering, vocal production, sound design, performance, and metering, unified under an **Obsidian & Champagne Gold** visual design.
 
 - **Formats**: `AU` (macOS), `VST3`, `CLAP` (via `clap-juce-extensions`)
 - **Shared Features**: Unified preset browser (Factory + User XML presets with right-click rename/delete), right-click typed numeric entry on rotary knobs, A/B comparison, Undo/Redo, UI scaling (`75%–150%`), click-to-reset `MeterBridge`, async PDC reporting, and `OutputSafetyGuard` protection against clipping, `NaN`/`Inf`, and sudden level spikes
@@ -8,7 +8,7 @@ A suite of **23 studio audio plugins** for mixing, mastering, vocal production, 
 
 ---
 
-## Plugin Catalog (23 Plugins)
+## Plugin Catalog (24 Plugins)
 
 ### 1. Dynamics, Transients & Mastering
 | Plugin | Purpose | Key Features | UI |
@@ -44,6 +44,7 @@ A suite of **23 studio audio plugins** for mixing, mastering, vocal production, 
 | **[nConv](./nConv/)** | Convolution IR Processor | Off-thread IR builder, 4-ch `True Stereo`, Dual Custom IR A+B + `◀/▶` folder browser, `LUFS Auto-Norm`, 5-band interactive OLED Tail EQ, `Start/End Trim` & `Attack` | [Plugin.png](./nConv/docs/Plugin.png) |
 | **[nMod](./nMod/)** | Multi-Modulator | BBD Compander Chorus, phase-aligned `TZF` Flanger, `Barberpole` Phaser, Dimension, `Harmonic Tremolo`, `SINE/TRI/DRIFT` + PPQ Lock, `EXT SC` + `Env Duck` | [Plugin.png](./nMod/docs/Plugin.png) |
 | **[nFilter](./nFilter/)** | Creative Modulated Filter | Dual A+B, nonlinear 4-pole ZDF Ladder + self-osc + 2x OS/ADAA1, 3-band `VOWEL FORMANT`, Drive `PRE/POST/BOTH`, PPQ Lock, `Step Glide` 2–8, `EXT SC`, MIDI Vel & ADSR | [Plugin.png](./nFilter/docs/Plugin.png) |
+| **[nStageFX](./nStageFX/)** | Performance Multi-FX Station | 10-mode `Macro FX` + `Freeze` + `Auto-Build Ramp` (`2–16B` + Auto-Drop), 3-band LR4 `Band FX`, 6-zone `Pad Roll` (Drag-Drop WAV, `Decay`/`Tone`, `Pre/Post`, 32-step `Overdub`, Chromatic MIDI), `FX Duck` (`1/4 Pump`/`Audio`/`EXT SC`), `Mono Sub` + `Build Width`, `S1–S4` Morph Snapshots, `Exit` Lever | [Plugin.png](./nStageFX/docs/Plugin.png) |
 
 ### 5. Stereo, Phase, Metering & Synthesis
 | Plugin | Purpose | Key Features | UI |

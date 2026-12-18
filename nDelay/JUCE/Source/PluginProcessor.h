@@ -3,6 +3,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "NBundleDsp.h"
 #include <juce_audio_utils/juce_audio_utils.h>
+#include <juce_audio_formats/juce_audio_formats.h>
 #include "Parameters.h"
 #include "NDelayProcessor.h"
 #include "PresetLibrary.h"
@@ -23,10 +24,10 @@ public:
     bool hasEditor() const override { return true; }
 
     const juce::String getName() const override { return "nDelay"; }
-    bool acceptsMidi() const override { return false; }
+    bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 2.5; }
+    double getTailLengthSeconds() const override { return 16.0; }
 
     int getNumPrograms() override { return static_cast<int>(NDelay::presets::kFactoryPresets.size()); }
     int getCurrentProgram() override { return currentPresetIndex; }
@@ -40,7 +41,13 @@ public:
     juce::AudioProcessorValueTreeState& getState() noexcept { return apvts; }
     juce::UndoManager& getUndoManager() noexcept { return undoManager; }
     const NDelay::Processor& getDsp() const noexcept { return dsp; }
+    NDelay::Processor& getDsp() noexcept { return dsp; }
     double getActiveSampleRate() const noexcept { return activeSampleRate; }
+
+    // Looper / Sampler actions
+    void triggerPad() noexcept { dsp.triggerPad(); }
+    bool saveLoopToWav(const juce::File& file, bool trimmedOnly = false);
+    bool loadLoopFromWav(const juce::File& file);
 
     // Presets
     juce::String getCurrentPresetName() const;
@@ -65,6 +72,7 @@ private:
     juce::ValueTree slotAState;
     juce::ValueTree slotBState;
     nbundle::dsp::OutputSafetyGuard safetyGuard;
+    bool lastFootswitchDown { false };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NDelayAudioProcessor)
 };

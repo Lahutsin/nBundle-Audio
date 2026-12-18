@@ -58,16 +58,55 @@ bool NDelayAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) co
 
 void NDelayAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
-    juce::ignoreUnused(midiMessages);
     juce::ScopedNoDenormals noDenormals;
 
-    double bpm = 120.0;
+    // MIDI performance control:
+    // - Notes C2..C4 (48..72): pitch loop/pad chromatically around C3 (60) and trigger pad
+    // - Sustain Pedal CC64: footswitch toggle for FREEZE
+    for (const auto metadata : midiMessages)
+    {
+        const auto msg = metadata.getMessage();
+        if (msg.isNoteOn())
+        {
+            const int note = msg.getNoteNumber();
+            if (note >= 48 && note <= 72)
+            {
+                const float st = static_cast<float>(note - 60);
+                nbundle::dsp::setParamPlain(apvts, NDelay::params::loopPitch, st);
+                dsp.triggerPad();
+            }
+            else if (note == 36)
+            {
+                dsp.triggerPad();
+            }
+            else if (note == 37)
+            {
+                const bool cur = nbundle::dsp::loadBool(apvts, NDelay::params::freeze, false);
+                nbundle::dsp::setParamPlain(apvts, NDelay::params::freeze, cur ? 0.0f : 1.0f);
+            }
+        }
+        else if (msg.isController() && msg.getControllerNumber() == 64)
+        {
+            const bool down = (msg.getControllerValue() >= 64);
+            if (down && !lastFootswitchDown)
+            {
+                const bool cur = nbundle::dsp::loadBool(apvts, NDelay::params::freeze, false);
+                nbundle::dsp::setParamPlain(apvts, NDelay::params::freeze, cur ? 0.0f : 1.0f);
+            }
+            lastFootswitchDown = down;
+        }
+    }
+
+    NDelay::TransportInfo transport;
     if (auto* ph = getPlayHead())
     {
         if (auto pos = ph->getPosition())
         {
             if (auto hostBpm = pos->getBpm())
-                bpm = *hostBpm;
+                transport.bpm = *hostBpm;
+            if (auto ppq = pos->getPpqPosition())
+                transport.ppqPosition = *ppq;
+            transport.isPlaying = pos->getIsPlaying();
         }
     }
 
@@ -84,8 +123,49 @@ void NDelayAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         }
     }
 
-    dsp.process(mainBuf, apvts, bpm, scPtr);
+    dsp.process(mainBuf, apvts, transport.bpm, scPtr, &transport);
     safetyGuard.process(mainBuf);
+}
+
+bool NDelayAudioProcessor::saveLoopToWav(const juce::File& file, bool trimmedOnly)
+{
+    juce::AudioBuffer<float> loopAudio;
+    double sr = activeSampleRate;
+    const float trimS = nbundle::dsp::loadFloat(apvts, NDelay::params::loopTrimStart, 0.0f);
+    const float trimE = nbundle::dsp::loadFloat(apvts, NDelay::params::loopTrimEnd,   1.0f);
+    if (!dsp.exportLoopToBuffer(loopAudio, sr, trimmedOnly, trimS, trimE))
+        return false;
+
+    file.deleteFile();
+    juce::WavAudioFormat wav;
+    if (auto outStream = std::unique_ptr<juce::FileOutputStream>(file.createOutputStream()))
+    {
+        if (auto writer = std::unique_ptr<juce::AudioFormatWriter>(
+                wav.createWriterFor(outStream.get(), sr, static_cast<unsigned int>(loopAudio.getNumChannels()), 24, {}, 0)))
+        {
+            outStream.release(); // writer now owns stream
+            return writer->writeFromAudioSampleBuffer(loopAudio, 0, loopAudio.getNumSamples());
+        }
+    }
+    return false;
+}
+
+bool NDelayAudioProcessor::loadLoopFromWav(const juce::File& file)
+{
+    juce::AudioFormatManager fm;
+    fm.registerBasicFormats();
+    if (auto reader = std::unique_ptr<juce::AudioFormatReader>(fm.createReaderFor(file)))
+    {
+        const int numSamples = static_cast<int>(std::min<juce::int64>(reader->lengthInSamples,
+                                                                      static_cast<juce::int64>(reader->sampleRate * 16.0)));
+        if (numSamples < 32)
+            return false;
+        juce::AudioBuffer<float> buf(static_cast<int>(std::min<unsigned int>(2u, std::max<unsigned int>(1u, reader->numChannels))),
+                                     numSamples);
+        if (reader->read(&buf, 0, numSamples, 0, true, reader->numChannels > 1))
+            return dsp.importLoopFromBuffer(buf, reader->sampleRate);
+    }
+    return false;
 }
 
 juce::AudioProcessorEditor* NDelayAudioProcessor::createEditor()

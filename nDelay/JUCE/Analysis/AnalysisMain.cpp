@@ -125,6 +125,43 @@ int main(int argc, char* argv[])
         setParam(state, NDelay::params::output, 0.0f);
         setParam(state, NDelay::params::killDry, 0.0f);
         setParam(state, NDelay::params::mixLock, 0.0f);
+        setParam(state, NDelay::params::multiply, 0.0f);
+        setParam(state, NDelay::params::delayAdjust, 1.0f);
+        setParam(state, NDelay::params::primeSteps, 0.0f);
+        setParam(state, NDelay::params::routingAlgo, 0.0f);
+        setParam(state, NDelay::params::fbLink, 1.0f);
+        setParam(state, NDelay::params::fbR, 42.0f);
+        setParam(state, NDelay::params::cleanFirstTap, 0.0f);
+        setParam(state, NDelay::params::phaseInv, 0.0f);
+        setParam(state, NDelay::params::modShape, 0.0f);
+        setParam(state, NDelay::params::modSync, 0.0f);
+        setParam(state, NDelay::params::extSc, 0.0f);
+        setParam(state, NDelay::params::extScMode, 0.0f);
+        setParam(state, NDelay::params::panL, -100.0f);
+        setParam(state, NDelay::params::panR,  100.0f);
+        setParam(state, NDelay::params::muteL, 0.0f);
+        setParam(state, NDelay::params::muteR, 0.0f);
+        setParam(state, NDelay::params::bypassKeep, 0.0f);
+        setParam(state, NDelay::params::loopMute, 0.0f);
+        setParam(state, NDelay::params::loopRev, 0.0f);
+        setParam(state, NDelay::params::loopPitch, 0.0f);
+        setParam(state, NDelay::params::loopTune, 0.0f);
+        setParam(state, NDelay::params::loopSnap, 0.0f);
+        setParam(state, NDelay::params::loopTrimStart, 0.0f);
+        setParam(state, NDelay::params::loopTrimEnd, 1.0f);
+        setParam(state, NDelay::params::loopCutRel, 0.0f);
+        setParam(state, NDelay::params::trigSolo, 0.0f);
+        setParam(state, NDelay::params::trigFx, 0.0f);
+        setParam(state, NDelay::params::trigGain, 0.0f);
+        setParam(state, NDelay::params::gridLock, 0.0f);
+        setParam(state, NDelay::params::liveRev, 0.0f);
+        setParam(state, NDelay::params::sendShape, 0.0f);
+        setParam(state, NDelay::params::throwMode, 0.0f);
+        setParam(state, NDelay::params::throwHold, 0.0f);
+        setParam(state, NDelay::params::tapeBrake, 0.0f);
+        setParam(state, NDelay::params::tapWarp, 0.0f);
+        setParam(state, NDelay::params::filterQ, 0.71f);
+        setParam(state, NDelay::params::envToLpf, 0.0f);
     };
 
     // 1. Tap Timing Accuracy (250 ms = 12000 samples @ 48 kHz)
@@ -472,7 +509,7 @@ int main(int argc, char* argv[])
 
     // 8. CPU Headroom Benchmark (Tape mode, full features)
     {
-        proc.setCurrentProgram(4); // RE-201 Space Tape
+        proc.setCurrentProgram(4); // Vintage Space Tape
         juce::dsp::ProcessSpec spec { sr, 512, 2 };
         dsp.prepare(spec);
         juce::AudioBuffer<float> buf(2, 512);
@@ -887,6 +924,340 @@ int main(int argc, char* argv[])
         check("Mid/Side Matrix Independent Delays", midOk && sideOk,
               "50ms Mid(L=" + std::to_string(midTapL).substr(0, 5) + ",R=" + std::to_string(midTapR).substr(0, 5)
               + ") 120ms Side(L=" + std::to_string(sideTapL).substr(0, 5) + ",R=" + std::to_string(sideTapR).substr(0, 6) + ")");
+    }
+
+    // 16. Delay Multiply 2X Timing Doubling (100 ms * 2X = 200 ms = 9600 samples)
+    {
+        resetCleanDigital();
+        setParam(state, NDelay::params::timeL, 100.0f);
+        setParam(state, NDelay::params::multiply, static_cast<float>(NDelay::params::kMult2X));
+        setParam(state, NDelay::params::feedback, 0.0f);
+        setParam(state, NDelay::params::mix, 100.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        for (int b = 0; b < 80; ++b) { buf.clear(); dsp.process(buf, state, 120.0); }
+
+        int peakIdx = -1;
+        float peakVal = 0.0f;
+        for (int off = 0; off < 14000; off += blockSize)
+        {
+            buf.clear();
+            if (off == 0) { buf.setSample(0, 0, 1.0f); buf.setSample(1, 0, 1.0f); }
+            dsp.process(buf, state, 120.0);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float v = std::abs(buf.getSample(0, i));
+                if (v > peakVal) { peakVal = v; peakIdx = off + i; }
+            }
+        }
+        const bool ok = (std::abs(peakIdx - 9600) <= 20 && peakVal > 0.25f);
+        check("Delay Multiply 2X Timing (100->200 ms)", ok,
+              "Peak @ " + std::to_string(peakIdx) + " smp (expected ~9600, val=" + std::to_string(peakVal).substr(0, 4) + ")");
+    }
+
+    // 17. Routing Algorithm SERIES (Tap L -> Tap R Cascade: 50 ms L, 120 ms R -> R peak at 170 ms)
+    {
+        resetCleanDigital();
+        setParam(state, NDelay::params::routingAlgo, static_cast<float>(NDelay::params::kAlgoSeries));
+        setParam(state, NDelay::params::link, 0.0f);
+        setParam(state, NDelay::params::timeL, 50.0f);  // 2400 smp
+        setParam(state, NDelay::params::timeR, 120.0f); // +5760 = 8160 smp
+        setParam(state, NDelay::params::feedback, 0.0f);
+        setParam(state, NDelay::params::mix, 100.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        for (int b = 0; b < 80; ++b) { buf.clear(); dsp.process(buf, state, 120.0); }
+
+        int peakL = -1, peakR = -1;
+        float valL = 0.0f, valR = 0.0f;
+        for (int off = 0; off < 10240; off += blockSize)
+        {
+            buf.clear();
+            if (off == 0) { buf.setSample(0, 0, 1.0f); buf.setSample(1, 0, 0.0f); }
+            dsp.process(buf, state, 120.0);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                if (std::abs(buf.getSample(0, i)) > valL) { valL = std::abs(buf.getSample(0, i)); peakL = off + i; }
+                if (std::abs(buf.getSample(1, i)) > valR) { valR = std::abs(buf.getSample(1, i)); peakR = off + i; }
+            }
+        }
+        const bool ok = (std::abs(peakL - 2400) <= 2 && std::abs(peakR - 8160) <= 2 && valR > 0.85f);
+        check("Routing SERIES (L 50ms -> R +120ms)", ok,
+              "L@" + std::to_string(peakL) + " (2400), R@" + std::to_string(peakR) + " (8160), valR=" + std::to_string(valR).substr(0, 4));
+    }
+
+    // 18. Clean First Tap + Phase Invert L + Output Mute L
+    {
+        resetCleanDigital();
+        setParam(state, NDelay::params::timeL, 50.0f);
+        setParam(state, NDelay::params::lpf, 1000.0f);
+        setParam(state, NDelay::params::cleanFirstTap, 1.0f);
+        setParam(state, NDelay::params::phaseInv, static_cast<float>(NDelay::params::kPhaseInvL));
+        setParam(state, NDelay::params::feedback, 0.0f);
+        setParam(state, NDelay::params::mix, 100.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        for (int b = 0; b < 40; ++b) { buf.clear(); dsp.process(buf, state, 120.0); }
+
+        float tapLVal = 0.0f, tapRVal = 0.0f;
+        for (int off = 0; off < 4096; off += blockSize)
+        {
+            buf.clear();
+            if (off == 0) { buf.setSample(0, 0, 1.0f); buf.setSample(1, 0, 1.0f); }
+            dsp.process(buf, state, 120.0);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                if (off + i == 2400)
+                {
+                    tapLVal = buf.getSample(0, i);
+                    tapRVal = buf.getSample(1, i);
+                }
+            }
+        }
+        // Clean 1st tap should preserve full impulse amplitude (~1.0), and INV L should flip L to -1.0
+        const bool ok = (tapLVal < -0.9f && tapRVal > 0.9f);
+        check("Clean First Tap + Phase Invert L", ok,
+              "TapL=" + std::to_string(tapLVal).substr(0, 6) + " (exp -1.0), TapR=" + std::to_string(tapRVal).substr(0, 5));
+    }
+
+    // 19. Looper TRIG Pad One-Shot + Reverse + Trim + Export/Import Roundtrip
+    {
+        resetCleanDigital();
+        setParam(state, NDelay::params::timeL, 100.0f);
+        setParam(state, NDelay::params::feedback, 20.0f);
+        setParam(state, NDelay::params::mix, 100.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        for (int b = 0; b < 40; ++b)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float x = 0.5f * std::sin(0.08f * static_cast<float>(b * blockSize + i));
+                buf.setSample(0, i, x);
+                buf.setSample(1, i, x);
+            }
+            dsp.process(buf, state, 120.0);
+        }
+
+        // Engage freeze to capture loop into pad, then release freeze and fire TRIG pad in Reverse
+        setParam(state, NDelay::params::freeze, 1.0f);
+        buf.clear();
+        dsp.process(buf, state, 120.0);
+
+        setParam(state, NDelay::params::freeze, 0.0f);
+        setParam(state, NDelay::params::loopCutRel, 1.0f);
+        setParam(state, NDelay::params::loopRev, 1.0f);
+        setParam(state, NDelay::params::loopPitch, 5.0f);
+        buf.clear();
+        dsp.process(buf, state, 120.0);
+
+        // Now delay is cleared; trigger pad and verify non-zero one-shot audio comes out
+        dsp.triggerPad();
+        float padPeak = 0.0f;
+        for (int b = 0; b < 12; ++b)
+        {
+            buf.clear();
+            dsp.process(buf, state, 120.0);
+            padPeak = std::max(padPeak, buf.getMagnitude(0, 0, blockSize));
+        }
+
+        juce::AudioBuffer<float> exported;
+        double expSr = 0.0;
+        const bool expOk = dsp.exportLoopToBuffer(exported, expSr, true, 0.1f, 0.9f);
+        const bool impOk = expOk && dsp.importLoopFromBuffer(exported, expSr);
+
+        check("Looper TRIG Pad + Rev + WAV I/O", padPeak > 0.2f && expOk && impOk,
+              "PadPeak=" + std::to_string(padPeak).substr(0, 5)
+              + ", ExportSmp=" + std::to_string(exported.getNumSamples()));
+    }
+
+    // 20. External Sidechain AUX IN Audio Injection + VCO Audio-Rate
+    {
+        resetCleanDigital();
+        setParam(state, NDelay::params::timeL, 50.0f);
+        setParam(state, NDelay::params::feedback, 0.0f);
+        setParam(state, NDelay::params::extSc, 1.0f);
+        setParam(state, NDelay::params::extScMode, static_cast<float>(NDelay::params::kExtScAuxIn));
+        setParam(state, NDelay::params::modShape, static_cast<float>(NDelay::params::kModRamp));
+        setParam(state, NDelay::params::modRate, 80.0f);
+        setParam(state, NDelay::params::modDepth, 10.0f);
+        setParam(state, NDelay::params::mix, 100.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> mainBuf(2, blockSize);
+        juce::AudioBuffer<float> scBuf(2, blockSize);
+        for (int b = 0; b < 30; ++b) { mainBuf.clear(); scBuf.clear(); dsp.process(mainBuf, state, 120.0, &scBuf); }
+
+        float auxOutPeak = 0.0f;
+        bool allFinite = true;
+        for (int b = 0; b < 24; ++b)
+        {
+            mainBuf.clear(); // Main input is 100% silent!
+            scBuf.clear();
+            if (b == 0)
+            {
+                for (int i = 0; i < 64; ++i)
+                {
+                    scBuf.setSample(0, i, 0.7f);
+                    scBuf.setSample(1, i, 0.7f);
+                }
+            }
+            dsp.process(mainBuf, state, 120.0, &scBuf);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float y = mainBuf.getSample(0, i);
+                if (!std::isfinite(y)) allFinite = false;
+                auxOutPeak = std::max(auxOutPeak, std::abs(y));
+            }
+        }
+        check("Ext SC AUX IN Injection + Audio-Rate VCO", allFinite && auxOutPeak > 0.4f,
+              "AuxOutPeak=" + std::to_string(auxOutPeak).substr(0, 5) + ", Finite=" + (allFinite ? "YES" : "NO"));
+    }
+
+    // 21. THROW Momentary Input Gate (blocks when released, passes when held)
+    {
+        resetCleanDigital();
+        setParam(state, NDelay::params::timeL, 40.0f);
+        setParam(state, NDelay::params::feedback, 0.0f);
+        setParam(state, NDelay::params::throwMode, 1.0f);
+        setParam(state, NDelay::params::throwHold, 0.0f);
+        setParam(state, NDelay::params::mix, 100.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        for (int b = 0; b < 20; ++b) { buf.clear(); dsp.process(buf, state, 120.0); }
+
+        float closedPeak = 0.0f;
+        for (int b = 0; b < 16; ++b)
+        {
+            for (int i = 0; i < blockSize; ++i) { buf.setSample(0, i, 0.8f); buf.setSample(1, i, 0.8f); }
+            dsp.process(buf, state, 120.0);
+            closedPeak = std::max(closedPeak, buf.getMagnitude(0, 0, blockSize));
+        }
+
+        setParam(state, NDelay::params::throwHold, 1.0f);
+        float openPeak = 0.0f;
+        for (int b = 0; b < 16; ++b)
+        {
+            for (int i = 0; i < blockSize; ++i) { buf.setSample(0, i, 0.8f); buf.setSample(1, i, 0.8f); }
+            dsp.process(buf, state, 120.0);
+            openPeak = std::max(openPeak, buf.getMagnitude(0, 0, blockSize));
+        }
+
+        check("THROW Momentary Input Send Gate", closedPeak < 0.02f && openPeak > 0.65f,
+              "Closed=" + std::to_string(closedPeak).substr(0, 5) + ", Open=" + std::to_string(openPeak).substr(0, 5));
+    }
+
+    // 22. Live Reverse Delay + Tape Brake Stability
+    {
+        resetCleanDigital();
+        setParam(state, NDelay::params::timeL, 120.0f);
+        setParam(state, NDelay::params::feedback, 50.0f);
+        setParam(state, NDelay::params::liveRev, 1.0f);
+        setParam(state, NDelay::params::mix, 100.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        bool allFinite = true;
+        float revPeak = 0.0f;
+        for (int b = 0; b < 45; ++b)
+        {
+            if (b == 30) setParam(state, NDelay::params::tapeBrake, 1.0f);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float x = (b < 16) ? 0.5f * std::sin(0.06f * static_cast<float>(b * blockSize + i)) : 0.0f;
+                buf.setSample(0, i, x);
+                buf.setSample(1, i, x);
+            }
+            dsp.process(buf, state, 120.0);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float y = buf.getSample(0, i);
+                if (!std::isfinite(y)) allFinite = false;
+                if (b >= 16 && b < 30) revPeak = std::max(revPeak, std::abs(y));
+            }
+        }
+        check("Live Reverse Delay + Tape Brake", allFinite && revPeak > 0.25f,
+              "RevPeak=" + std::to_string(revPeak).substr(0, 5) + ", Finite=" + (allFinite ? "YES" : "NO"));
+    }
+
+    // 23. Hilbert Frequency Shifter + Resonant Filter Q + Env -> LPF
+    {
+        resetCleanDigital();
+        setParam(state, NDelay::params::timeL, 60.0f);
+        setParam(state, NDelay::params::feedback, 65.0f);
+        setParam(state, NDelay::params::pitchFb, static_cast<float>(NDelay::params::kPitchFbFreqWide));
+        setParam(state, NDelay::params::lpf, 1800.0f);
+        setParam(state, NDelay::params::filterQ, 2.6f);
+        setParam(state, NDelay::params::envToLpf, 80.0f);
+        setParam(state, NDelay::params::mix, 100.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        bool allFinite = true;
+        float peak = 0.0f;
+        for (int b = 0; b < 50; ++b)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float x = (b < 20) ? 0.5f * std::sin(0.09f * static_cast<float>(b * blockSize + i)) : 0.0f;
+                buf.setSample(0, i, x);
+                buf.setSample(1, i, x);
+            }
+            dsp.process(buf, state, 120.0);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float y = buf.getSample(0, i);
+                if (!std::isfinite(y)) allFinite = false;
+                peak = std::max(peak, std::abs(y));
+            }
+        }
+        const float dynLpf = dsp.getMeterSnapshot().lpfHz;
+        check("Freq Shifter + Filter Q + Env->LPF", allFinite && peak > 0.2f && peak <= 1.6f && dynLpf > 1800.0f,
+              "Peak=" + std::to_string(peak).substr(0, 5) + ", DynLPF=" + std::to_string(static_cast<int>(dynLpf)) + " Hz");
+    }
+
+    // 24. Transient/Body Send Splitter + Multi-Tap WARP
+    {
+        resetCleanDigital();
+        setParam(state, NDelay::params::timeL, 160.0f);
+        setParam(state, NDelay::params::tapPattern, static_cast<float>(NDelay::params::kTapPatternCascade));
+        setParam(state, NDelay::params::tapWarp, 70.0f);
+        setParam(state, NDelay::params::sendShape, static_cast<float>(NDelay::params::kSendTrans));
+        setParam(state, NDelay::params::feedback, 40.0f);
+        setParam(state, NDelay::params::mix, 100.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        bool allFinite = true;
+        float peak = 0.0f;
+        for (int b = 0; b < 40; ++b)
+        {
+            buf.clear();
+            if (b == 2) { for (int i = 0; i < 32; ++i) { buf.setSample(0, i, 0.9f); buf.setSample(1, i, 0.9f); } }
+            dsp.process(buf, state, 120.0);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float y = buf.getSample(0, i);
+                if (!std::isfinite(y)) allFinite = false;
+                peak = std::max(peak, std::abs(y));
+            }
+        }
+        check("Transient Send Split + Multi-Tap WARP", allFinite && peak > 0.15f,
+              "Peak=" + std::to_string(peak).substr(0, 5) + ", Finite=" + (allFinite ? "YES" : "NO"));
     }
 
     std::cout << "\nSummary: " << (failures == 0 ? "ALL GATES PASSED" : (std::to_string(failures) + " FAILED")) << "\n";
