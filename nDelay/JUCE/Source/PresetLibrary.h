@@ -31,7 +31,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="divL" value="8.0"/>
   <PARAM id="divR" value="6.0"/>
   <PARAM id="offset" value="4.0"/>
-  <PARAM id="feedback" value="42.0"/>
+  <PARAM id="feedback" value="14.1"/>
   <PARAM id="drive" value="22.0"/>
   <PARAM id="hpf" value="240.0"/>
   <PARAM id="lpf" value="6200.0"/>
@@ -90,7 +90,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="divL" value="10.0"/>
   <PARAM id="divR" value="10.0"/>
   <PARAM id="offset" value="3.5"/>
-  <PARAM id="feedback" value="54.0"/>
+  <PARAM id="feedback" value="15.2"/>
   <PARAM id="drive" value="12.0"/>
   <PARAM id="hpf" value="320.0"/>
   <PARAM id="lpf" value="5400.0"/>
@@ -149,7 +149,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="divL" value="8.0"/>
   <PARAM id="divR" value="9.0"/>
   <PARAM id="offset" value="2.5"/>
-  <PARAM id="feedback" value="58.0"/>
+  <PARAM id="feedback" value="15.5"/>
   <PARAM id="drive" value="48.0"/>
   <PARAM id="hpf" value="160.0"/>
   <PARAM id="lpf" value="5200.0"/>
@@ -177,7 +177,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="divL" value="6.0"/>
   <PARAM id="divR" value="6.0"/>
   <PARAM id="offset" value="-3.0"/>
-  <PARAM id="feedback" value="65.0"/>
+  <PARAM id="feedback" value="16.2"/>
   <PARAM id="drive" value="76.0"/>
   <PARAM id="hpf" value="220.0"/>
   <PARAM id="lpf" value="3800.0"/>
@@ -205,7 +205,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="divL" value="5.0"/>
   <PARAM id="divR" value="5.0"/>
   <PARAM id="offset" value="0.0"/>
-  <PARAM id="feedback" value="52.0"/>
+  <PARAM id="feedback" value="15.0"/>
   <PARAM id="drive" value="42.0"/>
   <PARAM id="hpf" value="140.0"/>
   <PARAM id="lpf" value="3200.0"/>
@@ -233,7 +233,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="divL" value="5.0"/>
   <PARAM id="divR" value="5.0"/>
   <PARAM id="offset" value="5.0"/>
-  <PARAM id="feedback" value="48.0"/>
+  <PARAM id="feedback" value="14.6"/>
   <PARAM id="drive" value="30.0"/>
   <PARAM id="hpf" value="110.0"/>
   <PARAM id="lpf" value="2200.0"/>
@@ -263,7 +263,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="divL" value="6.0"/>
   <PARAM id="divR" value="6.0"/>
   <PARAM id="offset" value="0.0"/>
-  <PARAM id="feedback" value="56.0"/>
+  <PARAM id="feedback" value="15.4"/>
   <PARAM id="drive" value="15.0"/>
   <PARAM id="hpf" value="210.0"/>
   <PARAM id="lpf" value="8800.0"/>
@@ -291,7 +291,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="divL" value="7.0"/>
   <PARAM id="divR" value="6.0"/>
   <PARAM id="offset" value="8.0"/>
-  <PARAM id="feedback" value="52.0"/>
+  <PARAM id="feedback" value="15.0"/>
   <PARAM id="drive" value="14.0"/>
   <PARAM id="hpf" value="180.0"/>
   <PARAM id="lpf" value="9500.0"/>
@@ -319,7 +319,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="divL" value="5.0"/>
   <PARAM id="divR" value="5.0"/>
   <PARAM id="offset" value="0.0"/>
-  <PARAM id="feedback" value="46.0"/>
+  <PARAM id="feedback" value="14.4"/>
   <PARAM id="drive" value="0.0"/>
   <PARAM id="hpf" value="120.0"/>
   <PARAM id="lpf" value="16000.0"/>
@@ -347,7 +347,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="divL" value="2.0"/>
   <PARAM id="divR" value="6.0"/>
   <PARAM id="offset" value="-5.0"/>
-  <PARAM id="feedback" value="58.0"/>
+  <PARAM id="feedback" value="15.5"/>
   <PARAM id="drive" value="20.0"/>
   <PARAM id="hpf" value="260.0"/>
   <PARAM id="lpf" value="12000.0"/>
@@ -380,7 +380,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="divL" value="6.0"/>
   <PARAM id="divR" value="6.0"/>
   <PARAM id="offset" value="4.0"/>
-  <PARAM id="feedback" value="84.0"/>
+  <PARAM id="feedback" value="18.0"/>
   <PARAM id="drive" value="68.0"/>
   <PARAM id="hpf" value="380.0"/>
   <PARAM id="lpf" value="2400.0"/>
@@ -412,7 +412,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="divL" value="9.0"/>
   <PARAM id="divR" value="10.0"/>
   <PARAM id="offset" value="6.0"/>
-  <PARAM id="feedback" value="84.0"/>
+  <PARAM id="feedback" value="18.0"/>
   <PARAM id="drive" value="44.0"/>
   <PARAM id="hpf" value="260.0"/>
   <PARAM id="lpf" value="3900.0"/>
@@ -440,7 +440,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="divL" value="8.0"/>
   <PARAM id="divR" value="9.0"/>
   <PARAM id="offset" value="-6.0"/>
-  <PARAM id="feedback" value="76.0"/>
+  <PARAM id="feedback" value="17.2"/>
   <PARAM id="drive" value="24.0"/>
   <PARAM id="hpf" value="200.0"/>
   <PARAM id="lpf" value="6400.0"/>
@@ -468,7 +468,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="divL" value="8.0"/>
   <PARAM id="divR" value="8.0"/>
   <PARAM id="offset" value="0.0"/>
-  <PARAM id="feedback" value="35.0"/>
+  <PARAM id="feedback" value="13.4"/>
   <PARAM id="drive" value="0.0"/>
   <PARAM id="hpf" value="20.0"/>
   <PARAM id="lpf" value="20000.0"/>
@@ -501,7 +501,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="divL" value="6.0"/>
   <PARAM id="divR" value="8.0"/>
   <PARAM id="offset" value="2.0"/>
-  <PARAM id="feedback" value="58.0"/>
+  <PARAM id="feedback" value="15.5"/>
   <PARAM id="crossFb" value="18.0"/>
   <PARAM id="drive" value="12.0"/>
   <PARAM id="hpf" value="260.0"/>
@@ -537,7 +537,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="divL" value="2.0"/>
   <PARAM id="divR" value="8.0"/>
   <PARAM id="offset" value="0.0"/>
-  <PARAM id="feedback" value="52.0"/>
+  <PARAM id="feedback" value="15.0"/>
   <PARAM id="crossFb" value="0.0"/>
   <PARAM id="drive" value="16.0"/>
   <PARAM id="hpf" value="180.0"/>
@@ -568,7 +568,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="divR" value="6.0"/>
   <PARAM id="multiply" value="1.0"/>
   <PARAM id="routingAlgo" value="1.0"/>
-  <PARAM id="feedback" value="68.0"/>
+  <PARAM id="feedback" value="16.5"/>
   <PARAM id="cleanFirstTap" value="1.0"/>
   <PARAM id="drive" value="42.0"/>
   <PARAM id="hpf" value="190.0"/>
@@ -593,8 +593,8 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="timeR" value="251.0"/>
   <PARAM id="routingAlgo" value="5.0"/>
   <PARAM id="fbLink" value="0.0"/>
-  <PARAM id="feedback" value="72.0"/>
-  <PARAM id="fbR" value="64.0"/>
+  <PARAM id="feedback" value="16.9"/>
+  <PARAM id="fbR" value="16.1"/>
   <PARAM id="cleanFirstTap" value="1.0"/>
   <PARAM id="hpf" value="160.0"/>
   <PARAM id="lpf" value="6800.0"/>
@@ -617,7 +617,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="timeL" value="149.0"/>
   <PARAM id="timeR" value="307.0"/>
   <PARAM id="routingAlgo" value="3.0"/>
-  <PARAM id="feedback" value="56.0"/>
+  <PARAM id="feedback" value="15.4"/>
   <PARAM id="drive" value="28.0"/>
   <PARAM id="hpf" value="140.0"/>
   <PARAM id="lpf" value="5400.0"/>
@@ -637,7 +637,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="link" value="1.0"/>
   <PARAM id="timeL" value="47.0"/>
   <PARAM id="routingAlgo" value="2.0"/>
-  <PARAM id="feedback" value="76.0"/>
+  <PARAM id="feedback" value="17.2"/>
   <PARAM id="phaseInv" value="2.0"/>
   <PARAM id="modShape" value="2.0"/>
   <PARAM id="modRate" value="78.0"/>
@@ -661,7 +661,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="multiply" value="2.0"/>
   <PARAM id="delayAdjust" value="1.15"/>
   <PARAM id="routingAlgo" value="2.0"/>
-  <PARAM id="feedback" value="78.0"/>
+  <PARAM id="feedback" value="17.4"/>
   <PARAM id="drive" value="36.0"/>
   <PARAM id="hpf" value="150.0"/>
   <PARAM id="lpf" value="4200.0"/>
@@ -690,7 +690,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="multiply" value="3.0"/>
   <PARAM id="routingAlgo" value="1.0"/>
   <PARAM id="cleanFirstTap" value="1.0"/>
-  <PARAM id="feedback" value="74.0"/>
+  <PARAM id="feedback" value="17.0"/>
   <PARAM id="drive" value="52.0"/>
   <PARAM id="hpf" value="110.0"/>
   <PARAM id="lpf" value="3600.0"/>
@@ -713,7 +713,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="link" value="1.0"/>
   <PARAM id="divL" value="8.0"/>
   <PARAM id="divR" value="8.0"/>
-  <PARAM id="feedback" value="35.0"/>
+  <PARAM id="feedback" value="13.4"/>
   <PARAM id="cleanFirstTap" value="1.0"/>
   <PARAM id="hpf" value="100.0"/>
   <PARAM id="lpf" value="14000.0"/>
@@ -742,7 +742,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="divL" value="8.0"/>
   <PARAM id="divR" value="9.0"/>
   <PARAM id="routingAlgo" value="2.0"/>
-  <PARAM id="feedback" value="62.0"/>
+  <PARAM id="feedback" value="15.9"/>
   <PARAM id="drive" value="24.0"/>
   <PARAM id="hpf" value="180.0"/>
   <PARAM id="lpf" value="7600.0"/>
@@ -772,8 +772,8 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="timeL" value="11.0"/>
   <PARAM id="timeR" value="17.0"/>
   <PARAM id="fbLink" value="0.0"/>
-  <PARAM id="feedback" value="78.0"/>
-  <PARAM id="fbR" value="72.0"/>
+  <PARAM id="feedback" value="17.4"/>
+  <PARAM id="fbR" value="16.9"/>
   <PARAM id="phaseInv" value="2.0"/>
   <PARAM id="drive" value="18.0"/>
   <PARAM id="hpf" value="120.0"/>
@@ -799,7 +799,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="divR" value="6.0"/>
   <PARAM id="routingAlgo" value="4.0"/>
   <PARAM id="cleanFirstTap" value="1.0"/>
-  <PARAM id="feedback" value="64.0"/>
+  <PARAM id="feedback" value="16.1"/>
   <PARAM id="drive" value="26.0"/>
   <PARAM id="hpf" value="220.0"/>
   <PARAM id="lpf" value="6400.0"/>
@@ -827,7 +827,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="divR" value="9.0"/>
   <PARAM id="liveRev" value="1.0"/>
   <PARAM id="routingAlgo" value="2.0"/>
-  <PARAM id="feedback" value="66.0"/>
+  <PARAM id="feedback" value="16.3"/>
   <PARAM id="drive" value="22.0"/>
   <PARAM id="hpf" value="200.0"/>
   <PARAM id="lpf" value="7200.0"/>
@@ -851,7 +851,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="divR" value="6.0"/>
   <PARAM id="routingAlgo" value="5.0"/>
   <PARAM id="pitchFb" value="5.0"/>
-  <PARAM id="feedback" value="70.0"/>
+  <PARAM id="feedback" value="16.7"/>
   <PARAM id="cleanFirstTap" value="1.0"/>
   <PARAM id="hpf" value="180.0"/>
   <PARAM id="lpf" value="8200.0"/>
@@ -874,7 +874,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="timeL" value="131.0"/>
   <PARAM id="timeR" value="199.0"/>
   <PARAM id="pitchFb" value="7.0"/>
-  <PARAM id="feedback" value="62.0"/>
+  <PARAM id="feedback" value="15.9"/>
   <PARAM id="hpf" value="220.0"/>
   <PARAM id="lpf" value="9800.0"/>
   <PARAM id="diffusion" value="38.0"/>
@@ -896,7 +896,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="tapPattern" value="4.0"/>
   <PARAM id="tapWarp" value="75.0"/>
   <PARAM id="sendShape" value="1.0"/>
-  <PARAM id="feedback" value="54.0"/>
+  <PARAM id="feedback" value="15.2"/>
   <PARAM id="hpf" value="240.0"/>
   <PARAM id="lpf" value="8500.0"/>
   <PARAM id="filterQ" value="1.45"/>
@@ -916,7 +916,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="divR" value="6.0"/>
   <PARAM id="routingAlgo" value="1.0"/>
   <PARAM id="cleanFirstTap" value="1.0"/>
-  <PARAM id="feedback" value="76.0"/>
+  <PARAM id="feedback" value="17.2"/>
   <PARAM id="drive" value="46.0"/>
   <PARAM id="hpf" value="260.0"/>
   <PARAM id="lpf" value="1800.0"/>
@@ -942,7 +942,7 @@ inline constexpr std::array<FactoryPreset, 34> kFactoryPresets {{
   <PARAM id="sendShape" value="2.0"/>
   <PARAM id="cleanFirstTap" value="1.0"/>
   <PARAM id="bypassKeep" value="1.0"/>
-  <PARAM id="feedback" value="62.0"/>
+  <PARAM id="feedback" value="15.9"/>
   <PARAM id="drive" value="24.0"/>
   <PARAM id="hpf" value="280.0"/>
   <PARAM id="lpf" value="5800.0"/>
