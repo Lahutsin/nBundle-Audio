@@ -1,0 +1,234 @@
+#include "PluginProcessor.h"
+#include "PluginEditor.h"
+#include <algorithm>
+
+NPhaseAudioProcessor::NPhaseAudioProcessor()
+    : AudioProcessor(BusesProperties()
+                         .withInput("Input", juce::AudioChannelSet::stereo(), true)
+                         .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
+      apvts(*this, &undoManager, "PARAMETERS", NPhase::params::createParameterLayout())
+{
+    NPhase::presets::applyPreset(apvts, 0);
+    slotAState = apvts.copyState();
+    slotBState = apvts.copyState();
+}
+
+NPhaseAudioProcessor::~NPhaseAudioProcessor()
+{
+    hostChain.closeAllEditors();
+    hostChain.clearAll();
+    collectGarbage();
+}
+
+int NPhaseAudioProcessor::computeLatencySamples() const noexcept
+{
+    return phaseEngine.getTotalLatencySamples(hostChain,
+                                              const_cast<juce::AudioProcessorValueTreeState&>(apvts));
+}
+
+void NPhaseAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
+{
+    activeSampleRate = std::max(8000.0, sampleRate);
+    hostChain.prepare(activeSampleRate, samplesPerBlock);
+    phaseEngine.prepare(activeSampleRate, samplesPerBlock);
+    safetyGuard.prepare(activeSampleRate);
+    latencyReporter.reportImmediate(computeLatencySamples());
+}
+
+void NPhaseAudioProcessor::releaseResources()
+{
+    hostChain.reset();
+    phaseEngine.reset();
+    safetyGuard.reset();
+    collectGarbage();
+}
+
+void NPhaseAudioProcessor::notifyChainModified()
+{
+    const bool locked = nbundle::dsp::loadBool(apvts, NPhase::params::kLockCurve, false);
+    phaseEngine.onChainModified(hostChain.getActiveSlotCount() > 0, locked);
+}
+
+void NPhaseAudioProcessor::collectGarbage()
+{
+    hostChain.collectGarbage();
+    phaseEngine.collectGarbage();
+}
+
+bool NPhaseAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
+{
+    const auto& mainIn  = layouts.getMainInputChannelSet();
+    const auto& mainOut = layouts.getMainOutputChannelSet();
+    if (mainOut != juce::AudioChannelSet::stereo() && mainOut != juce::AudioChannelSet::mono())
+        return false;
+    if (mainIn != mainOut)
+        return false;
+    return true;
+}
+
+void NPhaseAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
+{
+    juce::ScopedNoDenormals noDenormals;
+
+    phaseEngine.process(buffer, midiMessages, getPlayHead(), hostChain, apvts);
+    safetyGuard.process(buffer);
+
+    latencyReporter.report(computeLatencySamples());
+}
+
+void NPhaseAudioProcessor::setCurrentProgram(int index)
+{
+    const int clamped = std::clamp(index, 0, getNumPrograms() - 1);
+    currentPresetIndex = clamped;
+    customPresetName.clear();
+    NPhase::presets::applyPreset(apvts, clamped);
+}
+
+const juce::String NPhaseAudioProcessor::getProgramName(int index)
+{
+    if (index >= 0 && index < getNumPrograms())
+        return NPhase::presets::kFactoryPresets[static_cast<size_t>(index)].name;
+    return {};
+}
+
+juce::String NPhaseAudioProcessor::getCurrentPresetName() const
+{
+    if (customPresetName.isNotEmpty())
+        return customPresetName;
+    const int numPresets = static_cast<int>(NPhase::presets::kFactoryPresets.size());
+    if (currentPresetIndex >= 0 && currentPresetIndex < numPresets)
+        return NPhase::presets::kFactoryPresets[static_cast<size_t>(currentPresetIndex)].name;
+    return "Transparent Studio";
+}
+
+juce::String NPhaseAudioProcessor::getCurrentPresetCategory() const
+{
+    if (customPresetName.isNotEmpty())
+        return "User";
+    const int numPresets = static_cast<int>(NPhase::presets::kFactoryPresets.size());
+    if (currentPresetIndex >= 0 && currentPresetIndex < numPresets)
+        return NPhase::presets::kFactoryPresets[static_cast<size_t>(currentPresetIndex)].category;
+    return "Mix Bus";
+}
+
+bool NPhaseAudioProcessor::savePresetToFile(const juce::File& file)
+{
+    auto state = apvts.copyState();
+    std::unique_ptr<juce::XmlElement> xml(state.createXml());
+    if (!xml)
+        return false;
+    xml->setAttribute("presetName", file.getFileNameWithoutExtension());
+    if (auto chainXml = hostChain.saveToXml())
+        xml->addChildElement(chainXml.release());
+    if (xml->writeTo(file))
+    {
+        customPresetName = file.getFileNameWithoutExtension();
+        return true;
+    }
+    return false;
+}
+
+bool NPhaseAudioProcessor::loadPresetFromFile(const juce::File& file)
+{
+    std::unique_ptr<juce::XmlElement> xml(juce::XmlDocument::parse(file));
+    if (!xml)
+        return false;
+
+    std::unique_ptr<juce::XmlElement> chainCopy;
+    if (auto* chainEl = xml->getChildByName("HOSTED_CHAIN"))
+    {
+        chainCopy = std::make_unique<juce::XmlElement>(*chainEl);
+        xml->removeChildElement(chainEl, true);
+    }
+
+    auto vt = juce::ValueTree::fromXml(*xml);
+    if (!vt.isValid() || vt.getType() != apvts.state.getType())
+        return false;
+
+    apvts.replaceState(vt);
+    if (chainCopy)
+        hostChain.loadFromXml(*chainCopy);
+    customPresetName = file.getFileNameWithoutExtension();
+    return true;
+}
+
+void NPhaseAudioProcessor::initPreset()
+{
+    setCurrentProgram(0);
+}
+
+void NPhaseAudioProcessor::selectSlot(bool slotB)
+{
+    if (slotB == slotBActive)
+        return;
+    if (slotBActive)
+        slotBState = apvts.copyState();
+    else
+        slotAState = apvts.copyState();
+
+    slotBActive = slotB;
+    const auto& target = slotBActive ? slotBState : slotAState;
+    if (target.isValid())
+        apvts.replaceState(target.createCopy());
+}
+
+void NPhaseAudioProcessor::copyActiveToInactive()
+{
+    auto copy = apvts.copyState();
+    if (slotBActive)
+        slotAState = std::move(copy);
+    else
+        slotBState = std::move(copy);
+}
+
+void NPhaseAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
+{
+    auto state = apvts.copyState();
+    std::unique_ptr<juce::XmlElement> xml(state.createXml());
+    if (xml)
+    {
+        xml->setAttribute("presetIndex", currentPresetIndex);
+        xml->setAttribute("customPresetName", customPresetName);
+        if (auto chainXml = hostChain.saveToXml())
+            xml->addChildElement(chainXml.release());
+        copyXmlToBinary(*xml, destData);
+    }
+}
+
+void NPhaseAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
+{
+    std::unique_ptr<juce::XmlElement> xml(getXmlFromBinary(data, sizeInBytes));
+    if (xml)
+    {
+        currentPresetIndex = xml->getIntAttribute("presetIndex", 0);
+        customPresetName = xml->getStringAttribute("customPresetName", {});
+
+        std::unique_ptr<juce::XmlElement> chainCopy;
+        if (auto* chainEl = xml->getChildByName("HOSTED_CHAIN"))
+        {
+            chainCopy = std::make_unique<juce::XmlElement>(*chainEl);
+            xml->removeChildElement(chainEl, true);
+        }
+
+        auto vt = juce::ValueTree::fromXml(*xml);
+        if (vt.isValid() && vt.getType() == apvts.state.getType())
+            apvts.replaceState(vt);
+
+        if (chainCopy)
+        {
+            hostChain.loadFromXml(*chainCopy);
+            notifyChainModified();
+        }
+        collectGarbage();
+    }
+}
+
+juce::AudioProcessorEditor* NPhaseAudioProcessor::createEditor()
+{
+    return new NPhaseAudioProcessorEditor(*this);
+}
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
+{
+    return new NPhaseAudioProcessor();
+}

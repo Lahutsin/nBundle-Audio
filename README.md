@@ -1,6 +1,6 @@
 # nBundle-Audio
 
-A suite of **24 studio audio plugins** for mixing, mastering, vocal production, sound design, performance, and metering, unified under an **Obsidian & Champagne Gold** visual design.
+A suite of **26 studio audio plugins** for mixing, mastering, vocal production, sound design, performance, and metering, unified under an **Obsidian & Champagne Gold** visual design.
 
 - **Formats**: `AU` (macOS), `VST3`, `CLAP` (via `clap-juce-extensions`)
 - **Shared Features**: Unified preset browser (Factory + User XML presets with right-click rename/delete), right-click typed numeric entry on rotary knobs, A/B comparison, Undo/Redo, UI scaling (`75%–150%`), click-to-reset `MeterBridge`, async PDC reporting, and `OutputSafetyGuard` protection against clipping, `NaN`/`Inf`, and sudden level spikes
@@ -8,7 +8,7 @@ A suite of **24 studio audio plugins** for mixing, mastering, vocal production, 
 
 ---
 
-## Plugin Catalog (24 Plugins)
+## Plugin Catalog (26 Plugins)
 
 ### 1. Dynamics, Transients & Mastering
 | Plugin | Purpose | Key Features | UI |
@@ -51,6 +51,8 @@ A suite of **24 studio audio plugins** for mixing, mastering, vocal production, 
 | :--- | :--- | :--- | :---: |
 | **[nImage](./nImage/)** | 3-Band Stereo Imager | LR4 crossover, `Mono Maker`, `Stereoize` (`Classic`/`Clean AP`), per-band `Dyn Width` & `Correlation Guard`, `ST/MONO/SIDE/L/R/SWAP`, `Auto-Gain` | [Plugin.png](./nImage/docs/Plugin.png) |
 | **[nAlign](./nAlign/)** | Phase & Time Alignment | `ZERO LAT` / `PDC ±20ms` negative-delay advance, off-thread FFT `GCC-PHAT` + `Focus HPF/LPF`, `AUTO ALIGN` + `AUTO PHASE`, `TARGET/SUM/REF/DIFF` monitor | [Plugin.png](./nAlign/docs/Plugin.png) |
+| **[nAlignMix](./nAlignMix/)** | Multi-Track Group Auto-Aligner | Inter-instance 8-group (`A–H`) live drum/multi-mic auto-aligner (no sidechain needed), 1-click `ALIGN GROUP` (`Weighted GCC-PHAT` + `TIME+PHASE` All-Pass + 1024-tap `SPECTRAL` FIR), uniform `PDC ±25ms` & smart `ZERO LAT`, `GROUP MATRIX` + `CORR+WAVE` OLED | [Plugin.png](./nAlignMix/docs/Plugin.png) |
+| **[nPhase](./nPhase/)** | Plugin Rack & Phase Linearizer | Async `AU`/`VST3` serial rack with per-slot `ON/OFF`, `BYP ALL`, side-by-side floating UIs, muted Farina Log-Sweep `CALIBRATE` + Welch `AUTO LEARN`, unreported `FIX PDC` repair, Unity-Magnitude All-Pass FIR (`1024–8192` taps), `Pre-Ring Guard`, `LINKED`/`DUAL`/`M-S`, enlarged `PHASE`/`GROUP DLY`/`IMPULSE` OLED | [Plugin.png](./nPhase/docs/Plugin.png) |
 | **[nMeter](./nMeter/)** | Studio Analyzer & Reference Player | Isolated Live vs `REF` metering, BS.1770-4 4x FIR True Peak + `Overs`, `LRA`, delivery targets, Loudness History, 4096-pt `M/S` FFT, Scrub/Loop A-B/DAW Sync | [Plugin.png](./nMeter/docs/Plugin.png) |
 | **[nSynth](./nSynth/)** | Polyphonic Synthesizer | Dual-layer 128-voice MPE synth, Per-Layer Arpeggiator, Mod Matrix `Via`, DDS1 Multi-Frame Wavetable Scan + `Phase Warp`, smart voice stealing, Live Scope | [Plugin.png](./nSynth/docs/Plugin.png) |
 
@@ -71,7 +73,7 @@ All plugins share core modules from [`./Common/`](./Common/):
 
 Requirements: **CMake >= 3.22**, **Xcode / Clang (C++17)**.
 
-Most plugins keep their CMake project inside a `JUCE/` subdirectory (e.g., `nVerDel/JUCE`), while 6 plugins (`nAlign`, `nConv`, `nDouble`, `nGate`, `nImage`, `nTune`) place `CMakeLists.txt` at their root.
+Most plugins keep their CMake project inside a `JUCE/` subdirectory (e.g., `nVerDel/JUCE`), while 8 plugins (`nAlign`, `nAlignMix`, `nConv`, `nDouble`, `nGate`, `nImage`, `nPhase`, `nTune`) place `CMakeLists.txt` at their root.
 
 Example Release build (`AU`, `VST3`, `CLAP`, and `*Analysis`):
 
