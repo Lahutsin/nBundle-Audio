@@ -2,7 +2,7 @@
 
 This plugin includes two validation layers:
 
-1. Automated offline DSP & live macOS AudioUnit hosting verification via `nPhaseAnalysis` (10 gates).
+1. Automated offline DSP & live macOS AudioUnit hosting verification via `nPhaseAnalysis` (11 gates).
 2. Real-world DAW host QA (Logic Pro, Ableton Live, Reaper, Cubase, Studio One) and listening passes.
 
 ## Offline Verification (`nPhaseAnalysis`)
@@ -39,7 +39,9 @@ To regenerate the 2× Retina UI screenshot (`1960×1320`):
 
 ## Memory & Thread-Safety Guarantees
 
-- **Zero Audio-Thread Heap Allocations**: `PluginHostChain` uses a pre-allocated 16-channel `slotScratch` and atomic `ChainSnapshot` swap; `FastPartitionedConvolver` retires old kernels into a fixed-size `retiredRing[8]` reclaimed on the message/worker thread.
+- **Zero Audio-Thread Heap Allocations or Deletes**: `PluginHostChain` uses a pre-allocated 16-channel `slotScratch` and atomic `ChainSnapshot` swap; `FastPartitionedConvolver` performs lock-free epoch-based kernel reclamation on the worker thread (zero RT deletes even when the editor is closed, and zero RT `wakeEvent.signal()` calls).
+- **Async Hosting & UI Safety**: `addPluginAsync` is guarded by a shared `aliveFlag` so destroyed processors never run stale callbacks; `monMode` and `channelMode` transitions are click-free smoothed; `paint()` uses a cached plugin catalog count rather than locking/querying per frame.
+- **Session Calibration Persistence**: DAW session XML persists `<PHASE_CALIBRATION>` alongside hosted plugin states so calibrated and locked FIR corrections recall immediately on project reopen.
 - **AudioUnit Safety**: `configureProcessorBuses()` calls `releaseResources()` before `setBusesLayout()`; `ScopedAudioSuspend` enforces a lock-free Dekker barrier around `prepareToPlay`/`reset` so `AudioUnitUninitialize` never races `AudioUnitRender`; Cocoa windows close asynchronously via `MessageManager::callAsync`.
 - **Clean Module Unload**: `PluginCatalog` is managed via `juce::SharedResourcePointer<PluginCatalog>` so no global `juce::Timer` outlives the host's `MessageManager`.
 
@@ -49,5 +51,5 @@ To regenerate the 2× Retina UI screenshot (`1960×1320`):
 - Load both **AU** (including sidechain-capable AUs like compressors/gates) and **VST3** effects into the same rack.
 - Confirm hosted plugin UI windows open **beside `nPhase`** (right or left edge, always on top, cascading for multiple open editors) and close cleanly.
 - Toggle individual slots **`ON / OFF`** and **`BYP ALL / ALL ON`** during playback — verify click-free switching and automatic phase curve refresh.
-- Verify PDC-matched A/B toggling between `PHASE FIX` ON/OFF and `FIXED / RAW / DRY / SUM / DELTA` monitor modes.
-- Save and reopen a DAW session with multiple hosted AU/VST3 plugins and verify full slot order, bypass state, and plugin internal state restoration.
+- Verify PDC-matched, click-free A/B toggling between `PHASE FIX` ON/OFF, `LINKED / DUAL L/R / M/S` channel modes, and `FIXED / RAW / DRY / SUM / DELTA` monitor modes.
+- Save and reopen a DAW session with multiple hosted AU/VST3 plugins and a calibrated/locked phase curve — verify full slot order, bypass state, plugin internal state, and `<PHASE_CALIBRATION>` FIR restoration.

@@ -30,7 +30,9 @@ else()
   find_package(juce 7 CONFIG REQUIRED)
 endif()
 
-add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../Common/clap-juce-extensions" "${CMAKE_CURRENT_BINARY_DIR}/clap-juce-extensions" EXCLUDE_FROM_ALL)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../Common/clap-juce-extensions/CMakeLists.txt")
+  add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../Common/clap-juce-extensions" "${CMAKE_CURRENT_BINARY_DIR}/clap-juce-extensions" EXCLUDE_FROM_ALL)
+endif()
 
 juce_add_plugin(nAlign
   VERSION ${PROJECT_VERSION}
@@ -82,10 +84,12 @@ target_link_libraries(nAlign
     juce::juce_dsp
 )
 
-clap_juce_extensions_plugin(TARGET nAlign
-  CLAP_ID "com.nbundleaudio.nalign"
-  CLAP_FEATURES audio-effect utility phase stereo
-)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../Common/clap-juce-extensions/CMakeLists.txt")
+  clap_juce_extensions_plugin(TARGET nAlign
+    CLAP_ID "com.nbundleaudio.nalign"
+    CLAP_FEATURES audio-effect utility phase stereo
+  )
+endif()
 
 if(NALIGN_BUILD_ANALYSIS)
   juce_add_console_app(nAlignAnalysis

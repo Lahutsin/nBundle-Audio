@@ -36,6 +36,7 @@ private:
     NFilterAudioProcessor& processor;
     NFilter::MeterSnapshot latestMeters {};
     int dragMode { 0 }; // 0=none, 1=filter plot, 2=step seq
+    int activeStepDragIdx { -1 };
     bool hoverPlot { false };
 };
 
@@ -64,8 +65,12 @@ private:
 
     NFilterAudioProcessor& processor;
     nbundle::LookAndFeel lookAndFeel;
+    juce::TooltipWindow tooltipWindow { this, 500 };
     int scaleIndex { 1 }; // 0=75%, 1=100%, 2=125%, 3=150%
     NFilter::MeterSnapshot currentMeters {};
+    double lastShownBpm { -1.0 };
+    float lastShownFc { -1.0f };
+    bool lastShownTrig { false };
     std::unique_ptr<juce::FileChooser> fileChooser;
 
     // Header Bar

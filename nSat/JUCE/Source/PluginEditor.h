@@ -51,6 +51,7 @@ private:
 
     NSatAudioProcessor& processor;
     nbundle::LookAndFeel lookAndFeel;
+    juce::TooltipWindow tooltipWindow { this, 500 };
     int scaleIndex { 1 }; // 0=75%, 1=100%, 2=125%, 3=150%
     NSat::MeterSnapshot currentMeters {};
     std::array<float, 3> smoothCardSat { 0.0f, 0.0f, 0.0f };

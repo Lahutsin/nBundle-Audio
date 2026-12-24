@@ -37,6 +37,7 @@ class Processor
 public:
     static constexpr int kHistorySize = 160;
 
+    void bindParameters(juce::AudioProcessorValueTreeState& apvts) noexcept;
     void prepare(double sampleRate, int maxBlockSize);
     void reset() noexcept;
 
@@ -77,52 +78,101 @@ private:
             writePos = (writePos + 1) & mask;
         }
 
-        inline double readLinear(double delaySamples) const noexcept
+        inline double readCubic(double delaySamples) const noexcept
         {
-            const double d = std::clamp(delaySamples, 0.0, static_cast<double>(mask - 3));
+            const double d = std::clamp(delaySamples, 0.0, static_cast<double>(mask - 4));
+            if (d <= 1.0e-6)
+                return buf[static_cast<size_t>((writePos - 1) & mask)];
+
             const int i0 = static_cast<int>(d);
-            const double frac = d - static_cast<double>(i0);
-            const int p0 = (writePos - 1 - i0) & mask;
-            const int p1 = (p0 - 1) & mask;
-            return buf[static_cast<size_t>(p0)] + frac * (buf[static_cast<size_t>(p1)] - buf[static_cast<size_t>(p0)]);
+            const double t = d - static_cast<double>(i0);
+            if (i0 == 0)
+            {
+                // 3-point Lagrange for 0 < d < 1 (no future sample at d = -1)
+                const double y0 = buf[static_cast<size_t>((writePos - 1) & mask)];
+                const double y1 = buf[static_cast<size_t>((writePos - 2) & mask)];
+                const double y2 = buf[static_cast<size_t>((writePos - 3) & mask)];
+                return y0 * (0.5 * (t - 1.0) * (t - 2.0))
+                     - y1 * (t * (t - 2.0))
+                     + y2 * (0.5 * t * (t - 1.0));
+            }
+
+            // 4-point Catmull-Rom / cubic Hermite (flat HF response across fractional delays)
+            const int pm1 = (writePos - 1 - (i0 - 1)) & mask;
+            const int p0  = (writePos - 1 - i0) & mask;
+            const int p1  = (writePos - 1 - (i0 + 1)) & mask;
+            const int p2  = (writePos - 1 - (i0 + 2)) & mask;
+
+            const double ym1 = buf[static_cast<size_t>(pm1)];
+            const double y0  = buf[static_cast<size_t>(p0)];
+            const double y1  = buf[static_cast<size_t>(p1)];
+            const double y2  = buf[static_cast<size_t>(p2)];
+
+            const double c0 = y0;
+            const double c1 = 0.5 * (y1 - ym1);
+            const double c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
+            const double c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1);
+            return ((c3 * t + c2) * t + c1) * t + c0;
         }
     };
 
+    struct AtomicHistoryPoint
+    {
+        std::atomic<float> inPeak { 0.0f };
+        std::atomic<float> outPeak { 0.0f };
+        std::atomic<float> gainDb { 0.0f };
+        std::atomic<float> keyDb { -72.0f };
+    };
+
+    const juce::AudioProcessorValueTreeState* boundApvts { nullptr };
+    nbundle::dsp::CachedParam pPower, pMode, pThreshold, pHysteresis, pRange;
+    nbundle::dsp::CachedParam pAttack, pHold, pRelease, pLookahead;
+    nbundle::dsp::CachedParam pScHpf, pScLpf, pScListen, pExtSc, pDelta;
+    nbundle::dsp::CachedParam pDynClose, pMix, pOutput;
+    nbundle::dsp::CachedParam pRatio, pKnee, pScSlope, pStereoMode;
+    nbundle::dsp::CachedParam pMidiTrigger, pMidiOut, pMidiNote;
+    nbundle::dsp::CachedParam pTrigMode, pSplitGate, pSplitFreq;
+
     double sr { 48000.0 };
     std::array<DelayLine, 2> lookaheadDelay;
+    std::array<DelayLine, 2> scListenDelay;
     double smoothedLookaheadSamples { 0.0 };
 
-    // Sidechain 2-pole / 4-pole (12 or 24 dB/oct Butterworth) HPF + LPF per channel
-    std::array<nbundle::dsp::Biquad64, 2> scHpfA;
-    std::array<nbundle::dsp::Biquad64, 2> scHpfB;
-    std::array<nbundle::dsp::Biquad64, 2> scLpfA;
-    std::array<nbundle::dsp::Biquad64, 2> scLpfB;
+    // Sidechain 2-pole / 4-pole (12 or 24 dB/oct Butterworth) TPT SVF HPF + LPF per channel
+    std::array<nbundle::dsp::TptSvf64, 2> scHpfA;
+    std::array<nbundle::dsp::TptSvf64, 2> scHpfB;
+    std::array<nbundle::dsp::TptSvf64, 2> scLpfA;
+    std::array<nbundle::dsp::TptSvf64, 2> scLpfB;
     double lastScHpfHz { -1.0 };
     double lastScLpfHz { -1.0 };
     int lastScSlope { -1 };
     bool wasHpfActive { false };
     bool wasLpfActive { false };
 
-    // Dynamic closing 1-pole LPF per channel
-    struct OnePoleLpf
+    // Dynamic closing trapezoidal TPT 1-pole LPF per channel (click-free audio-rate modulation)
+    struct TptOnePoleLpf
     {
-        double z1 { 0.0 };
-        void reset() noexcept { z1 = 0.0; }
-        inline double process(double x, double coeff) noexcept
+        double s { 0.0 };
+        void reset() noexcept { s = 0.0; }
+        inline void snap(double x) noexcept { s = x; }
+        inline double process(double x, double g) noexcept
         {
-            z1 += coeff * (x - z1);
-            return z1;
+            const double v = (x - s) * (g / (1.0 + g));
+            const double y = v + s;
+            s = y + v;
+            return y;
         }
     };
-    std::array<OnePoleLpf, 2> dynCloseLpf;
+    std::array<TptOnePoleLpf, 2> dynCloseLpf;
 
-    // 2-Band Split-Band Gate LR4 crossover (2 cascaded Butterworth 2nd-order LPFs & HPFs per channel)
-    std::array<nbundle::dsp::Biquad64, 2> splitLpfA;
-    std::array<nbundle::dsp::Biquad64, 2> splitLpfB;
-    std::array<nbundle::dsp::Biquad64, 2> splitHpfA;
-    std::array<nbundle::dsp::Biquad64, 2> splitHpfB;
+    // 2-Band Split-Band Gate LR4 crossover (TPT SVF-based) + phase-matched dry allpass
+    std::array<nbundle::dsp::TptSvf64, 2> splitLpfA;
+    std::array<nbundle::dsp::TptSvf64, 2> splitLpfB;
+    std::array<nbundle::dsp::TptSvf64, 2> splitHpfA;
+    std::array<nbundle::dsp::TptSvf64, 2> splitHpfB;
+    std::array<nbundle::dsp::TptSvf64, 2> drySplitAllpass;
     double lastSplitFreqHz { -1.0 };
-    bool wasSplitGateActive { false };
+    bool wasSplitActive { false };
     double smoothedSplitGate { 0.0 };
 
     // Per-channel Detector & Gate envelope state (supports LINKED, DUAL-MONO, M-S)
@@ -175,8 +225,8 @@ private:
     float blockInPeak { 0.0f };
     float blockOutPeak { 0.0f };
 
-    std::array<HistoryPoint, kHistorySize> historyRing {};
-    std::atomic<uint32_t> historyWriteIdx { 0 };
+    std::array<AtomicHistoryPoint, kHistorySize> historyRing {};
+    std::atomic<int> historyWriteIdx { 0 };
 
     std::atomic<float> atomicInLDb { -72.0f };
     std::atomic<float> atomicInRDb { -72.0f };

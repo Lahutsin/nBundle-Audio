@@ -8,11 +8,12 @@
 #include "NDelayProcessor.h"
 #include "PresetLibrary.h"
 
-class NDelayAudioProcessor : public juce::AudioProcessor
+class NDelayAudioProcessor : public juce::AudioProcessor,
+                             private juce::AsyncUpdater
 {
 public:
     NDelayAudioProcessor();
-    ~NDelayAudioProcessor() override = default;
+    ~NDelayAudioProcessor() override;
 
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
     void releaseResources() override;
@@ -60,10 +61,13 @@ public:
     bool isSlotBActive() const noexcept { return slotBActive; }
 
 private:
-    juce::AudioProcessorValueTreeState apvts;
+    void handleAsyncUpdate() override;
+
     juce::UndoManager undoManager;
+    juce::AudioProcessorValueTreeState apvts;
     NDelay::Processor dsp;
     double activeSampleRate { 48000.0 };
+    int preparedBlockSize { 512 };
 
     int currentPresetIndex { 0 };
     juce::String customPresetName;
@@ -72,7 +76,13 @@ private:
     juce::ValueTree slotAState;
     juce::ValueTree slotBState;
     nbundle::dsp::OutputSafetyGuard safetyGuard;
+    juce::AudioBuffer<float> scScratch;
     bool lastFootswitchDown { false };
+
+    // Lock-free MIDI -> APVTS handoff (never mutate APVTS on audio thread!)
+    std::atomic<bool>  midiPitchPending { false };
+    std::atomic<float> midiPitchSt { 0.0f };
+    std::atomic<int>   midiFreezeToggleCount { 0 };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NDelayAudioProcessor)
 };

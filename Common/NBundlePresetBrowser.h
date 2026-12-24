@@ -297,6 +297,8 @@ public:
         categories->setBounds(area.removeFromLeft(sidebarW));
         area.removeFromLeft(10);
         list.setBounds(area);
+        if (renameOverlay != nullptr)
+            renameOverlay->setBounds(getLocalBounds());
     }
 
     bool keyPressed(const juce::KeyPress& key) override
@@ -348,6 +350,11 @@ private:
             setColour(juce::ListBox::backgroundColourId, juce::Colours::transparentBlack);
             setColour(juce::ListBox::outlineColourId, juce::Colours::transparentBlack);
             setWantsKeyboardFocus(false);
+        }
+
+        ~CategoryList() override
+        {
+            setModel(nullptr);
         }
 
         void rebuild()
@@ -576,27 +583,30 @@ private:
         chooser = std::make_unique<juce::FileChooser>("Import " + adapter.pluginName + " Preset",
                                                       startDir,
                                                       adapter.filePatterns);
+        juce::Component::SafePointer<PresetBrowser> safeThis(this);
         chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                             [this](const juce::FileChooser& fc)
+                             [safeThis](const juce::FileChooser& fc)
                              {
+                                 if (safeThis == nullptr)
+                                     return;
                                  const auto file = fc.getResult();
                                  if (!file.existsAsFile())
                                      return;
 
                                  juce::String msg;
-                                 if (adapter.importPreset && adapter.importPreset(file, msg))
+                                 if (safeThis->adapter.importPreset && safeThis->adapter.importPreset(file, msg))
                                  {
-                                     refresh();
-                                     syncSelectionToCurrent(true);
-                                     status.setText(msg.isNotEmpty() ? msg : ("Imported: " + file.getFileNameWithoutExtension()),
-                                                    juce::dontSendNotification);
-                                     if (adapter.onPresetChanged)
-                                         adapter.onPresetChanged();
+                                     safeThis->refresh();
+                                     safeThis->syncSelectionToCurrent(true);
+                                     safeThis->status.setText(msg.isNotEmpty() ? msg : ("Imported: " + file.getFileNameWithoutExtension()),
+                                                              juce::dontSendNotification);
+                                     if (safeThis->adapter.onPresetChanged)
+                                         safeThis->adapter.onPresetChanged();
                                  }
                                  else
                                  {
-                                     status.setText(msg.isNotEmpty() ? msg : "Could not import preset file.",
-                                                    juce::dontSendNotification);
+                                     safeThis->status.setText(msg.isNotEmpty() ? msg : "Could not import preset file.",
+                                                              juce::dontSendNotification);
                                  }
                              });
     }
@@ -709,7 +719,8 @@ private:
             return;
         }
 
-        loadEntry(entry);
+        if (row != currentRow)
+            loadEntry(entry);
     }
 
     void showRowContextMenu(const PresetEntry& entry)
@@ -764,48 +775,158 @@ private:
         }
     }
 
+    // In-overlay themed rename dialog (never hides behind always-on-top DAW windows)
+    class InlineRenameOverlay final : public juce::Component,
+                                      private juce::TextEditor::Listener
+    {
+    public:
+        InlineRenameOverlay(const juce::String& initialName,
+                            std::function<void(const juce::String&)> onConfirmIn,
+                            std::function<void()> onCancelIn)
+            : onConfirm(std::move(onConfirmIn)), onCancel(std::move(onCancelIn))
+        {
+            title.setText("RENAME USER PRESET", juce::dontSendNotification);
+            title.setFont(theme::makeUiFont(11.5f, true));
+            title.setColour(juce::Label::textColourId, theme::kGold);
+            addAndMakeVisible(title);
+
+            editor.setFont(theme::makeUiFont(13.0f));
+            editor.setColour(juce::TextEditor::backgroundColourId, theme::kSurfaceWell);
+            editor.setColour(juce::TextEditor::outlineColourId, theme::kCardBorder);
+            editor.setColour(juce::TextEditor::focusedOutlineColourId, theme::kGold);
+            editor.setColour(juce::TextEditor::textColourId, theme::kTextMain);
+            editor.setText(initialName, false);
+            editor.setSelectAllWhenFocused(true);
+            editor.addListener(this);
+            addAndMakeVisible(editor);
+
+            okBtn.setButtonText("RENAME");
+            okBtn.getProperties().set("solidOn", true);
+            okBtn.setToggleState(true, juce::dontSendNotification);
+            okBtn.onClick = [this] { confirm(); };
+            addAndMakeVisible(okBtn);
+
+            cancelBtn.setButtonText("CANCEL");
+            cancelBtn.onClick = [this] { if (onCancel) onCancel(); };
+            addAndMakeVisible(cancelBtn);
+        }
+
+        ~InlineRenameOverlay() override { editor.removeListener(this); }
+
+        void focusEditor() { editor.grabKeyboardFocus(); }
+
+        void paint(juce::Graphics& g) override
+        {
+            g.fillAll(juce::Colours::black.withAlpha(0.55f));
+            const auto box = getBoxBounds().toFloat();
+            g.setColour(theme::kCardBg);
+            g.fillRoundedRectangle(box, 8.0f);
+            g.setColour(theme::kGold.withAlpha(0.8f));
+            g.drawRoundedRectangle(box.reduced(0.5f), 8.0f, 1.2f);
+        }
+
+        void resized() override
+        {
+            auto b = getBoxBounds().reduced(14);
+            title.setBounds(b.removeFromTop(20));
+            b.removeFromTop(8);
+            editor.setBounds(b.removeFromTop(28));
+            b.removeFromTop(12);
+            auto btns = b.removeFromBottom(26);
+            okBtn.setBounds(btns.removeFromRight(84));
+            btns.removeFromRight(8);
+            cancelBtn.setBounds(btns.removeFromRight(76));
+        }
+
+    private:
+        juce::Rectangle<int> getBoxBounds() const
+        {
+            return getLocalBounds().withSizeKeepingCentre(std::min(360, std::max(220, getWidth() - 40)), 122);
+        }
+
+        void confirm()
+        {
+            if (onConfirm)
+                onConfirm(editor.getText().trim());
+        }
+
+        void textEditorReturnKeyPressed(juce::TextEditor&) override { confirm(); }
+        void textEditorEscapeKeyPressed(juce::TextEditor&) override { if (onCancel) onCancel(); }
+
+        juce::Label title;
+        juce::TextEditor editor;
+        juce::TextButton okBtn, cancelBtn;
+        std::function<void(const juce::String&)> onConfirm;
+        std::function<void()> onCancel;
+    };
+
     void promptRenamePreset(const PresetEntry& entry)
     {
-        auto* aw = new juce::AlertWindow("Rename User Preset", "Enter a new preset name:", juce::MessageBoxIconType::NoIcon);
-        aw->addTextEditor("name", entry.name, "Name:");
-        aw->addButton("Rename", 1, juce::KeyPress(juce::KeyPress::returnKey));
-        aw->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+        renameOverlay.reset();
         juce::Component::SafePointer<PresetBrowser> safeThis(this);
-        aw->enterModalState(true, juce::ModalCallbackFunction::create([safeThis, aw, entry](int res)
-        {
-            if (safeThis == nullptr || res != 1)
-                return;
-            const auto newName = aw->getTextEditorContents("name").trim();
-            if (newName.isEmpty() || newName == entry.name)
-                return;
-            juce::String msg;
-            bool ok = false;
-            if (safeThis->adapter.renamePreset)
+        renameOverlay = std::make_unique<InlineRenameOverlay>(
+            entry.name,
+            [safeThis, entry](const juce::String& newName)
             {
-                ok = safeThis->adapter.renamePreset(entry, newName, msg);
-            }
-            else if (entry.file.existsAsFile())
-            {
-                const auto ext = entry.file.getFileExtension();
-                const auto sanitized = juce::File::createLegalFileName(newName);
-                const auto target = entry.file.getSiblingFile(sanitized + ext);
-                if (!target.existsAsFile())
-                    ok = entry.file.moveFileTo(target);
+                if (safeThis == nullptr)
+                    return;
+                safeThis->renameOverlay.reset();
+                if (newName.isEmpty() || newName == entry.name)
+                    return;
+
+                const bool wasFav = safeThis->isFavourite(entry.key);
+                juce::String msg;
+                bool ok = false;
+                juce::File targetFile;
+                if (safeThis->adapter.renamePreset)
+                {
+                    ok = safeThis->adapter.renamePreset(entry, newName, msg);
+                }
+                else if (entry.file.existsAsFile())
+                {
+                    const auto ext = entry.file.getFileExtension();
+                    const auto sanitized = juce::File::createLegalFileName(newName);
+                    targetFile = entry.file.getSiblingFile(sanitized + ext);
+                    if (!targetFile.existsAsFile())
+                        ok = entry.file.moveFileTo(targetFile);
+                    else
+                        msg = "A preset with that name already exists.";
+                }
+                if (ok)
+                {
+                    safeThis->refresh();
+                    if (wasFav)
+                    {
+                        safeThis->favourites.erase(entry.key);
+                        for (const auto& e : safeThis->allEntries)
+                        {
+                            if (e.isUser && (e.name == newName || (targetFile.existsAsFile() && e.file == targetFile)))
+                            {
+                                safeThis->favourites.insert(e.key);
+                                break;
+                            }
+                        }
+                        safeThis->saveFavourites();
+                        safeThis->rebuild(true, true);
+                    }
+                    safeThis->status.setText(msg.isNotEmpty() ? msg : ("Renamed to: " + newName), juce::dontSendNotification);
+                    if (safeThis->adapter.onPresetChanged)
+                        safeThis->adapter.onPresetChanged();
+                }
                 else
-                    msg = "A preset with that name already exists.";
-            }
-            if (ok)
+                {
+                    safeThis->status.setText(msg.isNotEmpty() ? msg : "Could not rename preset.", juce::dontSendNotification);
+                }
+            },
+            [safeThis]()
             {
-                safeThis->refresh();
-                safeThis->status.setText(msg.isNotEmpty() ? msg : ("Renamed to: " + newName), juce::dontSendNotification);
-                if (safeThis->adapter.onPresetChanged)
-                    safeThis->adapter.onPresetChanged();
-            }
-            else
-            {
-                safeThis->status.setText(msg.isNotEmpty() ? msg : "Could not rename preset.", juce::dontSendNotification);
-            }
-        }), true);
+                if (safeThis != nullptr)
+                    safeThis->renameOverlay.reset();
+            });
+        renameOverlay->setBounds(getLocalBounds());
+        addAndMakeVisible(*renameOverlay);
+        renameOverlay->toFront(true);
+        renameOverlay->focusEditor();
     }
 
     void listBoxItemDoubleClicked(int row, const juce::MouseEvent& e) override
@@ -831,6 +952,10 @@ private:
     void selectedRowsChanged(int row) override
     {
         if (syncing)
+            return;
+        // Avoid loading preset when the user only clicked the favourite star column
+        const auto pos = list.getMouseXYRelative();
+        if (list.isMouseButtonDown() && pos.x >= 0 && pos.x < kStarWidth)
             return;
         if (juce::isPositiveAndBelow(row, static_cast<int>(visible.size())))
             loadEntry(allEntries[static_cast<size_t>(visible[static_cast<size_t>(row)])]);
@@ -883,6 +1008,7 @@ private:
     juce::Label status;
     juce::TextButton initButton, saveButton, importButton, folderButton, refreshButton;
     std::unique_ptr<juce::FileChooser> chooser;
+    std::unique_ptr<InlineRenameOverlay> renameOverlay;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(PresetBrowser)
 };

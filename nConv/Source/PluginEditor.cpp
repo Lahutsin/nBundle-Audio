@@ -122,22 +122,64 @@ float NConvOledDisplay::yToDb(float y, juce::Rectangle<float> plot, float minDb,
     return minDb + norm * (maxDb - minDb);
 }
 
-int NConvOledDisplay::hitTestEqHandle(juce::Point<float> pos, bool requireProximity) const noexcept
+void NConvOledDisplay::ensureEqModelCurrent() const noexcept
 {
-    const auto eqBox = getEqBox();
-    if (!eqBox.expanded(12.0f).contains(pos))
-        return 0;
-
     auto& apvts = processor.getState();
     const float hpf    = nbundle::dsp::loadFloat(apvts, NConv::params::kHpf, 60.0f);
     const float eqLow  = nbundle::dsp::loadFloat(apvts, NConv::params::kEqLowGain, 0.0f);
     const float eqMid  = nbundle::dsp::loadFloat(apvts, NConv::params::kEqMidGain, 0.0f);
     const float eqHigh = nbundle::dsp::loadFloat(apvts, NConv::params::kEqHighGain, 0.0f);
     const float lpf    = nbundle::dsp::loadFloat(apvts, NConv::params::kLpf, 14000.0f);
+    const double curSr = processor.getActiveSampleRate();
+
+    if (std::abs(hpf - cachedHpfHz) > 0.05f
+        || std::abs(lpf - cachedLpfHz) > 0.05f
+        || std::abs(eqLow - cachedEqLow) > 0.01f
+        || std::abs(eqMid - cachedEqMid) > 0.01f
+        || std::abs(eqHigh - cachedEqHigh) > 0.01f
+        || std::abs(curSr - cachedSr) > 1.0)
+    {
+        cachedEqModel.configure(curSr, hpf, lpf, eqLow, eqMid, eqHigh);
+        cachedHpfHz = hpf;
+        cachedLpfHz = lpf;
+        cachedEqLow = eqLow;
+        cachedEqMid = eqMid;
+        cachedEqHigh = eqHigh;
+        cachedSr = curSr;
+    }
+}
+
+const char* NConvOledDisplay::paramIdForHandle(int handle) noexcept
+{
+    switch (handle)
+    {
+        case 1: return NConv::params::kHpf;
+        case 2: return NConv::params::kLpf;
+        case 3: return NConv::params::kIrStart;
+        case 4: return NConv::params::kIrTrim;
+        case 5: return NConv::params::kEqLowGain;
+        case 6: return NConv::params::kEqMidGain;
+        case 7: return NConv::params::kEqHighGain;
+        default: return nullptr;
+    }
+}
+
+int NConvOledDisplay::hitTestEqHandle(juce::Point<float> pos, bool requireProximity) const noexcept
+{
+    const auto eqBox = getEqBox();
+    if (!eqBox.expanded(12.0f).contains(pos))
+        return 0;
+
+    ensureEqModelCurrent();
+    const float hpf    = cachedHpfHz;
+    const float eqLow  = cachedEqLow;
+    const float eqMid  = cachedEqMid;
+    const float eqHigh = cachedEqHigh;
+    const float lpf    = cachedLpfHz;
 
     auto curvePt = [&](float freq) -> juce::Point<float>
     {
-        const double mag = processor.getDsp().getColorEqMagnitude(freq, hpf, lpf, eqLow, eqMid, eqHigh);
+        const double mag = cachedEqModel.magnitudeAt(freq);
         const float db = static_cast<float>(20.0 * std::log10(std::max(1.0e-4, mag)));
         return { freqToX(freq, eqBox), dbToY(db, eqBox, kEqMinDb, kEqMaxDb) };
     };
@@ -216,6 +258,17 @@ void NConvOledDisplay::mouseDown(const juce::MouseEvent& e)
     auto& apvts = processor.getState();
     const auto pos = e.position;
 
+    auto beginHandle = [&](int handleId)
+    {
+        activeHandle = handleId;
+        if (const char* pid = paramIdForHandle(handleId))
+        {
+            activeParam = apvts.getParameter(pid);
+            if (activeParam != nullptr)
+                activeParam->beginChangeGesture();
+        }
+    };
+
     // Waveform Start / End Trim handles
     const auto irPlot = getIrPlotBox(latestMeters.effectivePreDelayMs);
     if (irPlot.expanded(10.0f, 6.0f).contains(pos))
@@ -226,7 +279,7 @@ void NConvOledDisplay::mouseDown(const juce::MouseEvent& e)
         const float endX    = irPlot.getX() + (irTrim  * 0.01f) * irPlot.getWidth();
         const float dStart  = std::abs(pos.x - startX);
         const float dEnd    = std::abs(pos.x - endX);
-        activeHandle = (dStart <= dEnd) ? 3 : 4;
+        beginHandle((dStart <= dEnd) ? 3 : 4);
         mouseDrag(e);
         return;
     }
@@ -235,34 +288,29 @@ void NConvOledDisplay::mouseDown(const juce::MouseEvent& e)
     const int eqHit = hitTestEqHandle(pos, false);
     if (eqHit != 0)
     {
-        activeHandle = eqHit;
+        beginHandle(eqHit);
         mouseDrag(e);
     }
 }
 
 void NConvOledDisplay::mouseDrag(const juce::MouseEvent& e)
 {
-    if (activeHandle == 0)
+    if (activeHandle == 0 || activeParam == nullptr)
         return;
 
     auto& apvts = processor.getState();
+    float plainVal = 0.0f;
     if (activeHandle == 1 || activeHandle == 2)
     {
         const auto eqBox = getEqBox();
         const float freq = xToFreq(e.position.x, eqBox);
-        if (activeHandle == 1)
-            nbundle::dsp::setParamPlain(apvts, NConv::params::kHpf, std::clamp(freq, 20.0f, 800.0f));
-        else
-            nbundle::dsp::setParamPlain(apvts, NConv::params::kLpf, std::clamp(freq, 1000.0f, 20000.0f));
+        plainVal = (activeHandle == 1) ? std::clamp(freq, 20.0f, 800.0f)
+                                       : std::clamp(freq, 1000.0f, 20000.0f);
     }
     else if (activeHandle >= 5 && activeHandle <= 7)
     {
         const auto eqBox = getEqBox();
-        const float gainDb = std::clamp(yToDb(e.position.y, eqBox, kEqMinDb, kEqMaxDb), -12.0f, 12.0f);
-        const char* paramId = (activeHandle == 5) ? NConv::params::kEqLowGain
-                            : (activeHandle == 6) ? NConv::params::kEqMidGain
-                                                  : NConv::params::kEqHighGain;
-        nbundle::dsp::setParamPlain(apvts, paramId, gainDb);
+        plainVal = std::clamp(yToDb(e.position.y, eqBox, kEqMinDb, kEqMaxDb), -12.0f, 12.0f);
     }
     else if (activeHandle == 3 || activeHandle == 4)
     {
@@ -272,32 +320,48 @@ void NConvOledDisplay::mouseDrag(const juce::MouseEvent& e)
         {
             const float curTrim = nbundle::dsp::loadFloat(apvts, NConv::params::kIrTrim, 100.0f);
             const float maxStart = std::min(50.0f, std::max(0.0f, curTrim - 5.0f));
-            nbundle::dsp::setParamPlain(apvts, NConv::params::kIrStart, std::clamp(normPct, 0.0f, maxStart));
+            plainVal = std::clamp(normPct, 0.0f, maxStart);
         }
         else
         {
             const float curStart = nbundle::dsp::loadFloat(apvts, NConv::params::kIrStart, 0.0f);
             const float minTrim = std::max(10.0f, curStart + 5.0f);
-            nbundle::dsp::setParamPlain(apvts, NConv::params::kIrTrim, std::clamp(normPct, minTrim, 100.0f));
+            plainVal = std::clamp(normPct, minTrim, 100.0f);
         }
     }
+    activeParam->setValueNotifyingHost(activeParam->convertTo0to1(plainVal));
     repaint();
 }
 
 void NConvOledDisplay::mouseUp(const juce::MouseEvent&)
 {
+    if (activeParam != nullptr)
+    {
+        activeParam->endChangeGesture();
+        activeParam = nullptr;
+    }
     activeHandle = 0;
 }
 
 void NConvOledDisplay::mouseDoubleClick(const juce::MouseEvent& e)
 {
     auto& apvts = processor.getState();
+    auto resetParam = [&](const char* pid, float plainDef)
+    {
+        if (auto* p = apvts.getParameter(pid))
+        {
+            p->beginChangeGesture();
+            p->setValueNotifyingHost(p->convertTo0to1(plainDef));
+            p->endChangeGesture();
+        }
+    };
+
     const int eqHit = hitTestEqHandle(e.position, true);
-    if (eqHit == 1)      nbundle::dsp::setParamPlain(apvts, NConv::params::kHpf, 60.0f);
-    else if (eqHit == 2) nbundle::dsp::setParamPlain(apvts, NConv::params::kLpf, 14000.0f);
-    else if (eqHit == 5) nbundle::dsp::setParamPlain(apvts, NConv::params::kEqLowGain, 0.0f);
-    else if (eqHit == 6) nbundle::dsp::setParamPlain(apvts, NConv::params::kEqMidGain, 0.0f);
-    else if (eqHit == 7) nbundle::dsp::setParamPlain(apvts, NConv::params::kEqHighGain, 0.0f);
+    if (eqHit == 1)      resetParam(NConv::params::kHpf, 60.0f);
+    else if (eqHit == 2) resetParam(NConv::params::kLpf, 14000.0f);
+    else if (eqHit == 5) resetParam(NConv::params::kEqLowGain, 0.0f);
+    else if (eqHit == 6) resetParam(NConv::params::kEqMidGain, 0.0f);
+    else if (eqHit == 7) resetParam(NConv::params::kEqHighGain, 0.0f);
     else
     {
         const auto irPlot = getIrPlotBox(latestMeters.effectivePreDelayMs);
@@ -308,9 +372,9 @@ void NConvOledDisplay::mouseDoubleClick(const juce::MouseEvent& e)
             const float startX  = irPlot.getX() + (irStart * 0.01f) * irPlot.getWidth();
             const float endX    = irPlot.getX() + (irTrim  * 0.01f) * irPlot.getWidth();
             if (std::abs(e.position.x - startX) < 12.0f)
-                nbundle::dsp::setParamPlain(apvts, NConv::params::kIrStart, 0.0f);
+                resetParam(NConv::params::kIrStart, 0.0f);
             else if (std::abs(e.position.x - endX) < 12.0f)
-                nbundle::dsp::setParamPlain(apvts, NConv::params::kIrTrim, 100.0f);
+                resetParam(NConv::params::kIrTrim, 100.0f);
         }
     }
     repaint();
@@ -322,10 +386,13 @@ void NConvOledDisplay::paint(juce::Graphics& g)
     const auto bounds = getLocalBounds().toFloat();
 
     // Recessed OLED panel
-    g.setColour(kSurfaceWell);
-    g.fillRoundedRectangle(bounds, 7.0f);
-    g.setColour(isFileDragOver ? kGold : kCardBorder);
-    g.drawRoundedRectangle(bounds.reduced(0.5f), 7.0f, isFileDragOver ? 2.0f : 1.0f);
+    drawOledFrame(g, bounds, isFileDragOver ? kGold : kGold, 7.0f);
+    if (isFileDragOver)
+    {
+        g.setColour(kGold);
+        g.drawRoundedRectangle(bounds.reduced(0.5f), 7.0f, 2.0f);
+    }
+    ensureEqModelCurrent();
 
     auto& apvts = processor.getState();
     const int   irBank       = nbundle::dsp::loadInt  (apvts, NConv::params::kIrBank, 1);
@@ -373,7 +440,7 @@ void NConvOledDisplay::paint(juce::Graphics& g)
         ? ("IR A+B: " + nameA + " + " + nameB + " (" + nbundle::fmtPct(irBlend) + ")")
         : (latestMeters.customIrActive ? ("CUSTOM IR: " + nameA) : ("IR BANK: " + nameA));
 
-    g.setFont(juce::Font(juce::FontOptions(10.5f, juce::Font::bold)));
+    g.setFont(makeMonoFont(9.5f, true));
     g.setColour((latestMeters.customIrActive || latestMeters.customIrBActive) ? kCyan : kGold);
     g.drawFittedText(irTitle, 14, 9, 340, 18, juce::Justification::centredLeft, 1);
 
@@ -589,7 +656,7 @@ void NConvOledDisplay::paint(juce::Graphics& g)
         {
             const float norm = static_cast<float>(i) / static_cast<float>(nPts - 1);
             const float freq = 20.0f * std::pow(1000.0f, norm);
-            const double mag = processor.getDsp().getColorEqMagnitude(freq, hpfHz, lpfHz, eqLowDb, eqMidDb, eqHighDb);
+            const double mag = cachedEqModel.magnitudeAt(freq);
             const float db = static_cast<float>(20.0 * std::log10(std::max(1.0e-4, mag)));
             const float px = eqBox.getX() + norm * eqBox.getWidth();
             const float py = dbToY(db, eqBox, kEqMinDb, kEqMaxDb);
@@ -610,8 +677,7 @@ void NConvOledDisplay::paint(juce::Graphics& g)
 
         g.setColour(kSky.withAlpha(0.16f));
         g.fillPath(eqFill);
-        g.setColour(kSky);
-        g.strokePath(eqPath, juce::PathStrokeType(1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        drawGlowingPath(g, eqPath, kSky, 1.8f, 0.22f);
 
         auto drawNodeAt = [&](float cx, float cy, juce::Colour col, bool active)
         {
@@ -624,7 +690,7 @@ void NConvOledDisplay::paint(juce::Graphics& g)
 
         auto curveY = [&](float freq) -> float
         {
-            const double mag = processor.getDsp().getColorEqMagnitude(freq, hpfHz, lpfHz, eqLowDb, eqMidDb, eqHighDb);
+            const double mag = cachedEqModel.magnitudeAt(freq);
             const float db = static_cast<float>(20.0 * std::log10(std::max(1.0e-4, mag)));
             return dbToY(db, eqBox, kEqMinDb, kEqMaxDb);
         };
@@ -1013,6 +1079,7 @@ void NConvAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
     scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
     const float s = kScales[static_cast<size_t>(scaleIndex)];
     setScaleFactor(s);
+    setSize(kBaseW, kBaseH);
     if (persist)
         nbundle::saveUiScale("nConv", s);
 }
@@ -1021,19 +1088,22 @@ void NConvAudioProcessorEditor::savePresetDialog()
 {
     fileChooser = std::make_unique<juce::FileChooser>(
         "Save nConv Preset", getUserPresetDir(), "*.xml");
+    juce::Component::SafePointer<NConvAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-        [this](const juce::FileChooser& fc)
+        [safeThis](const juce::FileChooser& fc)
         {
+            if (safeThis == nullptr)
+                return;
             auto file = fc.getResult();
             if (file != juce::File())
             {
                 if (!file.hasFileExtension(".xml"))
                     file = file.withFileExtension(".xml");
-                if (processor.savePresetToFile(file))
+                if (safeThis->processor.savePresetToFile(file))
                 {
-                    currentUserPresetPath = file.getFullPathName();
-                    updatePresetDisplay();
-                    if (presetBrowser) presetBrowser->refresh();
+                    safeThis->currentUserPresetPath = file.getFullPathName();
+                    safeThis->updatePresetDisplay();
+                    if (safeThis->presetBrowser) safeThis->presetBrowser->refresh();
                 }
             }
         });
@@ -1045,15 +1115,18 @@ void NConvAudioProcessorEditor::loadCustomIrDialog(bool slotB)
         slotB ? "Load Impulse Response Slot B (.wav / .aiff)" : "Load Impulse Response Slot A (.wav / .aiff)",
         juce::File::getSpecialLocation(juce::File::userDocumentsDirectory),
         "*.wav;*.aiff;*.aif");
+    juce::Component::SafePointer<NConvAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-        [this, slotB](const juce::FileChooser& fc)
+        [safeThis, slotB](const juce::FileChooser& fc)
         {
+            if (safeThis == nullptr)
+                return;
             auto file = fc.getResult();
             if (file.existsAsFile())
             {
                 juce::String err;
-                if (processor.loadCustomIr(file, err, slotB))
-                    refreshControlStates();
+                if (safeThis->processor.loadCustomIr(file, err, slotB))
+                    safeThis->refreshControlStates();
             }
         });
 }
@@ -1108,7 +1181,50 @@ void NConvAudioProcessorEditor::timerCallback()
                           currentMeters.outLDb, currentMeters.outRDb,
                           currentMeters.duckGrDb, true);
     refreshControlStates();
-    repaint();
+
+    // Only repaint lower readout cards when displayed values or IR status actually change
+    uint64_t hash = 14695981039346656037ULL;
+    auto mixVal = [&](double v) {
+        const auto bits = static_cast<uint64_t>(std::llround(v * 1000.0));
+        hash ^= bits;
+        hash *= 1099511628211ULL;
+    };
+    auto& apvts = processor.getState();
+    mixVal(nbundle::dsp::loadInt(apvts, NConv::params::kIrBank, 1));
+    mixVal(nbundle::dsp::loadInt(apvts, NConv::params::kIrBankB, 2));
+    mixVal(currentMeters.irLengthMs);
+    mixVal(currentMeters.customIrActive ? 1.0 : 0.0);
+    mixVal(currentMeters.customIrBActive ? 1.0 : 0.0);
+    mixVal(currentMeters.trueStereoActive ? 1.0 : 0.0);
+    mixVal(static_cast<double>(processor.getDsp().getCustomIrName(false).hashCode64()));
+    mixVal(static_cast<double>(processor.getDsp().getCustomIrName(true).hashCode64()));
+    mixVal(preDelaySlider.getValue());
+    mixVal(preDelaySyncBtn.getToggleState() ? 1.0 : 0.0);
+    mixVal(preDelayDivBox.getSelectedItemIndex());
+    mixVal(irStartSlider.getValue());
+    mixVal(irTrimSlider.getValue());
+    mixVal(irAttackSlider.getValue());
+    mixVal(irStretchSlider.getValue());
+    mixVal(decaySlider.getValue());
+    mixVal(irBlendSlider.getValue());
+    mixVal(hpfSlider.getValue());
+    mixVal(eqLowSlider.getValue());
+    mixVal(eqMidSlider.getValue());
+    mixVal(eqHighSlider.getValue());
+    mixVal(lpfSlider.getValue());
+    mixVal(widthSlider.getValue());
+    mixVal(tailModSlider.getValue());
+    mixVal(duckSlider.getValue());
+    mixVal(extScBtn.getToggleState() ? 1.0 : 0.0);
+    mixVal(mixSlider.getValue());
+    mixVal(killDryBtn.getToggleState() ? 1.0 : 0.0);
+    mixVal(outputSlider.getValue());
+
+    if (hash != lastReadoutHash)
+    {
+        lastReadoutHash = hash;
+        repaint(0, 272, kBaseW, kBaseH - 272);
+    }
 }
 
 void NConvAudioProcessorEditor::resized()

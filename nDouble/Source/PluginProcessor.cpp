@@ -8,6 +8,7 @@ NDoubleAudioProcessor::NDoubleAudioProcessor()
       apvts(*this, &undoManager, "PARAMETERS", NDouble::params::createParameterLayout())
 {
     NDouble::presets::applyPreset(apvts, 0);
+    dsp.bindParameters(apvts);
     slotAState = apvts.copyState();
     slotBState = apvts.copyState();
 }
@@ -17,6 +18,7 @@ void NDoubleAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock
     activeSampleRate = std::max(8000.0, sampleRate);
     dsp.prepare(activeSampleRate, samplesPerBlock);
     safetyGuard.prepare(activeSampleRate);
+    latencyReporter.reportImmediate(dsp.getLatencySamples());
 }
 
 void NDoubleAudioProcessor::releaseResources()
@@ -39,6 +41,9 @@ bool NDoubleAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) c
 void NDoubleAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
     juce::ScopedNoDenormals noDenormals;
+    if (getTotalNumInputChannels() < 2 && buffer.getNumChannels() >= 2)
+        buffer.copyFrom(1, 0, buffer, 0, 0, buffer.getNumSamples());
+
     double hostBpm = 120.0;
     if (auto* ph = getPlayHead())
     {
@@ -52,6 +57,7 @@ void NDoubleAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
         }
     }
     dsp.process(buffer, apvts, hostBpm);
+    latencyReporter.report(dsp.getLatencySamples());
     safetyGuard.process(buffer);
 }
 

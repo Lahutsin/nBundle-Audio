@@ -7,7 +7,7 @@
 ## Highlights
 
 - **5 Authentic Delay Modes & 6 Routing Topologies**:
-  - **`TAPE`** — Warm ADAA1 `tanh` saturation with asymmetric tape bias, HF head rolloff, capstan pitch-glide, and organic wow/flutter
+  - **`TAPE`** — Warm ADAA1 `tanh` saturation with asymmetric tape bias, HF head rolloff, capstan pitch-glide, and organic multi-component wow/flutter
   - **`BBD`** — Darker bucket-brigade clock rolloff (`4.8 kHz`), warm compander-style saturation, and quadrature chorus shimmer
   - **`DIGITAL`** — Crystal-clear studio stereo delay with sample-accurate timing
   - **`PING-PONG`** / **`DUAL`** — Alternating stereo ping-pong and independent dual-line stereo delay
@@ -20,27 +20,27 @@
   - **`LIVE REV`**, **`IN: FULL / TRANS / BODY`** (transient/sustain send splitter), and bipolar **`TAP WARP`** (`-100..+100%` bouncing-ball / accelerando-ritardando multi-tap curve)
   - Bipolar **`OFFSET / SWING`** (`-20..+20%`) and 5 **Multi-Tap** rhythmic patterns (`SINGLE`, `3-TAP`, `4-TAP`, `GOLDEN`, `CASCADE`)
 - **Looper & One-Shot Sampler (`LOOPER & SAMPLER` Strip)**:
-  - **`FREEZE`** captures the delay memory into a live stereo loop with OLED waveform display, interactive **draggable `S / E` Trim handles** (with zero-crossing snap), and **`Shift + Drag` WAV export directly to your DAW**
+  - **`FREEZE`** captures the delay memory into a wait-free double-buffered live stereo loop with click-free **3.5 ms raised-cosine loop splice**, OLED waveform display, interactive **draggable `S / E` Trim handles** (with host automation gestures and zero-crossing snap), and **`Shift + Drag` WAV export directly to your DAW**
   - **`THROW` + `SEND`** (momentary input send gate for instant vocal throws) and **`BRAKE`** (tape-stop deceleration)
   - **`PITCH`** (`-12..+12 st`), **`TUNE`** (`-100..+100 ct`), **`SNAP`** (tape glide vs semitone steps), tuning strobe indicator, and click-free **`REV`** (reverse playback)
-  - **`TRIG PAD`** (`LAYER / SOLO`, `PAD GAIN`, `FX` send into live delay) — triggers the trimmed slice as a one-shot even after releasing Freeze, playable chromatically via **MIDI C2–C4** (plus Sustain Pedal **CC64** as Freeze footswitch)
-  - **`MUTE`** silent punch-in overdub during Freeze, **`CUT REL`** (instant cut vs fade overwrite on release), **`GRID`** gesture quantization (`1/4`, `1/8`, `1/16`, `1/8T`), and **`LOAD / SAVE WAV`** loop file I/O
+  - **`TRIG PAD`** (`LAYER / SOLO`, `PAD GAIN`, `FX` send into live delay) — triggers the trimmed slice as a one-shot even after releasing Freeze, playable chromatically via **MIDI C2–C4** (plus Sustain Pedal **CC64** as Freeze footswitch, handled via lock-free MIDI overrides + `AsyncUpdater` with zero RT APVTS writes)
+  - **`MUTE`** silent punch-in overdub during Freeze, **`CUT REL`** (instant cut vs fade overwrite on release), **`GRID`** gesture quantization (`1/4`, `1/8`, `1/16`, `1/8T`), O(1) `fastClear()`, and epoch-gated **`LOAD / SAVE WAV`** loop file I/O
 - **Feedback, Tone & Phase**:
-  - Linkable or independent **`FEEDBACK L / R`** (`0..110%`) with dynamic self-oscillation warning & soft-limiter safety, **`CROSS FB`**, **`DRIVE`** (`ADAA1 tanh`), resonant **`HPF` / `LPF`** (`FILTER RESONANCE Q 0.50–4.50`), **`DIFFUSE`** (4-stage Schroeder allpass), and **`PITCH / FREQ FB`** (`+12 ST`, `-12 ST`, `+7 ST`, `DETUNE`, `FREQ +Hz`, `FREQ -Hz`, `FREQ WIDE` Hilbert frequency shifter)
+  - Linkable or independent **`FEEDBACK L / R`** (`0..110%`) with dynamic self-oscillation warning & soft-limiter safety, **`CROSS FB`**, **`DRIVE`** (`ADAA1 tanh`), resonant **`HPF` / `LPF`** (`FILTER RESONANCE Q 0.50–4.50`), **`DIFFUSE`** (4-stage Schroeder allpass), and **`PITCH / FREQ FB`** (`+12 ST`, `-12 ST`, `+7 ST`, `DETUNE`, `FREQ +Hz`, `FREQ -Hz`, `FREQ WIDE` bilinear SR-scaled `HilbertFreqShifter`)
   - **`CLEAN 1ST`** — applies feedback filters/saturation only to recirculated repeats, leaving the first echo clean
   - **`PHASE INV`** (`NORM`, `INV IN`, `INV L`, `INV R`) for phase alignment and tunable comb filtering
 - **VCO Modulation, Ducking & Output Mixer**:
   - 4-waveform **`VCO`** (`SINE`, `TRI`, `RAMP`, `SQR`) with **`VCO SYNC`** (transport phase lock) and audio-rate range (`0.05..256 Hz`), modulating both live delay and frozen loops
-  - Built-in **`DUCKING`** (`Duck`, `Threshold`, `Release`), **`ENV -> LPF`** (dynamic envelope-driven feedback filter sweep), and **`EXT SC`** selectable between **`SC: DUCK`** and **`SC: AUX`** (injects external sidechain audio directly into the delay input)
-  - Per-tap **`PAN L / R`**, output fader-pull **`MUTE L / R`**, **`M/S`** matrix, **`WIDTH`**, **`MIX`**, **`OUTPUT`**, **`KILL DRY`**, **`MIX LOCK`**, **`TAIL`** (Keep-Running vs Clear-Buffer bypass), **Hover Audition** (`Cmd+Opt` hover), live bottom **Help Strip**, `A/B` compare, `UNDO / REDO`, and `75% – 150%` UI scaling
+  - Built-in **`DUCKING`** (`Duck`, `Threshold`, `Release`), **`ENV -> LPF`** (16-sample TPT SVF dynamic envelope-driven feedback filter sweep), and **`EXT SC`** selectable between **`SC: DUCK`** and **`SC: AUX`** (injects external sidechain audio directly into the delay input)
+  - Per-tap **`PAN L / R`**, output fader-pull **`MUTE L / R`**, **`M/S`** matrix, **`WIDTH`**, **`MIX`**, **`OUTPUT`**, **`KILL DRY`**, **`MIX LOCK`**, **`TAIL`** (Keep-Running vs Clear-Buffer bypass), **Hover Audition** (`Cmd+Opt` hover), live bottom **Help Strip**, tactile `nbundle::LookAndFeel`, `TooltipWindow`, IEC `MeterBridge` v2, `SafePointer` async dialogs, `A/B` compare, order-fixed `UndoManager` `UNDO / REDO`, `CachedParam` zero-lookup RT audio, native **Mono-in → Stereo-out** bus handling, and `75% – 150%` UI scaling
 - **34 Curated Factory Presets**:
-  - Organized across 6 categories (`Vocals`, `Tape & Vintage`, `Rhythmic`, `Ambient & Dub`, `Clock & Looper`, `Creative & FX`) with searchable overlay Preset Browser and `.ndelaypreset` save/import support.
+  - Organized across 6 categories (`Vocals`, `Tape & Vintage`, `Rhythmic`, `Ambient & Dub`, `Clock & Looper`, `Creative & FX`) with searchable in-overlay `PresetBrowser` (including inline rename) and `.ndelaypreset` save/import support.
 
 ## Project Layout
 
-- `JUCE/` — CMake project (`nDelay` VST3/AU/CLAP + `nDelayAnalysis` offline DSP harness)
+- `JUCE/` — CMake project (`nDelay` VST3/AU + guarded optional CLAP + `nDelayAnalysis` offline DSP harness)
 - `JUCE/Source/` — DSP engine (`NDelayProcessor.*`), parameters (`Parameters.h`), processor (`PluginProcessor.*`), UI (`PluginEditor.*`), embedded presets (`PresetLibrary.h`)
-- `JUCE/Analysis/` — 20-gate offline DSP verification suite & 2x UI screenshot renderer (`AnalysisMain.cpp`)
+- `JUCE/Analysis/` — 24-gate offline DSP verification suite & 2x UI screenshot renderer (`AnalysisMain.cpp`)
 
 ## Build
 
@@ -58,3 +58,5 @@ cmake --build /Volumes/DATA/Coding/nBundle-Audio/nDelay/JUCE/build --config Rele
 ./JUCE/build/nDelayAnalysis_artefacts/Release/nDelayAnalysis
 ./JUCE/build/nDelayAnalysis_artefacts/Release/nDelayAnalysis --screenshot docs/Plugin.png
 ```
+
+- **Latest Verified Result (`nDelayAnalysis`)**: **24/24 PASS**, **`0.59%` CPU**.

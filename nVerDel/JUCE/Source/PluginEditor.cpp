@@ -103,6 +103,27 @@ float VerDelOledDisplay::dbToY(float db, juce::Rectangle<float> plot, float minD
     return plot.getBottom() - norm * plot.getHeight();
 }
 
+void VerDelOledDisplay::ensureColorEqCurrent() const noexcept
+{
+    auto& apvts = processor.getState();
+    const int colorMode = nbundle::dsp::loadInt(apvts, NVerDel::params::kColorMode, 1);
+    const float revHpf  = nbundle::dsp::loadFloat(apvts, NVerDel::params::kRevHpf, 80.0f);
+    const float revLpf  = nbundle::dsp::loadFloat(apvts, NVerDel::params::kRevLpf, 12000.0f);
+    const double curSr  = processor.getActiveSampleRate();
+
+    if (colorMode != cachedColorMode
+        || std::abs(revHpf - cachedRevHpf) > 0.05f
+        || std::abs(revLpf - cachedRevLpf) > 0.05f
+        || std::abs(curSr - cachedSr) > 1.0)
+    {
+        cachedColorEq.configure(curSr, colorMode, revHpf, revLpf);
+        cachedColorMode = colorMode;
+        cachedRevHpf = revHpf;
+        cachedRevLpf = revLpf;
+        cachedSr = curSr;
+    }
+}
+
 void VerDelOledDisplay::mouseMove(const juce::MouseEvent& e)
 {
     const auto eqBox = getEqBox();
@@ -118,14 +139,13 @@ void VerDelOledDisplay::mouseMove(const juce::MouseEvent& e)
         return;
     }
 
-    auto& apvts = processor.getState();
-    const int colorMode = nbundle::dsp::loadInt(apvts, NVerDel::params::kColorMode, 1);
-    const float revHpf = nbundle::dsp::loadFloat(apvts, NVerDel::params::kRevHpf, 80.0f);
-    const float revLpf = nbundle::dsp::loadFloat(apvts, NVerDel::params::kRevLpf, 12000.0f);
+    ensureColorEqCurrent();
+    const float revHpf = cachedRevHpf;
+    const float revLpf = cachedRevLpf;
 
     auto ptFor = [&](float freq) -> juce::Point<float>
     {
-        const double mag = processor.getDsp().getColorEqMagnitude(freq, colorMode, revHpf, revLpf);
+        const double mag = cachedColorEq.magnitudeAt(freq);
         const float db = static_cast<float>(20.0 * std::log10(std::max(1.0e-4, mag)));
         return { freqToX(freq, eqBox), dbToY(db, eqBox, -18.0f, 6.0f) };
     };
@@ -168,26 +188,34 @@ void VerDelOledDisplay::mouseDown(const juce::MouseEvent& e)
 
     activeEqHandle = (std::abs(e.position.x - hpfX) <= std::abs(e.position.x - lpfX)) ? 1 : 2;
     hoverEqHandle = activeEqHandle;
+    const char* paramId = (activeEqHandle == 1) ? NVerDel::params::kRevHpf : NVerDel::params::kRevLpf;
+    activeEqParam = apvts.getParameter(paramId);
+    if (activeEqParam != nullptr)
+        activeEqParam->beginChangeGesture();
     mouseDrag(e);
 }
 
 void VerDelOledDisplay::mouseDrag(const juce::MouseEvent& e)
 {
-    if (activeEqHandle == 0)
+    if (activeEqHandle == 0 || activeEqParam == nullptr)
         return;
 
     const auto eqBox = getEqBox();
     const float freq = xToFreq(e.position.x, eqBox);
-    auto& st = processor.getState();
-    if (activeEqHandle == 1)
-        nbundle::dsp::setParamPlain(st, NVerDel::params::kRevHpf, std::clamp(freq, 20.0f, 800.0f));
-    else if (activeEqHandle == 2)
-        nbundle::dsp::setParamPlain(st, NVerDel::params::kRevLpf, std::clamp(freq, 1000.0f, 20000.0f));
+    const float clamped = (activeEqHandle == 1)
+        ? std::clamp(freq, 20.0f, 800.0f)
+        : std::clamp(freq, 1000.0f, 20000.0f);
+    activeEqParam->setValueNotifyingHost(activeEqParam->convertTo0to1(clamped));
     repaint();
 }
 
 void VerDelOledDisplay::mouseUp(const juce::MouseEvent&)
 {
+    if (activeEqParam != nullptr)
+    {
+        activeEqParam->endChangeGesture();
+        activeEqParam = nullptr;
+    }
     activeEqHandle = 0;
     repaint();
 }
@@ -198,10 +226,8 @@ void VerDelOledDisplay::paint(juce::Graphics& g)
     const auto bounds = getLocalBounds().toFloat();
 
     // Recessed OLED well
-    g.setColour(kSurfaceWell);
-    g.fillRoundedRectangle(bounds, 7.0f);
-    g.setColour(kCardBorder);
-    g.drawRoundedRectangle(bounds.reduced(0.5f), 7.0f, 1.0f);
+    drawOledFrame(g, bounds, kGold, 7.0f);
+    ensureColorEqCurrent();
 
     // Header strip separator
     g.setColour(kCardBorder.withAlpha(0.75f));
@@ -231,7 +257,7 @@ void VerDelOledDisplay::paint(juce::Graphics& g)
                                    + "  |  ECHO: " + echoName
                                    + " (" + nbundle::fmtMs(latestMeters.activeDelayMs) + ")"
                                    + (freezeOn ? "  |  FROZEN" : "");
-        g.setFont(juce::Font(juce::FontOptions(10.5f, juce::Font::bold)));
+        g.setFont(makeMonoFont(9.5f, true));
         g.setColour(freezeOn ? kCyan : kTextMain);
         g.drawFittedText(summary, 154, 7, getWidth() - 442, 22, juce::Justification::centredLeft, 1, 0.8f);
     }
@@ -449,20 +475,19 @@ void VerDelOledDisplay::paint(juce::Graphics& g)
         {
             const float u = static_cast<float>(i) / static_cast<float>(eqSteps);
             const double freq = 20.0 * std::pow(1000.0, static_cast<double>(u));
-            const double mag = processor.getDsp().getColorEqMagnitude(freq, colorMode, revHpf, revLpf);
+            const double mag = cachedColorEq.magnitudeAt(freq);
             const float db = static_cast<float>(20.0 * std::log10(std::max(1.0e-4, mag)));
             const float x = freqToX(static_cast<float>(freq), eqBox);
             const float y = dbToY(db, eqBox, -18.0f, 6.0f);
             if (i == 0) eqPath.startNewSubPath(x, y);
             else        eqPath.lineTo(x, y);
         }
-        g.setColour(kEmerald.withAlpha(0.9f));
-        g.strokePath(eqPath, juce::PathStrokeType(1.8f));
+        drawGlowingPath(g, eqPath, kEmerald.withAlpha(0.92f), 1.8f, 0.22f);
 
         // Interactive HPF / LPF draggable handles
         auto drawEqHandle = [&](float freq, int handleId, const juce::Colour& col)
         {
-            const double mag = processor.getDsp().getColorEqMagnitude(freq, colorMode, revHpf, revLpf);
+            const double mag = cachedColorEq.magnitudeAt(freq);
             const float db = static_cast<float>(20.0 * std::log10(std::max(1.0e-4, mag)));
             const float hx = freqToX(freq, eqBox);
             const float hy = dbToY(db, eqBox, -18.0f, 6.0f);
@@ -909,19 +934,22 @@ void NVerDelAudioProcessorEditor::savePresetDialog()
 {
     fileChooser = std::make_unique<juce::FileChooser>(
         "Save nVerDel Preset", getUserPresetDir(), "*.xml");
+    juce::Component::SafePointer<NVerDelAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-        [this](const juce::FileChooser& fc)
+        [safeThis](const juce::FileChooser& fc)
         {
+            if (safeThis == nullptr)
+                return;
             auto file = fc.getResult();
             if (file != juce::File())
             {
                 if (!file.hasFileExtension(".xml"))
                     file = file.withFileExtension(".xml");
-                if (processor.savePresetToFile(file))
+                if (safeThis->processor.savePresetToFile(file))
                 {
-                    currentUserPresetPath = file.getFullPathName();
-                    updatePresetDisplay();
-                    if (presetBrowser) presetBrowser->refresh();
+                    safeThis->currentUserPresetPath = file.getFullPathName();
+                    safeThis->updatePresetDisplay();
+                    if (safeThis->presetBrowser) safeThis->presetBrowser->refresh();
                 }
             }
         });
@@ -1019,7 +1047,53 @@ void NVerDelAudioProcessorEditor::timerCallback()
                           currentMeters.outLDb, currentMeters.outRDb,
                           currentMeters.duckGrDb, true);
     refreshControlStates();
-    repaint();
+
+    // Only repaint bottom readout cards when a displayed parameter value or mode actually changes
+    uint64_t hash = 14695981039346656037ULL;
+    auto mixVal = [&](double v) {
+        const auto bits = static_cast<uint64_t>(std::llround(v * 1000.0));
+        hash ^= bits;
+        hash *= 1099511628211ULL;
+    };
+    mixVal(revDecaySlider.getValue());
+    mixVal(revPreDelaySlider.getValue());
+    mixVal(revPreSyncBtn.getToggleState() ? 1.0 : 0.0);
+    mixVal(revPreSyncDivBox.getSelectedItemIndex());
+    mixVal(revSizeSlider.getValue());
+    mixVal(revModRateSlider.getValue());
+    mixVal(revModDepthSlider.getValue());
+    mixVal(revDiffusionSlider.getValue());
+    mixVal(revHpfSlider.getValue());
+    mixVal(revLpfSlider.getValue());
+    mixVal(revShimmerSlider.getValue());
+    mixVal(revLevelSlider.getValue());
+    mixVal(echoDelaySlider.getValue());
+    mixVal(echoSyncBtn.getToggleState() ? 1.0 : 0.0);
+    mixVal(echoSyncDivBox.getSelectedItemIndex());
+    mixVal(echoSyncDivRBox.getSelectedItemIndex());
+    mixVal(nbundle::dsp::loadInt(processor.getState(), NVerDel::params::kEchoMode, 0));
+    mixVal(echoFeedbackSlider.getValue());
+    mixVal(echoSpreadSlider.getValue());
+    mixVal(echoOffsetSlider.getValue());
+    mixVal(echoDriveDetuneSlider.getValue());
+    mixVal(echoHpfSlider.getValue());
+    mixVal(echoLpfSlider.getValue());
+    mixVal(echoLevelSlider.getValue());
+    mixVal(widthSlider.getValue());
+    mixVal(duckSlider.getValue());
+    mixVal(duckReleaseSlider.getValue());
+    mixVal(duckHpfSlider.getValue());
+    mixVal(duckLpfSlider.getValue());
+    mixVal(crossSendSlider.getValue());
+    mixVal(mixSlider.getValue());
+    mixVal(outputSlider.getValue());
+    mixVal(killDryBtn.getToggleState() ? 1.0 : 0.0);
+
+    if (hash != lastReadoutHash)
+    {
+        lastReadoutHash = hash;
+        repaint(0, 264, kBaseW, kBaseH - 264);
+    }
 }
 
 void NVerDelAudioProcessorEditor::resized()

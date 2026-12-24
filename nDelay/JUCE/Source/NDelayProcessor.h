@@ -88,22 +88,36 @@ public:
     void prepare(double sampleRate, double maxDelaySeconds = 16.5);
     void reset() noexcept;
 
+    // O(1) audio-thread-safe clear without memsetting 24-32 MB of delay RAM
+    inline void fastClear() noexcept
+    {
+        validSamples = 0;
+    }
+
+    inline float sampleAtRingIndex(int idx, int age) const noexcept
+    {
+        return (age >= 0 && age < validSamples) ? buffer[static_cast<size_t>(idx)] : 0.0f;
+    }
+
     inline float read(float delaySamples) const noexcept
     {
+        if (validSamples == 0)
+            return 0.0f;
         const float clamped = juce::jlimit(2.0f, maxDelaySamples, delaySamples);
-        const float readPos = static_cast<float>(writePos) - clamped;
-        const float floorPos = std::floor(readPos);
-        const float frac = readPos - floorPos;
+        const int dInt = static_cast<int>(clamped);
+        const float frac = clamped - static_cast<float>(dInt);
 
-        const int i1 = static_cast<int>(floorPos) & mask;
-        const int i0 = (i1 - 1) & mask;
-        const int i2 = (i1 + 1) & mask;
-        const int i3 = (i1 + 2) & mask;
+        // writePos - 1 is age 0 (most recently written sample), so writePos - dInt is age (dInt - 1)
+        const int age1 = dInt - 1;
+        const int i1 = (writePos - dInt) & mask;
+        const int i0 = (i1 + 1) & mask;
+        const int i2 = (i1 - 1) & mask;
+        const int i3 = (i1 - 2) & mask;
 
-        const float y0 = buffer[static_cast<size_t>(i0)];
-        const float y1 = buffer[static_cast<size_t>(i1)];
-        const float y2 = buffer[static_cast<size_t>(i2)];
-        const float y3 = buffer[static_cast<size_t>(i3)];
+        const float y0 = sampleAtRingIndex(i0, age1 - 1);
+        const float y1 = sampleAtRingIndex(i1, age1);
+        const float y2 = sampleAtRingIndex(i2, age1 + 1);
+        const float y3 = sampleAtRingIndex(i3, age1 + 2);
 
         // 4-point, 3rd-order Hermite interpolation
         const float c0 = y1;
@@ -117,18 +131,20 @@ public:
     {
         buffer[static_cast<size_t>(writePos)] = sample;
         writePos = (writePos + 1) & mask;
+        if (validSamples <= mask)
+            ++validSamples;
     }
 
-    // Copy the most recent `numSamples` from ring buffer in chronological order into `dst`.
-    void copyRecent(float* dst, int numSamples) const noexcept
+    inline float readRawAtPos(int ringIndex) const noexcept
     {
-        if (buffer.empty() || numSamples <= 0)
-            return;
-        const int n = std::min(numSamples, static_cast<int>(buffer.size()) - 4);
-        int start = (writePos - n) & mask;
-        for (int i = 0; i < n; ++i)
-            dst[i] = buffer[static_cast<size_t>((start + i) & mask)];
+        if (buffer.empty() || validSamples == 0)
+            return 0.0f;
+        const int age = (writePos - 1 - ringIndex) & mask;
+        return (age < validSamples) ? buffer[static_cast<size_t>(ringIndex & mask)] : 0.0f;
     }
+
+    int getWritePos() const noexcept { return writePos; }
+    int getMask() const noexcept { return mask; }
 
     float getMaxDelaySamples() const noexcept { return maxDelaySamples; }
 
@@ -136,6 +152,7 @@ private:
     std::vector<float> buffer;
     int mask { 0 };
     int writePos { 0 };
+    int validSamples { 0 };
     float maxDelaySamples { 2.0f };
 };
 
@@ -311,12 +328,28 @@ private:
 };
 
 // 12-pole allpass Hilbert pair for clean Bode-style frequency shifting in the feedback loop.
+// Pole radii are bilinearly scaled with sample rate so the 90-deg Hilbert band tracks 44.1-192 kHz accurately.
 class HilbertFreqShifter
 {
 public:
     void prepare(double sr) noexcept
     {
         sampleRate = std::max(8000.0, sr);
+        static constexpr std::array<double, 4> refA { 0.6923878, 0.9360654322959, 0.9882295226860, 0.9987488452737 };
+        static constexpr std::array<double, 4> refB { 0.4021921162426, 0.8561710882420, 0.9722909545651, 0.9952884791278 };
+        const double srScale = 48000.0 / sampleRate;
+        auto scalePoleSq = [srScale](double aRef) noexcept -> float {
+            const double pRef = aRef * aRef;
+            const double kRef = (1.0 - pRef) / (1.0 + pRef);
+            const double kNew = kRef * srScale;
+            const double pNew = (1.0 - kNew) / (1.0 + kNew);
+            return static_cast<float>(std::clamp(pNew, 0.02, 0.99992));
+        };
+        for (size_t i = 0; i < 4; ++i)
+        {
+            coeffA2[i] = scalePoleSq(refA[i]);
+            coeffB2[i] = scalePoleSq(refB[i]);
+        }
         reset();
     }
 
@@ -330,17 +363,13 @@ public:
 
     inline float process(float x, float shiftHz) noexcept
     {
-        // Classic 4+4 pole Hilbert allpass coefficients (accurate 90 deg phase split 20 Hz - 18 kHz)
-        static constexpr std::array<float, 4> cA { 0.6923878f, 0.9360654322959f, 0.9882295226860f, 0.9987488452737f };
-        static constexpr std::array<float, 4> cB { 0.4021921162426f, 0.8561710882420f, 0.9722909545651f, 0.9952884791278f };
-
         float a = x;
         for (size_t i = 0; i < 4; ++i)
-            a = stA[i].process(a, cA[i]);
+            a = stA[i].processSq(a, coeffA2[i]);
 
         float b = x;
         for (size_t i = 0; i < 4; ++i)
-            b = stB[i].process(b, cB[i]);
+            b = stB[i].processSq(b, coeffB2[i]);
 
         const float bDelayed = prevB;
         prevB = b;
@@ -358,15 +387,17 @@ private:
     struct Ap2
     {
         float x1 { 0.0f }, x2 { 0.0f }, y1 { 0.0f }, y2 { 0.0f };
-        inline float process(float x, float a) noexcept
+        inline float processSq(float x, float a2) noexcept
         {
-            const float y = a * a * (x - y2) + x2;
+            const float y = a2 * (x - y2) + x2;
             x2 = x1; x1 = x;
             y2 = y1; y1 = y;
             return y;
         }
     };
     std::array<Ap2, 4> stA {}, stB {};
+    std::array<float, 4> coeffA2 { 0.479401f, 0.876218f, 0.976598f, 0.997499f };
+    std::array<float, 4> coeffB2 { 0.161758f, 0.733029f, 0.945350f, 0.990599f };
     float prevB { 0.0f };
     double sampleRate { 48000.0 };
     double oscPhase { 0.0 };
@@ -427,6 +458,10 @@ public:
 
     // One-shot TRIG pad & WAV Loop I/O (thread-safe)
     void triggerPad() noexcept;
+    void setMidiPitchOverride(float st) noexcept { midiPitchVal.store(st, std::memory_order_relaxed); midiPitchOverride.store(true, std::memory_order_release); }
+    void clearMidiPitchOverride() noexcept { midiPitchOverride.store(false, std::memory_order_release); }
+    void toggleMidiFreezeOverride() noexcept { midiFreezeToggles.fetch_add(1, std::memory_order_acq_rel); }
+    void clearMidiFreezeOverride() noexcept { midiFreezeToggles.store(0, std::memory_order_release); }
     void copyLoopWaveform(std::array<float, kWaveformBins>& dst) const noexcept;
     bool exportLoopToBuffer(juce::AudioBuffer<float>& outBuf, double& outSampleRate,
                             bool trimmedOnly, float trimStartNorm, float trimEndNorm) const;
@@ -436,12 +471,43 @@ public:
     float snapTrimToZeroCrossing(float normPos) const noexcept;
 
 private:
+    struct CachedParams
+    {
+        const juce::AudioProcessorValueTreeState* boundApvts { nullptr };
+        nbundle::dsp::CachedParam power, bypassKeep, mode, pingPong, sync, link, freeze;
+        nbundle::dsp::CachedParam timeMode, tapPattern, pitchFb, msMode, liveRev, sendShape;
+        nbundle::dsp::CachedParam throwMode, throwHold, tapeBrake, tapWarp, filterQ, envToLpf;
+        nbundle::dsp::CachedParam multiply, delayAdjust, primeSteps, routingAlgo, fbLink, feedback, fbR;
+        nbundle::dsp::CachedParam cleanFirstTap, phaseInv, modShape, modSync, modDiv, extScMode;
+        nbundle::dsp::CachedParam panL, panR, muteL, muteR;
+        nbundle::dsp::CachedParam loopMute, loopRev, loopPitch, loopTune, loopSnap;
+        nbundle::dsp::CachedParam loopTrimStart, loopTrimEnd, loopCutRel, trigSolo, trigFx, trigGain;
+        nbundle::dsp::CachedParam gridLock, gridDiv;
+        nbundle::dsp::CachedParam timeL, timeR, divL, divR, offset;
+        nbundle::dsp::CachedParam crossFb, drive, hpf, lpf, diffusion, modRate, modDepth;
+        nbundle::dsp::CachedParam duck, duckThr, duckRel, extSc, width, mix, output, killDry;
+
+        void ensureBound(juce::AudioProcessorValueTreeState& apvts) noexcept;
+    };
+    CachedParams cachedParams;
+
+    struct LoopSlot
+    {
+        std::vector<float> L;
+        std::vector<float> R;
+        int len { 0 };
+        int captureMultIdx { 0 };
+        bool hasAudio { false };
+    };
+
     static float toDb(float linear) noexcept;
     static float safetySoftLimit(float x) noexcept;
     static float evalVcoShape(double phaseRad, int shape) noexcept;
 
-    void captureLoopFromDelay(int lengthSamples, int multIdxAtCapture) noexcept;
-    void rebuildWaveformSummary() noexcept;
+    void startIncrementalCapture(int lengthSamples, int multIdxAtCapture) noexcept;
+    void advanceIncrementalCapture(int maxSamplesToCopy) noexcept;
+    void publishWaveformFromSlot(const LoopSlot& slot) noexcept;
+    float readActiveLoopSample(bool isRight, double pos) const noexcept;
     float readLoopHermite(const std::vector<float>& buf, int len, double pos) const noexcept;
 
     double sampleRate { 48000.0 };
@@ -526,10 +592,30 @@ private:
     float freezeTargetRms { 0.25f };
     float freezeStabGain  { 1.0f };
 
-    // Looper & One-Shot Sampler memory
-    mutable std::mutex loopMutex;
-    std::vector<float> loopBufL;
-    std::vector<float> loopBufR;
+    // Double-buffered wait-free Looper & One-Shot Sampler memory (zero audio-thread mutexes/stalls)
+    std::array<LoopSlot, 2> captureSlots;
+    std::atomic<int> publishedCaptureIdx { -1 };
+    mutable std::atomic<int> uiPinnedCaptureIdx { -1 };
+
+    // Incremental RT freeze capture state (copies max 16384 samples/block -> zero audio stall!)
+    bool captureInProgress { false };
+    int  captureTargetSlot { 0 };
+    int  captureRingStart  { 0 };
+    int  captureTotalLen   { 0 };
+    int  captureCopied     { 0 };
+    int  captureMultIdxPending { 0 };
+    float captureMaxAbs    { 0.0f };
+
+    // Lock-free message-thread WAV import handoff + deferred off-thread deallocation
+    mutable std::mutex importMutex;
+    std::vector<std::unique_ptr<LoopSlot>> ownedImports;
+    std::atomic<LoopSlot*> pendingImport { nullptr };
+    std::atomic<const LoopSlot*> activeImport { nullptr };
+    std::atomic<bool> activeIsImport { false };
+    std::atomic<uint64_t> rtProcessEpoch { 0 };
+    uint64_t lastImportRetiredEpoch { 0 };
+
+    // Audio-thread active loop metadata
     int   loopLenSamples      { 0 };
     int   loopCaptureMultIdx  { 0 };
     bool  loopHasAudio        { false };
@@ -538,8 +624,12 @@ private:
     bool  pendingFreezeState  { false };
     bool  pendingMuteState    { false };
     double loopPlayPos        { 0.0 };
-    int    loopOverdubWrite   { 0 };
     float  loopFadeEnv        { 0.0f };
+
+    // MIDI RT overrides (lock-free, synced to APVTS on message thread)
+    std::atomic<bool>  midiPitchOverride { false };
+    std::atomic<float> midiPitchVal      { 0.0f };
+    std::atomic<int>   midiFreezeToggles { 0 };
 
     // One-shot TRIG pad playback state
     std::atomic<bool> trigRequested { false };
@@ -548,13 +638,16 @@ private:
     double trigPlayPos    { 0.0 };
     float  trigFadeEnv    { 0.0f };
 
-    // Cached waveform summary for OLED
-    std::array<float, kWaveformBins> waveformBins {};
+    // Lock-free atomic waveform summary for OLED
+    std::array<std::atomic<float>, kWaveformBins> waveformBins {};
 
-    // LFO / VCO & Tape wow/flutter
+    // LFO / VCO & Tape wow/flutter + gentle organic random drift
     double lfoPhase     { 0.0 };
     double flutterPhase { 0.0 };
     double wowPhase     { 0.0 };
+    uint32_t tapeRngState { 0x12345678u };
+    float tapeDriftSlow { 0.0f };
+    float tapeDriftFast { 0.0f };
 
     // Ducking envelope
     float duckEnv        { 0.0f };

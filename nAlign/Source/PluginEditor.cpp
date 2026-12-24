@@ -640,19 +640,22 @@ void NAlignAudioProcessorEditor::savePresetDialog()
 {
     fileChooser = std::make_unique<juce::FileChooser>(
         "Save nAlign Preset", getUserPresetDir(), "*.xml");
+    juce::Component::SafePointer<NAlignAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-        [this](const juce::FileChooser& fc)
+        [safeThis](const juce::FileChooser& fc)
         {
+            if (safeThis == nullptr)
+                return;
             auto file = fc.getResult();
             if (file != juce::File())
             {
                 if (!file.hasFileExtension(".xml"))
                     file = file.withFileExtension(".xml");
-                if (processor.savePresetToFile(file))
+                if (safeThis->processor.savePresetToFile(file))
                 {
-                    currentUserPresetPath = file.getFullPathName();
-                    updatePresetDisplay();
-                    if (presetBrowser) presetBrowser->refresh();
+                    safeThis->currentUserPresetPath = file.getFullPathName();
+                    safeThis->updatePresetDisplay();
+                    if (safeThis->presetBrowser) safeThis->presetBrowser->refresh();
                 }
             }
         });
@@ -859,7 +862,8 @@ void NAlignAudioProcessorEditor::paint(juce::Graphics& g)
         const int monMode = nbundle::dsp::loadInt(processor.getState(), NAlign::params::kMonitorMode, 0);
         const juce::String monLabel = (monMode == 0)
             ? "MONITOR: TARGET (NORMAL OUTPUT)"
-            : ("AUDITIONING: " + juce::String(NAlign::params::kMonitorModeNames[static_cast<size_t>(std::clamp(monMode, 0, 3))]) + " — SWITCH TO TARGET WHEN DONE");
+            : ("AUDITIONING: " + juce::String(NAlign::params::kMonitorModeNames[static_cast<size_t>(std::clamp(monMode, 0, 3))])
+               + juce::String::fromUTF8(" \xe2\x80\x94 SWITCH TO TARGET WHEN DONE"));
 
         g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
         g.setColour(monMode == 0 ? kSky : kAmber);

@@ -25,7 +25,9 @@ struct MeterSnapshot
     bool spectralActive { false };
 };
 
-// Lightweight 8-partition Overlap-Save FFT convolver for 1024-tap Spectral Phase FIR (exact latency = 512 samples).
+// Lightweight 8-partition Overlap-Save FFT convolver for 1024-tap Spectral Phase FIR
+// (exact total latency = kSpectralIrHalf (512) + kBlockSize (128) = 640 samples).
+// Lock-free and deallocation-free on the real-time audio thread via epoch-based off-thread reclamation.
 class SpectralFirConvolver
 {
 public:
@@ -33,6 +35,7 @@ public:
     static constexpr int kFftSize   = 1 << kPartOrder; // 256
     static constexpr int kBlockSize = kFftSize / 2;    // 128
     static constexpr int kNumParts  = 8;               // 8 * 128 = 1024 taps
+    static constexpr int kLatencySamples = kSpectralIrHalf + kBlockSize; // 640 samples
 
     struct Kernel
     {
@@ -40,21 +43,32 @@ public:
     };
 
     SpectralFirConvolver();
+    ~SpectralFirConvolver();
     void reset();
     void loadIr(const std::array<float, kSpectralIrSize>& ir);
     void loadIdentity();
     void process(juce::AudioBuffer<float>& buf) noexcept;
 
 private:
+    struct RetiredEntry
+    {
+        std::shared_ptr<const Kernel> kernel;
+        uint64_t safeEpoch { 0 };
+    };
+
+    void reclaimRetiredLocked();
+
     juce::dsp::FFT audioFft { kPartOrder };
     juce::dsp::FFT buildFft { kPartOrder };
 
-    mutable juce::SpinLock swapLock;
-    std::shared_ptr<const Kernel> activeKernel;
-    std::shared_ptr<const Kernel> pendingKernel;
-    std::array<std::shared_ptr<const Kernel>, 4> retiredRing {};
-    size_t retiredIdx { 0 };
-    bool hasPending { false };
+    // Non-RT ownership & off-thread reclamation (NEVER locked on audio thread)
+    std::mutex ownerMutex;
+    std::shared_ptr<const Kernel> ownedKernel;
+    std::vector<RetiredEntry> retiredKernels;
+
+    // Lock-free RT-thread handoff & epoch tracking
+    std::atomic<const Kernel*> publishedKernel { nullptr };
+    std::atomic<uint64_t> rtEpoch { 0 };
 
     std::array<std::array<float, kBlockSize>, 2> prevIn {};
     std::array<std::array<float, kBlockSize>, 2> curIn {};
@@ -79,6 +93,7 @@ public:
 
     void loadSpectralIr(const std::array<float, kSpectralIrSize>& ir);
     void clearSpectralIr();
+    bool getSavedSpectralIr(std::array<float, kSpectralIrSize>& outIr) const;
 
     void process(juce::AudioBuffer<float>& buffer,
                  juce::AudioPlayHead* playHead,
@@ -150,31 +165,28 @@ private:
 
     struct AllPassStage
     {
-        double b0 { 1.0 }, b1 { 0.0 }, b2 { 0.0 }, a1 { 0.0 }, a2 { 0.0 };
-        double z1 { 0.0 }, z2 { 0.0 };
+        nbundle::dsp::TptSvf64 svf;
 
-        void reset() noexcept { z1 = 0.0; z2 = 0.0; }
-        void setUnity() noexcept { b0 = 1.0; b1 = 0.0; b2 = 0.0; a1 = 0.0; a2 = 0.0; }
+        void reset() noexcept { svf.reset(); }
+        void setUnity() noexcept { svf.setUnity(); }
 
         void setFromOmegaC(double omegaC) noexcept
         {
-            const double g = std::clamp(omegaC, 1.0e-5, 1.0e3);
-            const double g2 = g * g;
-            const double gOverQ = g / 0.70710678;
-            const double denom = 1.0 + gOverQ + g2;
-            b0 = (1.0 - gOverQ + g2) / denom;
-            b1 = 2.0 * (g2 - 1.0) / denom;
-            b2 = 1.0;
-            a1 = b1;
-            a2 = b0;
+            const double g = std::clamp(omegaC, 1.0e-5, 250.0);
+            constexpr double k = 1.0 / 0.70710678;
+            svf.g = g;
+            svf.k = k;
+            svf.a1 = 1.0 / (1.0 + g * (g + k));
+            svf.a2 = g * svf.a1;
+            svf.a3 = g * svf.a2;
+            svf.m0 = 1.0;
+            svf.m1 = -2.0 * k;
+            svf.m2 = 0.0;
         }
 
         inline double process(double x) noexcept
         {
-            const double y = b0 * x + z1;
-            z1 = b1 * x - a1 * y + z2;
-            z2 = b2 * x - a2 * y;
-            return y;
+            return svf.process(x);
         }
     };
 
@@ -196,12 +208,16 @@ private:
     double smoothedMix { 1.0 };
     double smoothedTrim { 1.0 };
     double smoothedPower { 1.0 };
-    double smoothedApWet { 0.0 };
+    double smoothedPhaseDeg { 0.0 };
+    double smoothedPhaseFreq { 220.0 };
     double delaySmoothCoeff { 0.04 };
     double paramSmoothCoeff { 0.01 };
 
     double lastPhaseDeg { -1.0 };
     double lastPhaseFreq { -1.0 };
+    bool firstBlockAfterReset { true };
+    mutable std::mutex savedSpectralIrMutex;
+    std::array<float, kSpectralIrSize> savedSpectralIr {};
     std::atomic<bool> hasCustomSpectralIr { false };
 
     std::atomic<float> meterInLDb  { -60.0f };

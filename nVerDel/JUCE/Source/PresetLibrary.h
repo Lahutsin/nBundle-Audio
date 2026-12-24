@@ -10,7 +10,7 @@ struct PresetSpec
 {
     const char* name;
     const char* category;
-    int routing;          // 0=ECHO>REV, 1=REV>ECHO
+    int routing;          // 0=ECHO>REV, 1=REV>ECHO, 2=PARALLEL
     int colorMode;        // 0=BRIGHT, 1=NEUTRAL, 2=DARK, 3=STUDIO
     int revMode;          // 0..7
     float revDecay;
@@ -159,11 +159,16 @@ inline void applyPreset(juce::AudioProcessorValueTreeState& apvts, int index, bo
     nbundle::dsp::setParamPlain(apvts, params::kRevMode, static_cast<float>(p.revMode));
     nbundle::dsp::setParamPlain(apvts, params::kRevDecay, p.revDecay);
     nbundle::dsp::setParamPlain(apvts, params::kRevPreDelay, p.revPreDelay);
+    nbundle::dsp::setParamPlain(apvts, params::kRevPreSync, 0.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kRevPreSyncDiv, 0.0f);
     nbundle::dsp::setParamPlain(apvts, params::kRevSize, p.revSize);
+    nbundle::dsp::setParamPlain(apvts, params::kRevDiffusion, 75.0f);
     nbundle::dsp::setParamPlain(apvts, params::kRevModRate, p.revModRate);
     nbundle::dsp::setParamPlain(apvts, params::kRevModDepth, p.revModDepth);
     nbundle::dsp::setParamPlain(apvts, params::kRevHpf, p.revHpf);
     nbundle::dsp::setParamPlain(apvts, params::kRevLpf, p.revLpf);
+    nbundle::dsp::setParamPlain(apvts, params::kRevShimmer, 0.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kRevShimmerPitch, 4.0f);
     nbundle::dsp::setParamPlain(apvts, params::kRevLevel, p.revLevel);
     nbundle::dsp::setParamPlain(apvts, params::kFreeze, p.freeze ? 1.0f : 0.0f);
 
@@ -171,6 +176,9 @@ inline void applyPreset(juce::AudioProcessorValueTreeState& apvts, int index, bo
     nbundle::dsp::setParamPlain(apvts, params::kEchoDelay, p.echoDelay);
     nbundle::dsp::setParamPlain(apvts, params::kEchoSync, p.echoSync ? 1.0f : 0.0f);
     nbundle::dsp::setParamPlain(apvts, params::kEchoSyncDiv, static_cast<float>(p.echoSyncDiv));
+    nbundle::dsp::setParamPlain(apvts, params::kEchoSyncDivR, 0.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kEchoPingPong, 0.0f);
+    nbundle::dsp::setParamPlain(apvts, params::kEchoOffset, 0.0f);
     nbundle::dsp::setParamPlain(apvts, params::kEchoFeedback, p.echoFeedback);
     nbundle::dsp::setParamPlain(apvts, params::kEchoSpread, p.echoSpread);
     nbundle::dsp::setParamPlain(apvts, params::kEchoDriveDetune, p.echoDriveDetune);

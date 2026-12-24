@@ -195,31 +195,37 @@ WaveBrowserPage::WaveBrowserPage (SynthEngine& e)
     {
         chooser = std::make_unique<juce::FileChooser> ("Import alternative waveform", juce::File(),
                                                        "*.ws6;*.wav;*.aif;*.aiff");
+        juce::Component::SafePointer<WaveBrowserPage> safeThis (this);
         chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                              [this] (const juce::FileChooser& fc)
+                              [safeThis] (const juce::FileChooser& fc)
         {
+            if (safeThis == nullptr)
+                return;
             const auto file = fc.getResult();
             if (file == juce::File())
                 return;
             juce::String error;
-            if (! engine.requestWaveImport (layer, slots.getSelected(), file, &error))
+            if (! safeThis->engine.requestWaveImport (safeThis->layer, safeThis->slots.getSelected(), file, &error))
                 juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Wave import failed", error);
             else
-                status.setText ("Building mip tables off the audio thread...", juce::dontSendNotification);
+                safeThis->status.setText ("Building mip tables off the audio thread...", juce::dontSendNotification);
         });
     };
     exportButton.onClick = [this]
     {
         chooser = std::make_unique<juce::FileChooser> ("Export alternative waveform", juce::File(),
                                                        "*.ws6");
+        juce::Component::SafePointer<WaveBrowserPage> safeThis (this);
         chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting,
-                              [this] (const juce::FileChooser& fc)
+                              [safeThis] (const juce::FileChooser& fc)
         {
+            if (safeThis == nullptr)
+                return;
             const auto file = fc.getResult();
             if (file == juce::File())
                 return;
             juce::String error;
-            if (! engine.exportWave (layer, slots.getSelected(), file, &error))
+            if (! safeThis->engine.exportWave (safeThis->layer, safeThis->slots.getSelected(), file, &error))
                 juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Wave export failed", error);
         });
     };

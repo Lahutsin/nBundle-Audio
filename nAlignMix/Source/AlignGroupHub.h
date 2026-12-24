@@ -238,7 +238,7 @@ private:
         std::atomic<bool> solvePending { false };
         SolveConfig pendingCfg {};
         mutable juce::SpinLock msgLock;
-        juce::String statusMsg { "READY — CLICK ALIGN GROUP" };
+        juce::String statusMsg { juce::String::fromUTF8("READY \xe2\x80\x94 CLICK ALIGN GROUP") };
     };
 
     static constexpr int kWinSamples = 32768; // ~0.68 s @ 48 kHz

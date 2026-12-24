@@ -116,8 +116,12 @@ private:
 
     NStageFXAudioProcessor& processor;
     nbundle::LookAndFeel lookAndFeel;
+    juce::TooltipWindow tooltipWindow { this, 500 };
     int scaleIndex { 1 };
     NStageFX::MeterSnapshot currentMeters {};
+    int lastMacroMode { -1 };
+    int lastPadSlot { -1 };
+    bool lastHasCustomSample { false };
     std::unique_ptr<juce::FileChooser> fileChooser;
     bool dragHoveringPad { false };
 

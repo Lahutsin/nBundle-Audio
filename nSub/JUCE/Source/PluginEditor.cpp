@@ -127,10 +127,7 @@ void SubOledDisplay::paint(juce::Graphics& g)
     using namespace nbundle::dsp;
 
     const auto full = getLocalBounds().toFloat();
-    g.setColour(kSurfaceWell);
-    g.fillRoundedRectangle(full, 7.0f);
-    g.setColour(kCardBorder);
-    g.drawRoundedRectangle(full.reduced(0.5f), 7.0f, 1.0f);
+    nbundle::theme::drawOledFrame(g, full, kCoral, 7.0f);
 
     auto& state = processor.getState();
     const bool bypassed  = loadBool(state, NSub::params::bypass, false);
@@ -475,14 +472,7 @@ NSubAudioProcessorEditor::NSubAudioProcessorEditor(NSubAudioProcessor& p)
 
     prevPresetBtn.onClick = [this]
     {
-        const int n = processor.getNumPrograms();
-        if (n > 0)
-        {
-            processor.setCurrentProgram((processor.getCurrentProgram() - 1 + n) % n);
-            currentUserPresetPath.clear();
-            updatePresetDisplay();
-            refreshControlStates();
-        }
+        if (presetBrowser) presetBrowser->step(-1);
     };
     addAndMakeVisible(prevPresetBtn);
 
@@ -495,14 +485,7 @@ NSubAudioProcessorEditor::NSubAudioProcessorEditor(NSubAudioProcessor& p)
 
     nextPresetBtn.onClick = [this]
     {
-        const int n = processor.getNumPrograms();
-        if (n > 0)
-        {
-            processor.setCurrentProgram((processor.getCurrentProgram() + 1) % n);
-            currentUserPresetPath.clear();
-            updatePresetDisplay();
-            refreshControlStates();
-        }
+        if (presetBrowser) presetBrowser->step(1);
     };
     addAndMakeVisible(nextPresetBtn);
 
@@ -556,6 +539,7 @@ NSubAudioProcessorEditor::NSubAudioProcessorEditor(NSubAudioProcessor& p)
     auto addKnob = [&](juce::Slider& s, const char* paramId, const juce::String& accentHex, bool bipolar, double defVal)
     {
         nbundle::configureRotary(s, accentHex, bipolar, defVal);
+        s.onValueChange = [this] { repaint(0, 320, getWidth(), getHeight() - 320); };
         addAndMakeVisible(s);
         sliderAttachments.push_back(std::make_unique<SliderAttachment>(apvts, paramId, s));
     };
@@ -733,20 +717,23 @@ void NSubAudioProcessorEditor::savePresetDialog()
 {
     auto dir = getUserPresetDir();
     fileChooser = std::make_unique<juce::FileChooser>("Save nSub Preset", dir.getChildFile("My Sub Preset.xml"), "*.xml");
+    juce::Component::SafePointer<NSubAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-                             [this](const juce::FileChooser& fc)
+                             [safeThis](const juce::FileChooser& fc)
                              {
+                                 if (safeThis == nullptr)
+                                     return;
                                  auto file = fc.getResult();
                                  if (file != juce::File())
                                  {
                                      if (!file.hasFileExtension(".xml"))
                                          file = file.withFileExtension(".xml");
-                                     if (processor.savePresetToFile(file))
+                                     if (safeThis->processor.savePresetToFile(file))
                                      {
-                                         currentUserPresetPath = file.getFullPathName();
-                                         if (presetBrowser)
-                                             presetBrowser->refresh();
-                                         updatePresetDisplay();
+                                         safeThis->currentUserPresetPath = file.getFullPathName();
+                                         if (safeThis->presetBrowser)
+                                             safeThis->presetBrowser->refresh();
+                                         safeThis->updatePresetDisplay();
                                      }
                                  }
                              });
@@ -789,7 +776,11 @@ void NSubAudioProcessorEditor::refreshControlStates()
 
     undoBtn.setEnabled(processor.getUndoManager().canUndo());
     redoBtn.setEnabled(processor.getUndoManager().canRedo());
-    repaint();
+    if (subMode != lastRenderedSubMode)
+    {
+        lastRenderedSubMode = subMode;
+        repaint(subCardRect);
+    }
 }
 
 void NSubAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
@@ -798,6 +789,7 @@ void NSubAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
     const float sc = kScaleFactors[static_cast<size_t>(scaleIndex)];
     scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
     setScaleFactor(sc);
+    setSize(kBaseWidth, kBaseHeight);
     if (persist)
         nbundle::saveUiScale("nSub", sc);
 }

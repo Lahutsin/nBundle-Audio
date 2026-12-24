@@ -475,7 +475,7 @@ ModSlotRow::ModSlotRow (ModMatrix& m, int index, juce::Colour a)
     : matrix (m), slotIndex (index), accent (a)
 {
     sourceBox.setTextWhenNothingSelected ("Source...");
-    viaBox.setTextWhenNothingSelected ("—");
+    viaBox.setTextWhenNothingSelected (juce::String::fromUTF8 ("\xe2\x80\x94"));
     viaBox.setTooltip ("Via: optional auxiliary source scaling this slot's depth (e.g. Mod Wheel, Velocity, Macro)");
     destinationBox.setTextWhenNothingSelected ("Choose destination...");
     for (auto* box : { &sourceBox, &viaBox, &destinationBox })
@@ -552,7 +552,7 @@ void ModSlotRow::refresh (const juce::StringArray& macroNames, int msegCount)
         sourceBox.clear (juce::dontSendNotification);
         fillSourceMenu (sourceBox, msegCount);
         viaBox.clear (juce::dontSendNotification);
-        viaBox.addItem ("—", 1);
+        viaBox.addItem (juce::String::fromUTF8 ("\xe2\x80\x94"), 1);
         for (int i = 0; i < sourceBox.getNumItems(); ++i)
             viaBox.addItem (sourceBox.getItemText (i), sourceBox.getItemId (i) + 1);
         destinationBox.clear (juce::dontSendNotification);

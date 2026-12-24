@@ -1,14 +1,14 @@
 # nBundle-Audio
 
-A suite of **26 studio audio plugins** for mixing, mastering, vocal production, sound design, performance, and metering, unified under an **Obsidian & Champagne Gold** visual design.
+A suite of **27 studio audio plugins** for mixing, mastering, vocal production, sound design, drums, performance, and metering, unified under an **Obsidian & Champagne Gold** visual design.
 
-- **Formats**: `AU` (macOS), `VST3`, `CLAP` (via `clap-juce-extensions`)
-- **Shared Features**: Unified preset browser (Factory + User XML presets with right-click rename/delete), right-click typed numeric entry on rotary knobs, A/B comparison, Undo/Redo, UI scaling (`75%–150%`), click-to-reset `MeterBridge`, async PDC reporting, and `OutputSafetyGuard` protection against clipping, `NaN`/`Inf`, and sudden level spikes
+- **Formats**: `AU` (macOS), `VST3`, `CLAP` (optional via `clap-juce-extensions`)
+- **Shared Features**: Unified preset browser (Factory + User XML presets with in-overlay rename/delete and favourites), tactile hardware-styled rotary knobs with right-click typed numeric entry and tabular monospace readouts, `TooltipWindow` across all 27 plugins, A/B comparison, Undo/Redo, persistent UI scaling (`75%–150%`), click-to-reset IEC `MeterBridge` v2 with peak-hold & clip readout, lock-free cached parameters, async PDC reporting, and `OutputSafetyGuard` protection against clipping, `NaN`/`Inf`, and sudden level spikes
 - **Verification**: Each plugin includes an offline DSP analysis CLI (`*Analysis`), 2x UI screenshot rendering, and passes Apple `auval`
 
 ---
 
-## Plugin Catalog (26 Plugins)
+## Plugin Catalog (27 Plugins)
 
 ### 1. Dynamics, Transients & Mastering
 | Plugin | Purpose | Key Features | UI |
@@ -46,26 +46,27 @@ A suite of **26 studio audio plugins** for mixing, mastering, vocal production, 
 | **[nFilter](./nFilter/)** | Creative Modulated Filter | Dual A+B, nonlinear 4-pole ZDF Ladder + self-osc + 2x OS/ADAA1, 3-band `VOWEL FORMANT`, Drive `PRE/POST/BOTH`, PPQ Lock, `Step Glide` 2–8, `EXT SC`, MIDI Vel & ADSR | [Plugin.png](./nFilter/docs/Plugin.png) |
 | **[nStageFX](./nStageFX/)** | Performance Multi-FX Station | 10-mode `Macro FX` + `Freeze` + `Auto-Build Ramp` (`2–16B` + Auto-Drop), 3-band LR4 `Band FX`, 6-zone `Pad Roll` (Drag-Drop WAV, `Decay`/`Tone`, `Pre/Post`, 32-step `Overdub`, Chromatic MIDI), `FX Duck` (`1/4 Pump`/`Audio`/`EXT SC`), `Mono Sub` + `Build Width`, `S1–S4` Morph Snapshots, `Exit` Lever | [Plugin.png](./nStageFX/docs/Plugin.png) |
 
-### 5. Stereo, Phase, Metering & Synthesis
+### 5. Stereo, Phase, Metering, Drums & Synthesis
 | Plugin | Purpose | Key Features | UI |
 | :--- | :--- | :--- | :---: |
-| **[nImage](./nImage/)** | 3-Band Stereo Imager | LR4 crossover, `Mono Maker`, `Stereoize` (`Classic`/`Clean AP`), per-band `Dyn Width` & `Correlation Guard`, `ST/MONO/SIDE/L/R/SWAP`, `Auto-Gain` | [Plugin.png](./nImage/docs/Plugin.png) |
-| **[nAlign](./nAlign/)** | Phase & Time Alignment | `ZERO LAT` / `PDC ±20ms` negative-delay advance, off-thread FFT `GCC-PHAT` + `Focus HPF/LPF`, `AUTO ALIGN` + `AUTO PHASE`, `TARGET/SUM/REF/DIFF` monitor | [Plugin.png](./nAlign/docs/Plugin.png) |
-| **[nAlignMix](./nAlignMix/)** | Multi-Track Group Auto-Aligner | Inter-instance 8-group (`A–H`) live drum/multi-mic auto-aligner (no sidechain needed), 1-click `ALIGN GROUP` (`Weighted GCC-PHAT` + `TIME+PHASE` All-Pass + 1024-tap `SPECTRAL` FIR), uniform `PDC ±25ms` & smart `ZERO LAT`, `GROUP MATRIX` + `CORR+WAVE` OLED | [Plugin.png](./nAlignMix/docs/Plugin.png) |
-| **[nPhase](./nPhase/)** | Plugin Rack & Phase Linearizer | Async `AU`/`VST3` serial rack with per-slot `ON/OFF`, `BYP ALL`, side-by-side floating UIs, muted Farina Log-Sweep `CALIBRATE` + Welch `AUTO LEARN`, unreported `FIX PDC` repair, Unity-Magnitude All-Pass FIR (`1024–8192` taps), `Pre-Ring Guard`, `LINKED`/`DUAL`/`M-S`, enlarged `PHASE`/`GROUP DLY`/`IMPULSE` OLED | [Plugin.png](./nPhase/docs/Plugin.png) |
-| **[nMeter](./nMeter/)** | Studio Analyzer & Reference Player | Isolated Live vs `REF` metering, BS.1770-4 4x FIR True Peak + `Overs`, `LRA`, delivery targets, Loudness History, 4096-pt `M/S` FFT, Scrub/Loop A-B/DAW Sync | [Plugin.png](./nMeter/docs/Plugin.png) |
-| **[nSynth](./nSynth/)** | Polyphonic Synthesizer | Dual-layer 128-voice MPE synth, Per-Layer Arpeggiator, Mod Matrix `Via`, DDS1 Multi-Frame Wavetable Scan + `Phase Warp`, smart voice stealing, Live Scope | [Plugin.png](./nSynth/docs/Plugin.png) |
+| **[nImage](./nImage/)** | 3-Band Stereo Imager | TPT SVF LR4 crossover, `Mono Maker`, `Stereoize` (`Classic`/`Clean AP`), per-band `Dyn Width` & exact quadratic `Correlation Guard`, `ST/MONO/SIDE/L/R/SWAP`, `Auto-Gain` | [Plugin.png](./nImage/docs/Plugin.png) |
+| **[nAlign](./nAlign/)** | Phase & Time Alignment | `ZERO LAT` / `PDC ±20ms` negative-delay advance, SR-scaled off-thread FFT `GCC-PHAT` + `Focus HPF/LPF`, notch-free `TptSvf64` `AUTO PHASE`, `TARGET/SUM/REF/DIFF` monitor | [Plugin.png](./nAlign/docs/Plugin.png) |
+| **[nAlignMix](./nAlignMix/)** | Multi-Track Group Auto-Aligner | Inter-instance 8-group (`A–H`) live drum/multi-mic auto-aligner (no sidechain needed), 1-click `ALIGN GROUP` (`Weighted GCC-PHAT` + `TIME+PHASE` All-Pass + persistent 1024-tap `SPECTRAL` FIR), uniform `PDC ±25ms` & smart `ZERO LAT`, `GROUP MATRIX` + `CORR+WAVE` OLED | [Plugin.png](./nAlignMix/docs/Plugin.png) |
+| **[nPhase](./nPhase/)** | Plugin Rack & Phase Linearizer | Async `AU`/`VST3` serial rack with per-slot `ON/OFF`, `BYP ALL`, side-by-side floating UIs, muted Farina Log-Sweep `CALIBRATE` + Welch `AUTO LEARN`, persistent session IR, unreported `FIX PDC` repair, Unity-Magnitude All-Pass FIR (`1024–8192` taps), `Pre-Ring Guard`, `LINKED`/`DUAL`/`M-S`, enlarged `PHASE`/`GROUP DLY`/`IMPULSE` OLED | [Plugin.png](./nPhase/docs/Plugin.png) |
+| **[nMeter](./nMeter/)** | Studio Analyzer & Reference Player | Isolated Live vs async-loaded `REF` metering, exact symmetric ITU-R BS.1770-4 4x FIR True Peak + `Overs`, `LRA`, delivery targets, Loudness History, 4096-pt `M/S` FFT, Scrub/Loop A-B/DAW Sync | [Plugin.png](./nMeter/docs/Plugin.png) |
+| **[nDrumix](./nDrumix/)** | Multi-Out Drum Sampler | 32-pad lock-free drum machine with 32 stereo bus routes, 128-voice 4-pt Hermite + anti-alias LPF engine, AHDSR, choke groups, sample browser with live WAV preview, `NDK1`/`NDK2` kit support, UI scaling & output peak meter | [Plugin.png](./nDrumix/docs/Plugin.png) |
+| **[nSynth](./nSynth/)** | Polyphonic Synthesizer | Dual-layer 128-voice MPE synth (3 ms per-sample MPE smoothing), Per-Layer Arpeggiator, Mod Matrix `Via`, DDS1 Multi-Frame Wavetable Scan + `Phase Warp`, `C^inf` tanh filter drive, smart voice stealing, Live Scope | [Plugin.png](./nSynth/docs/Plugin.png) |
 
 ---
 
 ## Shared Architecture (`Common/`)
 
-All plugins share core modules from [`./Common/`](./Common/):
-- `NBundleLookAndFeel.h` — **Obsidian & Champagne Gold** theme, custom rotary knobs, buttons, cards, and typography
-- `NBundleDsp.h` — shared DSP utilities (`syncDivisionToMs`, `OutputSafetyGuard`, parameter smoothing, filters)
-- `PresetDisplay.h` / `PresetBrowser.h` — unified factory and user XML preset browser
-- `MeterBridge.h` — standardized `IN / GR / OUT` metering bar
-- `clap-juce-extensions/` — **CLAP** format wrapper
+All plugins share core header-only modules from [`./Common/`](./Common/):
+- `NBundleTheme.h` — **Obsidian & Champagne Gold** palette, `kCardTop` lighting, `drawOledFrame`, `drawGlowingPath`, UI & tabular monospace font helpers
+- `NBundleLookAndFeel.h` — tactile hardware-styled rotary knobs, full JUCE control overrides (`ComboBox`, `PopupMenu`, `ToggleButton`, `LinearSlider`, `ScrollBar`, `Tooltip`), lifetime-safe right-click numeric entry, persistent UI scaling, and IEC `MeterBridge` v2
+- `NBundleDsp.h` — exact symmetric 48-tap ITU-R BS.1770-4 `TruePeak4xFir`, exact bilinear `KWeightFilter`, `TptSvf64` & `LinkwitzRiley3Band`, `ThiranHalfSampleDelay`, `AdaaTanh`, `CachedParam`, `AsyncLatencyReporter`, and `OutputSafetyGuard`
+- `NBundlePresetDisplay.h` / `NBundlePresetBrowser.h` — unified factory and user XML preset browser with in-overlay rename and favourites
+- `clap-juce-extensions/` — optional **CLAP** format wrapper (auto-skipped if not initialized)
 
 ---
 
@@ -73,7 +74,7 @@ All plugins share core modules from [`./Common/`](./Common/):
 
 Requirements: **CMake >= 3.22**, **Xcode / Clang (C++17)**.
 
-Most plugins keep their CMake project inside a `JUCE/` subdirectory (e.g., `nVerDel/JUCE`), while 8 plugins (`nAlign`, `nAlignMix`, `nConv`, `nDouble`, `nGate`, `nImage`, `nPhase`, `nTune`) place `CMakeLists.txt` at their root.
+Most plugins keep their CMake project inside a `JUCE/` subdirectory (e.g., `nVerDel/JUCE`), while 9 plugins (`nAlign`, `nAlignMix`, `nConv`, `nDouble`, `nDrumix`, `nGate`, `nImage`, `nPhase`, `nTune`) place `CMakeLists.txt` at their root.
 
 Example Release build (`AU`, `VST3`, `CLAP`, and `*Analysis`):
 

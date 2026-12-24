@@ -10,6 +10,7 @@ NDeEssAudioProcessor::NDeEssAudioProcessor()
 {
     slotAState = apvts.copyState();
     slotBState = apvts.copyState();
+    dsp.bindParameters(apvts);
     if (!NDeEss::presets::kFactoryPresets.empty())
         setCurrentProgram(0);
 }
@@ -40,10 +41,9 @@ bool NDeEssAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) co
     const auto mainIn  = layouts.getMainInputChannelSet();
     const auto mainOut = layouts.getMainOutputChannelSet();
 
-    if (mainIn != mainOut)
-        return false;
-
-    if (mainIn != juce::AudioChannelSet::mono() && mainIn != juce::AudioChannelSet::stereo())
+    const bool validMain = (mainIn == mainOut && (mainIn == juce::AudioChannelSet::mono() || mainIn == juce::AudioChannelSet::stereo()))
+                        || (mainIn == juce::AudioChannelSet::mono() && mainOut == juce::AudioChannelSet::stereo());
+    if (!validMain)
         return false;
 
     if (layouts.inputBuses.size() > 1)
@@ -63,15 +63,25 @@ void NDeEssAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     juce::ignoreUnused(midiMessages);
     juce::ScopedNoDenormals noDenormals;
 
-    auto mainBuf = getBusBuffer(buffer, true, 0);
+    auto mainBuf = getBusBuffer(buffer, false, 0);
+    const int mainInCh = getMainBusNumInputChannels();
+    const int mainOutCh = mainBuf.getNumChannels();
+    if (mainInCh == 1 && mainOutCh >= 2)
+        mainBuf.copyFrom(1, 0, mainBuf, 0, 0, mainBuf.getNumSamples());
+    for (int ch = std::max(mainInCh, 2); ch < mainOutCh; ++ch)
+        mainBuf.clear(ch, 0, mainBuf.getNumSamples());
+
     juce::AudioBuffer<float> scBusBuf;
     const juce::AudioBuffer<float>* scPtr = nullptr;
 
-    if (auto* scBus = getBus(true, 1); scBus != nullptr && scBus->isEnabled())
+    if (getBusCount(true) > 1)
     {
-        scBusBuf = getBusBuffer(buffer, true, 1);
-        if (scBusBuf.getNumChannels() > 0 && scBusBuf.getNumSamples() == mainBuf.getNumSamples())
-            scPtr = &scBusBuf;
+        if (auto* scBus = getBus(true, 1); scBus != nullptr && scBus->isEnabled())
+        {
+            scBusBuf = getBusBuffer(buffer, true, 1);
+            if (scBusBuf.getNumChannels() > 0 && scBusBuf.getNumSamples() == mainBuf.getNumSamples())
+                scPtr = &scBusBuf;
+        }
     }
 
     dsp.process(mainBuf, apvts, scPtr);

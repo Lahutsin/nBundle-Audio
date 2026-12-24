@@ -8,6 +8,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_dsp/juce_dsp.h>
 #include "Parameters.h"
+#include "NBundleDsp.h"
 
 namespace NStrip
 {
@@ -36,6 +37,7 @@ public:
 
     Processor();
 
+    void bindParameters(juce::AudioProcessorValueTreeState& state) noexcept;
     void prepare(const juce::dsp::ProcessSpec& spec);
     void reset();
     void process(juce::AudioBuffer<float>& buffer,
@@ -193,13 +195,13 @@ private:
     {
         std::array<Biquad64, 2> hpfStages; // up to 24 dB/oct
         std::array<Biquad64, 2> lpfStages;
-        std::array<Biquad64, 4> eqBands;   // LF, LMF, HMF, HF
-        std::array<Biquad64, 4> eqDynDet;  // Per-band Dynamic EQ detector filters
-        Biquad64 lfShoulderDip;            // Vintage resonant shelf shoulder
-        Biquad64 hfShoulderDip;            // Vintage resonant shelf shoulder
-        Biquad64 airShelf;                 // Silky 18 kHz passive air band
-        Biquad64 scHpf;                    // Compressor internal SC HPF
-        Biquad64 scTilt;                   // LF-weighted sidechain tilt (punch protection)
+        std::array<nbundle::dsp::TptSvf64, 4> eqBands; // TPT SVF: click-free audio-rate Dynamic EQ modulation
+        std::array<Biquad64, 4> eqDynDet;              // Per-band Dynamic EQ detector filters
+        nbundle::dsp::TptSvf64 lfShoulderDip;          // Vintage resonant shelf shoulder (TPT SVF)
+        nbundle::dsp::TptSvf64 hfShoulderDip;          // Vintage resonant shelf shoulder (TPT SVF)
+        Biquad64 airShelf;                             // Vicanek analog-matched 18 kHz passive air shelf
+        Biquad64 scHpf;                                // Compressor internal SC HPF
+        Biquad64 scTilt;                               // LF-weighted sidechain tilt (punch protection)
 
         void reset() noexcept
         {
@@ -226,6 +228,7 @@ private:
 
     // Coefficient design helpers (64-bit Vicanek analog-matched & Butterworth)
     static void designVicanekPeak(Biquad64& bq, double sr, double freqHz, double q, double gainDb) noexcept;
+    static void designVicanekHighShelf(Biquad64& bq, double sr, double freqHz, double slopeQ, double gainDb) noexcept;
     static void designAnalogShelf(Biquad64& bq, double sr, double freqHz, double slopeQ, double gainDb, bool isHighShelf) noexcept;
     static void designButterworthHpf(std::array<Biquad64, 2>& stages, double sr, double freqHz, int slopeIdx) noexcept;
     static void designButterworthLpf(std::array<Biquad64, 2>& stages, double sr, double freqHz, int slopeIdx) noexcept;
@@ -239,7 +242,7 @@ private:
                                 bool enabled, bool bell, double freqHz, double q, double totalGainDb) noexcept;
 
     void updatePreampVoicing(double osRate, int model, bool isLine, int impIdx, bool analogTol) noexcept;
-    void updateFiltersAndEq(double osRate, juce::AudioProcessorValueTreeState& state, bool analogTol, int numChannels) noexcept;
+    void updateFiltersAndEq(double osRate, bool analogTol, int numChannels) noexcept;
 
     double processPreampSample(int ch, double x, int model, bool isLine,
                                double driveLinear, double biasAmount,
@@ -262,6 +265,57 @@ private:
                                  int gateLookaheadOsSamples,
                                  juce::AudioProcessorValueTreeState& state);
 
+    struct ParamCache
+    {
+        nbundle::dsp::CachedParam stripIn, oversampling, autoGain, delta, scListen, globalMix, outputGain, outDrive, softClip;
+        nbundle::dsp::CachedParam extSc, eqPreDyn, filtToSc, eqToSc, msMode, analogMode, stereoWidth;
+        nbundle::dsp::CachedParam preIn, preMicLine, preModel, preGain, preDrive, preHarmMorph, preImpedance, preAutoTrim, prePad, prePhase;
+        nbundle::dsp::CachedParam hpfEnable, hpfFreq, hpfSlope, lpfEnable, lpfFreq, lpfSlope;
+        nbundle::dsp::CachedParam compIn, compMode, compDetRms, compThresh, compRatio, compAttack, compFastAtk, compRelease, compAutoRel, compKnee, compMakeup, compScHpf, compScTilt, compMix;
+        nbundle::dsp::CachedParam gateIn, gateExpMode, gateExpRatio, gateInvert, gateThresh, gateRange, gateAttack, gateLookahead, gateHold, gateRelease, gateHysteresis;
+        nbundle::dsp::CachedParam eqIn, eqVoicing, eqScale, eqAir;
+        nbundle::dsp::CachedParam lfEnable, lfBell, lfPlacement, lfGain, lfFreq, lfDynThresh, lfDynRange;
+        nbundle::dsp::CachedParam lmfEnable, lmfPlacement, lmfGain, lmfFreq, lmfQ, lmfDynThresh, lmfDynRange;
+        nbundle::dsp::CachedParam hmfEnable, hmfPlacement, hmfGain, hmfFreq, hmfQ, hmfDynThresh, hmfDynRange;
+        nbundle::dsp::CachedParam hfEnable, hfBell, hfPlacement, hfGain, hfFreq, hfDynThresh, hfDynRange;
+    };
+
+    struct PreampVoicingCache
+    {
+        bool valid { false };
+        double osRate { 0.0 };
+        int model { -1 };
+        bool isLine { false };
+        int impIdx { -1 };
+        bool analogTol { false };
+    };
+
+    struct FilterEqCache
+    {
+        bool valid { false };
+        double osRate { 0.0 };
+        bool analogTol { false };
+        int numChannels { 0 };
+        bool hpfOn { false }, lpfOn { false };
+        double hpfF { 0.0 }, lpfF { 0.0 };
+        int hpfSl { -1 }, lpfSl { -1 };
+        double scHpfF { 0.0 };
+        int scTiltIdx { -1 };
+        int voicing { -1 };
+        double airDb { 0.0 };
+        std::array<bool, 4> bandEn {};
+        std::array<bool, 4> bandBell {};
+        std::array<int, 4> bandPlace {};
+        std::array<double, 4> bandFreq {};
+        std::array<double, 4> bandQ {};
+        std::array<double, 4> bandTotalG {};
+    };
+
+    ParamCache pCache;
+    const juce::AudioProcessorValueTreeState* boundState { nullptr };
+    PreampVoicingCache lastPreVoicing;
+    FilterEqCache lastFilterEq;
+
     double sampleRate { 44100.0 };
     int maxBlockSize { 512 };
     int currentOsIndex { 1 }; // 0=1x, 1=2x, 2=4x, 3=8x
@@ -281,6 +335,8 @@ private:
     juce::AudioBuffer<float> gateDelayBuf;
     int gateDelayWritePos { 0 };
     int gateDelayCapacity { 16384 };
+    bool wasGateLookaheadActive { false };
+    int prevGateLookaheadOs { 0 };
 
     // DSP states
     std::array<PreampChannelState, 2> preampCh;
@@ -331,6 +387,12 @@ private:
     double smoothCompMix { 1.0 };
     double smoothWidth { 1.0 };
     double smoothBypassMix { 1.0 };
+    double smoothPreIn { 1.0 };
+    double smoothEqIn { 1.0 };
+    double smoothCompIn { 0.0 };
+    double smoothGateIn { 0.0 };
+    double smoothClipIn { 0.0 };
+    bool moduleSmoothersInit { false };
 
     // Metering & visual buffers
     std::atomic<int> reportedLatencySamples { 0 };

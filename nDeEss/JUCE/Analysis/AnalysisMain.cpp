@@ -441,6 +441,26 @@ int main(int argc, char* argv[])
                   << " dB | +12 dB GR: " << (ref5k - outPos) << " dB\n";
     }
 
+    // 12. SPLIT Mode Phase-Coherent Mix=50% & DELTA Null at Crossover (Zero Comb-Filter Notch)
+    {
+        setParam(state, NDeEss::params::mode, static_cast<float>(NDeEss::params::kSplit));
+        setParam(state, NDeEss::params::channelMode, static_cast<float>(NDeEss::params::kChStereo));
+        setParam(state, NDeEss::params::freq, 5000.0f);
+        setParam(state, NDeEss::params::range, 0.0f); // 0 dB GR -> pure crossover
+        setParam(state, NDeEss::params::mix, 50.0f);
+        setParam(state, NDeEss::params::delta, 0.0f);
+        const double mix50Out = processTone(5000.0, 0.25, 24);
+        const double mix50Err = std::abs(mix50Out - inRefDb);
+
+        setParam(state, NDeEss::params::mix, 100.0f);
+        setParam(state, NDeEss::params::delta, 1.0f);
+        const double splitDeltaDb = processTone(5000.0, 0.25, 24);
+        setParam(state, NDeEss::params::delta, 0.0f);
+
+        std::cout << "[SPLIT Comb-Notch Fix @ 5 kHz] Mix50 Err: " << mix50Err
+                  << " dB | DELTA Null: " << (splitDeltaDb - inRefDb) << " dB\n";
+    }
+
     std::cout << "\nAll nDeEss DSP checks complete.\n";
     return 0;
 }

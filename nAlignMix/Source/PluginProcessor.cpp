@@ -11,24 +11,16 @@ NAlignMixAudioProcessor::NAlignMixAudioProcessor()
 {
     NAlignMix::presets::applyPreset(apvts, 0);
     hubChannel = sharedHub->registerTrack(0);
-    lastSyncedGroup = 0;
-    apvts.addParameterListener(NAlignMix::params::kGroup, this);
+    lastSyncedGroup.store(0, std::memory_order_relaxed);
     slotAState = apvts.copyState();
     slotBState = apvts.copyState();
 }
 
 NAlignMixAudioProcessor::~NAlignMixAudioProcessor()
 {
-    apvts.removeParameterListener(NAlignMix::params::kGroup, this);
     cancelPendingUpdate();
     if (hubChannel)
         sharedHub->unregisterTrack(hubChannel->id);
-}
-
-void NAlignMixAudioProcessor::parameterChanged(const juce::String& parameterID, float)
-{
-    if (parameterID == NAlignMix::params::kGroup)
-        syncGroupMembership();
 }
 
 void NAlignMixAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
@@ -85,9 +77,9 @@ int NAlignMixAudioProcessor::getCurrentGroupIndex() const noexcept
 void NAlignMixAudioProcessor::syncGroupMembership()
 {
     const int grp = getCurrentGroupIndex();
-    if (grp != lastSyncedGroup && hubChannel)
+    if (grp != lastSyncedGroup.load(std::memory_order_relaxed) && hubChannel)
     {
-        lastSyncedGroup = grp;
+        lastSyncedGroup.store(grp, std::memory_order_release);
         sharedHub->setTrackGroup(hubChannel->id, grp);
     }
 }
@@ -139,9 +131,14 @@ void NAlignMixAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
 {
     juce::ScopedNoDenormals noDenormals;
 
-    // Detect if group parameter changed via host automation -> dispatch safe sync to message thread
+    // Detect if group parameter changed via host automation -> lock-free atomic mirror + async reference sync
     const int grp = getCurrentGroupIndex();
-    if (grp != lastSyncedGroup)
+    if (hubChannel && hubChannel->groupIndex.load(std::memory_order_relaxed) != grp)
+    {
+        hubChannel->groupIndex.store(grp, std::memory_order_relaxed);
+        hubChannel->isReference.store(false, std::memory_order_relaxed);
+    }
+    if (grp != lastSyncedGroup.load(std::memory_order_acquire))
         triggerAsyncUpdate();
 
     dsp.process(buffer, getPlayHead(), hubChannel.get(), apvts);
@@ -312,6 +309,13 @@ void NAlignMixAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
         xml->setAttribute("trackName", getTrackName());
         xml->setAttribute("userRenamed", userRenamedTrack);
         xml->setAttribute("isReference", hubChannel ? hubChannel->isReference.load(std::memory_order_relaxed) : false);
+
+        std::array<float, NAlignMix::kSpectralIrSize> savedIr {};
+        const bool hasSpecIr = dsp.getSavedSpectralIr(savedIr);
+        xml->setAttribute("spectralActive", hasSpecIr);
+        if (hasSpecIr)
+            xml->setAttribute("spectralIrB64", juce::Base64::toBase64(savedIr.data(), savedIr.size() * sizeof(float)));
+
         copyXmlToBinary(*xml, destData);
     }
 }
@@ -326,6 +330,8 @@ void NAlignMixAudioProcessor::setStateInformation(const void* data, int sizeInBy
         const auto savedName = xml->getStringAttribute("trackName", {});
         const bool renamed = xml->getBoolAttribute("userRenamed", false);
         const bool wasRef = xml->getBoolAttribute("isReference", false);
+        const bool specActive = xml->getBoolAttribute("spectralActive", false);
+        const auto specB64 = xml->getStringAttribute("spectralIrB64", {});
 
         auto vt = juce::ValueTree::fromXml(*xml);
         if (vt.isValid() && vt.getType() == apvts.state.getType())
@@ -336,6 +342,40 @@ void NAlignMixAudioProcessor::setStateInformation(const void* data, int sizeInBy
             setTrackName(savedName, renamed);
         if (wasRef)
             makeThisTrackReference();
+
+        bool restoredSpec = false;
+        if (specActive && specB64.isNotEmpty())
+        {
+            juce::MemoryOutputStream mos;
+            std::array<float, NAlignMix::kSpectralIrSize> restoredIr {};
+            if (juce::Base64::convertFromBase64(mos, specB64)
+                && mos.getDataSize() == restoredIr.size() * sizeof(float))
+            {
+                std::memcpy(restoredIr.data(), mos.getData(), restoredIr.size() * sizeof(float));
+                bool allFinite = true;
+                for (float v : restoredIr)
+                {
+                    if (!std::isfinite(v))
+                    {
+                        allFinite = false;
+                        break;
+                    }
+                }
+                if (allFinite)
+                {
+                    dsp.loadSpectralIr(restoredIr);
+                    if (hubChannel)
+                    {
+                        const juce::SpinLock::ScopedLockType sl(hubChannel->solutionLock);
+                        hubChannel->solution.hasSpectralIr = true;
+                        hubChannel->solution.spectralIr = restoredIr;
+                    }
+                    restoredSpec = true;
+                }
+            }
+        }
+        if (!restoredSpec)
+            dsp.clearSpectralIr();
     }
 }
 

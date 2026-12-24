@@ -43,8 +43,18 @@ void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
     lastMonoMakerFreq = -1.0;
     xoverL.setCrossovers(sr, 200.0, 2800.0);
     xoverR.setCrossovers(sr, 200.0, 2800.0);
+    mmLpL1.setLowpass(sr, 100.0, 0.70710678);
+    mmLpL2.setLowpass(sr, 100.0, 0.70710678);
+    mmHpL1.setHighpass(sr, 100.0, 0.70710678);
+    mmHpL2.setHighpass(sr, 100.0, 0.70710678);
+    mmLpR1.setLowpass(sr, 100.0, 0.70710678);
+    mmLpR2.setLowpass(sr, 100.0, 0.70710678);
+    mmHpR1.setHighpass(sr, 100.0, 0.70710678);
+    mmHpR2.setHighpass(sr, 100.0, 0.70710678);
 
     const double rampSec = 0.015;
+    smPower.reset(sr, 0.010);
+    smMonoMaker.reset(sr, rampSec);
     smStereoize.reset(sr, rampSec);
     smHaasBlend.reset(sr, rampSec);
     smDynWidth.reset(sr, rampSec);
@@ -59,6 +69,8 @@ void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
         smPan[b].reset(sr, rampSec);
         smSoloGain[b].reset(sr, rampSec);
     }
+
+    historyStrideSamples = std::max(1, static_cast<int>(std::lround(sr * 0.015)));
 
     // ITU-R BS.1770 K-weighting filters for RMS Auto-Gain
     agInShelfL.setShelf(sr, 1681.97, 0.70710678, 4.0, true);
@@ -107,6 +119,8 @@ void Processor::reset() noexcept
     agGainEnv = 1.0;
 
     firstBlockAfterReset = true;
+    smPower.setCurrentAndTargetValue(1.0f);
+    smMonoMaker.setCurrentAndTargetValue(0.0f);
     smHaasBlend.setCurrentAndTargetValue(1.0f);
     smMonLL.setCurrentAndTargetValue(1.0f);
     smMonLR.setCurrentAndTargetValue(0.0f);
@@ -115,14 +129,18 @@ void Processor::reset() noexcept
 
     corrEnvNum = 0.0; corrEnvL2 = 0.0; corrEnvR2 = 0.0;
     fastEnv.fill(0.0); slowEnv.fill(0.0); dynGainEnv.fill(0.0);
-    cgNum.fill(0.0); cgL2.fill(0.0); cgR2.fill(0.0); cgM2.fill(0.0); cgS2.fill(0.0);
+    cgNum.fill(0.0); cgL2.fill(0.0); cgR2.fill(0.0); cgM2.fill(0.0); cgS2.fill(0.0); cgMS.fill(0.0);
     cgGainEnv.fill(1.0);
+    cgActive.fill(false);
     bandNum.fill(0.0); bandL2.fill(0.0); bandR2.fill(0.0);
     bandM2.fill(0.0); bandS2.fill(0.0);
 
     gonioDecimCounter = 0;
     gonioWriteIdx = 0;
     atGonioWriteIdx.store(0, std::memory_order_relaxed);
+    historySampleCounter = 0;
+    historyWriteIdx = 0;
+    atHistoryWriteIdx.store(0, std::memory_order_relaxed);
 
     atInLDb.store(-72.0f, std::memory_order_relaxed);
     atInRDb.store(-72.0f, std::memory_order_relaxed);
@@ -221,11 +239,33 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         default: break; // STEREO
     }
 
+    const float pwrTarget = powerOn ? 1.0f : 0.0f;
+    const float mmTarget = monoMakerOn ? 1.0f : 0.0f;
     const float haasTarget = (stereoizeModeIdx == 0) ? 1.0f : 0.0f;
+    const float stTarget = stereoizePct * 0.01f;
+    const float dynTarget = dynWidthPct * 0.01f;
+    const float soloTarget0 = (!anySolo || lowS) ? 1.0f : 0.0f;
+    const float soloTarget1 = (!anySolo || midS) ? 1.0f : 0.0f;
+    const float soloTarget2 = (!anySolo || highS) ? 1.0f : 0.0f;
+
     if (firstBlockAfterReset)
     {
         firstBlockAfterReset = false;
+        smPower.setCurrentAndTargetValue(pwrTarget);
+        smMonoMaker.setCurrentAndTargetValue(mmTarget);
+        smStereoize.setCurrentAndTargetValue(stTarget);
         smHaasBlend.setCurrentAndTargetValue(haasTarget);
+        smDynWidth.setCurrentAndTargetValue(dynTarget);
+        smWidth[0].setCurrentAndTargetValue(lowW);
+        smWidth[1].setCurrentAndTargetValue(midW);
+        smWidth[2].setCurrentAndTargetValue(highW);
+        smPan[0].setCurrentAndTargetValue(lowP);
+        smPan[1].setCurrentAndTargetValue(midP);
+        smPan[2].setCurrentAndTargetValue(highP);
+        smSoloGain[0].setCurrentAndTargetValue(soloTarget0);
+        smSoloGain[1].setCurrentAndTargetValue(soloTarget1);
+        smSoloGain[2].setCurrentAndTargetValue(soloTarget2);
+        smOutGain.setCurrentAndTargetValue(outLin);
         smMonLL.setCurrentAndTargetValue(tLL);
         smMonLR.setCurrentAndTargetValue(tLR);
         smMonRL.setCurrentAndTargetValue(tRL);
@@ -233,25 +273,26 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     }
     else
     {
+        smPower.setTargetValue(pwrTarget);
+        smMonoMaker.setTargetValue(mmTarget);
+        smStereoize.setTargetValue(stTarget);
         smHaasBlend.setTargetValue(haasTarget);
+        smDynWidth.setTargetValue(dynTarget);
+        smWidth[0].setTargetValue(lowW);
+        smWidth[1].setTargetValue(midW);
+        smWidth[2].setTargetValue(highW);
+        smPan[0].setTargetValue(lowP);
+        smPan[1].setTargetValue(midP);
+        smPan[2].setTargetValue(highP);
+        smSoloGain[0].setTargetValue(soloTarget0);
+        smSoloGain[1].setTargetValue(soloTarget1);
+        smSoloGain[2].setTargetValue(soloTarget2);
+        smOutGain.setTargetValue(outLin);
         smMonLL.setTargetValue(tLL);
         smMonLR.setTargetValue(tLR);
         smMonRL.setTargetValue(tRL);
         smMonRR.setTargetValue(tRR);
     }
-
-    smStereoize.setTargetValue(stereoizePct * 0.01f);
-    smDynWidth.setTargetValue(dynWidthPct * 0.01f);
-    smWidth[0].setTargetValue(lowW);
-    smWidth[1].setTargetValue(midW);
-    smWidth[2].setTargetValue(highW);
-    smPan[0].setTargetValue(lowP);
-    smPan[1].setTargetValue(midP);
-    smPan[2].setTargetValue(highP);
-    smSoloGain[0].setTargetValue((!anySolo || lowS) ? 1.0f : 0.0f);
-    smSoloGain[1].setTargetValue((!anySolo || midS) ? 1.0f : 0.0f);
-    smSoloGain[2].setTargetValue((!anySolo || highS) ? 1.0f : 0.0f);
-    smOutGain.setTargetValue(outLin);
 
     float* chL = buffer.getWritePointer(0);
     float* chR = (numCh > 1) ? buffer.getWritePointer(1) : nullptr;
@@ -272,6 +313,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         inPeakL = std::max(inPeakL, static_cast<float>(std::abs(inL)));
         inPeakR = std::max(inPeakR, static_cast<float>(std::abs(inR)));
 
+        const double pwrBlend = static_cast<double>(smPower.getNextValue());
+        const double mmBlend = static_cast<double>(smMonoMaker.getNextValue());
         const double stAmt = static_cast<double>(smStereoize.getNextValue());
         const double haasBlend = static_cast<double>(smHaasBlend.getNextValue());
         const double dynAmt = static_cast<double>(smDynWidth.getNextValue());
@@ -290,158 +333,161 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         const double monRL = static_cast<double>(smMonRL.getNextValue());
         const double monRR = static_cast<double>(smMonRR.getNextValue());
 
-        double outL = inL;
-        double outR = inR;
+        // 1. Stereoize (always kept warm so engaging/automating is click-free)
+        const double midIn = 0.5 * (inL + inR);
+        const double hpMid = stereoizeHpf.process(midIn);
+        double ap = hpMid;
+        for (auto& stage : stereoizeAp)
+            ap = stage.process(ap);
 
-        if (powerOn)
+        const int readPos = (haasWritePos - haasDelaySamples + haasBufSize) % haasBufSize;
+        const double delayed = haasDelayBuf[static_cast<size_t>(readPos)];
+        haasDelayBuf[static_cast<size_t>(haasWritePos)] = hpMid;
+        haasWritePos = (haasWritePos + 1) % haasBufSize;
+
+        double lSt = inL;
+        double rSt = inR;
+        if (stAmt > 1.0e-5 && pwrBlend > 1.0e-5)
         {
-            // 1. Stereoize (phase-safe complementary Side synthesis from Mid)
-            double lSt = inL;
-            double rSt = inR;
-            if (stAmt > 1.0e-5)
-            {
-                const double midIn = 0.5 * (inL + inR);
-                const double hpMid = stereoizeHpf.process(midIn);
-                double ap = hpMid;
-                for (auto& stage : stereoizeAp)
-                    ap = stage.process(ap);
+            // CLASSIC (haasBlend=1): all-pass cascade + micro-Haas difference
+            // CLEAN   (haasBlend=0): pure phase-dispersed all-pass cascade (zero Haas comb-filtering)
+            const double cleanPart = 0.85 * ap;
+            const double classicPart = 0.55 * ap + 0.45 * (delayed - hpMid);
+            const double sSynth = (cleanPart + haasBlend * (classicPart - cleanPart)) * (stAmt * 0.72);
+            lSt += sSynth;
+            rSt -= sSynth;
+        }
 
-                const int readPos = (haasWritePos - haasDelaySamples + haasBufSize) % haasBufSize;
-                const double delayed = haasDelayBuf[static_cast<size_t>(readPos)];
-                haasDelayBuf[static_cast<size_t>(haasWritePos)] = hpMid;
-                haasWritePos = (haasWritePos + 1) % haasBufSize;
+        // 2. 3-Band LR4 Phase-Coherent Crossover (always kept warm)
+        double bL[3], bR[3];
+        xoverL.process(lSt, bL[0], bL[1], bL[2]);
+        xoverR.process(rSt, bR[0], bR[1], bR[2]);
 
-                // CLASSIC (haasBlend=1): all-pass cascade + micro-Haas difference
-                // CLEAN   (haasBlend=0): pure phase-dispersed all-pass cascade (zero Haas comb-filtering)
-                const double cleanPart = 0.85 * ap;
-                const double classicPart = 0.55 * ap + 0.45 * (delayed - hpMid);
-                const double sSynth = (cleanPart + haasBlend * (classicPart - cleanPart)) * (stAmt * 0.72);
-                lSt += sSynth;
-                rSt -= sSynth;
-            }
+        const double widths[3] = { w0, w1, w2 };
+        const double pans[3]   = { p0, p1, p2 };
+        const double solos[3]  = { sg0, sg1, sg2 };
 
-            // 2. 3-Band LR4 Phase-Coherent Crossover
-            double bL[3], bR[3];
-            xoverL.process(lSt, bL[0], bL[1], bL[2]);
-            xoverR.process(rSt, bR[0], bR[1], bR[2]);
+        double sumL = 0.0, sumR = 0.0;
+        for (int b = 0; b < 3; ++b)
+        {
+            const size_t bi = static_cast<size_t>(b);
+            const double m = 0.5 * (bL[b] + bR[b]);
 
-            const double widths[3] = { w0, w1, w2 };
-            const double pans[3]   = { p0, p1, p2 };
-            const double solos[3]  = { sg0, sg1, sg2 };
-
-            double sumL = 0.0, sumR = 0.0;
-            for (int b = 0; b < 3; ++b)
-            {
-                const size_t bi = static_cast<size_t>(b);
-                const double m = 0.5 * (bL[b] + bR[b]);
-
-                // Per-band Dynamic / Transient-Safe Width detector on this band's Mid signal
-                const double midDet = std::abs(m);
-                fastEnv[bi] += fastEnvCoeff * (midDet - fastEnv[bi]);
-                slowEnv[bi] += slowEnvCoeff * (midDet - slowEnv[bi]);
-                const double excess = std::max(0.0, fastEnv[bi] - slowEnv[bi]);
-                const double transientNorm = std::clamp(excess / std::max(1.0e-5, slowEnv[bi] * 0.35 + 0.015), 0.0, 1.0);
-                const double targetRed = dynAmt * transientNorm;
-                dynGainEnv[bi] += (targetRed > dynGainEnv[bi] ? dynAttCoeff : dynRelCoeff) * (targetRed - dynGainEnv[bi]);
-                const double dynWidthScale = std::clamp(1.0 - dynGainEnv[bi], 0.0, 1.0);
+            // Per-band Dynamic / Transient-Safe Width detector on this band's Mid signal
+            const double midDet = std::abs(m);
+            fastEnv[bi] += fastEnvCoeff * (midDet - fastEnv[bi]);
+            slowEnv[bi] += slowEnvCoeff * (midDet - slowEnv[bi]);
+            const double excess = std::max(0.0, fastEnv[bi] - slowEnv[bi]);
+            const double transientNorm = std::clamp(excess / std::max(1.0e-5, slowEnv[bi] * 0.35 + 0.015), 0.0, 1.0);
+            const double targetRed = dynAmt * transientNorm;
+            dynGainEnv[bi] += (targetRed > dynGainEnv[bi] ? dynAttCoeff : dynRelCoeff) * (targetRed - dynGainEnv[bi]);
+            const double dynWidthScale = std::clamp(1.0 - dynGainEnv[bi], 0.0, 1.0);
+            if (pwrBlend > 1.0e-5)
                 maxDynRed = std::max(maxDynRed, static_cast<float>(dynGainEnv[bi]));
 
-                const double sRaw = 0.5 * (bL[b] - bR[b]) * widths[b] * dynWidthScale;
+            const double sRaw = 0.5 * (bL[b] - bR[b]) * widths[b] * dynWidthScale;
 
-                // Per-band Correlation Guard (Auto Phase-Safe Side ducking)
-                const double blPre = m + sRaw;
-                const double brPre = m - sRaw;
-                cgNum[bi] += cgDetCoeff * (blPre * brPre - cgNum[bi]);
-                cgL2[bi]  += cgDetCoeff * (blPre * blPre - cgL2[bi]);
-                cgR2[bi]  += cgDetCoeff * (brPre * brPre - cgR2[bi]);
-                cgM2[bi]  += cgDetCoeff * (m * m - cgM2[bi]);
-                cgS2[bi]  += cgDetCoeff * (sRaw * sRaw - cgS2[bi]);
+            // Per-band Correlation Guard (exact quadratic E[MS] solver + hysteresis so panned sources aren't mis-ducked)
+            const double blPre = m + sRaw;
+            const double brPre = m - sRaw;
+            cgNum[bi] += cgDetCoeff * (blPre * brPre - cgNum[bi]);
+            cgL2[bi]  += cgDetCoeff * (blPre * blPre - cgL2[bi]);
+            cgR2[bi]  += cgDetCoeff * (brPre * brPre - cgR2[bi]);
+            cgM2[bi]  += cgDetCoeff * (m * m - cgM2[bi]);
+            cgS2[bi]  += cgDetCoeff * (sRaw * sRaw - cgS2[bi]);
+            cgMS[bi]  += cgDetCoeff * (m * sRaw - cgMS[bi]);
 
-                double cgTarget = 1.0;
-                if (corrGuardOn && (cgL2[bi] + cgR2[bi]) > 1.0e-10)
+            double cgTarget = 1.0;
+            const bool hasBothSides = (cgL2[bi] > 1.0e-11) && (cgR2[bi] > 1.0e-11);
+            if (corrGuardOn && hasBothSides)
+            {
+                const double preCorr = static_cast<double>(computeCorrelation(cgNum[bi], cgL2[bi], cgR2[bi]));
+                if (!cgActive[bi] && preCorr < corrGuardThresh)
+                    cgActive[bi] = true;
+                else if (cgActive[bi] && preCorr > corrGuardThresh + 0.04)
+                    cgActive[bi] = false;
+
+                if (cgActive[bi])
                 {
-                    const double preCorr = static_cast<double>(computeCorrelation(cgNum[bi], cgL2[bi], cgR2[bi]));
-                    if (preCorr < corrGuardThresh)
-                    {
-                        const double numM = std::max(0.0, cgM2[bi] * (1.0 - corrGuardThresh));
-                        const double denS = std::max(1.0e-18, cgS2[bi] * (1.0 + corrGuardThresh));
-                        cgTarget = std::clamp(std::sqrt(numM / denS), 0.0, 1.0);
-                    }
+                    const double M2 = std::max(0.0, cgM2[bi]);
+                    const double S2 = std::max(1.0e-18, cgS2[bi]);
+                    const double P  = M2 * S2;
+                    const double Q  = std::min(P, cgMS[bi] * cgMS[bi]);
+                    const double T  = std::max(0.0, corrGuardThresh);
+                    const double T2 = T * T;
+                    const double halfNegB = P * (1.0 + T2) - 2.0 * T2 * Q;
+                    const double disc = 4.0 * T2 * std::max(0.0, P - Q) * std::max(0.0, P - T2 * Q);
+                    const double denom = std::max(1.0e-30, S2 * S2 * (1.0 - T2));
+                    const double u = std::max(0.0, (halfNegB - std::sqrt(disc)) / denom);
+                    cgTarget = std::clamp(std::sqrt(u), 0.0, 1.0);
                 }
-                cgGainEnv[bi] += (cgTarget < cgGainEnv[bi] ? cgAttCoeff : cgRelCoeff) * (cgTarget - cgGainEnv[bi]);
+            }
+            else
+            {
+                cgActive[bi] = false;
+            }
+            cgGainEnv[bi] += (cgTarget < cgGainEnv[bi] ? cgAttCoeff : cgRelCoeff) * (cgTarget - cgGainEnv[bi]);
+            if (pwrBlend > 1.0e-5)
                 maxBandCgGr[bi] = std::max(maxBandCgGr[bi], static_cast<float>(1.0 - cgGainEnv[bi]));
 
-                const double s = sRaw * cgGainEnv[bi];
-                double bl = m + s;
-                double br = m - s;
+            const double s = sRaw * cgGainEnv[bi];
+            double bl = m + s;
+            double br = m - s;
 
-                if (std::abs(pans[b]) > 1.0e-5)
-                {
-                    const double angle = (pans[b] + 1.0) * (nbundle::dsp::kPi * 0.25);
-                    constexpr double kSqrt2 = 1.4142135623730950488;
-                    bl *= std::cos(angle) * kSqrt2;
-                    br *= std::sin(angle) * kSqrt2;
-                }
-
-                // Track per-band correlation & width before solo mute
-                const double postM = 0.5 * (bl + br);
-                const double postS = 0.5 * (bl - br);
-                bandNum[bi] += meterCoeff * (bl * br - bandNum[bi]);
-                bandL2[bi]  += meterCoeff * (bl * bl - bandL2[bi]);
-                bandR2[bi]  += meterCoeff * (br * br - bandR2[bi]);
-                bandM2[bi]  += meterCoeff * (postM * postM - bandM2[bi]);
-                bandS2[bi]  += meterCoeff * (postS * postS - bandS2[bi]);
-
-                sumL += bl * solos[b];
-                sumR += br * solos[b];
-            }
-
-            // 3. Dedicated Mono Maker (LR4 sub-bass collapse to L==R)
-            if (monoMakerOn)
+            if (std::abs(pans[b]) > 1.0e-5)
             {
-                const double subL = mmLpL2.process(mmLpL1.process(sumL));
-                const double subR = mmLpR2.process(mmLpR1.process(sumR));
-                const double mainL = mmHpL2.process(mmHpL1.process(sumL));
-                const double mainR = mmHpR2.process(mmHpR1.process(sumR));
-                const double subMono = 0.5 * (subL + subR);
-                sumL = subMono + mainL;
-                sumR = subMono + mainR;
+                const double angle = (pans[b] + 1.0) * (nbundle::dsp::kPi * 0.25);
+                constexpr double kSqrt2 = 1.4142135623730950488;
+                bl *= std::cos(angle) * kSqrt2;
+                br *= std::sin(angle) * kSqrt2;
             }
 
-            // 4. K-Weighted RMS Auto-Gain (loudness matching pre-Output trim)
-            const double kwInL  = agInHpL.process(agInShelfL.process(inL));
-            const double kwInR  = agInHpR.process(agInShelfR.process(inR));
-            const double kwOutL = agOutHpL.process(agOutShelfL.process(sumL));
-            const double kwOutR = agOutHpR.process(agOutShelfR.process(sumR));
-            agInPow  += agEnvCoeff * (0.5 * (kwInL * kwInL + kwInR * kwInR) - agInPow);
-            agOutPow += agEnvCoeff * (0.5 * (kwOutL * kwOutL + kwOutR * kwOutR) - agOutPow);
+            // Track per-band correlation & width before solo mute (reflect active or bypassed state)
+            const double metL = bL[b] + pwrBlend * (bl - bL[b]);
+            const double metR = bR[b] + pwrBlend * (br - bR[b]);
+            const double postM = 0.5 * (metL + metR);
+            const double postS = 0.5 * (metL - metR);
+            bandNum[bi] += meterCoeff * (metL * metR - bandNum[bi]);
+            bandL2[bi]  += meterCoeff * (metL * metL - bandL2[bi]);
+            bandR2[bi]  += meterCoeff * (metR * metR - bandR2[bi]);
+            bandM2[bi]  += meterCoeff * (postM * postM - bandM2[bi]);
+            bandS2[bi]  += meterCoeff * (postS * postS - bandS2[bi]);
 
-            double agTarget = 1.0;
-            if (autoGainOn && agInPow > 1.0e-8 && agOutPow > 1.0e-8)
-                agTarget = std::clamp(std::sqrt(agInPow / agOutPow), 0.25, 4.0);
-            agGainEnv += agGainCoeff * (agTarget - agGainEnv);
-
-            outL = sumL * agGainEnv * gOut;
-            outR = sumR * agGainEnv * gOut;
+            sumL += bl * solos[b];
+            sumR += br * solos[b];
         }
-        else
+
+        // 3. Dedicated Mono Maker (TPT SVF LR4 sub-bass collapse, always kept warm + smooth crossfade)
+        const double subL = mmLpL2.process(mmLpL1.process(sumL));
+        const double subR = mmLpR2.process(mmLpR1.process(sumR));
+        const double mainL = mmHpL2.process(mmHpL1.process(sumL));
+        const double mainR = mmHpR2.process(mmHpR1.process(sumR));
+        if (mmBlend > 1.0e-5)
         {
-            // Bypassed: still measure band meters cleanly
-            double bL[3], bR[3];
-            xoverL.process(inL, bL[0], bL[1], bL[2]);
-            xoverR.process(inR, bR[0], bR[1], bR[2]);
-            for (int b = 0; b < 3; ++b)
-            {
-                const double postM = 0.5 * (bL[b] + bR[b]);
-                const double postS = 0.5 * (bL[b] - bR[b]);
-                bandNum[static_cast<size_t>(b)] += meterCoeff * (bL[b] * bR[b] - bandNum[static_cast<size_t>(b)]);
-                bandL2[static_cast<size_t>(b)]  += meterCoeff * (bL[b] * bL[b] - bandL2[static_cast<size_t>(b)]);
-                bandR2[static_cast<size_t>(b)]  += meterCoeff * (bR[b] * bR[b] - bandR2[static_cast<size_t>(b)]);
-                bandM2[static_cast<size_t>(b)]  += meterCoeff * (postM * postM - bandM2[static_cast<size_t>(b)]);
-                bandS2[static_cast<size_t>(b)]  += meterCoeff * (postS * postS - bandS2[static_cast<size_t>(b)]);
-            }
-            agGainEnv += agGainCoeff * (1.0 - agGainEnv);
+            const double subMono = 0.5 * (subL + subR);
+            const double mmL = subMono + mainL;
+            const double mmR = subMono + mainR;
+            sumL += mmBlend * (mmL - sumL);
+            sumR += mmBlend * (mmR - sumR);
         }
+
+        // 4. K-Weighted RMS Auto-Gain (loudness matching pre-Output trim)
+        const double kwInL  = agInHpL.process(agInShelfL.process(inL));
+        const double kwInR  = agInHpR.process(agInShelfR.process(inR));
+        const double kwOutL = agOutHpL.process(agOutShelfL.process(sumL));
+        const double kwOutR = agOutHpR.process(agOutShelfR.process(sumR));
+        agInPow  += agEnvCoeff * (0.5 * (kwInL * kwInL + kwInR * kwInR) - agInPow);
+        agOutPow += agEnvCoeff * (0.5 * (kwOutL * kwOutL + kwOutR * kwOutR) - agOutPow);
+
+        double agTarget = 1.0;
+        if (powerOn && autoGainOn && agInPow > 1.0e-8 && agOutPow > 1.0e-8)
+            agTarget = std::clamp(std::sqrt(agInPow / agOutPow), 0.25, 4.0);
+        agGainEnv += agGainCoeff * (agTarget - agGainEnv);
+
+        const double wetL = sumL * agGainEnv * gOut;
+        const double wetR = sumR * agGainEnv * gOut;
+        double outL = inL + pwrBlend * (wetL - inL);
+        double outR = inR + pwrBlend * (wetR - inR);
 
         // 5. Click-free Monitor Audition Matrix (STEREO / MONO / SIDE / L / R / SWAP)
         const double monL = monLL * outL + monLR * outR;
@@ -466,6 +512,19 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             atGonioWriteIdx.store(gonioWriteIdx, std::memory_order_relaxed);
         }
 
+        if (++historySampleCounter >= historyStrideSamples)
+        {
+            historySampleCounter = 0;
+            const int histIdx = (historyWriteIdx + 1) % kHistorySize;
+            for (size_t b = 0; b < 3; ++b)
+            {
+                const float widthR = computeWidthRatio(bandM2[b], bandS2[b]);
+                atBandWidthHistory[b][static_cast<size_t>(histIdx)].store(widthR, std::memory_order_relaxed);
+            }
+            historyWriteIdx = histIdx;
+            atHistoryWriteIdx.store(histIdx, std::memory_order_relaxed);
+        }
+
         chL[i] = static_cast<float>(outL);
         if (chR)
             chR[i] = static_cast<float>(outR);
@@ -482,7 +541,6 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     atDynReduction.store(maxDynRed, std::memory_order_relaxed);
     atAutoGainDb.store(static_cast<float>(nbundle::dsp::linToDb(agGainEnv)), std::memory_order_relaxed);
 
-    const int histIdx = (atHistoryWriteIdx.load(std::memory_order_relaxed) + 1) % kHistorySize;
     for (size_t b = 0; b < 3; ++b)
     {
         const float corr = computeCorrelation(bandNum[b], bandL2[b], bandR2[b]);
@@ -490,9 +548,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         atBandCorr[b].store(corr, std::memory_order_relaxed);
         atBandWidth[b].store(widthR, std::memory_order_relaxed);
         atBandCorrGuardGr[b].store(maxBandCgGr[b], std::memory_order_relaxed);
-        atBandWidthHistory[b][static_cast<size_t>(histIdx)].store(widthR, std::memory_order_relaxed);
     }
-    atHistoryWriteIdx.store(histIdx, std::memory_order_relaxed);
 }
 
 MeterSnapshot Processor::getMeterSnapshot() const noexcept

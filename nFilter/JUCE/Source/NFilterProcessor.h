@@ -43,6 +43,7 @@ public:
 
     void prepare(double sampleRate, int maxBlockSize);
     void reset();
+    void bindParameters(juce::AudioProcessorValueTreeState& apvts) noexcept;
     void process(juce::AudioBuffer<float>& buffer,
                  const juce::AudioBuffer<float>* sidechainBuffer,
                  const juce::MidiBuffer& midiMessages,
@@ -79,7 +80,7 @@ private:
 
         void reset() noexcept { ic1eq = 0.0; ic2eq = 0.0; }
 
-        // Returns { lp, bp, hp, notch }
+        // Energy-conserving nonlinear TPT SVF (C^1 continuous across resonance, zero click at k < 0.08)
         inline void process(double v0, double g, double k, double driveAmt,
                             double& lpOut, double& bpOut, double& hpOut, double& notchOut) noexcept
         {
@@ -91,11 +92,29 @@ private:
             double v1 = a1 * ic1eq + a2 * v3;
             double v2 = ic2eq + a2 * ic1eq + a3 * v3;
 
-            if (driveAmt > 1.0e-4 || k < 0.08)
+            // Smooth C^1 ramp when approaching self-oscillation (k < 0.08) or when drive > 0
+            const double resU = std::clamp((0.08 - k) / 0.06, 0.0, 1.0);
+            const double resSmooth = resU * resU * (3.0 - 2.0 * resU);
+            const double drvU = std::clamp(driveAmt * 8.0, 0.0, 1.0);
+            const double satBlend = std::max(drvU, resSmooth);
+
+            if (satBlend > 1.0e-6)
             {
-                const double drv = 1.0 + driveAmt * 2.5;
-                v1 = std::tanh(v1 * drv) / drv;
-                v2 = std::tanh(v2 * drv) / drv;
+                const double drv = 0.45 + drvU * (0.55 + driveAmt * 2.5);
+                const double v1Sat = std::tanh(v1 * drv) / drv;
+                v1 = v1 + satBlend * (v1Sat - v1);
+                // Recompute v2 from saturated v1 to preserve trapezoidal integrator conservation
+                v2 = ic2eq + g * v1;
+                const double hp = v0 - k * v1 - v2;
+                ic1eq = v1 + g * hp;
+                ic2eq = v2 + g * v1;
+                if (resSmooth > 1.0e-3)
+                    ic2eq = std::tanh(ic2eq * 0.25) * 4.0;
+                lpOut = v2;
+                bpOut = v1;
+                hpOut = hp;
+                notchOut = v0 - k * v1;
+                return;
             }
 
             ic1eq = 2.0 * v1 - ic1eq;
@@ -226,9 +245,75 @@ private:
 
     double evalLfoWave(int shape, double phase01, double& shHold, double prevPhase01, uint32_t& rng) noexcept;
 
+    void processChunk(juce::AudioBuffer<float>& buffer,
+                      int sampleOffset,
+                      int numSamples,
+                      const juce::AudioBuffer<float>* sidechainBuffer,
+                      const juce::MidiBuffer& midiMessages,
+                      const TransportInfo& transport,
+                      double hostBpm,
+                      bool powerOn,
+                      int filterMode,
+                      int filterRouting,
+                      int filterBMode,
+                      double tgtBMorph,
+                      double tgtCutoff,
+                      double tgtRes,
+                      double tgtDrive,
+                      int drivePos,
+                      double tgtSpread,
+                      double tgtMix,
+                      double tgtOutGain,
+                      int lfoShape,
+                      bool lfoSync,
+                      int lfoSyncDiv,
+                      double lfoRateHz,
+                      double lfoDepth,
+                      double lfoStereo,
+                      double envDepth,
+                      double atkCoeff,
+                      double relCoeff,
+                      double stepDepth,
+                      bool stepSync,
+                      int stepSyncDiv,
+                      double stepRateHz,
+                      double stepSmoothPct,
+                      int stepLen,
+                      bool trigReset,
+                      double trigThreshLin,
+                      bool extSc,
+                      double midiTrack,
+                      double midiVel,
+                      bool midiRetrig,
+                      bool midiEnv,
+                      const std::array<double, 8>& stepLevels,
+                      double& inPeakL,
+                      double& inPeakR,
+                      double& outPeakL,
+                      double& outPeakR,
+                      double& lastFcL,
+                      double& lastFcR,
+                      double& lastFcBL,
+                      double& lastFcBR,
+                      double& lastLfo,
+                      double& lastEnv,
+                      double& lastStepV,
+                      int& lastStepIdx) noexcept;
+
     double sr { 48000.0 };
     double srOs { 96000.0 };
+    int preparedMaxBlockSize { 512 };
     int latencySamples { 0 };
+
+    // Cached APVTS atomic parameter pointers (zero string lookup on the audio thread)
+    const juce::AudioProcessorValueTreeState* boundState { nullptr };
+    nbundle::dsp::CachedParam pPower, pFilterMode, pFilterRouting, pFilterBMode, pFilterBMorph;
+    nbundle::dsp::CachedParam pCutoff, pResonance, pDrive, pDrivePos, pSpread, pMix, pOutput;
+    nbundle::dsp::CachedParam pLfoShape, pLfoSync, pLfoRate, pLfoSyncDiv, pLfoDepth, pLfoStereo;
+    nbundle::dsp::CachedParam pEnvDepth, pEnvAttack, pEnvRelease;
+    nbundle::dsp::CachedParam pStepDepth, pStepSync, pStepRate, pStepSyncDiv, pStepSmooth, pStepLength;
+    nbundle::dsp::CachedParam pTrigReset, pTrigThresh, pExtSc, pMidiTrack, pMidiVel, pMidiRetrig, pMidiEnv;
+    std::array<nbundle::dsp::CachedParam, 8> pSteps;
 
     // 2x polyphase half-band IIR oversampler for alias-free drive & nonlinear filter core
     juce::dsp::Oversampling<double> oversampler {

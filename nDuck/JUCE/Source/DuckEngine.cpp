@@ -39,6 +39,9 @@ void DuckEngine::prepare(double newSampleRate)
                         &splitMixRamp, &midWeightRamp, &sideWeightRamp, &deltaRamp, &lookaheadSamplesRamp })
         ramp->reset(sampleRate, kRampMs * 0.001);
 
+    for (auto& r : rotators)
+        r.prepare(sampleRate);
+
     analysis.prepare(sampleRate);
     reset();
 }
@@ -75,6 +78,7 @@ void DuckEngine::reset()
     lastCurveValue = transitionFrom = 1.0f;
     samplesSinceCycleStart = 1.0e9;
     firstBlock = true;
+    firstSample = true;
     displayPhase = 0.0f;
     currentDuckGain = 1.0f;
     blockMinGain = 1.0f;
@@ -171,9 +175,9 @@ void DuckEngine::process(juce::AudioBuffer<float>& main,
     const double fadeSamples = juce::jmin(static_cast<double>(s.fadeMs) * 0.001 * sampleRate, cycleSamples * 0.5);
     const auto raisedCosine = [] (double t) { return static_cast<float>(0.5 - 0.5 * std::cos(juce::MathConstants<double>::pi * juce::jlimit(0.0, 1.0, t))); };
 
-    const float smoothCoeff = s.smoothMs > 0.01f
-        ? static_cast<float>(std::exp(-1.0 / (static_cast<double>(s.smoothMs) * 0.001 * sampleRate)))
-        : 0.0f;
+    // Minimum ~0.35 ms anti-click slew floor when smoothMs == 0 so vertical steps never click.
+    const double effectiveSmoothMs = juce::jmax(0.35, static_cast<double>(s.smoothMs));
+    const float smoothCoeff = static_cast<float>(std::exp(-1.0 / (effectiveSmoothMs * 0.001 * sampleRate)));
 
     const float scGain = juce::Decibels::decibelsToGain(s.scGainDb);
     const float thresholdGain = juce::Decibels::decibelsToGain(s.thresholdDb);
@@ -199,7 +203,7 @@ void DuckEngine::process(juce::AudioBuffer<float>& main,
         // Read the detector before the main buffer is modified at this sample.
         const float detector = readMono(detectorSource, i) * scGain;
         const float scForAnalysis = scActive ? detector : 0.0f;
-        const float filtered = scFilterType == params::ScFilterType::off ? detector : scFilter.process(detector);
+        const float filtered = scFilterType == params::ScFilterType::off ? detector : static_cast<float>(scFilter.process(detector));
         const float level = std::abs(filtered);
         envelope = level > envelope ? level : envelope * envelopeRelease;
         peak = juce::jmax(peak, envelope);
@@ -290,12 +294,22 @@ void DuckEngine::process(juce::AudioBuffer<float>& main,
         // 3. Gains -----------------------------------------------------------------------
         const float depth = depthRamp.getNextValue();
         const float target = 1.0f - depth * (1.0f - curveValue);
-        smoothedGain = target + smoothCoeff * (smoothedGain - target);
-        const float reduction = 1.0f - smoothedGain;
-
         const float highDepth = highDepthRamp.getNextValue();
         const float highTarget = 1.0f - highDepth * (1.0f - curveValue);
-        smoothedHighGain = highTarget + smoothCoeff * (smoothedHighGain - highTarget);
+
+        if (firstSample)
+        {
+            smoothedGain = target;
+            smoothedHighGain = highTarget;
+            firstSample = false;
+        }
+        else
+        {
+            smoothedGain = target + smoothCoeff * (smoothedGain - target);
+            smoothedHighGain = highTarget + smoothCoeff * (smoothedHighGain - highTarget);
+        }
+
+        const float reduction = 1.0f - smoothedGain;
         const float highReduction = 1.0f - smoothedHighGain;
 
         const float mix = mixRamp.getNextValue();
@@ -316,7 +330,7 @@ void DuckEngine::process(juce::AudioBuffer<float>& main,
         const float delaySamples = lookaheadSamplesRamp.getNextValue();
 
         // 4. Audio (with click-free lookahead delay on main path) -------------------------
-        std::array<float, kMaxChannels> raw {}, x {};
+        std::array<float, kMaxChannels> raw {}, branchA {}, x {};
         const bool useDelay = delaySamples > 1.0e-4f && lookaheadBufSize > 1;
         const int d0 = useDelay ? static_cast<int>(delaySamples) : 0;
         const float dFrac = useDelay ? (delaySamples - static_cast<float>(d0)) : 0.0f;
@@ -337,10 +351,19 @@ void DuckEngine::process(juce::AudioBuffer<float>& main,
                   + dFrac * (lookaheadBuf[c][static_cast<size_t>(readIdx1)] - lookaheadBuf[c][static_cast<size_t>(readIdx0)])
                 : inSample;
 
-            float re, im;
-            rotators[c].process(raw[c], re, im);
-            const float rotated = rotateCos * re + rotateSin * im;
-            x[c] = raw[c] + rotateMix * (rotated - raw[c]);
+            double re = 0.0, im = 0.0;
+            rotators[c].process(static_cast<double>(raw[c]), re, im);
+            branchA[c] = static_cast<float>(re);
+            if (rotateMix > 1.0e-6f)
+            {
+                const double rotated = static_cast<double>(rotateCos) * re + static_cast<double>(rotateSin) * im;
+                // Blend between 0-deg branchA and rotated (identical Hilbert group delay -> zero comb notches).
+                x[c] = static_cast<float>(re + static_cast<double>(rotateMix) * (rotated - re));
+            }
+            else
+            {
+                x[c] = raw[c];
+            }
         }
 
         if (lookaheadBufSize > 1)
@@ -354,15 +377,15 @@ void DuckEngine::process(juce::AudioBuffer<float>& main,
         {
             if (monoAmount > 1.0e-6f)
             {
-                const float mid = 0.5f * (x[0] + x[1]);
-                const float side = 0.5f * (x[0] - x[1]);
-                const float midAligned = monoAllpassMid.allpass(mid);
-                float sideLow, sideHigh;
+                const double mid = 0.5 * (static_cast<double>(x[0]) + static_cast<double>(x[1]));
+                const double side = 0.5 * (static_cast<double>(x[0]) - static_cast<double>(x[1]));
+                const double midAligned = monoAllpassMid.allpass(mid);
+                double sideLow = 0.0, sideHigh = 0.0;
                 monoSplitSide.split(side, sideLow, sideHigh);
                 // Phase-coherent crossfade: low-side fades out while mid and high-side stay LR4-aligned.
-                const float sideOut = sideHigh + (1.0f - monoAmount) * sideLow;
-                x[0] = midAligned + sideOut;
-                x[1] = midAligned - sideOut;
+                const double sideOut = sideHigh + (1.0 - static_cast<double>(monoAmount)) * sideLow;
+                x[0] = static_cast<float>(midAligned + sideOut);
+                x[1] = static_cast<float>(midAligned - sideOut);
                 monoWasActive = true;
             }
             else if (monoWasActive)
@@ -443,7 +466,8 @@ void DuckEngine::process(juce::AudioBuffer<float>& main,
             const float in = x[c];
             const float ducked = duckedPreOut[c] * outputGain;
 
-            float out = raw[c] + power * (ducked - raw[c]);
+            const float dryBypass = (rotateMix > 1.0e-6f && power > 1.0e-6f) ? branchA[c] : raw[c];
+            float out = dryBypass + power * (ducked - dryBypass);
             const float deltaOut = power * (dryForDelta[c] - duckedPreOut[c]) * outputGain;
             out += deltaMix * (deltaOut - out);
             out += listen * (filtered - out);

@@ -20,10 +20,21 @@ The harness verifies:
 
 - **Frequency-response accuracy & zero Nyquist cramping** at 44.1 kHz (`LF @ 30 Hz`, `Peak @ 1 kHz`, `HF @ 16 kHz`) across all three phase modes (`MIN`, `NAT`, `LIN`)
 - **Bipolar Dynamic EQ response** (quiet pass-through stability, loud dynamic attenuation, and loud dynamic upward expansion)
-- **DC-offset rejection** across all 6 circuit topologies (`CLEAN`, `BRI-E`, `BRI-G`, `USA`, `CL-A`, `AIR`) under 65% Drive
-- **Latency-aligned `DELTA` null test** in both Minimum Phase (`MIN`) and Linear Phase (`LIN`) modes
-- **Stereo-linked K-weighted Auto-Gain** L/R image stability on asymmetric stereo material (`12.04 dB` offset)
-- **CPU headroom** across 10 seconds of stereo 48 kHz audio in `MIN`, `NAT`, and `LIN` modes
+- **DC-offset rejection** across all 6 circuit topologies (`CLEAN`, `BRI-E`, `BRI-G`, `USA`, `CL-A`, `AIR`) under 65% Drive (with ADAA1 `BRI-E`/`AIR` + `ThiranHalfSampleDelay`)
+- **Latency-aligned `DELTA` null test** in both Minimum Phase (`MIN`) and Linear Phase (`LIN`) modes, plus latency-aligned Linear-Phase `SOLO` and dual-mono per-band M/S routing
+- **Background worker-thread 8192-pt Linear-Phase FFT** triple-buffer swap & steady-state OLA crossfade under live parameter sweeps
+- **Stereo-linked BS.1770-4 K-weighted Auto-Gain** L/R image stability on asymmetric stereo material (`12.04 dB` offset)
+- **Zero-allocation RT audio (`CachedParam`) & CPU headroom** across 10 seconds of stereo 48 kHz audio in `MIN`, `NAT`, and `LIN` modes
+
+## Latest Verified Baseline (`nEQAnalysis`: 11/11 PASS)
+
+| Check | Latest Verified Result | Gate |
+| --- | --- | --- |
+| Overall suite | `11/11 PASS` | All gates pass |
+| Flat `DELTA` residual (`MIN`) | `-180 dB` | `< -70 dBFS` |
+| Flat `DELTA` residual (`LIN`) | `-143 dB` | `< -70 dBFS` |
+| 8192-pt `LIN` live sweep max block time | `0.15 ms` | Glitch-free RT budget |
+| Audio-thread parameter allocations | `0` (`CachedParam`, removed 74 `juce::String` allocs/block) | Zero RT heap allocs |
 
 ## Acceptance Gates
 
@@ -41,12 +52,12 @@ Treat `nEQ` as release-ready only when every gate passes simultaneously:
 
 Verify manually in target DAWs (Logic Pro, Ableton Live, Reaper, Cubase, Pro Tools / Studio One):
 
-- Instantiation as VST3 and AU (macOS), mono-to-mono and stereo-to-stereo buses
-- Dynamic latency reporting updates cleanly when switching `MIN` / `NAT` / `LIN` and `1x` / `2x` / `4x` / `8x`
-- Click-free switching on Power bypass, `M/S`, `DELTA`, `CLIP`, `SOLO`, and `A/B` slots during playback
+- Instantiation as VST3, AU (macOS), and optional CLAP (when `Common/clap-juce-extensions` is present), with Mono→Mono, Mono→Stereo, and Stereo→Stereo bus layouts
+- Dynamic latency reporting updates cleanly when switching `MIN` / `NAT` / `LIN`, `LIN` resolution (`LOW / MED / HIGH`), and `1x` / `2x` / `4x` / `8x`
+- Click-free switching on Power bypass, `M/S`, per-band `ST / M / S` placement, `DELTA`, `CLIP`, `SOLO`, and `A/B` slots during playback
 - Smooth automation of `Gain`, `Freq`, `Q`, `Dyn Thresh`, `Dyn Range`, `Drive`, `Width`, and `HPF/LPF`
-- Preset recall from both the host program list and the in-plugin categorized menu, plus User Preset `LOAD / SAVE`
-- Interactive OLED node dragging, mouse-wheel `Q`, `Alt+wheel` Dynamic Range, double-click reset, and right-click band enable
+- Preset recall from both the host program list and the in-plugin `PresetBrowser` (including User Preset `LOAD / SAVE` and inline rename)
+- Interactive OLED node dragging with DAW automation change gestures, mouse-wheel `Q`, `Alt+wheel` Dynamic Range, double-click reset, right-click band enable, and right-click numeric knob entry
 - UI scaling (`75% / 100% / 125% / 150%`) and state restore across session save/reopen
 
 ## Listening Passes & Blind A/B Protocol

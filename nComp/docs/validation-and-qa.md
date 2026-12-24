@@ -12,8 +12,19 @@ Build and run the analysis harness from the repository root:
 ```bash
 cmake -S JUCE -B JUCE/build -DCMAKE_BUILD_TYPE=Release
 cmake --build JUCE/build --target nCompAnalysis -j8
-./JUCE/build/nCompAnalysis_artefacts/nCompAnalysis --output JUCE/build/ncomp-analysis-report.md
+./JUCE/build/nCompAnalysis_artefacts/Release/nCompAnalysis --output JUCE/build/ncomp-analysis-report.md
 ```
+
+## Latest Verified Baseline (`nCompAnalysis`)
+
+| Metric | Latest Verified Result | Acceptance Gate |
+| --- | --- | --- |
+| Alias-fold stress | `-88.8 dBr` | `<= -55 dBr` |
+| Reference 1 kHz THD | `0.01%` | `<= 1.2%` (THD+N) |
+| Sample-accurate SoftClip Auto-Gain | `0.00 dB` error | Level-matched |
+| CPU headroom | `50.8x` realtime | `> 3x` realtime |
+
+Recent DSP & engine verification upgrades covered in this baseline: zero RT heap allocations with `maxBlockSize` chunking, `CachedParam` zero-lookup reads, raised-cosine Hann FIR lookahead + adaptive LF hold, sample-accurate SoftClip Auto-Gain, phase-aligned oversampled parallel mix, managed `PresetScanThread`, and Mono→Stereo bus handling.
 
 The harness reports:
 
@@ -47,11 +58,11 @@ These are engineering gates, not marketing claims. If a listening pass contradic
 
 Run the plug-in manually in the hosts you care about and verify these behaviours:
 
-- instantiation as VST3 on every supported platform
+- instantiation as VST3 on every supported platform (plus optional CLAP when `Common/clap-juce-extensions` is present)
 - instantiation as AU on macOS
 - correct latency compensation when bypass toggles and when `SC Listen` is enabled or disabled
-- stable automation playback for `Threshold`, `Mix`, `Link %`, `SC HPF`, and `SC Tilt`
-- preset recall from both the host preset browser and the in-plugin preset menu
+- stable automation playback for `Threshold`, `Mix`, `Link %`, `SC HPF`, `SC LPF`, and `SC Tilt`
+- preset recall from both the host preset browser and the in-plugin `PresetBrowser` (including inline rename and managed background preset scanning)
 - A/B slot changes while transport is running
 - external sidechain routing plus `SC Listen` audition path
 - sample-rate changes while the session is open

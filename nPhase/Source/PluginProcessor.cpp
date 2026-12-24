@@ -191,6 +191,8 @@ void NPhaseAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
         xml->setAttribute("customPresetName", customPresetName);
         if (auto chainXml = hostChain.saveToXml())
             xml->addChildElement(chainXml.release());
+        if (auto calXml = phaseEngine.saveCalibrationToXml())
+            xml->addChildElement(calXml.release());
         copyXmlToBinary(*xml, destData);
     }
 }
@@ -210,15 +212,24 @@ void NPhaseAudioProcessor::setStateInformation(const void* data, int sizeInBytes
             xml->removeChildElement(chainEl, true);
         }
 
+        std::unique_ptr<juce::XmlElement> calCopy;
+        if (auto* calEl = xml->getChildByName("PHASE_CALIBRATION"))
+        {
+            calCopy = std::make_unique<juce::XmlElement>(*calEl);
+            xml->removeChildElement(calEl, true);
+        }
+
         auto vt = juce::ValueTree::fromXml(*xml);
         if (vt.isValid() && vt.getType() == apvts.state.getType())
             apvts.replaceState(vt);
 
         if (chainCopy)
-        {
             hostChain.loadFromXml(*chainCopy);
+
+        const bool restoredCal = (calCopy != nullptr) && phaseEngine.loadCalibrationFromXml(*calCopy, apvts);
+        if (chainCopy && !restoredCal)
             notifyChainModified();
-        }
+
         collectGarbage();
     }
 }

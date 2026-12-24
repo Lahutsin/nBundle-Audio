@@ -29,6 +29,7 @@ void NMeterAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 void NMeterAudioProcessor::releaseResources()
 {
     dsp.reset();
+    safetyGuard.reset();
 }
 
 bool NMeterAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
@@ -107,6 +108,11 @@ void NMeterAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
     auto state = apvts.copyState();
     state.setProperty("presetIndex", currentPresetIndex, nullptr);
     state.setProperty("customPresetName", customPresetName, nullptr);
+    state.setProperty("refFilePath", dsp.getReferenceFilePath(), nullptr);
+    const auto m = dsp.getMeterSnapshot();
+    state.setProperty("refLoopStart", m.refLoopStart, nullptr);
+    state.setProperty("refLoopEnd", m.refLoopEnd, nullptr);
+    state.setProperty("refLoopRegionActive", m.refLoopRegionActive, nullptr);
     if (auto xml = state.createXml())
         copyXmlToBinary(*xml, destData);
 }
@@ -120,7 +126,23 @@ void NMeterAudioProcessor::setStateInformation(const void* data, int sizeInBytes
         {
             currentPresetIndex = static_cast<int>(tree.getProperty("presetIndex", 0));
             customPresetName = tree.getProperty("customPresetName", "").toString();
+            const juce::String refPath = tree.getProperty("refFilePath", "").toString();
+            const float loopStart = static_cast<float>(tree.getProperty("refLoopStart", 0.0f));
+            const float loopEnd   = static_cast<float>(tree.getProperty("refLoopEnd", 1.0f));
+            const bool  loopAct   = static_cast<bool>(tree.getProperty("refLoopRegionActive", false));
+
             apvts.replaceState(tree);
+
+            if (refPath.isNotEmpty())
+            {
+                juce::File f(refPath);
+                if (f.existsAsFile())
+                    dsp.loadReferenceFileAsync(f, loopStart, loopEnd, loopAct);
+            }
+            else if (loopAct)
+            {
+                dsp.setRefLoopRegion(loopStart, loopEnd, true);
+            }
         }
     }
 }

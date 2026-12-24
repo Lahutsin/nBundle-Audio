@@ -21,6 +21,14 @@ DeEssOledDisplay::DeEssOledDisplay(NDeEssAudioProcessor& proc)
     : processor(proc)
 {
     setMouseCursor(juce::MouseCursor::CrosshairCursor);
+    setTooltip("Drag horizontally for Focus Frequency, vertically for Threshold; drag LOW/PRES/AIR nodes in Resonance/Spectral mode (double-click node to reset)");
+}
+
+DeEssOledDisplay::~DeEssOledDisplay()
+{
+    if (draggedSensParam != nullptr)   { draggedSensParam->endChangeGesture();   draggedSensParam = nullptr; }
+    if (draggedFreqParam != nullptr)   { draggedFreqParam->endChangeGesture();   draggedFreqParam = nullptr; }
+    if (draggedThreshParam != nullptr) { draggedThreshParam->endChangeGesture(); draggedThreshParam = nullptr; }
 }
 
 void DeEssOledDisplay::updateData(const NDeEss::MeterSnapshot& meters)
@@ -114,10 +122,21 @@ void DeEssOledDisplay::mouseDown(const juce::MouseEvent& e)
     activeDragSensNode = hitTestSensNode(e.position, plot);
     if (activeDragSensNode >= 0)
     {
+        static constexpr std::array<const char*, 3> kSensIds {
+            NDeEss::params::sensLow, NDeEss::params::sensMid, NDeEss::params::sensHigh
+        };
+        draggedSensParam = processor.getState().getParameter(kSensIds[static_cast<size_t>(activeDragSensNode)]);
+        if (draggedSensParam != nullptr)
+            draggedSensParam->beginChangeGesture();
         hoveredSensNode = activeDragSensNode;
         repaint();
         return;
     }
+
+    draggedFreqParam = processor.getState().getParameter(NDeEss::params::freq);
+    draggedThreshParam = processor.getState().getParameter(NDeEss::params::threshold);
+    if (draggedFreqParam != nullptr)   draggedFreqParam->beginChangeGesture();
+    if (draggedThreshParam != nullptr) draggedThreshParam->beginChangeGesture();
 
     dragStartThresh = nbundle::dsp::loadFloat(processor.getState(), NDeEss::params::threshold, -20.0f);
     dragStartY = e.position.y;
@@ -154,6 +173,21 @@ void DeEssOledDisplay::mouseDrag(const juce::MouseEvent& e)
 
 void DeEssOledDisplay::mouseUp(const juce::MouseEvent&)
 {
+    if (draggedSensParam != nullptr)
+    {
+        draggedSensParam->endChangeGesture();
+        draggedSensParam = nullptr;
+    }
+    if (draggedFreqParam != nullptr)
+    {
+        draggedFreqParam->endChangeGesture();
+        draggedFreqParam = nullptr;
+    }
+    if (draggedThreshParam != nullptr)
+    {
+        draggedThreshParam->endChangeGesture();
+        draggedThreshParam = nullptr;
+    }
     if (activeDragSensNode >= 0)
     {
         activeDragSensNode = -1;
@@ -169,7 +203,12 @@ void DeEssOledDisplay::mouseDoubleClick(const juce::MouseEvent& e)
         static constexpr std::array<const char*, 3> kSensIds {
             NDeEss::params::sensLow, NDeEss::params::sensMid, NDeEss::params::sensHigh
         };
-        nbundle::dsp::setParamPlain(processor.getState(), kSensIds[static_cast<size_t>(hit)], 0.0f);
+        if (auto* p = processor.getState().getParameter(kSensIds[static_cast<size_t>(hit)]))
+        {
+            p->beginChangeGesture();
+            p->setValueNotifyingHost(p->convertTo0to1(0.0f));
+            p->endChangeGesture();
+        }
         repaint();
     }
 }
@@ -179,16 +218,7 @@ void DeEssOledDisplay::paint(juce::Graphics& g)
     using namespace nbundle::theme;
 
     const auto b = getLocalBounds().toFloat();
-    g.setColour(kSurfaceWell);
-    g.fillRoundedRectangle(b, 7.0f);
-
-    // Subtle OLED glass top gradient
-    g.setGradientFill(juce::ColourGradient(juce::Colour(0xff121620), b.getX(), b.getY(),
-                                           kSurfaceWell, b.getX(), b.getY() + 42.0f, false));
-    g.fillRoundedRectangle(b.reduced(1.0f), 6.0f);
-
-    g.setColour(kCardBorder);
-    g.drawRoundedRectangle(b.reduced(0.5f), 7.0f, 1.0f);
+    nbundle::theme::drawOledFrame(g, b, kGold, 7.0f);
 
     auto& state = processor.getState();
     const int mode       = std::clamp(nbundle::dsp::loadInt(state, NDeEss::params::mode, 0), 0, NDeEss::params::kModeCount - 1);
@@ -414,8 +444,7 @@ void DeEssOledDisplay::paint(juce::Graphics& g)
         g.setGradientFill(juce::ColourGradient(kAmber.withAlpha(0.32f), plot.getX(), plot.getY(),
                                                kCoral.withAlpha(0.14f), plot.getX(), plot.getBottom(), false));
         g.fillPath(grFill);
-        g.setColour(bypassed ? kTextDim : kGoldBright);
-        g.strokePath(grStroke, juce::PathStrokeType(2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        nbundle::theme::drawGlowingPath(g, grStroke, bypassed ? kTextDim : kGoldBright, 2.2f, 0.22f);
 
         // 4. In Resonance mode, draw the 16 dynamic notch markers
         if (mode == NDeEss::params::kResonance && !bypassed)
@@ -574,27 +603,13 @@ NDeEssAudioProcessorEditor::NDeEssAudioProcessorEditor(NDeEssAudioProcessor& p)
 
     prevPresetBtn.onClick = [this]
     {
-        const int count = processor.getNumPrograms();
-        if (count > 0)
-        {
-            const int prev = (processor.getCurrentProgram() - 1 + count) % count;
-            processor.setCurrentProgram(prev);
-            currentUserPresetPath.clear();
-            updatePresetDisplay();
-        }
+        if (presetBrowser) presetBrowser->step(-1);
     };
     addAndMakeVisible(prevPresetBtn);
 
     nextPresetBtn.onClick = [this]
     {
-        const int count = processor.getNumPrograms();
-        if (count > 0)
-        {
-            const int next = (processor.getCurrentProgram() + 1) % count;
-            processor.setCurrentProgram(next);
-            currentUserPresetPath.clear();
-            updatePresetDisplay();
-        }
+        if (presetBrowser) presetBrowser->step(1);
     };
     addAndMakeVisible(nextPresetBtn);
 
@@ -695,6 +710,7 @@ NDeEssAudioProcessorEditor::NDeEssAudioProcessorEditor(NDeEssAudioProcessor& p)
                                     const juce::String& accentHex, bool bipolar, double defVal)
     {
         nbundle::configureRotary(s, accentHex, bipolar, defVal);
+        s.onValueChange = [this] { repaint(0, 326, getWidth(), getHeight() - 326); };
         addAndMakeVisible(s);
         sliderAttachments.push_back(std::make_unique<SliderAttachment>(state, paramId, s));
     };
@@ -829,6 +845,7 @@ void NDeEssAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
     const float s = kScaleFactors[static_cast<size_t>(scaleIndex)];
     scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
     setScaleFactor(s);
+    setSize(kBaseWidth, kBaseHeight);
     if (persist)
         nbundle::saveUiScale("nDeEss", s);
 }
@@ -838,18 +855,23 @@ void NDeEssAudioProcessorEditor::savePresetDialog()
     fileChooser = std::make_unique<juce::FileChooser>(
         "Save nDeEss Preset", getUserPresetDir().getChildFile("My DeEsser.xml"), "*.xml");
 
+    juce::Component::SafePointer<NDeEssAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-                             [this](const juce::FileChooser& fc)
+                             [safeThis](const juce::FileChooser& fc)
                              {
+                                 if (safeThis == nullptr)
+                                     return;
                                  auto file = fc.getResult();
                                  if (file != juce::File{})
                                  {
                                      if (!file.hasFileExtension(".xml"))
                                          file = file.withFileExtension(".xml");
-                                     if (processor.savePresetToFile(file))
+                                     if (safeThis->processor.savePresetToFile(file))
                                      {
-                                         currentUserPresetPath = file.getFullPathName();
-                                         updatePresetDisplay();
+                                         safeThis->currentUserPresetPath = file.getFullPathName();
+                                         safeThis->updatePresetDisplay();
+                                         if (safeThis->presetBrowser && safeThis->presetBrowser->isVisible())
+                                             safeThis->presetBrowser->refresh();
                                      }
                                  }
                              });
@@ -901,7 +923,29 @@ void NDeEssAudioProcessorEditor::timerCallback()
                           currentMeters.currentGrDb, true);
 
     refreshControlStates();
-    repaint();
+
+    // Only repaint lower status footers when their telemetry actually changes (no full-editor 30 Hz repaint)
+    auto& state = processor.getState();
+    const int mode = std::clamp(nbundle::dsp::loadInt(state, NDeEss::params::mode, 0), 0, NDeEss::params::kModeCount - 1);
+    const bool relOn = nbundle::dsp::loadBool(state, NDeEss::params::relative, true);
+    const int latSmp = processor.getDsp().getLatencySamples();
+    if (mode != lastRenderedMode || relOn != lastRenderedRel)
+    {
+        lastRenderedMode = mode;
+        lastRenderedRel = relOn;
+        repaint(detectionCardRect);
+        repaint(dynamicsCardRect);
+    }
+    if (latSmp != lastRenderedLat)
+    {
+        lastRenderedLat = latSmp;
+        repaint(dynamicsCardRect);
+    }
+    if (std::abs(currentMeters.peakGrDb - lastRenderedPeakGr) >= 0.05f)
+    {
+        lastRenderedPeakGr = currentMeters.peakGrDb;
+        repaint(outputCardRect);
+    }
 }
 
 void NDeEssAudioProcessorEditor::resized()

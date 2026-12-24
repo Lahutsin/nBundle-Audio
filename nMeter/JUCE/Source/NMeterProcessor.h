@@ -101,7 +101,7 @@ class Processor
 {
 public:
     Processor();
-    ~Processor() = default;
+    ~Processor();
 
     void prepare(const juce::dsp::ProcessSpec& spec);
     void reset();
@@ -119,23 +119,32 @@ public:
 
     // Reference track loading (message/background thread only, wait-free swap to audio thread)
     bool loadReferenceFile(const juce::File& file, juce::String& errorOut);
+    void loadReferenceFileAsync(const juce::File& file,
+                                float preserveLoopStart = 0.0f,
+                                float preserveLoopEnd = 1.0f,
+                                bool preserveLoopActive = false);
     bool loadReferenceBuffer(const juce::String& trackName,
                              const juce::AudioBuffer<float>& source,
-                             double sourceSampleRate);
+                             double sourceSampleRate,
+                             bool resetLoopRegion = true,
+                             const juce::String& filePath = {});
     void clearReferenceTrack();
     juce::String getReferenceTrackName() const;
+    juce::String getReferenceFilePath() const;
     bool hasReferenceTrack() const noexcept { return activeRefTrack.load(std::memory_order_acquire) != nullptr; }
 
     // Reference player seek & Loop A/B region controls (lock-free, UI thread safe)
     void seekReference(float normPos) noexcept;
     void setRefLoopA(float normPos) noexcept;
     void setRefLoopB(float normPos) noexcept;
+    void setRefLoopRegion(float startNorm, float endNorm, bool active) noexcept;
     void clearRefLoopRegion() noexcept;
 
     double getSampleRate() const noexcept { return sampleRate; }
 
 private:
     static void analyzeReferenceTrack(ReferenceTrack& track);
+    void resampleCurrentRefForSampleRateAsync(double targetSr);
     void pruneRetiredRefTracks();
 
     double sampleRate { 48000.0 };
@@ -211,8 +220,11 @@ private:
     double corrCoeff { 0.999 };
     double tpDecayCoeff { 0.9998 };
 
-    // Audition band LR4 3-band crossover (L & R)
+    // Audition band LR4 3-band crossover (L & R) + click-free smoothers
     nbundle::dsp::LinkwitzRiley3Band crossoverL, crossoverR;
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smPower;
+    std::array<juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear>, NMeter::params::kAuditionBandCount> smAuditionGain;
+    bool firstBlockAfterReset { true };
 
     // Reference player state (wait-free audio thread access + safe deferred reclamation)
     struct RetiredRef
@@ -227,6 +239,8 @@ private:
     std::unique_ptr<ReferenceTrack> currentOwnedRef;
     std::vector<RetiredRef> retiredRefTracks;
     juce::String refTrackName;
+    juce::String refFilePath;
+    std::atomic<uint64_t> refLoadGeneration { 0 };
 
     int64_t refPlayhead { 0 };
     double refCrossfade { 0.0 };
@@ -289,5 +303,8 @@ private:
     std::atomic<float>    outRefStLufs      { -70.0f };
     std::atomic<bool>     outRefLoaded      { false };
     std::atomic<bool>     outMonitoringRef  { false };
+
+    // Declared LAST so background jobs always stop before any Processor member is destroyed!
+    juce::ThreadPool refLoadPool { 1 };
 };
 } // namespace NMeter

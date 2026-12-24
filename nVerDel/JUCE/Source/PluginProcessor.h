@@ -56,10 +56,11 @@ public:
     bool isSlotBActive() const noexcept { return slotBActive; }
 
 private:
-    juce::AudioProcessorValueTreeState apvts;
     juce::UndoManager undoManager;
+    juce::AudioProcessorValueTreeState apvts;
     NVerDel::Processor dsp;
     double activeSampleRate { 48000.0 };
+    int preparedBlockSize { 512 };
     std::atomic<double> lastHostBpm { 120.0 };
 
     int currentPresetIndex { 0 };
@@ -69,6 +70,7 @@ private:
     juce::ValueTree slotAState;
     juce::ValueTree slotBState;
     nbundle::dsp::OutputSafetyGuard safetyGuard;
+    juce::AudioBuffer<float> scScratch;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NVerDelAudioProcessor)
 };

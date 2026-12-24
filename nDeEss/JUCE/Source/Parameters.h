@@ -72,42 +72,43 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     using B = juce::AudioParameterBool;
     using C = juce::AudioParameterChoice;
     using R = juce::NormalisableRange<float>;
+    using PID = juce::ParameterID;
 
     std::vector<std::unique_ptr<juce::RangedAudioParameter>> p;
 
-    p.push_back(std::make_unique<B>(bypass, "Bypass", false));
+    p.push_back(std::make_unique<B>(PID(bypass, 1), "Bypass", false));
 
     juce::StringArray modeChoices;
     for (auto* m : kModeNames)
         modeChoices.add(m);
-    p.push_back(std::make_unique<C>(mode, "Mode", modeChoices, kVocal));
+    p.push_back(std::make_unique<C>(PID(mode, 1), "Mode", modeChoices, kVocal));
 
-    p.push_back(std::make_unique<P>(freq, "Frequency", R(1500.0f, 14000.0f, 1.0f, 0.42f), 6500.0f));
-    p.push_back(std::make_unique<P>(width, "Width / Q", R(0.4f, 6.0f, 0.01f, 0.50f), 1.6f));
-    p.push_back(std::make_unique<P>(threshold, "Threshold", R(-48.0f, 0.0f, 0.1f, 1.0f), -20.0f));
-    p.push_back(std::make_unique<P>(range, "Max Range", R(0.0f, 24.0f, 0.1f, 1.0f), 12.0f));
-    p.push_back(std::make_unique<P>(sharpness, "Sharpness", R(0.0f, 100.0f, 0.5f, 1.0f), 55.0f));
+    p.push_back(std::make_unique<P>(PID(freq, 1), "Frequency", R(1500.0f, 14000.0f, 1.0f, 0.42f), 6500.0f));
+    p.push_back(std::make_unique<P>(PID(width, 1), "Width / Q", R(0.4f, 6.0f, 0.01f, 0.50f), 1.6f));
+    p.push_back(std::make_unique<P>(PID(threshold, 1), "Threshold", R(-48.0f, 0.0f, 0.1f, 1.0f), -20.0f));
+    p.push_back(std::make_unique<P>(PID(range, 1), "Max Range", R(0.0f, 24.0f, 0.1f, 1.0f), 12.0f));
+    p.push_back(std::make_unique<P>(PID(sharpness, 1), "Sharpness", R(0.0f, 100.0f, 0.5f, 1.0f), 55.0f));
 
-    p.push_back(std::make_unique<P>(attack, "Attack", R(0.1f, 20.0f, 0.05f, 0.42f), 1.5f));
-    p.push_back(std::make_unique<P>(release, "Release", R(10.0f, 300.0f, 0.5f, 0.48f), 65.0f));
-    p.push_back(std::make_unique<P>(lookahead, "Lookahead", R(0.0f, 5.0f, 0.05f, 1.0f), 1.5f));
+    p.push_back(std::make_unique<P>(PID(attack, 1), "Attack", R(0.1f, 20.0f, 0.05f, 0.42f), 1.5f));
+    p.push_back(std::make_unique<P>(PID(release, 1), "Release", R(10.0f, 300.0f, 0.5f, 0.48f), 65.0f));
+    p.push_back(std::make_unique<P>(PID(lookahead, 1), "Lookahead", R(0.0f, 5.0f, 0.05f, 1.0f), 1.5f));
 
-    p.push_back(std::make_unique<B>(relative, "Relative / Auto Threshold", true));
-    p.push_back(std::make_unique<B>(delta, "Listen / Delta", false));
+    p.push_back(std::make_unique<B>(PID(relative, 1), "Relative / Auto Threshold", true));
+    p.push_back(std::make_unique<B>(PID(delta, 1), "Listen / Delta", false));
 
-    p.push_back(std::make_unique<P>(mix, "Mix", R(0.0f, 100.0f, 0.5f, 1.0f), 100.0f));
-    p.push_back(std::make_unique<P>(output, "Output", R(-12.0f, 12.0f, 0.1f, 1.0f), 0.0f));
+    p.push_back(std::make_unique<P>(PID(mix, 1), "Mix", R(0.0f, 100.0f, 0.5f, 1.0f), 100.0f));
+    p.push_back(std::make_unique<P>(PID(output, 1), "Output", R(-12.0f, 12.0f, 0.1f, 1.0f), 0.0f));
 
     juce::StringArray chChoices;
     for (auto* c : kChannelModeNames)
         chChoices.add(c);
-    p.push_back(std::make_unique<C>(channelMode, "Channel Mode", chChoices, kChStereo));
-    p.push_back(std::make_unique<B>(scListen, "SC Listen", false));
-    p.push_back(std::make_unique<B>(extSc, "External Sidechain", false));
+    p.push_back(std::make_unique<C>(PID(channelMode, 1), "Channel Mode", chChoices, kChStereo));
+    p.push_back(std::make_unique<B>(PID(scListen, 1), "SC Listen", false));
+    p.push_back(std::make_unique<B>(PID(extSc, 1), "External Sidechain", false));
 
-    p.push_back(std::make_unique<P>(sensLow,  "Sensitivity Low-Mid",  R(-12.0f, 12.0f, 0.1f, 1.0f), 0.0f));
-    p.push_back(std::make_unique<P>(sensMid,  "Sensitivity Presence", R(-12.0f, 12.0f, 0.1f, 1.0f), 0.0f));
-    p.push_back(std::make_unique<P>(sensHigh, "Sensitivity Air",      R(-12.0f, 12.0f, 0.1f, 1.0f), 0.0f));
+    p.push_back(std::make_unique<P>(PID(sensLow, 1),  "Sensitivity Low-Mid",  R(-12.0f, 12.0f, 0.1f, 1.0f), 0.0f));
+    p.push_back(std::make_unique<P>(PID(sensMid, 1),  "Sensitivity Presence", R(-12.0f, 12.0f, 0.1f, 1.0f), 0.0f));
+    p.push_back(std::make_unique<P>(PID(sensHigh, 1), "Sensitivity Air",      R(-12.0f, 12.0f, 0.1f, 1.0f), 0.0f));
 
     return { p.begin(), p.end() };
 }

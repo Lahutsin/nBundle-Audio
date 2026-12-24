@@ -392,14 +392,20 @@ int main(int argc, char* argv[])
 
             outUnvoicedFlag = proc.getDsp().getMeterSnapshot().unvoiced;
 
-            // Compare last 4 blocks against time-aligned dry signal
+            // Compare last 4 blocks against phase-matched dry signal (STUDIO LR4 crossover allpass)
+            nbundle::dsp::Biquad64 refAp;
+            refAp.setAllpass(sr, std::min(5000.0, sr * 0.35), 0.70710678);
+            std::vector<float> dryRef(dryHistory.size(), 0.0f);
+            for (size_t idx = 0; idx < dryHistory.size(); ++idx)
+                dryRef[idx] = static_cast<float>(refAp.process(static_cast<double>(dryHistory[idx])));
+
             double diffSq = 0.0;
             double drySq = 0.0;
             const int startSample = (totalBlocks - 4) * blockSize;
             const int endSample = totalBlocks * blockSize;
             for (int idx = startSample; idx < endSample; ++idx)
             {
-                const double d = static_cast<double>(dryHistory[static_cast<size_t>(idx - latency)]);
+                const double d = static_cast<double>(dryRef[static_cast<size_t>(idx - latency)]);
                 const double w = static_cast<double>(wetHistory[static_cast<size_t>(idx)]);
                 diffSq += (w - d) * (w - d);
                 drySq += d * d;
@@ -953,6 +959,67 @@ int main(int argc, char* argv[])
         std::cout << "[Gate 16] MIDI Pitch Bend & ModWheel: " << (pass16 ? "PASS" : "FAIL")
                   << " | bend+2st=" << std::setprecision(2) << bentTargetHz << "Hz (exp 493.88)"
                   << " | modVibSpread=" << std::setprecision(1) << vibSpreadCents << "ct (exp ~100ct)\n";
+    }
+
+    // Gate 17: Phase-matched Mix 50% (zero 5 kHz comb notch) + LIVE/STUDIO click-free switch + Mono-in->Stereo-out
+    {
+        // (a) Mix = 50% at 5 kHz crossover (0 shift): output level must stay near unity (no comb notch)
+        NTuneAudioProcessor procMix;
+        procMix.prepareToPlay(sr, blockSize);
+        setParam(procMix.getState(), NTune::params::kPower, 1.0f);
+        setParam(procMix.getState(), NTune::params::kScale, static_cast<float>(NTune::params::kScaleBypass));
+        setParam(procMix.getState(), NTune::params::kMix, 50.0f);
+
+        juce::AudioBuffer<float> buf(2, blockSize);
+        juce::MidiBuffer midi;
+        double ph = 0.0;
+        double outRms5k = 0.0;
+        for (int blk = 0; blk < 20; ++blk)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float s = 0.5f * static_cast<float>(std::sin(ph));
+                ph += 2.0 * juce::MathConstants<double>::pi * 5000.0 / sr;
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            procMix.processBlock(buf, midi);
+            if (blk == 19) outRms5k = bufferRms(buf);
+        }
+        const double expectedRms = 0.5 / std::sqrt(2.0);
+        const bool noCombNotch = std::abs(outRms5k - expectedRms) < expectedRms * 0.12;
+
+        // (b) STUDIO -> LIVE -> STUDIO mid-audio switch must not produce a silence dropout
+        NTuneAudioProcessor procSw;
+        procSw.prepareToPlay(sr, blockSize);
+        setParam(procSw.getState(), NTune::params::kPower, 1.0f);
+        setParam(procSw.getState(), NTune::params::kScale, 0.0f);
+        setParam(procSw.getState(), NTune::params::kLiveMode, 0.0f);
+
+        ph = 0.0;
+        double minBlockRmsAfterSwitch = 1.0;
+        for (int blk = 0; blk < 30; ++blk)
+        {
+            if (blk == 12) setParam(procSw.getState(), NTune::params::kLiveMode, 1.0f);
+            if (blk == 20) setParam(procSw.getState(), NTune::params::kLiveMode, 0.0f);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float s = 0.5f * static_cast<float>(std::sin(ph));
+                ph += 2.0 * juce::MathConstants<double>::pi * 220.0 / sr;
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            procSw.processBlock(buf, midi);
+            if (blk >= 12)
+                minBlockRmsAfterSwitch = std::min(minBlockRmsAfterSwitch, bufferRms(buf));
+        }
+        const bool noDropout = checkFinite(buf) && minBlockRmsAfterSwitch > 0.20;
+
+        const bool pass17 = noCombNotch && noDropout;
+        allPassed &= pass17;
+        std::cout << "[Gate 17] Mix Phase-Match & Live/Studio Xfade: " << (pass17 ? "PASS" : "FAIL")
+                  << " | 5kHzMix50Rms=" << std::setprecision(3) << outRms5k << " (exp " << expectedRms << ")"
+                  << " | minSwitchRms=" << minBlockRmsAfterSwitch << "\n";
     }
 
     std::cout << "======================================\n";

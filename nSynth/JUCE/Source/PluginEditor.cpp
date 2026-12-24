@@ -233,6 +233,7 @@ NSynthAudioProcessorEditor::NSynthAudioProcessorEditor (NSynthAudioProcessor& p)
 
 NSynthAudioProcessorEditor::~NSynthAudioProcessorEditor()
 {
+    stopTimer();
     setLookAndFeel (nullptr);
 }
 
@@ -613,17 +614,24 @@ void NSynthAudioProcessorEditor::savePresetAs (nSynth::PresetKind kind)
     chooser = std::make_unique<juce::FileChooser> (patch ? "Save layer patch" : "Save performance",
                                                    directory.getChildFile (juce::File::createLegalFileName (suggested)),
                                                    patch ? "*.nsynthpatch" : "*.nsynthperf");
+    juce::Component::SafePointer<NSynthAudioProcessorEditor> safeThis (this);
     chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting,
-                          [this, patch, layer] (const juce::FileChooser& fc)
+                          [safeThis, patch, layer] (const juce::FileChooser& fc)
     {
+        if (safeThis == nullptr)
+            return;
         const auto chosen = fc.getResult();
         if (chosen == juce::File())
             return;
         // The chooser confirmed `chosen`; adding the extension can name another, existing file.
         const auto target = chosen.withFileExtension (patch ? "nsynthpatch" : "nsynthperf");
-        confirmThen (target != chosen && target.exists(), messageBox, this, "Replace preset",
+        confirmThen (target != chosen && target.exists(), safeThis->messageBox, safeThis.getComponent(), "Replace preset",
                      "\"" + target.getFileName() + "\" already exists. Replace it?", "Replace",
-                     [this, patch, layer, target] { writePreset (patch, layer, target); });
+                     [safeThis, patch, layer, target]
+                     {
+                         if (safeThis != nullptr)
+                             safeThis->writePreset (patch, layer, target);
+                     });
     });
 }
 

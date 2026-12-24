@@ -544,8 +544,16 @@ bool gate6StateAndSafetyGuard()
     p1.prepareToPlay(48000.0, 512);
     p1.setTrackName("Snare Top", true);
     setParam(p1.getState(), NAlignMix::params::kGroup, 2.0f);
+    setParam(p1.getState(), NAlignMix::params::kAlignMode, 2.0f);
     setParam(p1.getState(), NAlignMix::params::kDelayMs, -5.25f);
     setParam(p1.getState(), NAlignMix::params::kInvert, 1.0f);
+
+    // Load a custom non-trivial Spectral FIR IR via state round-trip test
+    std::array<float, NAlignMix::kSpectralIrSize> testIr {};
+    for (int i = 0; i < NAlignMix::kSpectralIrSize; ++i)
+        testIr[static_cast<size_t>(i)] = (i == NAlignMix::kSpectralIrHalf) ? 0.85f
+                                       : ((i == NAlignMix::kSpectralIrHalf + 3) ? -0.25f : 0.0f);
+    const_cast<NAlignMix::DspProcessor&>(p1.getDsp()).loadSpectralIr(testIr);
 
     juce::MemoryBlock mb;
     p1.getStateInformation(mb);
@@ -554,10 +562,21 @@ bool gate6StateAndSafetyGuard()
     p2.prepareToPlay(48000.0, 512);
     p2.setStateInformation(mb.getData(), static_cast<int>(mb.getSize()));
 
+    std::array<float, NAlignMix::kSpectralIrSize> restoredIr {};
+    const bool hasRestoredIr = p2.getDsp().getSavedSpectralIr(restoredIr);
+    double maxIrErr = 0.0;
+    if (hasRestoredIr)
+    {
+        for (size_t i = 0; i < testIr.size(); ++i)
+            maxIrErr = std::max(maxIrErr, static_cast<double>(std::abs(testIr[i] - restoredIr[i])));
+    }
+    const bool spectralStateOk = hasRestoredIr && p2.getDsp().getMeterSnapshot().spectralActive && (maxIrErr < 1.0e-6);
+
     const bool stateOk = (p2.getTrackName() == "Snare Top")
                       && (p2.getCurrentGroupIndex() == 2)
                       && std::abs(nbundle::dsp::loadFloat(p2.getState(), NAlignMix::params::kDelayMs) - (-5.25f)) < 0.02f
-                      && nbundle::dsp::loadBool(p2.getState(), NAlignMix::params::kInvert);
+                      && nbundle::dsp::loadBool(p2.getState(), NAlignMix::params::kInvert)
+                      && spectralStateOk;
 
     juce::AudioBuffer<float> buf(2, 512);
     juce::MidiBuffer midi;
@@ -568,8 +587,9 @@ bool gate6StateAndSafetyGuard()
     const bool finiteOk = checkFinite(buf);
 
     const bool ok = stateOk && finiteOk;
-    std::cout << "[Gate 6] State Round-Trip & NaN/Inf OutputSafetyGuard: state="
-              << (stateOk ? "OK" : "FAIL") << ", finite=" << (finiteOk ? "OK" : "FAIL")
+    std::cout << "[Gate 6] State Round-Trip (incl. Spectral IR) & NaN/Inf OutputSafetyGuard: state="
+              << (stateOk ? "OK" : "FAIL") << ", spectralIr=" << (spectralStateOk ? "OK" : "FAIL")
+              << ", finite=" << (finiteOk ? "OK" : "FAIL")
               << " -> " << (ok ? "PASS" : "FAIL") << "\n";
     return ok;
 }

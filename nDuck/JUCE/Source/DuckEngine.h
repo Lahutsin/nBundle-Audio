@@ -133,6 +133,7 @@ private:
     float transitionFrom { 1.0f };
     double samplesSinceCycleStart { 1.0e9 };
     bool firstBlock { true };
+    bool firstSample { true };
 
     juce::SmoothedValue<float> powerRamp, depthRamp, highDepthRamp, mixRamp, outputRamp;
     juce::SmoothedValue<float> rotateMixRamp, rotateCosRamp, rotateSinRamp, monoRamp, listenRamp;

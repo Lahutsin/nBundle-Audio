@@ -9,10 +9,12 @@
 #include "NBundlePresetDisplay.h"
 #include "NBundlePresetBrowser.h"
 
-class GateOledDisplay : public juce::Component
+class GateOledDisplay : public juce::Component,
+                        public juce::SettableTooltipClient
 {
 public:
     explicit GateOledDisplay(NGateAudioProcessor& proc);
+    ~GateOledDisplay() override;
 
     void updateData(const NGate::MeterSnapshot& meters);
     void paint(juce::Graphics& g) override;
@@ -35,6 +37,7 @@ private:
     std::array<NGate::HistoryPoint, NGate::Processor::kHistorySize> history {};
     DragTarget dragTarget { DragTarget::None };
     DragTarget hoverTarget { DragTarget::None };
+    juce::RangedAudioParameter* activeDragParam { nullptr };
     float dragStartY { 0.0f };
     float dragStartHystDb { 0.0f };
 };
@@ -64,9 +67,12 @@ private:
 
     NGateAudioProcessor& processor;
     nbundle::LookAndFeel lookAndFeel;
+    juce::TooltipWindow tooltipWindow { this, 500 };
     int scaleIndex { 1 }; // 0=75%, 1=100%, 2=125%, 3=150%
     NGate::MeterSnapshot currentMeters {};
     std::unique_ptr<juce::FileChooser> fileChooser;
+    std::array<double, 16> lastUiState {};
+    bool uiStateInitialized { false };
 
     // Header Bar
     juce::ToggleButton powerBtn;

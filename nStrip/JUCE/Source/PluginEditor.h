@@ -9,20 +9,10 @@
 #include "NBundlePresetDisplay.h"
 #include "NBundlePresetBrowser.h"
 
-class NStripLookAndFeel : public juce::LookAndFeel_V4
+class NStripLookAndFeel : public nbundle::LookAndFeel
 {
 public:
     NStripLookAndFeel();
-
-    void drawRotarySlider(juce::Graphics&, int x, int y, int width, int height,
-                          float sliderPos, float rotaryStartAngle, float rotaryEndAngle,
-                          juce::Slider&) override;
-
-    void drawButtonBackground(juce::Graphics&, juce::Button&, const juce::Colour& backgroundColour,
-                              bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override;
-
-    void drawToggleButton(juce::Graphics&, juce::ToggleButton&,
-                          bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override;
 };
 
 class StripOledDisplay : public juce::Component
@@ -59,6 +49,7 @@ private:
     ViewMode viewMode { viewEqRta };
     NStrip::MeterSnapshot latestMeters {};
     int draggedBand { -1 };
+    bool dragGestureActive { false };
 
     juce::dsp::FFT rtaFft { NStrip::Processor::kRtaFftOrder };
     juce::dsp::WindowingFunction<float> rtaWindow { NStrip::Processor::kRtaFftSize, juce::dsp::WindowingFunction<float>::hann };
@@ -123,8 +114,10 @@ private:
 
     NStripAudioProcessor& processor;
     NStripLookAndFeel lookAndFeel;
+    juce::TooltipWindow tooltipWindow { this, 500 };
     int scaleIndex { 1 }; // 0=75%, 1=100%, 2=125%, 3=150%
     NStrip::MeterSnapshot currentMeters {};
+    NStrip::MeterSnapshot lastPaintedMeters {};
     std::unique_ptr<juce::FileChooser> fileChooser;
 
     // Header Bar

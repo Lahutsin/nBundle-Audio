@@ -10,13 +10,15 @@
 #include "NBundlePresetDisplay.h"
 #include "NBundlePresetBrowser.h"
 
-class ClipperOledDisplay : public juce::Component
+class ClipperOledDisplay : public juce::Component,
+                           public juce::SettableTooltipClient
 {
 public:
     explicit ClipperOledDisplay(NClipAudioProcessor& proc);
 
     void updateData(const NClip::MeterSnapshot& meters);
     void paint(juce::Graphics& g) override;
+    void mouseDown(const juce::MouseEvent&) override;
 
 private:
     NClipAudioProcessor& processor;
@@ -40,16 +42,24 @@ private:
     using ButtonAttachment = juce::AudioProcessorValueTreeState::ButtonAttachment;
 
     void timerCallback() override;
+    void mouseDown(const juce::MouseEvent& e) override;
     void applyUiScale(int newScaleIndex, bool persist = true);
     void savePresetDialog();
     void updatePresetDisplay();
-    void refreshControlStates();
+    void refreshControlStates(bool forceRepaint = false);
     static juce::File getUserPresetDir();
 
     NClipAudioProcessor& processor;
     nbundle::LookAndFeel lookAndFeel;
+    juce::TooltipWindow tooltipWindow { this, 500 };
     int scaleIndex { 1 }; // 0=75%, 1=100%, 2=125%, 3=150%
     NClip::MeterSnapshot currentMeters {};
+    NClip::MeterSnapshot lastPaintedMeters {};
+    int lastModeIdx { -1 };
+    int lastOsIdx { -1 };
+    int lastStereoIdx { -1 };
+    int lastMbCurveIdx { -1 };
+    bool lastBypassed { false };
     std::unique_ptr<juce::FileChooser> fileChooser;
 
     // Header Bar

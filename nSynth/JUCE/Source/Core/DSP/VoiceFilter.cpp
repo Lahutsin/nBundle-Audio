@@ -11,21 +11,15 @@ void VoiceFilter::setSampleRate (double sr) noexcept
 
 float VoiceFilter::softClip (float x) noexcept
 {
-    if (x >= 3.0f)  return 1.0f;
-    if (x <= -3.0f) return -1.0f;
-    const float x2 = x * x;
-    return x * (27.0f + x2) / (27.0f + 9.0f * x2);
+    return std::tanh (x);
 }
 
 float VoiceFilter::softClipRatio (float x) noexcept
 {
     const float a = std::abs (x);
-    if (a < 1.0e-6f)
-        return 1.0f;
-    if (a >= 3.0f)
-        return 1.0f / a;
-    const float x2 = x * x;
-    return (27.0f + x2) / (27.0f + 9.0f * x2);
+    if (a < 1.0e-4f)
+        return 1.0f - (1.0f / 3.0f) * a * a;
+    return std::tanh (a) / a;
 }
 
 float VoiceFilter::prewarp (float hz, double sr) noexcept
@@ -74,9 +68,9 @@ void VoiceFilter::setParameters (float hpfHz, float lpfHz, float res, Drive newD
         // signals at unity (OFF) or a little louder (1, 2) while loud signals compress and thicken.
         switch (drive)
         {
-            case Drive::off: inputGain = 0.7f; outputGain = 1.0f / 0.7f; break;
-            case Drive::one: inputGain = 1.8f; outputGain = 0.85f;       break;
-            case Drive::two: inputGain = 4.5f; outputGain = 0.42f;       break;
+            case Drive::off: inputGain = 0.65f; outputGain = 1.0f / 0.65f; break;
+            case Drive::one: inputGain = 1.8f;  outputGain = 0.85f;        break;
+            case Drive::two: inputGain = 4.5f;  outputGain = 0.42f;        break;
         }
 
         // A ladder loses 1 / (1 + k) of its passband with resonance. Half of it is made up at the

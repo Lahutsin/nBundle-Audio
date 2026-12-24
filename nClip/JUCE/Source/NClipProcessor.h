@@ -42,6 +42,7 @@ public:
     Processor();
     ~Processor() = default;
 
+    void bindParameters(juce::AudioProcessorValueTreeState& state) noexcept;
     void prepare(const juce::dsp::ProcessSpec& spec);
     void reset();
     void process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorValueTreeState& state);
@@ -79,16 +80,14 @@ private:
         AdaaClipper adaa;
         nbundle::dsp::AdaaTanh tubeSat;
         nbundle::dsp::DcBlocker dcBlocker;
-        double prevPass { 0.0 };
-        bool passInit { false };
+        nbundle::dsp::ThiranHalfSampleDelay halfDelay; // Flat unity magnitude at all frequencies!
 
         void reset() noexcept
         {
             adaa.reset();
             tubeSat.reset();
             dcBlocker.reset();
-            prevPass = 0.0;
-            passInit = false;
+            halfDelay.reset();
         }
 
         void prepareDc(double sr) noexcept
@@ -96,25 +95,31 @@ private:
             dcBlocker.prepare(sr, 5.0);
         }
 
-        double processHalfDelay(double x) noexcept
+        inline double processHalfDelay(double x) noexcept
         {
-            if (!passInit)
-            {
-                passInit = true;
-                prevPass = x;
-                return x;
-            }
-            const double y = 0.5 * (x + prevPass);
-            prevPass = x;
-            return y;
+            return halfDelay.process(x);
         }
     };
 
     double clipChannelCurve(double x, ChannelClipper& st, int curve, double ceilingLin, double kneeNorm) noexcept;
     void clipStereoPair(double xL, double xR, std::array<ChannelClipper, 2>& st,
-                        double& prevL, double& prevR, double& prevPeak, bool& linkedInit,
+                        std::array<nbundle::dsp::ThiranHalfSampleDelay, 2>& linkedDelay,
+                        double& prevPeak, bool& linkedInit,
                         int curve, int stereoMode, double ceilingLin, double kneeNorm,
                         double& outL, double& outR) noexcept;
+    void processChunk(juce::AudioBuffer<float>& buffer, int startSample, int numSamples, int numCh);
+
+    struct ParamCache
+    {
+        nbundle::dsp::CachedParam bypass, clipMode, oversampling, inputDrive, ceiling, knee;
+        nbundle::dsp::CachedParam lowDrive, midDrive, highDrive, lowXover, highXover;
+        nbundle::dsp::CachedParam mix, outputGain, autoGain, delta, strictCeiling, gainLink;
+        nbundle::dsp::CachedParam stereoMode, mbCurve;
+        nbundle::dsp::CachedParam lowSolo, midSolo, highSolo, lowBypass, midBypass, highBypass;
+    };
+
+    ParamCache pCache;
+    const juce::AudioProcessorValueTreeState* boundState { nullptr };
 
     double sampleRate { 48000.0 };
     int maxBlockSize { 512 };
@@ -134,16 +139,15 @@ private:
 
     // Per-channel & per-band DSP state
     std::array<ChannelClipper, 2> mainClip;
-    double mainPrevL { 0.0 };
-    double mainPrevR { 0.0 };
+    std::array<nbundle::dsp::ThiranHalfSampleDelay, 2> mainLinkedDelay;
     double mainPrevPeak { 0.0 };
     bool mainLinkedInit { false };
 
     std::array<std::array<ChannelClipper, 2>, 3> mbClip;
-    std::array<double, 3> mbPrevL {};
-    std::array<double, 3> mbPrevR {};
+    std::array<std::array<nbundle::dsp::ThiranHalfSampleDelay, 2>, 3> mbLinkedDelay;
     std::array<double, 3> mbPrevPeak {};
     std::array<bool, 3> mbLinkedInit {};
+    std::array<AdaaClipper, 2> mbSumClip;
 
     std::array<nbundle::dsp::LinkwitzRiley3Band, 2> crossover;
     double lastOsSr { 0.0 };

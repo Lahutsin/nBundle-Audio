@@ -68,10 +68,11 @@ private:
     void handleAsyncUpdate() override;
     int computeLatencySamples() const noexcept;
 
-    juce::AudioProcessorValueTreeState apvts;
     juce::UndoManager undoManager;
+    juce::AudioProcessorValueTreeState apvts;
     NAlign::Processor dsp;
     double activeSampleRate { 48000.0 };
+    juce::AudioBuffer<float> scCopyBuffer;
 
     int currentPresetIndex { 0 };
     juce::String customPresetName;

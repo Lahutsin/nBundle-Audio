@@ -238,15 +238,56 @@ void NCompProcessor::copyHistory(std::array<float, kHistorySize>& grOut,
     }
 }
 
+void NCompProcessor::bindParameters(juce::AudioProcessorValueTreeState& state) noexcept
+{
+    paramsCache.link.bind(state, params::link, 0.0f);
+    paramsCache.input1.bind(state, params::input1, 0.0f);
+    paramsCache.input2.bind(state, params::input2, 0.0f);
+    paramsCache.output1.bind(state, params::output1, 0.0f);
+    paramsCache.output2.bind(state, params::output2, 0.0f);
+    paramsCache.threshold1.bind(state, params::threshold1, 0.0f);
+    paramsCache.threshold2.bind(state, params::threshold2, 0.0f);
+    paramsCache.ratio1.bind(state, params::ratio1, 2.0f);
+    paramsCache.ratio2.bind(state, params::ratio2, 2.0f);
+    paramsCache.attack1.bind(state, params::attack1, 30.0f);
+    paramsCache.attack2.bind(state, params::attack2, 30.0f);
+    paramsCache.release1.bind(state, params::release1, 200.0f);
+    paramsCache.release2.bind(state, params::release2, 200.0f);
+    paramsCache.mix.bind(state, params::mix, 100.0f);
+    paramsCache.character.bind(state, params::character, 0.0f);
+    paramsCache.linkAmount.bind(state, params::linkAmount, 100.0f);
+    paramsCache.sidechainHpf.bind(state, params::sidechainHpf, 80.0f);
+    paramsCache.sidechainLpf.bind(state, params::sidechainLpf, 20000.0f);
+    paramsCache.sidechainTilt.bind(state, params::sidechainTilt, 0.0f);
+    paramsCache.sidechainFocus.bind(state, params::sidechainFocus, 0.0f);
+    paramsCache.sidechainFocusFreq.bind(state, params::sidechainFocusFreq, 2500.0f);
+    paramsCache.knee.bind(state, params::knee, 6.0f);
+    paramsCache.range.bind(state, params::range, 36.0f);
+    paramsCache.drive.bind(state, params::drive, 20.0f);
+    paramsCache.lookahead.bind(state, params::lookahead, 0.3f);
+    paramsCache.oversampling.bind(state, params::oversampling, 1.0f);
+    paramsCache.mslr.bind(state, params::mslr, 0.0f);
+    paramsCache.sidechain.bind(state, params::sidechain, 0.0f);
+    paramsCache.sidechainListen.bind(state, params::sidechainListen, 0.0f);
+    paramsCache.power.bind(state, params::power, 0.0f);
+    paramsCache.autoGain.bind(state, params::autoGain, 0.0f);
+    paramsCache.autoRelease.bind(state, params::autoRelease, 1.0f);
+    paramsCache.delta.bind(state, params::delta, 0.0f);
+    paramsCache.softClip.bind(state, params::softClip, 0.0f);
+    paramsCache.meterMode.bind(state, params::meterMode, 0.0f);
+    boundState = &state;
+}
+
 void NCompProcessor::prepare(const juce::dsp::ProcessSpec& spec)
 {
     sampleRate = std::max(spec.sampleRate, 1.0);
+    preparedMaxBlockSize = juce::jmax(1, static_cast<int>(spec.maximumBlockSize));
 
-    overSampler.prepare(static_cast<int>(spec.maximumBlockSize));
+    overSampler.prepare(preparedMaxBlockSize);
     prepareParallelDelay(overSampler.getMaxLatencySamples());
     setActiveParallelDelaySamples(overSampler.getLatencySamples(activeOsMode));
     prepareLookahead(sampleRate);
-    ensureScratchCapacity(static_cast<int>(spec.maximumBlockSize));
+    ensureScratchCapacity(preparedMaxBlockSize);
 
     comp1.initRuntime();
     comp2.initRuntime();
@@ -383,6 +424,70 @@ void NCompProcessor::prepareLookahead(double sr)
     lookaheadL.assign(static_cast<size_t>(size), 0.0);
     lookaheadR.assign(static_cast<size_t>(size), 0.0);
     lookaheadWritePos = 0;
+
+    laGainHistL.assign(static_cast<size_t>(size), 0.0);
+    laGainHistR.assign(static_cast<size_t>(size), 0.0);
+    laWindow.assign(static_cast<size_t>(size), 0.0);
+    laGainWritePos = 0;
+    rebuildLookaheadWindow(currentLookaheadSamples);
+}
+
+void NCompProcessor::rebuildLookaheadWindow(int windowLen) noexcept
+{
+    const int cap = static_cast<int>(laWindow.size());
+    const int len = juce::jlimit(1, juce::jmax(1, cap - 1), windowLen);
+    laWindowLen = len;
+    if (len <= 1)
+    {
+        if (!laWindow.empty())
+            laWindow[0] = 1.0;
+        return;
+    }
+
+    // Raised-cosine (Hann) FIR kernel normalized to unity DC gain
+    double sum = 0.0;
+    for (int k = 0; k < len; ++k)
+    {
+        const double phase = static_cast<double>(k + 1) / static_cast<double>(len + 1);
+        const double w = 0.5 - 0.5 * std::cos(2.0 * juce::MathConstants<double>::pi * phase);
+        laWindow[static_cast<size_t>(k)] = w;
+        sum += w;
+    }
+    const double invSum = (sum > 1.0e-12) ? (1.0 / sum) : (1.0 / static_cast<double>(len));
+    for (int k = 0; k < len; ++k)
+        laWindow[static_cast<size_t>(k)] *= invSum;
+}
+
+void NCompProcessor::processLookaheadGainWindow(double inDbL, double inDbR, double& outDbL, double& outDbR) noexcept
+{
+    const int bufSize = static_cast<int>(laGainHistL.size());
+    if (laWindowLen <= 1 || bufSize <= 1)
+    {
+        outDbL = inDbL;
+        outDbR = inDbR;
+        return;
+    }
+
+    laGainHistL[static_cast<size_t>(laGainWritePos)] = inDbL;
+    laGainHistR[static_cast<size_t>(laGainWritePos)] = inDbR;
+
+    double accL = 0.0;
+    double accR = 0.0;
+    int idx = laGainWritePos;
+    for (int k = 0; k < laWindowLen; ++k)
+    {
+        const double w = laWindow[static_cast<size_t>(k)];
+        accL += w * laGainHistL[static_cast<size_t>(idx)];
+        accR += w * laGainHistR[static_cast<size_t>(idx)];
+        if (--idx < 0)
+            idx = bufSize - 1;
+    }
+
+    if (++laGainWritePos >= bufSize)
+        laGainWritePos = 0;
+
+    outDbL = accL;
+    outDbR = accR;
 }
 
 void NCompProcessor::setActiveLookaheadSamples(int samples) noexcept
@@ -393,6 +498,7 @@ void NCompProcessor::setActiveLookaheadSamples(int samples) noexcept
         prevLookaheadSamples = currentLookaheadSamples;
         currentLookaheadSamples = clamped;
         lookaheadCrossfadeRemaining = lookaheadCrossfadeTotal;
+        rebuildLookaheadWindow(currentLookaheadSamples);
     }
 }
 
@@ -400,7 +506,10 @@ void NCompProcessor::resetLookahead() noexcept
 {
     std::fill(lookaheadL.begin(), lookaheadL.end(), 0.0);
     std::fill(lookaheadR.begin(), lookaheadR.end(), 0.0);
+    std::fill(laGainHistL.begin(), laGainHistL.end(), 0.0);
+    std::fill(laGainHistR.begin(), laGainHistR.end(), 0.0);
     lookaheadWritePos = 0;
+    laGainWritePos = 0;
     prevLookaheadSamples = currentLookaheadSamples;
     lookaheadCrossfadeRemaining = 0;
 }
@@ -413,7 +522,10 @@ void NCompProcessor::prepareParallelDelay(int maxLatencySamples)
     const int size = maxParallelDelaySamples + 2;
     parallelDelayL.assign(static_cast<size_t>(size), 0.0);
     parallelDelayR.assign(static_cast<size_t>(size), 0.0);
+    rawBypassDelayL.assign(static_cast<size_t>(size), 0.0);
+    rawBypassDelayR.assign(static_cast<size_t>(size), 0.0);
     parallelDelayWritePos = 0;
+    rawBypassDelayWritePos = 0;
 }
 
 void NCompProcessor::setActiveParallelDelaySamples(int latencySamples) noexcept
@@ -425,7 +537,10 @@ void NCompProcessor::resetParallelDelay() noexcept
 {
     std::fill(parallelDelayL.begin(), parallelDelayL.end(), 0.0);
     std::fill(parallelDelayR.begin(), parallelDelayR.end(), 0.0);
+    std::fill(rawBypassDelayL.begin(), rawBypassDelayL.end(), 0.0);
+    std::fill(rawBypassDelayR.begin(), rawBypassDelayR.end(), 0.0);
     parallelDelayWritePos = 0;
+    rawBypassDelayWritePos = 0;
 }
 
 void NCompProcessor::processParallelDelaySample(double inL, double inR, double& outL, double& outR) noexcept
@@ -453,6 +568,31 @@ void NCompProcessor::processParallelDelaySample(double inL, double inR, double& 
         parallelDelayWritePos = 0;
 }
 
+void NCompProcessor::processRawBypassDelaySample(double inL, double inR, double& outL, double& outR) noexcept
+{
+    const int size = static_cast<int>(rawBypassDelayL.size());
+    if (size <= 1 || currentOversamplerLatencySamples <= 0)
+    {
+        outL = inL;
+        outR = inR;
+        return;
+    }
+
+    rawBypassDelayL[static_cast<size_t>(rawBypassDelayWritePos)] = inL;
+    rawBypassDelayR[static_cast<size_t>(rawBypassDelayWritePos)] = inR;
+
+    int readPos = rawBypassDelayWritePos - currentOversamplerLatencySamples;
+    if (readPos < 0)
+        readPos += size;
+
+    outL = rawBypassDelayL[static_cast<size_t>(readPos)];
+    outR = rawBypassDelayR[static_cast<size_t>(readPos)];
+
+    ++rawBypassDelayWritePos;
+    if (rawBypassDelayWritePos >= size)
+        rawBypassDelayWritePos = 0;
+}
+
 void NCompProcessor::ensureScratchCapacity(int numSamples)
 {
     const auto required = static_cast<size_t>(juce::jmax(0, numSamples));
@@ -468,6 +608,8 @@ void NCompProcessor::ensureScratchCapacity(int numSamples)
     ensure(dryBlendBlockR);
     ensure(alignedDryBlockL);
     ensure(alignedDryBlockR);
+    ensure(alignedRawBypassBlockL);
+    ensure(alignedRawBypassBlockR);
     ensure(wetInputBlockL);
     ensure(wetInputBlockR);
     ensure(saturatedBlockL);
@@ -1045,6 +1187,8 @@ void NCompProcessor::SimpleComp::setSampleRate(double sr)
     optoMemoryAttackCoef = coefFromMs(120.0);
     optoMemoryReleaseCoef = coefFromMs(1850.0);
     antiZipperCoef = coefFromMs(0.06);
+    lfLpfCoef = 1.0 - std::exp((-2.0 * juce::MathConstants<double>::pi * 160.0) / sampleRateHz);
+    lfEnergySmoothCoef = coefFromMs(24.0);
     dynamicHoldMaxSamples = std::max(1, static_cast<int>(std::lround(sampleRateHz * 0.022))); // up to 22 ms dynamic LF hold
     updateTimingCoefficients();
 }
@@ -1143,6 +1287,9 @@ void NCompProcessor::SimpleComp::initRuntime() noexcept
     longRmsState = dcOffset;
     peakCatcherKeyLin = dcOffset;
     previousKeyLin = dcOffset;
+    lfLpfState = 0.0;
+    lfEnergyState = dcOffset;
+    bbEnergyState = dcOffset;
     releaseProgramState = 0.5;
     optoMemoryState = 0.0;
     gainLin = 1.0;
@@ -1172,6 +1319,12 @@ double NCompProcessor::SimpleComp::detectKeyLevel(double sideIn, bool allowFeedb
     const double sq = rect * rect + dcOffset;
     rmsAverage.run(sq, rmsState);
     const double rms = std::sqrt(rmsState);
+
+    // Track LF-to-broadband energy ratio for adaptive LF hold stability (reduces 50-120 Hz bass-ripple IMD)
+    lfLpfState += lfLpfCoef * (filtered - lfLpfState);
+    const double lfSq = lfLpfState * lfLpfState + dcOffset;
+    lfEnergyState = lfSq + lfEnergySmoothCoef * (lfEnergyState - lfSq);
+    bbEnergyState = sq + lfEnergySmoothCoef * (bbEnergyState - sq);
 
     if (dualStageLeveler)
     {
@@ -1274,7 +1427,17 @@ double NCompProcessor::SimpleComp::applyGainFromKeyLevel(double& in, double keyL
         if (targetReductionDb > envDb + 1.0e-9)
         {
             envDb = targetReductionDb + attackCoef * (envDb - targetReductionDb);
-            releaseHoldCounter = autoReleaseEnabled ? releaseHoldSamples : 0;
+            if (autoReleaseEnabled)
+            {
+                // Adaptive LF hold stability: extend hold up to ~12 ms when sustained LF energy dominates
+                const double lfRatio = juce::jlimit(0.0, 1.0, std::sqrt(lfEnergyState / std::max(bbEnergyState, dcOffset)));
+                const int lfExtraSamples = static_cast<int>(std::lround(sampleRateHz * 0.010 * lfRatio * lfRatio));
+                releaseHoldCounter = std::min(dynamicHoldMaxSamples, releaseHoldSamples + lfExtraSamples);
+            }
+            else
+            {
+                releaseHoldCounter = 0;
+            }
             releasePhasePending = autoReleaseEnabled;
         }
         else if (targetReductionDb < envDb - 1.0e-9)
@@ -1638,15 +1801,17 @@ void NCompProcessor::MultiRateOversampler::processBlock(double* outputL,
         const double wet0 = saturator.processSample(dry0 * g0, 0, drv, characterMode);
         const double wet1 = isMono ? wet0 : saturator.processSample(dry1 * g1, 1, drv, characterMode);
 
+        // Phase-coherent dry/wet mix inside the oversampler eliminates IIR parallel comb-filtering
+        const double mixed0 = dry0 + mixNow * (wet0 - dry0);
+        const double mixed1 = isMono ? mixed0 : (dry1 + mixNow * (wet1 - dry1));
+
         if (!softClipActive)
         {
-            s0 = wet0;
-            s1 = wet1;
+            s0 = mixed0;
+            s1 = mixed1;
             return;
         }
 
-        const double mixed0 = dry0 + mixNow * (wet0 - dry0);
-        const double mixed1 = isMono ? mixed0 : (dry1 + mixNow * (wet1 - dry1));
         const double trimmed0 = mixed0 * pg0;
         const double trimmed1 = isMono ? trimmed0 : (mixed1 * pg1);
 
@@ -1682,15 +1847,17 @@ void NCompProcessor::MultiRateOversampler::processBlock(double* outputL,
         return;
     }
 
-    if (numSamples > maxBlockSize)
-        prepare(numSamples);
+    // Outer process() guarantees numSamples <= maxBlockSize; never reallocate on audio thread
+    const int safeNumSamples = juce::jmin(numSamples, maxBlockSize);
+    if (safeNumSamples <= 0)
+        return;
 
     auto& activeOs = (mode == 1) ? os2x : (mode == 2 ? os4x : os8x);
 
     const double* inputChannels[2] { inputL, isMono ? inputL : inputR };
     double* outputChannels[2] { outputL, outputR };
-    juce::dsp::AudioBlock<const double> inputBlock(inputChannels, 2u, static_cast<size_t>(numSamples));
-    juce::dsp::AudioBlock<double> outputBlock(outputChannels, 2u, static_cast<size_t>(numSamples));
+    juce::dsp::AudioBlock<const double> inputBlock(inputChannels, 2u, static_cast<size_t>(safeNumSamples));
+    juce::dsp::AudioBlock<double> outputBlock(outputChannels, 2u, static_cast<size_t>(safeNumSamples));
 
     auto oversampledBlock = activeOs.processSamplesUp(inputBlock);
     auto* osData0 = oversampledBlock.getChannelPointer(0);
@@ -1701,8 +1868,8 @@ void NCompProcessor::MultiRateOversampler::processBlock(double* outputL,
     for (int i = 0; i < oversampledCount; ++i)
     {
         const double srcPos = static_cast<double>(i) / factor;
-        const int idx0 = juce::jlimit(0, numSamples - 1, static_cast<int>(srcPos));
-        const int idx1 = juce::jmin(numSamples - 1, idx0 + 1);
+        const int idx0 = juce::jlimit(0, safeNumSamples - 1, static_cast<int>(srcPos));
+        const int idx1 = juce::jmin(safeNumSamples - 1, idx0 + 1);
         const double frac = juce::jlimit(0.0, 1.0, srcPos - static_cast<double>(idx0));
 
         const double g0 = lerp(compGainL[idx0], compGainL[idx1], frac);
@@ -1734,52 +1901,95 @@ void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
                              std::atomic<float>& transferOutputDb,
                              std::atomic<float>& transferReductionDb)
 {
-    const int numSamples = mainBuffer.getNumSamples();
-    if (numSamples == 0)
+    const int totalSamples = mainBuffer.getNumSamples();
+    if (totalSamples <= 0 || mainBuffer.getNumChannels() <= 0)
         return;
 
-    ensureScratchCapacity(numSamples);
+    if (boundState != &state)
+        bindParameters(state);
 
-    const bool linkOn = static_cast<int>(getParamValue(state, params::link, 0.0)) == 0;
+    const bool isMono = (mainBuffer.getNumChannels() == 1);
+    auto* baseOutL = mainBuffer.getWritePointer(0);
+    auto* baseOutR = !isMono ? mainBuffer.getWritePointer(1) : nullptr;
+    const auto* baseInL = mainBuffer.getReadPointer(0);
+    const auto* baseInR = !isMono ? mainBuffer.getReadPointer(1) : baseInL;
+    const auto* baseScL = (sideChainBuffer != nullptr && sideChainBuffer->getNumChannels() > 0) ? sideChainBuffer->getReadPointer(0) : nullptr;
+    const auto* baseScR = (sideChainBuffer != nullptr && sideChainBuffer->getNumChannels() > 1) ? sideChainBuffer->getReadPointer(1) : baseScL;
 
-    const double inputDbL = getParamValue(state, params::input1, 0.0);
-    const double inputDbR = linkOn ? inputDbL : getParamValue(state, params::input2, 0.0);
-    const double outputDbL = getParamValue(state, params::output1, 0.0);
-    const double outputDbR = linkOn ? outputDbL : getParamValue(state, params::output2, 0.0);
+    const int maxChunk = juce::jmax(1, preparedMaxBlockSize);
+    for (int offset = 0; offset < totalSamples; offset += maxChunk)
+    {
+        const int chunk = juce::jmin(maxChunk, totalSamples - offset);
+        processChunk(baseOutL + offset,
+                     baseOutR != nullptr ? (baseOutR + offset) : nullptr,
+                     baseInL + offset,
+                     baseInR + offset,
+                     baseScL != nullptr ? (baseScL + offset) : nullptr,
+                     baseScR != nullptr ? (baseScR + offset) : nullptr,
+                     chunk,
+                     isMono,
+                     meterL,
+                     meterR,
+                     transferInputDb,
+                     transferOutputDb,
+                     transferReductionDb);
+    }
+}
 
-    const double threshL = getParamValue(state, params::threshold1, 0.0);
-    const double threshR = linkOn ? threshL : getParamValue(state, params::threshold2, 0.0);
-    const double ratioL = getParamValue(state, params::ratio1, 2.0);
-    const double ratioR = linkOn ? ratioL : getParamValue(state, params::ratio2, 2.0);
-    const double attackL = getParamValue(state, params::attack1, 30.0);
-    const double attackR = linkOn ? attackL : getParamValue(state, params::attack2, 30.0);
-    const double releaseL = getParamValue(state, params::release1, 200.0);
-    const double releaseR = linkOn ? releaseL : getParamValue(state, params::release2, 200.0);
+void NCompProcessor::processChunk(float* outL,
+                                  float* outR,
+                                  const float* inLRead,
+                                  const float* inRRead,
+                                  const float* scL,
+                                  const float* scR,
+                                  int numSamples,
+                                  bool isMono,
+                                  std::atomic<float>& meterL,
+                                  std::atomic<float>& meterR,
+                                  std::atomic<float>& transferInputDb,
+                                  std::atomic<float>& transferOutputDb,
+                                  std::atomic<float>& transferReductionDb)
+{
+    const bool linkOn = paramsCache.link.loadInt() == 0;
 
-    const double mix = juce::jlimit(0.0, 1.0, getParamValue(state, params::mix, 100.0) / 100.0);
-    const int characterMode = juce::jlimit(0, 6, juce::roundToInt(static_cast<float>(getParamValue(state, params::character, 0.0))));
-    const double linkAmount = juce::jlimit(0.0, 1.0, getParamValue(state, params::linkAmount, 100.0) / 100.0);
-    const double detectorHpf = getParamValue(state, params::sidechainHpf, 80.0) + characterDetectorHpfOffset(characterMode);
-    const double detectorLpf = getParamValue(state, params::sidechainLpf, 20000.0);
-    const double detectorTilt = getParamValue(state, params::sidechainTilt, 0.0) + characterDetectorTiltOffset(characterMode);
-    const double detectorFocus = getParamValue(state, params::sidechainFocus, 0.0);
-    const double detectorFocusFreq = getParamValue(state, params::sidechainFocusFreq, 2500.0);
-    const double kneeDb = getParamValue(state, params::knee, 6.0);
-    const double rangeDb = getParamValue(state, params::range, 36.0);
-    const double userDriveNorm = juce::jlimit(0.0, 1.0, getParamValue(state, params::drive, 20.0) / 100.0);
-    const double lookaheadMsVal = juce::jlimit(0.0, maxLookaheadMs, getParamValue(state, params::lookahead, 0.3));
-    const int requestedOsMode = juce::jlimit(0, 3, static_cast<int>(getParamValue(state, params::oversampling, 1.0)));
+    const double inputDbL = static_cast<double>(paramsCache.input1.load());
+    const double inputDbR = linkOn ? inputDbL : static_cast<double>(paramsCache.input2.load());
+    const double outputDbL = static_cast<double>(paramsCache.output1.load());
+    const double outputDbR = linkOn ? outputDbL : static_cast<double>(paramsCache.output2.load());
 
-    const bool msMode = static_cast<int>(getParamValue(state, params::mslr, 0.0)) == 1;
-    const bool sideChainOn = static_cast<int>(getParamValue(state, params::sidechain, 0.0)) == 1;
-    const bool sidechainListen = static_cast<int>(getParamValue(state, params::sidechainListen, 0.0)) == 1;
-    const bool powerOn = static_cast<int>(getParamValue(state, params::power, 0.0)) == 0;
-    const bool autoGainOn = static_cast<int>(getParamValue(state, params::autoGain, 0.0)) == 1;
-    const bool autoReleaseOn = static_cast<int>(getParamValue(state, params::autoRelease, 1.0)) == 1;
-    const bool deltaOn = static_cast<int>(getParamValue(state, params::delta, 0.0)) == 1;
-    const bool softClipOn = static_cast<int>(getParamValue(state, params::softClip, 0.0)) == 1;
+    const double threshL = static_cast<double>(paramsCache.threshold1.load());
+    const double threshR = linkOn ? threshL : static_cast<double>(paramsCache.threshold2.load());
+    const double ratioL = static_cast<double>(paramsCache.ratio1.load());
+    const double ratioR = linkOn ? ratioL : static_cast<double>(paramsCache.ratio2.load());
+    const double attackL = static_cast<double>(paramsCache.attack1.load());
+    const double attackR = linkOn ? attackL : static_cast<double>(paramsCache.attack2.load());
+    const double releaseL = static_cast<double>(paramsCache.release1.load());
+    const double releaseR = linkOn ? releaseL : static_cast<double>(paramsCache.release2.load());
+
+    const double mix = juce::jlimit(0.0, 1.0, static_cast<double>(paramsCache.mix.load()) / 100.0);
+    const int characterMode = juce::jlimit(0, 6, juce::roundToInt(paramsCache.character.load()));
+    const double linkAmount = juce::jlimit(0.0, 1.0, static_cast<double>(paramsCache.linkAmount.load()) / 100.0);
+    const double detectorHpf = static_cast<double>(paramsCache.sidechainHpf.load()) + characterDetectorHpfOffset(characterMode);
+    const double detectorLpf = static_cast<double>(paramsCache.sidechainLpf.load());
+    const double detectorTilt = static_cast<double>(paramsCache.sidechainTilt.load()) + characterDetectorTiltOffset(characterMode);
+    const double detectorFocus = static_cast<double>(paramsCache.sidechainFocus.load());
+    const double detectorFocusFreq = static_cast<double>(paramsCache.sidechainFocusFreq.load());
+    const double kneeDb = static_cast<double>(paramsCache.knee.load());
+    const double rangeDb = static_cast<double>(paramsCache.range.load());
+    const double userDriveNorm = juce::jlimit(0.0, 1.0, static_cast<double>(paramsCache.drive.load()) / 100.0);
+    const double lookaheadMsVal = juce::jlimit(0.0, maxLookaheadMs, static_cast<double>(paramsCache.lookahead.load()));
+    const int requestedOsMode = juce::jlimit(0, 3, paramsCache.oversampling.loadInt());
+
+    const bool msMode = paramsCache.mslr.loadInt() == 1;
+    const bool sideChainOn = paramsCache.sidechain.loadInt() == 1;
+    const bool sidechainListen = paramsCache.sidechainListen.loadInt() == 1;
+    const bool powerOn = paramsCache.power.loadInt() == 0;
+    const bool autoGainOn = paramsCache.autoGain.loadInt() == 1;
+    const bool autoReleaseOn = paramsCache.autoRelease.loadInt() == 1;
+    const bool deltaOn = paramsCache.delta.loadInt() == 1;
+    const bool softClipOn = paramsCache.softClip.loadInt() == 1;
     const bool softClipActive = softClipOn && !deltaOn;
-    const int meterModeIdx = juce::jlimit(0, 2, static_cast<int>(getParamValue(state, params::meterMode, 0.0)));
+    const int meterModeIdx = juce::jlimit(0, 2, paramsCache.meterMode.loadInt());
 
     // Update lookahead & oversampling dynamically (zero allocation on audio thread)
     const int targetLookaheadSamples = static_cast<int>(std::lround(sampleRate * lookaheadMsVal * 0.001));
@@ -1890,15 +2100,6 @@ void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
 
     const bool compActiveL = ratioL > 1.0001;
     const bool compActiveR = ratioR > 1.0001;
-    const bool isMono = (mainBuffer.getNumChannels() == 1);
-
-    auto* outL = mainBuffer.getWritePointer(0);
-    auto* outR = !isMono ? mainBuffer.getWritePointer(1) : nullptr;
-    const auto* inLRead = mainBuffer.getReadPointer(0);
-    const auto* inRRead = !isMono ? mainBuffer.getReadPointer(1) : inLRead;
-
-    const auto* scL = (sideChainBuffer != nullptr && sideChainBuffer->getNumChannels() > 0) ? sideChainBuffer->getReadPointer(0) : nullptr;
-    const auto* scR = (sideChainBuffer != nullptr && sideChainBuffer->getNumChannels() > 1) ? sideChainBuffer->getReadPointer(1) : scL;
 
     // 1. Run Lookahead ring buffer (always writes & crossfades smoothly over ~10 ms on delay changes)
     const int laBufSize = static_cast<int>(lookaheadL.size());
@@ -2056,9 +2257,6 @@ void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
         outputGainBlockL[static_cast<size_t>(i)] = outputGainL;
         outputGainBlockR[static_cast<size_t>(i)] = outputGainR;
         autoGainBlendBlock[static_cast<size_t>(i)] = autoGainBlendNow;
-        const double estAutoGain = lerp(1.0, autoGainCompensationLin, autoGainBlendNow);
-        postGainBlockL[static_cast<size_t>(i)] = estAutoGain * outputGainL;
-        postGainBlockR[static_cast<size_t>(i)] = estAutoGain * outputGainR;
         mixBlock[static_cast<size_t>(i)] = mixNow;
 
         comp1.setThresh(thresholdNowL);
@@ -2197,13 +2395,52 @@ void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
             }
         }
 
-        const double compGainL = compActiveL ? dummyL : 1.0;
-        const double compGainR = compActiveR ? dummyR : 1.0;
+        const double rawRedDbL = compActiveL ? std::max(0.0, -grL) : 0.0;
+        const double rawRedDbR = compActiveR ? std::max(0.0, -grR) : 0.0;
+
+        // Smooth raised-cosine lookahead window over gain reduction (centered inside lookahead delay)
+        double winRedDbL = rawRedDbL;
+        double winRedDbR = rawRedDbR;
+        processLookaheadGainWindow(rawRedDbL, rawRedDbR, winRedDbL, winRedDbR);
+
+        const double compGainL = compActiveL ? dbToLin(-winRedDbL) : 1.0;
+        const double compGainR = compActiveR ? dbToLin(-winRedDbR) : 1.0;
         compGainBlockL[static_cast<size_t>(i)] = compGainL;
         compGainBlockR[static_cast<size_t>(i)] = compGainR;
 
-        const double reductionDbL = std::max(0.0, -grL);
-        const double reductionDbR = std::max(0.0, -grR);
+        // Sample-accurate Auto-Gain for SoftClip mode (eliminates 1-block lag before oversampled clipper)
+        if (softClipActive)
+        {
+            const double mixedGainL = (1.0 - mixNow) + mixNow * compGainL;
+            const double mixedGainR = (1.0 - mixNow) + mixNow * compGainR;
+            const double guideComp = 1.0 / std::sqrt(0.5 * (mixedGainL * mixedGainL + mixedGainR * mixedGainR));
+            double refL = dryBlendBlockL[static_cast<size_t>(i)];
+            double refR = isMono ? refL : dryBlendBlockR[static_cast<size_t>(i)];
+            double procL = refL * mixedGainL;
+            double procR = refR * mixedGainR;
+            if (msMode && !isMono)
+            {
+                const double dryM = refL, dryS = refR;
+                const double prM = dryM * mixedGainL, prS = dryS * mixedGainR;
+                refL = decodeLeft(dryM, dryS);
+                refR = decodeRight(dryM, dryS);
+                procL = decodeLeft(prM, prS);
+                procR = decodeRight(prM, prS);
+            }
+            const double liveAutoGain = lerp(1.0,
+                                             updateAutoGainCompensation(refL, refR, procL, procR, guideComp),
+                                             autoGainBlendNow);
+            postGainBlockL[static_cast<size_t>(i)] = liveAutoGain * outputGainL;
+            postGainBlockR[static_cast<size_t>(i)] = liveAutoGain * outputGainR;
+        }
+        else
+        {
+            postGainBlockL[static_cast<size_t>(i)] = outputGainL;
+            postGainBlockR[static_cast<size_t>(i)] = outputGainR;
+        }
+
+        const double reductionDbL = winRedDbL;
+        const double reductionDbR = winRedDbR;
         const double colourReductionDb = std::max(reductionDbL, reductionDbR);
         driveAmountBlock[static_cast<size_t>(i)] = computeDriveAmount(colourReductionDb, driveNow, characterMode);
 
@@ -2238,7 +2475,7 @@ void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
         }
     }
 
-    // 4. Align dry path with active oversampler latency
+    // 4. Align dry reference & raw bypass paths with active oversampler latency
     for (int i = 0; i < numSamples; ++i)
     {
         double alignedL = 0.0;
@@ -2249,6 +2486,15 @@ void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
                                    alignedR);
         alignedDryBlockL[static_cast<size_t>(i)] = alignedL;
         alignedDryBlockR[static_cast<size_t>(i)] = alignedR;
+
+        double alignedBypassL = 0.0;
+        double alignedBypassR = 0.0;
+        processRawBypassDelaySample(delayedBlockL[static_cast<size_t>(i)],
+                                    delayedBlockR[static_cast<size_t>(i)],
+                                    alignedBypassL,
+                                    alignedBypassR);
+        alignedRawBypassBlockL[static_cast<size_t>(i)] = alignedBypassL;
+        alignedRawBypassBlockR[static_cast<size_t>(i)] = alignedBypassR;
     }
 
     // 5. Oversampled Gain Application + AnalogStage Saturation + Oversampled SoftClipper
@@ -2285,14 +2531,14 @@ void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
             --msCrossfadeSamplesRemaining;
         }
 
-        double rawBypassL = 0.0;
-        double rawBypassR = 0.0;
+        const double rawBypassL = alignedRawBypassBlockL[static_cast<size_t>(i)];
+        const double rawBypassR = isMono ? rawBypassL : alignedRawBypassBlockR[static_cast<size_t>(i)];
         double processedOutL = 0.0;
         double processedOutR = 0.0;
 
         if (softClipActive)
         {
-            // Oversampled path already performed Mix, Auto-Gain/Output Trim, M/S Decode, and SoftClip
+            // Oversampled path already performed phase-aligned Mix, sample-accurate Auto-Gain/Output Trim, M/S Decode, and SoftClip
             double referenceLeft = alignedDryBlockL[static_cast<size_t>(i)];
             double referenceRight = isMono ? referenceLeft : alignedDryBlockR[static_cast<size_t>(i)];
             if (msMode && !isMono)
@@ -2303,26 +2549,8 @@ void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
                 referenceRight = decodeRight(dryMid, drySide);
             }
 
-            rawBypassL = referenceLeft / std::max(dbToLin(inputDbL), 1.0e-6);
-            rawBypassR = referenceRight / std::max(dbToLin(inputDbR), 1.0e-6);
-
-            const double mixedGainLeft = (1.0 - mixBlock[static_cast<size_t>(i)])
-                                       + mixBlock[static_cast<size_t>(i)] * compGainBlockL[static_cast<size_t>(i)];
-            const double mixedGainRight = (1.0 - mixBlock[static_cast<size_t>(i)])
-                                        + mixBlock[static_cast<size_t>(i)] * compGainBlockR[static_cast<size_t>(i)];
-            const double guideCompensation = 1.0 / std::sqrt(0.5 * (mixedGainLeft * mixedGainLeft + mixedGainRight * mixedGainRight));
-            const double invPostL = 1.0 / std::max(postGainBlockL[static_cast<size_t>(i)], 1.0e-6);
-            const double invPostR = 1.0 / std::max(postGainBlockR[static_cast<size_t>(i)], 1.0e-6);
-            const double clippedL = saturatedBlockL[static_cast<size_t>(i)];
-            const double clippedR = isMono ? clippedL : saturatedBlockR[static_cast<size_t>(i)];
-            updateAutoGainCompensation(referenceLeft,
-                                       referenceRight,
-                                       clippedL * invPostL,
-                                       clippedR * invPostR,
-                                       guideCompensation);
-
-            processedOutL = clippedL;
-            processedOutR = clippedR;
+            processedOutL = saturatedBlockL[static_cast<size_t>(i)];
+            processedOutR = isMono ? processedOutL : saturatedBlockR[static_cast<size_t>(i)];
 
             if (msFade < 1.0)
             {
@@ -2334,18 +2562,14 @@ void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
         {
             const double dryMid = alignedDryBlockL[static_cast<size_t>(i)];
             const double drySide = alignedDryBlockR[static_cast<size_t>(i)];
-            const double wetMid = saturatedBlockL[static_cast<size_t>(i)];
-            const double wetSide = saturatedBlockR[static_cast<size_t>(i)];
-            const double mixedMid = dryMid + mixBlock[static_cast<size_t>(i)] * (wetMid - dryMid);
-            const double mixedSide = drySide + mixBlock[static_cast<size_t>(i)] * (wetSide - drySide);
+            // saturatedBlockL/R already contain phase-aligned dry/wet mixed Mid/Side from inside oversampler
+            const double mixedMid = saturatedBlockL[static_cast<size_t>(i)];
+            const double mixedSide = saturatedBlockR[static_cast<size_t>(i)];
 
             const double referenceLeft = decodeLeft(dryMid, drySide);
             const double referenceRight = decodeRight(dryMid, drySide);
             const double processedLeft = decodeLeft(mixedMid, mixedSide);
             const double processedRight = decodeRight(mixedMid, mixedSide);
-
-            rawBypassL = referenceLeft / std::max(dbToLin(inputDbL), 1.0e-6);
-            rawBypassR = referenceRight / std::max(dbToLin(inputDbR), 1.0e-6);
 
             const double mixedGainMid = (1.0 - mixBlock[static_cast<size_t>(i)])
                                       + mixBlock[static_cast<size_t>(i)] * compGainBlockL[static_cast<size_t>(i)];
@@ -2380,21 +2604,16 @@ void NCompProcessor::process(juce::AudioBuffer<float>& mainBuffer,
         else
         {
             const double dryL = alignedDryBlockL[static_cast<size_t>(i)];
-            const double wetProcessedL = saturatedBlockL[static_cast<size_t>(i)];
-            const double mixedLeft = dryL + mixBlock[static_cast<size_t>(i)] * (wetProcessedL - dryL);
+            // saturatedBlockL/R already contain phase-aligned dry/wet mixed audio from inside oversampler
+            const double mixedLeft = saturatedBlockL[static_cast<size_t>(i)];
             double referenceRight = dryL;
             double mixedRight = mixedLeft;
 
             if (!isMono)
             {
-                const double dryR = alignedDryBlockR[static_cast<size_t>(i)];
-                const double wetProcessedR = saturatedBlockR[static_cast<size_t>(i)];
-                referenceRight = dryR;
-                mixedRight = dryR + mixBlock[static_cast<size_t>(i)] * (wetProcessedR - dryR);
+                referenceRight = alignedDryBlockR[static_cast<size_t>(i)];
+                mixedRight = saturatedBlockR[static_cast<size_t>(i)];
             }
-
-            rawBypassL = dryL / std::max(dbToLin(inputDbL), 1.0e-6);
-            rawBypassR = referenceRight / std::max(dbToLin(inputDbR), 1.0e-6);
 
             const double mixedGainLeft = (1.0 - mixBlock[static_cast<size_t>(i)])
                                        + mixBlock[static_cast<size_t>(i)] * compGainBlockL[static_cast<size_t>(i)];

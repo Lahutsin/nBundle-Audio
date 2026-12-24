@@ -3,7 +3,9 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <thread>
 #include <vector>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_dsp/juce_dsp.h>
@@ -83,12 +85,15 @@ public:
     static constexpr int kRtaFftSize = 1 << kRtaFftOrder;
 
     Processor();
+    ~Processor();
 
+    void bindParameters(juce::AudioProcessorValueTreeState& state) noexcept;
     void prepare(const juce::dsp::ProcessSpec& spec);
     void reset() noexcept;
     void process(juce::AudioBuffer<float>& buffer,
                  juce::AudioProcessorValueTreeState& state,
-                 const juce::AudioBuffer<float>* sidechain = nullptr) noexcept;
+                 const juce::AudioBuffer<float>* sidechain = nullptr,
+                 bool synchronousLinPhase = false) noexcept;
 
     int getLatencySamples() const noexcept { return reportedLatencySamples.load(std::memory_order_relaxed); }
 
@@ -132,74 +137,52 @@ private:
         }
     };
 
-    struct DcBlocker
+    struct CachedBandParams
     {
-        double x1 { 0.0 };
-        double y1 { 0.0 };
-        double r { 0.9993 };
-
-        void prepare(double sampleRate) noexcept
-        {
-            r = std::exp(-2.0 * juce::MathConstants<double>::pi * 5.0 / juce::jmax(1000.0, sampleRate));
-        }
-
-        void reset() noexcept { x1 = 0.0; y1 = 0.0; }
-
-        inline double process(double x) noexcept
-        {
-            const double y = x - x1 + r * y1;
-            x1 = x;
-            y1 = y;
-            return y;
-        }
+        nbundle::dsp::CachedParam enable;
+        nbundle::dsp::CachedParam bell;
+        nbundle::dsp::CachedParam freq;
+        nbundle::dsp::CachedParam gain;
+        nbundle::dsp::CachedParam q;
+        nbundle::dsp::CachedParam dynThresh;
+        nbundle::dsp::CachedParam dynRange;
+        nbundle::dsp::CachedParam place;
     };
 
-    struct AdaaTanhState
+    struct CachedPathParams
     {
-        double x1 { 0.0 };
-        double f1Prev { 0.0 };
-        bool primed { false };
-
-        void reset() noexcept { x1 = 0.0; f1Prev = 0.0; primed = false; }
-
-        static inline double antiderivative(double x) noexcept
-        {
-            // ln(cosh(x)) = |x| + ln(1 + exp(-2|x|)) - ln(2)
-            const double ax = std::abs(x);
-            return ax + std::log1p(std::exp(-2.0 * ax)) - 0.6931471805599453;
-        }
-
-        inline double process(double x) noexcept
-        {
-            const double f1 = antiderivative(x);
-            if (!primed)
-            {
-                primed = true;
-                x1 = x;
-                f1Prev = f1;
-                return std::tanh(x);
-            }
-            const double diff = x - x1;
-            double y = 0.0;
-            if (std::abs(diff) < 1.0e-5)
-                y = std::tanh(0.5 * (x + x1));
-            else
-                y = (f1 - f1Prev) / diff;
-
-            x1 = x;
-            f1Prev = f1;
-            return y;
-        }
+        nbundle::dsp::CachedParam blackMode;
+        nbundle::dsp::CachedParam hpfEnable;
+        nbundle::dsp::CachedParam hpfFreq;
+        nbundle::dsp::CachedParam hpfSlope;
+        nbundle::dsp::CachedParam lpfEnable;
+        nbundle::dsp::CachedParam lpfFreq;
+        nbundle::dsp::CachedParam lpfSlope;
+        std::array<CachedBandParams, params::bandCount> bands;
     };
 
-    struct KWeightFilter
+    struct CachedGlobalParams
     {
-        BiquadState shelf;
-        BiquadState hpf;
-        void prepare(double sampleRate) noexcept;
-        void reset() noexcept { shelf.reset(); hpf.reset(); }
-        inline double process(double x) noexcept { return hpf.processSample(shelf.processSample(x)); }
+        nbundle::dsp::CachedParam eqIn;
+        nbundle::dsp::CachedParam msMode;
+        nbundle::dsp::CachedParam linkChannels;
+        nbundle::dsp::CachedParam eqModel;
+        nbundle::dsp::CachedParam phaseMode;
+        nbundle::dsp::CachedParam oversampling;
+        nbundle::dsp::CachedParam drive;
+        nbundle::dsp::CachedParam stereoWidth;
+        nbundle::dsp::CachedParam inputGain;
+        nbundle::dsp::CachedParam outputGain;
+        nbundle::dsp::CachedParam autoGain;
+        nbundle::dsp::CachedParam delta;
+        nbundle::dsp::CachedParam softClip;
+        nbundle::dsp::CachedParam soloBand;
+        nbundle::dsp::CachedParam extSc;
+        nbundle::dsp::CachedParam linPhaseRes;
+        std::array<CachedPathParams, params::pathCount> path;
     };
+
+    GlobalParams readParametersCached(juce::AudioProcessorValueTreeState& state) noexcept;
 
     struct DynamicBandState
     {
@@ -226,32 +209,77 @@ private:
         static constexpr int kMaxFftOrder = 13; // 8192 FFT, 4097 taps (HIGH)
         static constexpr int kMaxFftSize = 1 << kMaxFftOrder;
         static constexpr int kMaxHopSize = kMaxFftSize / 2;
+        static constexpr int kFreshBit = 4;
+
+        struct KernelSlot
+        {
+            std::vector<float> freq;
+            int resIndex { params::linResMed };
+            uint64_t seq { 0 };
+        };
+
+        struct KernelRequest
+        {
+            PathParams path {};
+            int eqModel { 0 };
+            double sampleRate { 44100.0 };
+            int placementFilter { 0 };
+            int resIndex { params::linResMed };
+            uint64_t seq { 0 };
+        };
 
         int activeResIndex { params::linResMed };
         int fftOrder { 12 };
         int fftSize { 4096 };
         int hopSize { 2048 };
         int kernelSize { 2049 };
-        std::array<std::unique_ptr<juce::dsp::FFT>, params::kLinPhaseResCount> ffts;
 
-        std::vector<float> kernelFreq;      // Active kernel spectrum (2 * kMaxFftSize)
+        // Audio-thread-owned FFTs & scratch buffers
+        std::array<std::unique_ptr<juce::dsp::FFT>, params::kLinPhaseResCount> ffts;
         std::vector<float> prevKernelFreq;  // Previous kernel spectrum for click-free crossfade
+        std::vector<float> prevInputFreq;   // Previous hop input spectrum for dip-free OLA tail crossfade
         std::vector<float> inputBuf;
         std::vector<float> overlapBuf;
         std::vector<float> outFifo;
         std::vector<float> workBuf;
         std::vector<float> workBufPrev;
-        std::vector<float> causalBuf;
         std::vector<float> newTimeBuf;
+        std::vector<float> newOverlapBuf;
         int inputPos { 0 };
         int outReadPos { 0 };
         bool hasPrevKernel { false };
+        bool hasPrevInputFreq { false };
         bool needsCrossfade { false };
+
+        // Lock-free triple-buffered kernel slots
+        std::array<KernelSlot, 3> kernelSlots;
+        int audioActiveSlot { 0 };
+        int workerBuildSlot { 1 };
+        std::atomic<int> sharedSlot { 2 };
+
+        // Worker-thread-owned FFTs & scratch buffers
+        std::array<std::unique_ptr<juce::dsp::FFT>, params::kLinPhaseResCount> workerFfts;
+        std::vector<float> workerWorkBuf;
+        std::vector<float> workerCausalBuf;
+        uint64_t workerLastSeq { 0 };
+
+        // Lock-free seqlock request mailbox (audio -> worker)
+        std::atomic<uint64_t> reqSeqLock { 0 };
+        KernelRequest reqMailbox {};
+        std::atomic<uint64_t> requestedSeq { 0 };
+        uint64_t localReqSeq { 0 };
 
         void prepare(double sampleRate);
         bool setResolution(int resIndex) noexcept;
         void reset() noexcept;
-        void updateKernel(const PathParams& path, int eqModel, double sampleRate, int placementFilter = 0) noexcept;
+        void writeUnityKernel(KernelSlot& slot, int resIndex) noexcept;
+        void submitKernelRequest(const PathParams& path, int eqModel, double sampleRate, int placementFilter) noexcept;
+        void updateKernelSync(const PathParams& path, int eqModel, double sampleRate, int placementFilter) noexcept;
+        bool workerPollAndBuild() noexcept;
+        void trySwapReadyKernel() noexcept;
+        void synthesizeKernel(const KernelRequest& req, KernelSlot& dst,
+                              juce::dsp::FFT& fft, std::vector<float>& scratchWork,
+                              std::vector<float>& scratchCausal) noexcept;
         void processBlock(float* samples, int numSamples) noexcept;
         int getLatency() const noexcept { return kernelSize / 2 + hopSize; }
     };
@@ -264,11 +292,15 @@ private:
         std::array<DynamicBandState, params::bandCount> dynBands;
         BiquadState soloFilter;
 
-        AdaaTanhState preSat;
-        AdaaTanhState postSat;
-        AdaaTanhState clipSat;
-        DcBlocker dcBlocker;
+        nbundle::dsp::AdaaTanh preSat;
+        nbundle::dsp::AdaaTanh postSat;
+        nbundle::dsp::AdaaTanh clipSat;
+        nbundle::dsp::ThiranHalfSampleDelay preDryDelay;
+        nbundle::dsp::ThiranHalfSampleDelay postDryDelay;
+        nbundle::dsp::DcBlocker preDcBlocker;
+        nbundle::dsp::DcBlocker postDcBlocker;
         double lfBloomState { 0.0 };
+        double lfBloomAlpha { 0.02 };
 
         LinearPhaseEngine linPhase;
         PathParams lastLinParams {};
@@ -297,8 +329,15 @@ private:
     static void computeSlopeFilters(bool isHpf, bool enabled, float freqHz, int slopeIndex, double sampleRate, std::array<BiquadCoeffs, 2>& out) noexcept;
     static double biquadMagnitudeSquared(const BiquadCoeffs& c, double omega) noexcept;
 
+    void processChunk(juce::AudioBuffer<float>& buffer,
+                      const GlobalParams& p,
+                      const float* scIn0,
+                      const float* scIn1,
+                      bool synchronousLinPhase) noexcept;
+    void startKernelWorker();
+    void stopKernelWorker() noexcept;
     void updateOversamplingAndLatency(const GlobalParams& p) noexcept;
-    double processAnalogueStage(PathState& st, double sample, double drive, int modelIndex, bool isPost, double sampleRate) noexcept;
+    double processAnalogueStage(PathState& st, double sample, double drive, int modelIndex, bool isPost) noexcept;
     double processSoftClip(PathState& st, double sample) noexcept;
     void pushRtaSamples(float preMono, float postMono) noexcept;
 
@@ -307,6 +346,15 @@ private:
     int activeOsIndex { 0 }; // 0=1x, 1=2x, 2=4x, 3=8x
     int activePhaseMode { params::phaseMinimum };
     std::atomic<int> reportedLatencySamples { 0 };
+
+    CachedGlobalParams cachedParams;
+    const juce::AudioProcessorValueTreeState* boundState { nullptr };
+
+    // Background worker thread for lock-free Linear Phase FFT kernel synthesis
+    std::thread kernelWorkerThread;
+    std::atomic<bool> workerStop { false };
+    std::atomic<bool> workerLinPhaseActive { false };
+    std::atomic<bool> workerHasWork { false };
 
     std::array<std::unique_ptr<juce::dsp::Oversampling<float>>, 4> oversamplers;
     std::array<PathState, params::pathCount> pathStates;
@@ -320,9 +368,9 @@ private:
     juce::LinearSmoothedValue<float> smoothMsMix;
     juce::LinearSmoothedValue<float> smoothAutoGain;
 
-    // K-weighted linked auto-gain
-    std::array<KWeightFilter, params::pathCount> kWeightDry;
-    std::array<KWeightFilter, params::pathCount> kWeightWet;
+    // Exact ITU-R BS.1770-4 K-weighted linked auto-gain
+    std::array<nbundle::dsp::KWeightFilter, params::pathCount> kWeightDry;
+    std::array<nbundle::dsp::KWeightFilter, params::pathCount> kWeightWet;
     double dryKPowerAvg { 1.0e-6 };
     double wetKPowerAvg { 1.0e-6 };
 

@@ -75,12 +75,13 @@ void PhaseOledDisplay::paint(juce::Graphics& g)
         juce::Colour statusCol = kTextMuted;
         if (latestTelemetry.isCalibrating)
         {
-            statusStr = "CALIBRATING FARINA SWEEP (" + juce::String(static_cast<int>(latestTelemetry.calibrationProgress * 100.0f)) + "%) — OUTPUT MUTED";
+            statusStr = "CALIBRATING FARINA SWEEP (" + juce::String(static_cast<int>(latestTelemetry.calibrationProgress * 100.0f))
+                      + juce::String::fromUTF8("%) \xe2\x80\x94 OUTPUT MUTED");
             statusCol = kGold;
         }
         else if (latestTelemetry.driftDetected)
         {
-            statusStr = "CHAIN MODIFIED (DRIFT) — CLICK CALIBRATE TO UPDATE";
+            statusStr = juce::String::fromUTF8("CHAIN MODIFIED (DRIFT) \xe2\x80\x94 CLICK CALIBRATE TO UPDATE");
             statusCol = kAmber;
         }
         else if (latestTelemetry.hasMeasurement)
@@ -94,8 +95,8 @@ void PhaseOledDisplay::paint(juce::Graphics& g)
         {
             const int nFx = processor.getHostChain().getSlotCount();
             statusStr = (nFx > 0)
-                ? ("RACK READY (" + juce::String(nFx) + " FX) — PLAY AUDIO OR CLICK CALIBRATE")
-                : "RACK EMPTY — ADD AU / VST3 PLUGINS BELOW TO LINEARIZE PHASE";
+                ? ("RACK READY (" + juce::String(nFx) + juce::String::fromUTF8(" FX) \xe2\x80\x94 PLAY AUDIO OR CLICK CALIBRATE"))
+                : juce::String::fromUTF8("RACK EMPTY \xe2\x80\x94 ADD AU / VST3 PLUGINS BELOW TO LINEARIZE PHASE");
             statusCol = (nFx > 0) ? kGold : kTextMuted;
         }
 
@@ -106,8 +107,9 @@ void PhaseOledDisplay::paint(juce::Graphics& g)
         juce::String metricsStr;
         if (latestTelemetry.hasMeasurement)
         {
-            metricsStr = "ERR: " + juce::String(latestTelemetry.phaseRmsBeforeDeg, 1) + "° -> "
-                       + juce::String(latestTelemetry.phaseRmsAfterDeg, 1) + "°   |   GD: "
+            const auto degSym = juce::String::fromUTF8("\xc2\xb0");
+            metricsStr = "ERR: " + juce::String(latestTelemetry.phaseRmsBeforeDeg, 1) + degSym + " -> "
+                       + juce::String(latestTelemetry.phaseRmsAfterDeg, 1) + degSym + "   |   GD: "
                        + juce::String(latestTelemetry.maxGdBeforeMs, 1) + " -> "
                        + juce::String(latestTelemetry.maxGdAfterMs, 1) + " ms   |   COH: "
                        + juce::String(static_cast<int>(std::round(latestTelemetry.meanCoherence * 100.0f))) + "%";
@@ -205,7 +207,7 @@ void PhaseOledDisplay::paint(juce::Graphics& g)
 
             g.setColour(kTextDim);
             const juce::String lbl = isPhase
-                ? (juce::String(static_cast<int>(v)) + "°")
+                ? (juce::String(static_cast<int>(v)) + juce::String::fromUTF8("\xc2\xb0"))
                 : (juce::String(static_cast<int>(v)) + "ms");
             g.drawText(lbl, 4, static_cast<int>(y) - 6, 36, 12, juce::Justification::centredRight);
         }
@@ -669,9 +671,9 @@ void PluginPickerOverlay::refreshList()
     if (catalog.isScanning())
         statusMsg = catalog.getScanStatusText();
     else if (filteredPlugins.empty())
-        statusMsg = "No plugins cached yet — click SCAN PLUGINS to discover installed AU / VST3 effects.";
+        statusMsg = juce::String::fromUTF8("No plugins cached yet \xe2\x80\x94 click SCAN PLUGINS to discover installed AU / VST3 effects.");
     else
-        statusMsg = juce::String(static_cast<int>(filteredPlugins.size())) + " effects available — double-click to add to rack";
+        statusMsg = juce::String(static_cast<int>(filteredPlugins.size())) + juce::String::fromUTF8(" effects available \xe2\x80\x94 double-click to add to rack");
 
     listBox.updateContent();
     if (!filteredPlugins.empty() && listBox.getSelectedRow() < 0)
@@ -1157,6 +1159,8 @@ NPhaseAudioProcessorEditor::NPhaseAudioProcessorEditor(NPhaseAudioProcessor& p)
     scaleIndex = nbundle::nearestScaleIndex(savedScale, kScales);
     setSize(kBaseW, kBaseH);
     applyUiScale(scaleIndex, false);
+    lastCatalogRevision = processor.getHostChain().getCatalog().getCatalogRevision();
+    cachedCatalogCount = static_cast<int>(processor.getHostChain().getCatalog().getAvailableEffectPlugins().size());
     updatePresetDisplay();
     refreshControlStates();
     startTimerHz(30);
@@ -1192,19 +1196,22 @@ void NPhaseAudioProcessorEditor::savePresetDialog()
 {
     fileChooser = std::make_unique<juce::FileChooser>(
         "Save nPhase Preset", getUserPresetDir(), "*.xml");
+    juce::Component::SafePointer<NPhaseAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-        [this](const juce::FileChooser& fc)
+        [safeThis](const juce::FileChooser& fc)
         {
+            if (safeThis == nullptr)
+                return;
             auto file = fc.getResult();
             if (file != juce::File())
             {
                 if (!file.hasFileExtension(".xml"))
                     file = file.withFileExtension(".xml");
-                if (processor.savePresetToFile(file))
+                if (safeThis->processor.savePresetToFile(file))
                 {
-                    currentUserPresetPath = file.getFullPathName();
-                    updatePresetDisplay();
-                    if (presetBrowser) presetBrowser->refresh();
+                    safeThis->currentUserPresetPath = file.getFullPathName();
+                    safeThis->updatePresetDisplay();
+                    if (safeThis->presetBrowser) safeThis->presetBrowser->refresh();
                 }
             }
         });
@@ -1283,6 +1290,7 @@ void NPhaseAudioProcessorEditor::timerCallback()
     if (catRev != lastCatalogRevision)
     {
         lastCatalogRevision = catRev;
+        cachedCatalogCount = static_cast<int>(processor.getHostChain().getCatalog().getAvailableEffectPlugins().size());
         if (pluginPicker && pluginPicker->isVisible())
             pluginPicker->refreshList();
     }
@@ -1417,13 +1425,14 @@ void NPhaseAudioProcessorEditor::paint(juce::Graphics& g)
         else if (currentTelemetry.polarityInverted)
         {
             const bool autoPol = nbundle::dsp::loadBool(processor.getState(), NPhase::params::kAutoPolarity, true);
-            msg = autoPol ? "CHAIN POLARITY 180° DETECTED — AUTO-CORRECTED" : "CHAIN POLARITY 180° DETECTED (ENABLE AUTO POL)";
+            msg = autoPol
+                ? juce::String::fromUTF8("CHAIN POLARITY 180\xc2\xb0 DETECTED \xe2\x80\x94 AUTO-CORRECTED")
+                : juce::String::fromUTF8("CHAIN POLARITY 180\xc2\xb0 DETECTED (ENABLE AUTO POL)");
             col = autoPol ? kEmerald : kAmber;
         }
         else
         {
-            const int avail = static_cast<int>(cat.getAvailableEffectPlugins().size());
-            msg = "CATALOG: " + juce::String(avail) + " AU/VST3 FX   |   ON/OFF TOGGLES SLOT, UI OPENS BESIDE";
+            msg = "CATALOG: " + juce::String(cachedCatalogCount) + " AU/VST3 FX   |   ON/OFF TOGGLES SLOT, UI OPENS BESIDE";
         }
 
         g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));

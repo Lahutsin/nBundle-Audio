@@ -69,11 +69,7 @@ void SatOledDisplay::paint(juce::Graphics& g)
     auto& st = processor.getState();
 
     const auto bounds = getLocalBounds().toFloat();
-    g.setGradientFill(juce::ColourGradient(kSurfaceWell.darker(0.18f), bounds.getX(), bounds.getY(),
-                                           kSurfaceWell.brighter(0.04f), bounds.getX(), bounds.getBottom(), false));
-    g.fillRoundedRectangle(bounds, 7.0f);
-    g.setColour(kCardBorder);
-    g.drawRoundedRectangle(bounds.reduced(0.5f), 7.0f, 1.0f);
+    nbundle::theme::drawOledFrame(g, bounds, kGold, 7.0f);
 
     const int modelIdx  = juce::jlimit(0, NSat::params::kModelCount - 1, nbundle::dsp::loadInt(st, NSat::params::model, 0));
     const bool mbOn     = nbundle::dsp::loadBool(st, NSat::params::multiband, true);
@@ -167,10 +163,7 @@ void SatOledDisplay::paint(juce::Graphics& g)
         }
 
         // Glow + crisp gold stroke
-        g.setColour(kGold.withAlpha(0.22f));
-        g.strokePath(curvePath, juce::PathStrokeType(5.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        g.setColour(kGoldBright);
-        g.strokePath(curvePath, juce::PathStrokeType(2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        nbundle::theme::drawGlowingPath(g, curvePath, kGoldBright, 2.0f, 0.24f);
 
         // Live operating excursion highlight on the transfer curve
         if (smoothInPk > 0.01f)
@@ -371,24 +364,10 @@ NSatAudioProcessorEditor::NSatAudioProcessorEditor(NSatAudioProcessor& p)
     buttonAttachments.push_back(std::make_unique<ButtonAttachment>(st, NSat::params::power, powerBtn));
 
     prevPresetBtn.onClick = [this] {
-        const int n = processor.getNumPrograms();
-        if (n > 0)
-        {
-            processor.setCurrentProgram((processor.getCurrentProgram() - 1 + n) % n);
-            currentUserPresetPath.clear();
-            updatePresetDisplay();
-            refreshControlStates();
-        }
+        if (presetBrowser) presetBrowser->step(-1);
     };
     nextPresetBtn.onClick = [this] {
-        const int n = processor.getNumPrograms();
-        if (n > 0)
-        {
-            processor.setCurrentProgram((processor.getCurrentProgram() + 1) % n);
-            currentUserPresetPath.clear();
-            updatePresetDisplay();
-            refreshControlStates();
-        }
+        if (presetBrowser) presetBrowser->step(1);
     };
     savePresetBtn.onClick = [this] { savePresetDialog(); };
     presetDisplay.onClick = [this] {
@@ -639,20 +618,23 @@ void NSatAudioProcessorEditor::savePresetDialog()
 {
     fileChooser = std::make_unique<juce::FileChooser>(
         "Save nSat Preset", getUserPresetDir(), "*.nsatpreset;*.xml");
+    juce::Component::SafePointer<NSatAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-        [this](const juce::FileChooser& fc)
+        [safeThis](const juce::FileChooser& fc)
         {
+            if (safeThis == nullptr)
+                return;
             auto file = fc.getResult();
             if (file != juce::File())
             {
                 if (!file.hasFileExtension("nsatpreset") && !file.hasFileExtension("xml"))
                     file = file.withFileExtension("nsatpreset");
-                if (processor.savePresetToFile(file))
+                if (safeThis->processor.savePresetToFile(file))
                 {
-                    currentUserPresetPath = file.getFullPathName();
-                    updatePresetDisplay();
-                    if (presetBrowser && presetBrowser->isVisible())
-                        presetBrowser->refresh();
+                    safeThis->currentUserPresetPath = file.getFullPathName();
+                    safeThis->updatePresetDisplay();
+                    if (safeThis->presetBrowser && safeThis->presetBrowser->isVisible())
+                        safeThis->presetBrowser->refresh();
                 }
             }
         });

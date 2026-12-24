@@ -342,6 +342,7 @@ NCompAudioProcessor::NCompAudioProcessor()
                                .withOutput("Output", juce::AudioChannelSet::stereo(), true))
     , apvts(*this, &undoManager, "ncomp_params", NComp::params::createLayout())
 {
+    dsp.bindParameters(apvts);
     for (const auto* id : kObservedParamIds)
         apvts.addParameterListener(id, this);
 
@@ -358,10 +359,16 @@ NCompAudioProcessor::~NCompAudioProcessor()
 
 void NCompAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
+    const auto layout = getBusesLayout();
+    cachedMainInChannels = layout.getMainInputChannels();
+    cachedMainOutChannels = layout.getMainOutputChannels();
+    cachedHasSidechain = (layout.inputBuses.size() > 1 && !layout.inputBuses[1].isDisabled());
+
     juce::dsp::ProcessSpec spec{};
     spec.sampleRate = sampleRate;
-    spec.maximumBlockSize = static_cast<juce::uint32>(samplesPerBlock);
-    spec.numChannels = static_cast<juce::uint32>(getTotalNumOutputChannels());
+    spec.maximumBlockSize = static_cast<juce::uint32>(juce::jmax(1, samplesPerBlock));
+    spec.numChannels = static_cast<juce::uint32>(juce::jmax(1, cachedMainOutChannels));
+    dsp.bindParameters(apvts);
     dsp.prepare(spec);
     safetyGuard.prepare(sampleRate);
     meterL.store(0.0f);
@@ -607,8 +614,10 @@ bool NCompAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) con
     const auto mainOut = layouts.getMainOutputChannelSet();
     const auto mainIn = layouts.getMainInputChannelSet();
 
-    const bool validMain = (mainOut == juce::AudioChannelSet::stereo() || mainOut == juce::AudioChannelSet::mono());
-    if (!validMain || mainIn != mainOut)
+    const bool validOut = (mainOut == juce::AudioChannelSet::stereo() || mainOut == juce::AudioChannelSet::mono());
+    const bool validIn = (mainIn == mainOut)
+                      || (mainIn == juce::AudioChannelSet::mono() && mainOut == juce::AudioChannelSet::stereo());
+    if (!validOut || !validIn)
         return false;
 
     if (layouts.inputBuses.size() > 1)
@@ -627,16 +636,30 @@ void NCompAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
 {
     juce::ScopedNoDenormals noDenormals;
 
-    for (auto i = getTotalNumInputChannels(); i < getTotalNumOutputChannels(); ++i)
-        buffer.clear(i, 0, buffer.getNumSamples());
+    const int numSamples = buffer.getNumSamples();
+    if (numSamples <= 0)
+        return;
 
     auto mainInput = getBusBuffer(buffer, true, 0);
     auto mainOutput = getBusBuffer(buffer, false, 0);
 
-    if (mainInput.getNumChannels() == mainOutput.getNumChannels())
+    const int inCh = mainInput.getNumChannels();
+    const int outCh = mainOutput.getNumChannels();
+
+    if (inCh == 1 && outCh >= 2)
     {
-        for (int ch = 0; ch < mainOutput.getNumChannels(); ++ch)
-            mainOutput.copyFrom(ch, 0, mainInput.getReadPointer(ch), mainInput.getNumSamples());
+        if (mainOutput.getWritePointer(0) != mainInput.getReadPointer(0))
+            mainOutput.copyFrom(0, 0, mainInput.getReadPointer(0), numSamples);
+        for (int ch = 1; ch < outCh; ++ch)
+            mainOutput.copyFrom(ch, 0, mainInput.getReadPointer(0), numSamples);
+    }
+    else if (inCh >= outCh && outCh > 0)
+    {
+        for (int ch = 0; ch < outCh; ++ch)
+        {
+            if (mainOutput.getWritePointer(ch) != mainInput.getReadPointer(ch))
+                mainOutput.copyFrom(ch, 0, mainInput.getReadPointer(ch), numSamples);
+        }
     }
     else
     {
@@ -646,11 +669,11 @@ void NCompAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     juce::AudioBuffer<float>* scBuffer = nullptr;
     juce::AudioBuffer<float> scView;
 
-    const auto layout = getBusesLayout();
-    if (layout.inputBuses.size() > 1 && !layout.inputBuses[1].isDisabled())
+    if (cachedHasSidechain && getBusCount(true) > 1)
     {
         scView = getBusBuffer(buffer, true, 1);
-        scBuffer = &scView;
+        if (scView.getNumChannels() > 0)
+            scBuffer = &scView;
     }
 
     dsp.process(mainOutput, scBuffer, apvts, meterL, meterR, transferInputDb, transferOutputDb, transferReductionDb);

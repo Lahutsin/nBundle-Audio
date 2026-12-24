@@ -44,12 +44,39 @@ public:
     std::array<float, kHistorySize> getEchoHistory() const noexcept;
     double getColorEqMagnitude(double freqHz, int colorMode, double hpfHz, double lpfHz) const noexcept;
 
+    struct ColorEqModel
+    {
+        nbundle::dsp::Biquad64 hpf, lpf, cLow, cHigh;
+        double sampleRate { 48000.0 };
+        void configure(double srIn, int colorMode, double hpfHz, double lpfHz) noexcept;
+        double magnitudeAt(double freqHz) const noexcept;
+    };
+
 private:
+    struct CachedParams
+    {
+        const juce::AudioProcessorValueTreeState* boundApvts { nullptr };
+        nbundle::dsp::CachedParam power, routing, colorMode;
+        nbundle::dsp::CachedParam revMode, revDecay, revPreDelay, revPreSync, revPreSyncDiv;
+        nbundle::dsp::CachedParam revSize, revDiffusion, revModRate, revModDepth;
+        nbundle::dsp::CachedParam revHpf, revLpf, revShimmer, revShimmerPitch, revLevel, freeze;
+        nbundle::dsp::CachedParam echoMode, echoDelay, echoSync, echoSyncDiv, echoSyncDivR;
+        nbundle::dsp::CachedParam echoPingPong, echoOffset, echoFeedback, echoSpread;
+        nbundle::dsp::CachedParam echoDriveDetune, echoHpf, echoLpf, echoTimeMode;
+        nbundle::dsp::CachedParam echoPitch, echoPattern, echoLevel, echoFreeze;
+        nbundle::dsp::CachedParam crossSend, mix, killDry, width;
+        nbundle::dsp::CachedParam duck, duckTarget, duckRelease, duckHpf, duckLpf, extSc, output;
+
+        void ensureBound(juce::AudioProcessorValueTreeState& apvts) noexcept;
+    };
+    CachedParams cachedParams;
+
     struct DelayLine
     {
         std::vector<double> buf;
         int mask { 0 };
         int writePos { 0 };
+        int validSamples { 0 };
 
         void allocate(int minSamples)
         {
@@ -59,44 +86,61 @@ private:
             buf.assign(static_cast<size_t>(cap), 0.0);
             mask = cap - 1;
             writePos = 0;
+            validSamples = 0;
         }
 
         void clear() noexcept
         {
             std::fill(buf.begin(), buf.end(), 0.0);
             writePos = 0;
+            validSamples = 0;
+        }
+
+        // O(1) audio-thread-safe clear without touching megabytes of memory
+        inline void fastClear() noexcept
+        {
+            validSamples = 0;
         }
 
         inline void write(double x) noexcept
         {
             buf[static_cast<size_t>(writePos)] = x;
             writePos = (writePos + 1) & mask;
+            if (validSamples <= mask)
+                ++validSamples;
+        }
+
+        inline double sampleAtAge(int age) const noexcept
+        {
+            if (age < 0 || age >= validSamples)
+                return 0.0;
+            return buf[static_cast<size_t>((writePos - 1 - age) & mask)];
         }
 
         inline double readLinear(double delaySamples) const noexcept
         {
+            if (validSamples == 0)
+                return 0.0;
             const double d = std::clamp(delaySamples, 1.0, static_cast<double>(mask - 3));
             const int i0 = static_cast<int>(d);
             const double frac = d - static_cast<double>(i0);
-            const int p0 = (writePos - 1 - i0) & mask;
-            const int p1 = (p0 - 1) & mask;
-            return buf[static_cast<size_t>(p0)] + frac * (buf[static_cast<size_t>(p1)] - buf[static_cast<size_t>(p0)]);
+            const double s0 = sampleAtAge(i0);
+            const double s1 = sampleAtAge(i0 + 1);
+            return s0 + frac * (s1 - s0);
         }
 
         inline double readCubic(double delaySamples) const noexcept
         {
+            if (validSamples == 0)
+                return 0.0;
             const double d = std::clamp(delaySamples, 2.0, static_cast<double>(mask - 4));
             const int i0 = static_cast<int>(d);
             const double t = d - static_cast<double>(i0);
-            const int p1 = (writePos - 1 - i0) & mask;
-            const int p0 = (p1 + 1) & mask;
-            const int p2 = (p1 - 1) & mask;
-            const int p3 = (p1 - 2) & mask;
 
-            const double y0 = buf[static_cast<size_t>(p0)];
-            const double y1 = buf[static_cast<size_t>(p1)];
-            const double y2 = buf[static_cast<size_t>(p2)];
-            const double y3 = buf[static_cast<size_t>(p3)];
+            const double y0 = sampleAtAge(i0 - 1);
+            const double y1 = sampleAtAge(i0);
+            const double y2 = sampleAtAge(i0 + 1);
+            const double y3 = sampleAtAge(i0 + 2);
 
             const double c0 = y1;
             const double c1 = 0.5 * (y2 - y0);
@@ -145,6 +189,7 @@ private:
                            bool pingPong, bool echoFreeze,
                            double& outL, double& outR) noexcept;
 
+    void fastClearTails() noexcept;
     void updateReverbFilters(int colorMode, double hpfHz, double lpfHz) noexcept;
     void updateEchoFilters(int colorMode) noexcept;
     void updateEchoToneFilters(int echoMode, double driveDetune01) noexcept;
@@ -196,8 +241,8 @@ private:
 
     // Reverse / Pitch / LoFi / Freeze / Time-Fade state
     PitchGrainHead pitchL, pitchR;
-    double revHeadPhaseA { 0.0 };
-    double revHeadPhaseB { 0.5 };
+    double revHeadPhaseLA { 0.0 };
+    double revHeadPhaseRA { 0.0 };
     std::array<double, kEchoVoices> lofiHold {};
     double lofiCounter { 0.0 };
     double smoothDelayMs { 375.0 };
@@ -223,11 +268,18 @@ private:
     double smoothRevLvl { 0.75 };
     double smoothEchoLvl { 0.65 };
     double smoothCrossSend { 1.0 };
+    double smoothRevSize { 100.0 };
+    double smoothPower { 1.0 };
+    double smoothKillDry { 0.0 };
+    bool firstBlockAfterReset { true };
     double delaySmoothCoeff { 0.0025 };
     double preDelaySmoothCoeff { 0.002 };
     double paramSmoothCoeff { 0.002 };
     double freezeSmoothCoeff { 0.0014 };
     double freezeRmsCoeff { 0.0002 };
+    double nonlinPeakDecayCoeff { 0.9992 };
+    double nonlinEnvAtkCoeff { 0.015 };
+    double nonlinEnvRelCoeff { 0.0018 };
 
     // Cached filter params
     int lastRevColor { -1 };
@@ -240,7 +292,7 @@ private:
     double lastDuckHpf { -1.0 }, lastDuckLpf { -1.0 };
     bool duckScHpfActive { false }, duckScLpfActive { false };
 
-    // Metering & history
+    // Metering & lock-free SPSC history ring buffer (zero SpinLocks on audio thread)
     std::atomic<float> meterInL { -72.0f }, meterInR { -72.0f };
     std::atomic<float> meterOutL { -72.0f }, meterOutR { -72.0f };
     std::atomic<float> meterDuckGr { 0.0f };
@@ -250,9 +302,8 @@ private:
     std::atomic<bool> meterFrozen { false };
     mutable std::atomic<bool> clearRequested { false };
 
-    std::array<float, kHistorySize> revHistory {};
-    std::array<float, kHistorySize> echoHistory {};
-    int historyWriteIdx { 0 };
-    mutable juce::SpinLock historyLock;
+    std::array<std::atomic<float>, kHistorySize> revHistory {};
+    std::array<std::atomic<float>, kHistorySize> echoHistory {};
+    std::atomic<int> historyWriteIdx { 0 };
 };
 } // namespace NVerDel

@@ -11,8 +11,7 @@
 #include "NAlignMixProcessor.h"
 
 class NAlignMixAudioProcessor : public juce::AudioProcessor,
-                                private juce::AsyncUpdater,
-                                private juce::AudioProcessorValueTreeState::Listener
+                                private juce::AsyncUpdater
 {
 public:
     NAlignMixAudioProcessor();
@@ -83,18 +82,17 @@ public:
 
 private:
     void handleAsyncUpdate() override;
-    void parameterChanged(const juce::String& parameterID, float newValue) override;
     NAlignMix::SolveConfig buildSolveConfig() const noexcept;
 
     juce::SharedResourcePointer<NAlignMix::AlignGroupHub> sharedHub;
     std::shared_ptr<NAlignMix::TrackChannel> hubChannel;
 
-    juce::AudioProcessorValueTreeState apvts;
     juce::UndoManager undoManager;
+    juce::AudioProcessorValueTreeState apvts;
     NAlignMix::DspProcessor dsp;
     double activeSampleRate { 48000.0 };
 
-    int lastSyncedGroup { 0 };
+    std::atomic<int> lastSyncedGroup { 0 };
     bool userRenamedTrack { false };
     std::atomic<uint64_t> lastAppliedSolutionSerial { 0 };
 

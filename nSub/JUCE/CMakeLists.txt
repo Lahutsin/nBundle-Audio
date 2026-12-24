@@ -31,7 +31,9 @@ else()
   find_package(juce 7 CONFIG REQUIRED)
 endif()
 
-add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions" "${CMAKE_CURRENT_BINARY_DIR}/clap-juce-extensions" EXCLUDE_FROM_ALL)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions/CMakeLists.txt")
+  add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions" "${CMAKE_CURRENT_BINARY_DIR}/clap-juce-extensions" EXCLUDE_FROM_ALL)
+endif()
 
 juce_add_plugin(nSub
   VERSION ${PROJECT_VERSION}
@@ -83,10 +85,12 @@ target_link_libraries(nSub
     juce::juce_dsp
 )
 
-clap_juce_extensions_plugin(TARGET nSub
-  CLAP_ID "com.nbundleaudio.nsub"
-  CLAP_FEATURES audio-effect filter distortion bass
-)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions/CMakeLists.txt")
+  clap_juce_extensions_plugin(TARGET nSub
+    CLAP_ID "com.nbundleaudio.nsub"
+    CLAP_FEATURES audio-effect filter distortion bass
+  )
+endif()
 
 if(NSUB_BUILD_ANALYSIS)
   juce_add_console_app(nSubAnalysis

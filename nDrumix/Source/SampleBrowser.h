@@ -188,7 +188,10 @@ public:
         startTimerHz(25);
     }
     ~SampleBrowser() override {
+        stopTimer();
         ++requests->scan;
+        ++requests->preview;
+        jobs.removeAllJobs(true, 1000);
         silence();
         list.setModel(nullptr);
         volume.setLookAndFeel(nullptr);
@@ -222,7 +225,7 @@ public:
         label(location,padX+1,92,innerW-2,14,kTextMain,true);
         int row=list.getSelectedRow();
         label(valid(row)?items[row].name:"Preview",padX+1,682,194,14,kTextMain,true);
-        g.setColour(kSurfaceWell);g.fillRoundedRectangle(float(padX),712.f,196.f,68.f,6.f);
+        nbundle::theme::drawOledFrame(g, Rectangle<float>(float(padX),712.f,196.f,68.f), kGold, 6.f);
         const int waveW=184;
         if(current) for(int x=0;x<waveW;++x) {
             float h=jlimit(1.f,56.f,64*current->peaks[x*320/waveW]);

@@ -1,6 +1,6 @@
 # nComp — Mastering Dual-Channel Compressor
 
-**nComp** is a flagship mastering and bus dynamics processor (VST3 / AU) built in C++17 / JUCE, combining 7 distinct circuit topologies, selectable 1x–8x oversampling with ADAA, and a precision Obsidian & Champagne Gold interface with a live OLED analyzer.
+**nComp** is a flagship mastering and bus dynamics processor (VST3 / AU / CLAP) built in C++17 / JUCE, combining 7 distinct circuit topologies, selectable 1x–8x oversampling with ADAA, and a precision Obsidian & Champagne Gold interface with a live OLED analyzer.
 
 ![nComp plugin UI](docs/Plugin.png)
 
@@ -15,19 +15,20 @@
   - `TUB` — Warm Triode/Pentode Hybrid Stage
   - `TRN | DUAL-STAGE` — Invisible 20 dB Leveler (Dual-Stage Slow RMS Leveler + Fast Lookahead Peak Catcher, 2nd-order S-curve envelope smoothing, ITU-R BS.1770 K-weighted perceptual detector, dynamic LF hold, 0% saturation)
 - **Precision Controls**:
-  - Dual-channel `L/R` & `M/S` operation (with click-free crossfade and Mono→Mono + Stereo→Stereo bus support)
-  - Extended ranges: `Threshold` (-48..0 dB), `Ratio` (1.1:1..20:1), `Attack` (0.05..300 ms), `Release` (5..4000 ms), `Knee` (0..24 dB), `Range` (0..36 dB / MAX), `Drive` (0..100%), `Mix` (0..100%), `Lookahead` (0..5 ms)
-  - Sidechain EQ: 12 dB/oct SVF HPF (`20..300 Hz`), Tilt (`-6..+6 dB`), Mid/Presence Focus Bell (`-6..+6 dB @ 2.5 kHz`), external sidechain + latency-aligned `SC AUD` audition
-  - Mastering utilities: `DELTA` audition, `-0.3 dBFS` ADAA `CLIP` ceiling, K-weighted `AUTO` gain, `1x / 2x / 4x / 8x` oversampling, `A/B` compare, `UNDO / REDO`, and `75% – 200%` UI scaling
-- **Live OLED Analyzer & Backlit Metering**:
+  - Dual-channel `L/R` & `M/S` operation (with click-free crossfade and Mono→Mono, Mono→Stereo, and Stereo→Stereo bus support)
+  - Extended ranges: `Threshold` (-48..0 dB), `Ratio` (1.1:1..20:1), `Attack` (0.05..300 ms), `Release` (5..4000 ms), `Knee` (0..24 dB), `Range` (0..36 dB / MAX), `Drive` (0..100%), `Mix` (0..100% with phase-aligned oversampled parallel dry path), `Lookahead` (0..5 ms raised-cosine Hann FIR lookahead + adaptive LF hold)
+  - Sidechain EQ: 12 dB/oct SVF `SC HPF` (`20..300 Hz`), `SC LPF` (`1..20 kHz`), Tilt (`-6..+6 dB`), Mid/Presence Focus Bell (`-6..+6 dB`, sweepable `200 Hz..10 kHz`), external sidechain + latency-aligned `SC AUD` audition
+  - Mastering utilities: `DELTA` audition, `-0.3 dBFS` ADAA `CLIP` ceiling with sample-accurate SoftClip Auto-Gain, K-weighted `AUTO` gain, `1x / 2x / 4x / 8x` oversampling (zero RT allocations with `maxBlockSize` chunking & `CachedParam` zero-lookup audio), `A/B` compare, `UNDO / REDO` (lifecycle-safe `UndoManager`), and `75% – 200%` UI scaling
+- **Live OLED Analyzer, Backlit Metering & v2 Workflow**:
   - Recessed OLED display toggling between real-time **Transfer Curve** (with live operating point) and **Scrolling GR / Input History**
-  - Dual backlit analog VU meters (`GR / IN / OUT`) flanked by stereo `IN` and `OUT` LED peak bargraphs
+  - Dual backlit analog VU meters (`GR / IN / OUT` with crisp VU captions) flanked by stereo `IN` and `OUT` LED peak bargraphs
+  - Rebased onto shared `nbundle::LookAndFeel` tactile rotary knobs (right-click numeric entry & tabular monospace readouts), `TooltipWindow`, `SafePointer` async UI callbacks, managed `PresetScanThread`, and in-overlay `PresetBrowser` with inline rename
 - **43 Embedded Curated Studio Presets**:
-  - Organized into 7 role-based categories (`01 Mastering`, `02 Mix Bus`, `03 Drums`, `04 Vocals`, `05 Bass`, `06 Instruments`, `07 Sidechain & Creative`), built directly into the plugin binary with full User Preset save/load support.
+  - Organized into 7 role-based categories (`01 Mastering`, `02 Mix Bus`, `03 Drums`, `04 Vocals`, `05 Bass`, `06 Instruments`, `07 Sidechain & Creative`), built directly into the plugin binary with full User Preset save/load and inline rename support.
 
 ## Project Layout
 
-- `JUCE/` — CMake project (`nComp` VST3/AU + `nCompAnalysis` offline DSP harness)
+- `JUCE/` — CMake project (`nComp` VST3/AU + guarded optional CLAP + `nCompAnalysis` offline DSP harness)
 - `JUCE/Source/` — DSP engine (`NCompProcessor.*`), parameters (`Parameters.h`), processor (`PluginProcessor.*`), UI (`PluginEditor.*`)
 - `Presets/` — Archival `.ncompreset` copies of the 43 curated presets
 - `scripts/generate_presets.rb` — Preset library generator
@@ -76,5 +77,7 @@ Build and run `nCompAnalysis` to verify aliasing, THD/THD+N, IMD, release recove
 cmake --build JUCE/build --target nCompAnalysis -j8
 ./JUCE/build/nCompAnalysis_artefacts/Release/nCompAnalysis --output JUCE/build/ncomp-analysis-report.md
 ```
+
+Latest verified `nCompAnalysis` results: Alias-fold **`-88.8 dBr`**, THD **`0.01%`**, Auto-Gain **`0.00 dB`**, **`50.8x`** realtime headroom.
 
 See [docs/validation-and-qa.md](docs/validation-and-qa.md) for acceptance gates and host QA procedures.

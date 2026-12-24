@@ -4,7 +4,6 @@
 #include <array>
 #include <cmath>
 #include <map>
-#include <thread>
 #include "Parameters.h"
 #include "NBundleLookAndFeel.h"
 
@@ -399,10 +398,11 @@ void MeterNeedleComponent::paint(juce::Graphics& g)
 
     const juce::String caption = (meterMode == 0) ? "GAIN REDUCTION (dB)"
                                : (meterMode == 1 ? "INPUT LEVEL (dBFS)" : "OUTPUT LEVEL (dBFS)");
+    // Placed in the upper backlit dial area so the resting needle never overlaps the caption
     drawShadowedText(g, caption,
-                     { glass.getX() + 8.0f, glass.getBottom() - 26.0f, glass.getWidth() - 16.0f, 11.0f },
+                     { glass.getX() + 6.0f, glass.getY() + 7.0f, glass.getWidth() - 12.0f, 11.0f },
                      juce::Justification::centred, makeFont(6.8f, juce::Font::bold),
-                     juce::Colour::fromRGB(232, 214, 178).withAlpha(poweredOn ? 0.72f : 0.35f));
+                     juce::Colour::fromRGB(232, 214, 178).withAlpha(poweredOn ? 0.78f : 0.35f));
 
     // Needle clipped inside glass
     {
@@ -1162,11 +1162,12 @@ NCompAudioProcessorEditor::NCompAudioProcessorEditor(NCompAudioProcessor& p)
         menu.addItem(125, "125%", true, std::abs(currentUiScale - 1.25f) < 0.01f);
         menu.addItem(150, "150%", true, std::abs(currentUiScale - 1.50f) < 0.01f);
         menu.addItem(200, "200%", true, std::abs(currentUiScale - 2.00f) < 0.01f);
+        juce::Component::SafePointer<NCompAudioProcessorEditor> safeThis(this);
         menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&scaleButton),
-                           [this](int result)
+                           [safeThis](int result)
                            {
-                               if (result > 0)
-                                   applyUiScale(static_cast<float>(result) * 0.01f);
+                               if (safeThis != nullptr && result > 0)
+                                   safeThis->applyUiScale(static_cast<float>(result) * 0.01f);
                            });
     };
 
@@ -1325,6 +1326,10 @@ NCompAudioProcessorEditor::NCompAudioProcessorEditor(NCompAudioProcessor& p)
 
 NCompAudioProcessorEditor::~NCompAudioProcessorEditor()
 {
+    stopTimer();
+    presetScanThread.stopThread(1000);
+    setLookAndFeel(nullptr);
+
     for (auto* b : std::array<juce::TextButton*, 13>{ &presetPrevButton, &presetNextButton, &presetSaveButton,
                                                       &abCopyButton, &abAButton, &abBButton, &undoButton, &redoButton,
                                                       &deltaButton, &softClipButton, &osButton, &scaleButton, &meterModeButton })
@@ -1674,6 +1679,11 @@ void NCompAudioProcessorEditor::addSlider(juce::Slider& slider, const juce::Stri
 
     slider.getProperties().set("paramId", paramId);
     slider.getProperties().set("suffix", suffix);
+    if (!static_cast<bool>(slider.getProperties().getWithDefault("nbTyped", false)))
+    {
+        slider.getProperties().set("nbTyped", true);
+        nbundle::detail::RightClickNumericListener::instance().attachTo(slider);
+    }
 }
 
 void NCompAudioProcessorEditor::addCompactSlider(juce::Slider& slider,
@@ -1774,34 +1784,61 @@ void NCompAudioProcessorEditor::applyUiScale(float scale, bool persist)
         nbundle::saveUiScale("nComp", currentUiScale);
 }
 
+void NCompAudioProcessorEditor::PresetScanThread::requestScan(juce::File dir, uint64_t gen)
+{
+    stopThread(500);
+    {
+        const juce::ScopedLock sl(lock);
+        targetDir = std::move(dir);
+        targetGen = gen;
+    }
+    startThread();
+}
+
+void NCompAudioProcessorEditor::PresetScanThread::run()
+{
+    juce::File presetDirectory;
+    uint64_t scanGeneration = 0;
+    {
+        const juce::ScopedLock sl(lock);
+        presetDirectory = targetDir;
+        scanGeneration = targetGen;
+    }
+
+    if (threadShouldExit())
+        return;
+
+    std::vector<juce::File> presetFiles;
+    if (presetDirectory.exists())
+    {
+        auto files = presetDirectory.findChildFiles(juce::File::findFiles, true, "*.ncompreset");
+        if (threadShouldExit())
+            return;
+        presetFiles.assign(files.begin(), files.end());
+        std::sort(presetFiles.begin(), presetFiles.end(), [&presetDirectory](const juce::File& a, const juce::File& b)
+        {
+            return a.getRelativePathFrom(presetDirectory).compareIgnoreCase(b.getRelativePathFrom(presetDirectory)) < 0;
+        });
+    }
+
+    if (threadShouldExit())
+        return;
+
+    juce::Component::SafePointer<NCompAudioProcessorEditor> safeThis(&owner);
+    juce::MessageManager::callAsync([safeThis, presetFiles = std::move(presetFiles), scanGeneration]() mutable
+    {
+        if (safeThis == nullptr)
+            return;
+        if (safeThis->presetScanGeneration.load(std::memory_order_relaxed) != scanGeneration)
+            return;
+        safeThis->applyUserPresetFiles(std::move(presetFiles));
+    });
+}
+
 void NCompAudioProcessorEditor::refreshPresetFileListAsync()
 {
     const auto scanGeneration = presetScanGeneration.fetch_add(1, std::memory_order_relaxed) + 1;
-    const auto presetDirectory = processor.getUserPresetDirectory();
-    juce::Component::SafePointer<NCompAudioProcessorEditor> safeThis(this);
-
-    std::thread([safeThis, presetDirectory, scanGeneration]()
-    {
-        std::vector<juce::File> presetFiles;
-        if (presetDirectory.exists())
-        {
-            auto files = presetDirectory.findChildFiles(juce::File::findFiles, true, "*.ncompreset");
-            presetFiles.assign(files.begin(), files.end());
-            std::sort(presetFiles.begin(), presetFiles.end(), [&presetDirectory](const juce::File& a, const juce::File& b)
-            {
-                return a.getRelativePathFrom(presetDirectory).compareIgnoreCase(b.getRelativePathFrom(presetDirectory)) < 0;
-            });
-        }
-
-        juce::MessageManager::callAsync([safeThis, presetFiles = std::move(presetFiles), scanGeneration]() mutable
-        {
-            if (safeThis == nullptr)
-                return;
-            if (safeThis->presetScanGeneration.load(std::memory_order_relaxed) != scanGeneration)
-                return;
-            safeThis->applyUserPresetFiles(std::move(presetFiles));
-        });
-    }).detach();
+    presetScanThread.requestScan(processor.getUserPresetDirectory(), scanGeneration);
 }
 
 void NCompAudioProcessorEditor::applyUserPresetFiles(std::vector<juce::File> files)
@@ -1880,8 +1917,9 @@ void NCompAudioProcessorEditor::syncPresetManager()
     }
 
     presetDisplay.setContent(tag, dirty ? (presetName + " *") : presetName, cat, lnf.getAccentColour());
-    presetDisplay.setTooltip(dirty ? presetName + " (Modified) — Click to browse presets"
-                                   : presetName + " — Click to browse presets");
+    const auto dash = juce::String::fromUTF8(" \xe2\x80\x94 ");
+    presetDisplay.setTooltip(dirty ? presetName + " (Modified)" + dash + "Click to browse presets"
+                                   : presetName + dash + "Click to browse presets");
 }
 
 void NCompAudioProcessorEditor::handlePresetSelectionChange()
@@ -1948,22 +1986,25 @@ void NCompAudioProcessorEditor::openPresetFile()
 {
     auto startDir = processor.getUserPresetDirectory();
     activeFileChooser = std::make_unique<juce::FileChooser>("Open nComp preset", startDir, "*.ncompreset", true, false, this);
+    juce::Component::SafePointer<NCompAudioProcessorEditor> safeThis(this);
     activeFileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                                   [this](const juce::FileChooser& chooser)
+                                   [safeThis](const juce::FileChooser& chooser)
                                    {
+                                       if (safeThis == nullptr)
+                                           return;
                                        auto chosen = chooser.getResult();
-                                       activeFileChooser.reset();
+                                       safeThis->activeFileChooser.reset();
                                        if (chosen == juce::File())
                                            return;
                                        juce::String err;
-                                       if (!processor.loadPresetFromFile(chosen, &err))
+                                       if (!safeThis->processor.loadPresetFromFile(chosen, &err))
                                        {
-                                           showPresetMessage("Preset Load Failed", err);
+                                           safeThis->showPresetMessage("Preset Load Failed", err);
                                            return;
                                        }
-                                       syncButtonsFromState();
-                                       refreshPresetFileListAsync();
-                                       repaint();
+                                       safeThis->syncButtonsFromState();
+                                       safeThis->refreshPresetFileListAsync();
+                                       safeThis->repaint();
                                    });
 }
 
@@ -1979,17 +2020,20 @@ void NCompAudioProcessorEditor::savePreset(bool forceSaveAs)
 
         auto initFile = processor.getUserPresetDirectory().getChildFile(name).withFileExtension(".ncompreset");
         activeFileChooser = std::make_unique<juce::FileChooser>("Save nComp preset", initFile, "*.ncompreset", true, false, this);
+        juce::Component::SafePointer<NCompAudioProcessorEditor> safeThis(this);
         activeFileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
-                                       [this](const juce::FileChooser& chooser)
+                                       [safeThis](const juce::FileChooser& chooser)
                                        {
+                                           if (safeThis == nullptr)
+                                               return;
                                            auto chosen = chooser.getResult();
-                                           activeFileChooser.reset();
+                                           safeThis->activeFileChooser.reset();
                                            if (chosen == juce::File())
                                                return;
                                            juce::String err;
-                                           if (!processor.savePresetToFile(chosen, &err))
-                                               showPresetMessage("Preset Save Failed", err);
-                                           refreshPresetFileListAsync();
+                                           if (!safeThis->processor.savePresetToFile(chosen, &err))
+                                               safeThis->showPresetMessage("Preset Save Failed", err);
+                                           safeThis->refreshPresetFileListAsync();
                                        });
         return;
     }

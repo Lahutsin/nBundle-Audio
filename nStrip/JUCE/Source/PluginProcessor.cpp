@@ -8,6 +8,7 @@ NStripAudioProcessor::NStripAudioProcessor()
                          .withInput("Sidechain", juce::AudioChannelSet::stereo(), false))
     , apvts(*this, &undoManager, "nstrip_params", NStrip::params::createLayout())
 {
+    dsp.bindParameters(apvts);
     slotAState = apvts.copyState();
     slotBState = apvts.copyState();
     if (!NStrip::presets::kFactoryPresets.empty())
@@ -17,12 +18,15 @@ NStripAudioProcessor::NStripAudioProcessor()
 void NStripAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
     activeSampleRate = sampleRate;
+    const auto layout = getBusesLayout();
+    cachedHasSidechain = (layout.inputBuses.size() > 1 && !layout.inputBuses[1].isDisabled());
     safetyGuard.prepare(sampleRate);
     juce::dsp::ProcessSpec spec {
         sampleRate,
         static_cast<juce::uint32>(std::max(64, samplesPerBlock)),
-        2
+        static_cast<juce::uint32>(std::max(1, layout.getMainOutputChannels()))
     };
+    dsp.bindParameters(apvts);
     dsp.prepare(spec);
     latencyReporter.reportImmediate(dsp.getLatencySamples());
 }
@@ -37,10 +41,10 @@ bool NStripAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) co
     const auto mainIn  = layouts.getMainInputChannelSet();
     const auto mainOut = layouts.getMainOutputChannelSet();
 
-    if (mainIn != mainOut)
-        return false;
-
-    if (mainIn != juce::AudioChannelSet::mono() && mainIn != juce::AudioChannelSet::stereo())
+    const bool validOut = (mainOut == juce::AudioChannelSet::mono() || mainOut == juce::AudioChannelSet::stereo());
+    const bool validIn  = (mainIn == mainOut)
+                       || (mainIn == juce::AudioChannelSet::mono() && mainOut == juce::AudioChannelSet::stereo());
+    if (!validOut || !validIn)
         return false;
 
     if (layouts.inputBuses.size() > 1)
@@ -60,19 +64,45 @@ void NStripAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
     juce::ignoreUnused(midiMessages);
     juce::ScopedNoDenormals noDenormals;
 
-    auto mainBus = getBusBuffer(buffer, true, 0);
+    const int numSamples = buffer.getNumSamples();
+    if (numSamples <= 0)
+        return;
+
+    auto mainIn  = getBusBuffer(buffer, true, 0);
+    auto mainOut = getBusBuffer(buffer, false, 0);
+    const int inCh = mainIn.getNumChannels();
+    const int outCh = mainOut.getNumChannels();
+
+    if (inCh == 1 && outCh >= 2)
+    {
+        if (mainOut.getWritePointer(0) != mainIn.getReadPointer(0))
+            mainOut.copyFrom(0, 0, mainIn.getReadPointer(0), numSamples);
+        for (int ch = 1; ch < outCh; ++ch)
+            mainOut.copyFrom(ch, 0, mainIn.getReadPointer(0), numSamples);
+    }
+    else if (inCh >= outCh && outCh > 0)
+    {
+        for (int ch = 0; ch < outCh; ++ch)
+            if (mainOut.getWritePointer(ch) != mainIn.getReadPointer(ch))
+                mainOut.copyFrom(ch, 0, mainIn.getReadPointer(ch), numSamples);
+    }
+    else
+    {
+        mainOut.clear();
+    }
+
     const juce::AudioBuffer<float>* scPtr = nullptr;
     juce::AudioBuffer<float> scBus;
 
-    if (getBusCount(true) > 1 && getBus(true, 1)->isEnabled())
+    if (cachedHasSidechain && getBusCount(true) > 1)
     {
         scBus = getBusBuffer(buffer, true, 1);
         if (scBus.getNumChannels() > 0)
             scPtr = &scBus;
     }
 
-    dsp.process(mainBus, scPtr, apvts);
-    safetyGuard.process(mainBus);
+    dsp.process(mainOut, scPtr, apvts);
+    safetyGuard.process(mainOut);
     latencyReporter.report(dsp.getLatencySamples());
 }
 

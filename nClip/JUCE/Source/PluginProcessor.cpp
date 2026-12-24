@@ -7,6 +7,7 @@ NClipAudioProcessor::NClipAudioProcessor()
                          .withOutput("Output", juce::AudioChannelSet::stereo(), true))
     , apvts(*this, &undoManager, "nclip_params", NClip::params::createLayout())
 {
+    dsp.bindParameters(apvts);
     slotAState = apvts.copyState();
     slotBState = apvts.copyState();
     if (!NClip::presets::kFactoryPresets.empty())
@@ -16,11 +17,13 @@ NClipAudioProcessor::NClipAudioProcessor()
 void NClipAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
     activeSampleRate = sampleRate;
+    const auto layout = getBusesLayout();
     juce::dsp::ProcessSpec spec {
         sampleRate,
         static_cast<juce::uint32>(std::max(64, samplesPerBlock)),
-        2
+        static_cast<juce::uint32>(std::max(1, layout.getMainOutputChannels()))
     };
+    dsp.bindParameters(apvts);
     dsp.prepare(spec);
     safetyGuard.prepare(sampleRate);
     latencyReporter.reportImmediate(dsp.getLatencySamples());
@@ -37,10 +40,10 @@ bool NClipAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) con
     const auto mainIn  = layouts.getMainInputChannelSet();
     const auto mainOut = layouts.getMainOutputChannelSet();
 
-    if (mainIn != mainOut)
-        return false;
-
-    return mainIn == juce::AudioChannelSet::mono() || mainIn == juce::AudioChannelSet::stereo();
+    const bool validOut = (mainOut == juce::AudioChannelSet::mono() || mainOut == juce::AudioChannelSet::stereo());
+    const bool validIn  = (mainIn == mainOut)
+                       || (mainIn == juce::AudioChannelSet::mono() && mainOut == juce::AudioChannelSet::stereo());
+    return validOut && validIn;
 }
 
 void NClipAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
@@ -48,8 +51,35 @@ void NClipAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     juce::ignoreUnused(midiMessages);
     juce::ScopedNoDenormals noDenormals;
 
-    dsp.process(buffer, apvts);
-    safetyGuard.process(buffer);
+    const int numSamples = buffer.getNumSamples();
+    if (numSamples <= 0)
+        return;
+
+    auto mainIn  = getBusBuffer(buffer, true, 0);
+    auto mainOut = getBusBuffer(buffer, false, 0);
+    const int inCh = mainIn.getNumChannels();
+    const int outCh = mainOut.getNumChannels();
+
+    if (inCh == 1 && outCh >= 2)
+    {
+        if (mainOut.getWritePointer(0) != mainIn.getReadPointer(0))
+            mainOut.copyFrom(0, 0, mainIn.getReadPointer(0), numSamples);
+        for (int ch = 1; ch < outCh; ++ch)
+            mainOut.copyFrom(ch, 0, mainIn.getReadPointer(0), numSamples);
+    }
+    else if (inCh >= outCh && outCh > 0)
+    {
+        for (int ch = 0; ch < outCh; ++ch)
+            if (mainOut.getWritePointer(ch) != mainIn.getReadPointer(ch))
+                mainOut.copyFrom(ch, 0, mainIn.getReadPointer(ch), numSamples);
+    }
+    else
+    {
+        mainOut.clear();
+    }
+
+    dsp.process(mainOut, apvts);
+    safetyGuard.process(mainOut);
     latencyReporter.report(dsp.getLatencySamples());
 }
 

@@ -1,6 +1,6 @@
 # nStrip — Vintage British Console Channel Strip
 
-**nStrip** is a flagship analog-modeled console channel strip (VST3 / AU) built in C++17 / JUCE for the **nBundle Audio** suite. Built around a 1-to-1 late-1970s nickel-laminated input transformer and discrete Class-AB/A preamp stage with ADAA anti-aliasing, it expands the classic console workflow with reorderable routing, a feedback-VCA compressor with parallel mix, a hysteresis gate/expander with ducking, a 64-bit cramping-free 4-band console EQ, and an Obsidian & Champagne Gold interface with a 3-mode OLED analyzer.
+**nStrip** is a flagship analog-modeled console channel strip (VST3 / AU / CLAP) built in C++17 / JUCE for the **nBundle Audio** suite. Built around a 1-to-1 late-1970s nickel-laminated input transformer and discrete Class-AB/A preamp stage with ADAA anti-aliasing, it expands the classic console workflow with reorderable routing, a feedback-VCA compressor with parallel mix, a hysteresis gate/expander with ducking and warmed lookahead, a 64-bit cramping-free 4-band console Dynamic EQ, and an Obsidian & Champagne Gold interface with a 3-mode OLED analyzer.
 
 ![nStrip plugin UI](docs/Plugin.png)
 
@@ -18,23 +18,25 @@
   - Switchable **`FLT SC`** routing to send filters to the Dynamics Sidechain
 - **Console Dynamics — Compressor & Gate/Expander**:
   - **Compressor**: 4 topologies (`FB-VCA` classic feedback-VCA punch, `FF-BUS` feed-forward bus glue, `DIODE` vintage Class-A diode-bridge glue with harmonic saturation, `OPT-SM` smooth optical-style leveling), switchable **`PEAK / RMS`** detector, 3-way LF-weighted **`SC: FLT / MED / LOW`** punch-protecting sidechain tilt, `THRESH`, `RATIO` (`1.2:1..20:1`), `ATTACK` (`0.1..100 ms` + `FAST` `0.35 ms`), `RELEASE` (`40..4000 ms` + `AUTO` dual-stage), `KNEE`, `MAKEUP`, internal `SC HPF`, and built-in parallel `MIX` (`0..100%`)
-  - **Gate / Expander**: `GATE` or smooth `EXP 2:1` downward expander, `DUCK` (inverse gate), ±1.5 dB chatter-free hysteresis, `THRESH`, `RANGE` (`0..40 dB`), `ATTACK`, `HOLD` (`0..500 ms`), and `RELEASE`
-- **4-Band 64-Bit Console Equalizer + Passive `AIR` Shelf**:
+  - **Gate / Expander**: `GATE` or smooth `EXP` downward expander (`2:1 / 4:1` ratio), `DUCK` (inverse gate), adjustable chatter-free `HYSTERESIS` (`0..12 dB`), warmed `LOOKAHEAD` (`0..5 ms`), `THRESH`, `RANGE` (`0..40 dB`), `ATTACK`, `HOLD` (`0..500 ms`), and `RELEASE`
+- **4-Band 64-Bit Console Dynamic Equalizer + Passive `AIR` Shelf**:
   - Analog-matched Vicanek cramping-free biquads (`0.000 dB` peak accuracy) with 5 voicings: `VINT-76` (musical resonant-shoulder shelves), `WIDE-90` (ultra-wideband modern smoothness), `CLASS-A` (broad warm inductor curves), `USA-PQ` (authentic gain-dependent proportional-Q), and `CLEAN`
-  - `LF` (`30..450 Hz`, Shelf/Bell), `LMF` (`200 Hz..2.5 kHz`, Q `0.4..4.0`), `HMF` (`600 Hz..7 kHz`, Q `0.4..4.0`), `HF` (`1.5..22 kHz`, Shelf/Bell), global **`SCALE`** (`0..200%`), and silky 18 kHz passive **`AIR`** shelf (`0..+12 dB`)
+  - **`TptSvf64` Per-Band Bipolar Dynamic EQ** (`Dyn Thresh` `-48..0 dB`, `Dyn Range` `-12..+12 dB`) and per-band stereo placement (`ST / M / S`) across all 4 bands
+  - `LF` (`30..450 Hz`, Shelf/Bell), `LMF` (`200 Hz..2.5 kHz`, Q `0.4..4.0`), `HMF` (`600 Hz..7 kHz`, Q `0.4..4.0`), `HF` (`1.5..22 kHz`, Shelf/Bell), global **`SCALE`** (`0..200%`), and Vicanek analog-matched 18 kHz passive **`AIR`** shelf (`0..+12 dB`, verified `3.000 dB` accuracy)
 - **Flexible Routing & Master Bus**:
-  - **`EQ PRE`** (reorder EQ before or after Dynamics), **`FLT SC`**, **`EQ SC`**, **`EXT SC`** (external sidechain bus), **`M/S`** matrix + **`WIDTH`** (`0..200%`), **`ANALOG`** (subtle `-62 dB` console crosstalk & L/R tolerance)
-  - Output **`BUS`** drive (ADAA1), **`MIX`** (`0..100%`), K-weighted **`AUTO`** gain, `-0.3 dBFS` ADAA1 **`CLIP`**, latency-aligned **`DELTA`** audition (`-96.7 dB` null), **`1x / 2x / 4x / 8x`** linear-phase oversampling, **`A/B`** compare, **`UNDO / REDO`**, and **`75% – 150%`** UI scaling
-- **3-Mode Interactive OLED Display & Console Meter Bridge**:
-  - Toggle between **`EQ / RTA`** (draggable band nodes + 2048-pt FFT spectrum), **`PREAMP`** (live nonlinear transfer curve + saturation readout), and **`DYN`** (scrolling Comp GR & Gate GR history)
-- **39 Embedded Curated Studio Presets**:
-  - Organized across 7 categories (`01 Preamp Color`, `02 Vocals`, `03 Drums & Percussion`, `04 Bass`, `05 Guitars & Keys`, `06 Mix Bus`, `07 Mastering & Utility`) with archival `.nstrippreset` files and full `LOAD / SAVE` support.
+  - **`EQ PRE`** (reorder EQ before or after Dynamics), **`FLT SC`**, **`EQ SC`**, **`EXT SC`** (external sidechain bus), **`SC LISTEN`**, **`M/S`** matrix + **`WIDTH`** (`0..200%`), **`ANALOG`** (subtle `-62 dB` console crosstalk & L/R tolerance), Mono-in → Stereo-out bus support, and click-free 8 ms bypass crossfades
+  - Output **`BUS`** drive (ADAA1), **`MIX`** (`0..100%`), K-weighted **`AUTO`** gain, `-0.3 dBFS` ADAA1 **`CLIP`**, latency-aligned **`DELTA`** audition (`-147.7 dB` null), **`1x / 2x / 4x / 8x`** linear-phase oversampling with `CachedParam` zero-lookup RT audio, **`A/B`** compare, lifecycle-safe **`UNDO / REDO`**, and **`75% – 150%`** UI scaling
+- **3-Mode Interactive OLED Display, Console Meter Bridge & v2 Workflow**:
+  - Toggle between **`EQ / RTA`** (`eqScale`-accurate draggable band nodes with DAW automation change gestures + 2048-pt FFT spectrum), **`PREAMP`** (live nonlinear transfer curve + saturation readout), and **`DYN`** (scrolling Comp GR & Gate GR history)
+  - Rebased onto shared `nbundle::LookAndFeel` tactile rotary knobs (right-click numeric entry & tabular monospace readouts), `TooltipWindow`, `SafePointer` async UI callbacks, and in-overlay `PresetBrowser` with inline rename
+- **70 Embedded Curated Studio Presets**:
+  - Organized across 8 categories (`01 Preamp Color`, `02 Vocals`, `03 Drums & Percussion`, `04 Bass`, `05 Guitars`, `06 Keys & Synths`, `07 Mix Bus`, `08 Mastering & Utility`) with archival `.nstrippreset` files and full `LOAD / SAVE` / inline rename support.
 
 ## Project Layout
 
-- `JUCE/` — CMake project (`nStrip` VST3/AU + `nStripAnalysis` offline DSP harness)
+- `JUCE/` — CMake project (`nStrip` VST3/AU + guarded optional CLAP + `nStripAnalysis` offline DSP harness)
 - `JUCE/Source/` — DSP engine (`NStripProcessor.*`), parameters (`Parameters.h`), processor (`PluginProcessor.*`), UI (`PluginEditor.*`), embedded presets (`PresetLibrary.h`)
-- `Presets/` — Archival `.nstrippreset` copies of the 34 curated studio presets
+- `Presets/` — Archival `.nstrippreset` copies of the 70 curated studio presets
 - `scripts/generate_presets.rb` — Preset library & C++ header generator
 
 ## Build & Install
@@ -58,6 +60,8 @@ Run `nStripAnalysis` to verify preamp harmonics, LF nickel-core flux bloom, DC r
 ```bash
 ./JUCE/build/nStripAnalysis_artefacts/Release/nStripAnalysis
 ```
+
+Latest verified results: **20/20 PASS** (`18 kHz Air` shelf `3.000 dB`, warmed Gate Lookahead `DELTA -147.7 dB`, **`3.71%`** CPU).
 
 Render an updated 2x Retina UI screenshot to `docs/Plugin.png`:
 

@@ -552,7 +552,9 @@ int main(int argc, char* argv[])
 
             juce::AudioBuffer<float> buf(2, 512);
             juce::MidiBuffer midi;
-            double ph = 0.0, rms = 0.0;
+            double ph = 0.0;
+            double sumSq = 0.0;
+            int count = 0;
             for (int b = 0; b < 16; ++b)
             {
                 for (int i = 0; i < 512; ++i)
@@ -563,9 +565,14 @@ int main(int argc, char* argv[])
                     ph += 1.0;
                 }
                 proc.processBlock(buf, midi);
-                rms = bufferRms(buf);
+                if (b >= 12)
+                {
+                    const double blkRms = bufferRms(buf);
+                    sumSq += blkRms * blkRms;
+                    ++count;
+                }
             }
-            return rms;
+            return std::sqrt(sumSq / std::max(1, count));
         };
 
         const double slope12 = measureScStopband(0.0f, 1000.0f, 20000.0f, 250.0);

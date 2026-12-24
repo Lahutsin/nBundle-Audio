@@ -17,15 +17,15 @@ NVerbAudioProcessor::NVerbAudioProcessor()
 void NVerbAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
     activeSampleRate = std::max(8000.0, sampleRate);
-    const int blockCapacity = std::max(64, samplesPerBlock);
+    preparedBlockSize = std::max(64, samplesPerBlock);
     juce::dsp::ProcessSpec spec {
         activeSampleRate,
-        static_cast<juce::uint32>(blockCapacity),
+        static_cast<juce::uint32>(preparedBlockSize),
         2
     };
     dsp.prepare(spec);
     safetyGuard.prepare(activeSampleRate);
-    scScratch.setSize(2, blockCapacity, false, true, true);
+    scScratch.setSize(2, preparedBlockSize, false, true, true);
     setLatencySamples(0);
 }
 
@@ -86,31 +86,62 @@ void NVerbAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     if (numSamples <= 0)
         return;
 
-    // Copy optional external sidechain before Mono-to-Stereo duplication to avoid any bus channel aliasing
-    const juce::AudioBuffer<float>* scPtr = nullptr;
-    if (getBusCount(true) > 1)
-    {
-        if (const auto* scBus = getBus(true, 1); scBus != nullptr && scBus->isEnabled())
-        {
-            const auto scBusBuf = getBusBuffer(buffer, true, 1);
-            const int scCh = scBusBuf.getNumChannels();
-            if (scCh > 0 && scBusBuf.getNumSamples() == numSamples)
-            {
-                if (scScratch.getNumSamples() < numSamples)
-                    scScratch.setSize(2, numSamples, false, false, true);
-                scScratch.copyFrom(0, 0, scBusBuf, 0, 0, numSamples);
-                scScratch.copyFrom(1, 0, scBusBuf, scCh > 1 ? 1 : 0, 0, numSamples);
-                scPtr = &scScratch;
-            }
-        }
-    }
-
+    auto mainIn  = getBusBuffer(buffer, true, 0);
     auto mainOut = getBusBuffer(buffer, false, 0);
-    if (getMainBusNumInputChannels() == 1 && mainOut.getNumChannels() >= 2)
-        mainOut.copyFrom(1, 0, mainOut, 0, 0, numSamples);
+    const int outCh = mainOut.getNumChannels();
+    if (outCh <= 0)
+        return;
 
-    dsp.process(mainOut, apvts, bpm, scPtr);
-    safetyGuard.process(mainOut);
+    const bool hasExtSc = (getBusCount(true) > 1)
+                       && (getBus(true, 1) != nullptr)
+                       && getBus(true, 1)->isEnabled();
+    const juce::AudioBuffer<float> scBusBuf = hasExtSc
+        ? getBusBuffer(buffer, true, 1)
+        : juce::AudioBuffer<float>();
+    const bool validScBus = hasExtSc && scBusBuf.getNumChannels() > 0 && scBusBuf.getNumSamples() == numSamples;
+    const int scCh = validScBus ? scBusBuf.getNumChannels() : 0;
+
+    // Duplicate mono input into stereo output safely before chunked processing (only after checking sidechain pointers)
+    const bool monoToStereo = (mainIn.getNumChannels() == 1 && outCh >= 2);
+    const int maxChunk = std::max(64, std::min(preparedBlockSize, scScratch.getNumSamples()));
+
+    int offset = 0;
+    while (offset < numSamples)
+    {
+        const int chunk = std::min(maxChunk, numSamples - offset);
+
+        const juce::AudioBuffer<float>* scPtr = nullptr;
+        juce::AudioBuffer<float> scView;
+        if (validScBus)
+        {
+            scScratch.copyFrom(0, 0, scBusBuf, 0, offset, chunk);
+            scScratch.copyFrom(1, 0, scBusBuf, scCh > 1 ? 1 : 0, offset, chunk);
+            float* scPtrs[2] = { scScratch.getWritePointer(0), scScratch.getWritePointer(1) };
+            scView.setDataToReferTo(scPtrs, 2, chunk);
+            scPtr = &scView;
+        }
+
+        if (monoToStereo)
+        {
+            const float* src = mainIn.getReadPointer(0, offset);
+            float* dstL = mainOut.getWritePointer(0, offset);
+            float* dstR = mainOut.getWritePointer(1, offset);
+            if (dstL != src)
+                std::copy(src, src + chunk, dstL);
+            std::copy(src, src + chunk, dstR);
+        }
+
+        float* outPtrs[2] = {
+            mainOut.getWritePointer(0, offset),
+            outCh > 1 ? mainOut.getWritePointer(1, offset) : nullptr
+        };
+        juce::AudioBuffer<float> chunkView(outPtrs, std::min(outCh, 2), chunk);
+
+        dsp.process(chunkView, apvts, bpm, scPtr);
+        safetyGuard.process(chunkView);
+
+        offset += chunk;
+    }
 }
 
 juce::AudioProcessorEditor* NVerbAudioProcessor::createEditor()

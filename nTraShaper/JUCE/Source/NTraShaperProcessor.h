@@ -47,6 +47,7 @@ class Processor
 public:
     static constexpr int kScopeSize = 256;
 
+    void bindParameters(juce::AudioProcessorValueTreeState& state) noexcept;
     void prepare(double sampleRate, int maxBlockSize);
     void reset();
     void process(juce::AudioBuffer<float>& buffer,
@@ -127,6 +128,18 @@ private:
                                double& outAttDb, double& outSusDb,
                                double& outAttEnv, double& outSusEnv) noexcept;
 
+    struct ParamCache
+    {
+        nbundle::dsp::CachedParam power, mode, channelMode, lowXover, highXover;
+        nbundle::dsp::CachedParam speed, sustainSpeed, extSc, scHpf, scLpf;
+        nbundle::dsp::CachedParam lookahead, softClip, clipCeiling, autoGain, delta;
+        nbundle::dsp::CachedParam mix, output, attTilt, susTilt;
+        std::array<nbundle::dsp::CachedParam, params::kNumBands> attack, sustain, gain, solo, mute, shape;
+    };
+
+    ParamCache pCache;
+    const juce::AudioProcessorValueTreeState* boundState { nullptr };
+
     double sr { 48000.0 };
     double smoothGainAttCoeff { 0.0 };
     double smoothGainRelCoeff { 0.0 };
@@ -163,7 +176,14 @@ private:
     };
     juce::AudioBuffer<double> clipOsBuffer;
     int clipOsLatencySamples { 0 };
+    double clipOsLatencyExact { 0.0 };
     bool clipOsActiveLastChunk { false };
+    static constexpr int kDryOsDelayCap = 32;
+    static constexpr int kDryOsDelayMask = kDryOsDelayCap - 1;
+    std::array<std::array<double, kDryOsDelayCap>, 2> dryOsDelayBuf {};
+    int dryOsDelayWritePos { 0 };
+    double clipGuardGain { 1.0 };
+    double clipGuardRelCoeff { 0.001 };
     std::array<std::array<double, kOsChunkSize>, 2> stageChunk {};
     std::array<std::array<double, kOsChunkSize>, 2> dryChunk {};
     std::array<double, kOsChunkSize> pwrChunk {};
@@ -219,9 +239,9 @@ private:
     double lastScLpfHz { -1.0 };
     bool firstBlock { true };
 
-    // Lock-free scrolling scope ring buffer
+    // Lock-free SPSC scrolling scope ring buffer (std::atomic<int> with acquire/release)
     std::array<ScopeFrame, kScopeSize> scopeRing {};
-    std::atomic<uint32_t> scopeWritePos { 0 };
+    std::atomic<int> scopeWritePos { 0 };
     int scopeHopSamples { 160 };
     int scopeSampleCounter { 0 };
     float accumInPeak { 0.0f };

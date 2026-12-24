@@ -55,8 +55,8 @@ public:
     bool isSlotBActive() const noexcept { return slotBActive; }
 
 private:
-    juce::AudioProcessorValueTreeState apvts;
     juce::UndoManager undoManager;
+    juce::AudioProcessorValueTreeState apvts;
     NDouble::Processor dsp;
     double activeSampleRate { 48000.0 };
 
@@ -67,6 +67,7 @@ private:
     juce::ValueTree slotAState;
     juce::ValueTree slotBState;
     nbundle::dsp::OutputSafetyGuard safetyGuard;
+    nbundle::dsp::AsyncLatencyReporter latencyReporter { *this };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NDoubleAudioProcessor)
 };

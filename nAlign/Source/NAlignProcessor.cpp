@@ -18,7 +18,8 @@ void Processor::AnalysisWorker::run()
     {
         const uint32_t w = owner.fifoWritePos.load(std::memory_order_acquire);
         const uint32_t last = owner.lastAnalyzedPos.load(std::memory_order_relaxed);
-        if (static_cast<uint32_t>(w - last) >= 2048u)
+        const uint32_t hop = owner.atomHopSamples.load(std::memory_order_relaxed);
+        if (static_cast<uint32_t>(w - last) >= hop)
         {
             std::lock_guard<std::mutex> lock(owner.analysisMutex);
             const uint32_t latestW = owner.fifoWritePos.load(std::memory_order_acquire);
@@ -36,23 +37,43 @@ void Processor::AnalysisWorker::run()
 // Processor
 //==============================================================================
 Processor::Processor()
-    : analysisWorker(*this)
+    : fifoRefRaw(kFifoSize, 0.0f),
+      fifoTgtRaw(kFifoSize, 0.0f),
+      fifoRefPost(kFifoSize, 0.0f),
+      fifoTgtPost(kFifoSize, 0.0f),
+      analysisWorker(*this)
 {
-    fftInRef.assign(static_cast<size_t>(kFftSize), { 0.0f, 0.0f });
-    fftInTgt.assign(static_cast<size_t>(kFftSize), { 0.0f, 0.0f });
-    fftOutRef.assign(static_cast<size_t>(kFftSize), { 0.0f, 0.0f });
-    fftOutTgt.assign(static_cast<size_t>(kFftSize), { 0.0f, 0.0f });
-    fftProd.assign(static_cast<size_t>(kFftSize), { 0.0f, 0.0f });
-    fftCorr.assign(static_cast<size_t>(kFftSize), { 0.0f, 0.0f });
-    workRef.assign(static_cast<size_t>(kFftSize), 0.0f);
-    workTgt.assign(static_cast<size_t>(kFftSize), 0.0f);
+    allocateAnalysisBuffersLocked(48000.0);
+}
 
-    hannWindow.resize(static_cast<size_t>(kCorrWin));
-    for (int n = 0; n < kCorrWin; ++n)
+void Processor::allocateAnalysisBuffersLocked(double sampleRate)
+{
+    const int targetOrder = (sampleRate > 100000.0) ? 15 : ((sampleRate > 50000.0) ? 14 : 13);
+    if (fft != nullptr && targetOrder == fftOrder)
+        return;
+
+    fftOrder = targetOrder;
+    fftSize  = 1 << fftOrder;
+    corrWin  = fftSize / 2;
+    fft = std::make_unique<juce::dsp::FFT>(fftOrder);
+
+    fftInRef.assign(static_cast<size_t>(fftSize), { 0.0f, 0.0f });
+    fftInTgt.assign(static_cast<size_t>(fftSize), { 0.0f, 0.0f });
+    fftOutRef.assign(static_cast<size_t>(fftSize), { 0.0f, 0.0f });
+    fftOutTgt.assign(static_cast<size_t>(fftSize), { 0.0f, 0.0f });
+    fftProd.assign(static_cast<size_t>(fftSize), { 0.0f, 0.0f });
+    fftCorr.assign(static_cast<size_t>(fftSize), { 0.0f, 0.0f });
+    workRef.assign(static_cast<size_t>(fftSize), 0.0f);
+    workTgt.assign(static_cast<size_t>(fftSize), 0.0f);
+
+    hannWindow.resize(static_cast<size_t>(corrWin));
+    for (int n = 0; n < corrWin; ++n)
     {
         hannWindow[static_cast<size_t>(n)] = static_cast<float>(
-            0.5 * (1.0 - std::cos(nbundle::dsp::kTwoPi * static_cast<double>(n) / static_cast<double>(kCorrWin - 1))));
+            0.5 * (1.0 - std::cos(nbundle::dsp::kTwoPi * static_cast<double>(n) / static_cast<double>(corrWin - 1))));
     }
+
+    atomHopSamples.store(static_cast<uint32_t>(std::max(2048, corrWin / 2)), std::memory_order_relaxed);
 }
 
 Processor::~Processor()
@@ -64,6 +85,11 @@ void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
 {
     sr = std::max(8000.0, sampleRate);
     atomSampleRate.store(sr, std::memory_order_relaxed);
+
+    {
+        std::lock_guard<std::mutex> lock(analysisMutex);
+        allocateAnalysisBuffersLocked(sr);
+    }
 
     const int minDelaySamples = static_cast<int>(std::ceil(sr * (kMaxDelayMs * 0.001))) + 128;
     for (auto& dl : delayLines)
@@ -102,10 +128,10 @@ void Processor::reset()
 
     {
         std::lock_guard<std::mutex> lock(analysisMutex);
-        fifoRefRaw.fill(0.0f);
-        fifoTgtRaw.fill(0.0f);
-        fifoRefPost.fill(0.0f);
-        fifoTgtPost.fill(0.0f);
+        std::fill(fifoRefRaw.begin(), fifoRefRaw.end(), 0.0f);
+        std::fill(fifoTgtRaw.begin(), fifoTgtRaw.end(), 0.0f);
+        std::fill(fifoRefPost.begin(), fifoRefPost.end(), 0.0f);
+        std::fill(fifoTgtPost.begin(), fifoTgtPost.end(), 0.0f);
         fifoWritePos.store(0u, std::memory_order_release);
         lastAnalyzedPos.store(0u, std::memory_order_release);
     }
@@ -118,12 +144,18 @@ void Processor::reset()
     smoothedPdcBias = 0.0;
     smoothedMix = 1.0;
     smoothedTrimLin = 1.0;
-    smoothedPhaseWet = 0.0;
+    smoothedPolSign = 1.0;
+    smoothedPower = 1.0;
+    smoothedPhaseDeg = 0.0;
+    smoothedPhaseFreq = 250.0;
+    smoothedLowPhaseDeg = 0.0;
+    smoothedLowXoverHz = 160.0;
     smoothedLowPhaseWet = 0.0;
     lastPhaseDeg = -1.0;
     lastPhaseFreq = -1.0;
     lastLowPhaseDeg = -999.0;
     lastLowXoverHz = -1.0;
+    firstBlockAfterReset = true;
 
     autoTrackCounter = 0;
     autoTrackPeak = 0.0f;
@@ -157,15 +189,14 @@ void Processor::configureAllPassPair(AllPassStage& s0, AllPassStage& s1,
     const double omega0 = std::tan(nbundle::dsp::kPi * f0 / sampleRate);
     constexpr double Q = 0.7071067811865476;
 
-    // Two cascaded 2nd-order all-pass stages, each contributing theta / 2 in [0, 180] deg.
+    // Two cascaded 2nd-order TPT SVF all-pass stages, each contributing theta / 2 in [0, 180] deg.
+    // Smoothly sweeps omegaC -> gMax as theta -> 0 so magnitude stays strictly 1.0 (zero dry/wet comb notch).
     const double theta1Deg = theta * 0.5;
     double omegaC = omega0;
 
-    if (theta1Deg <= 0.1)
+    if (theta1Deg <= 0.01)
     {
-        s0.setUnity();
-        s1.setUnity();
-        return;
+        omegaC = 250.0;
     }
     else if (theta1Deg >= 179.9)
     {
@@ -176,7 +207,7 @@ void Processor::configureAllPassPair(AllPassStage& s0, AllPassStage& s1,
         const double halfRad = (theta1Deg * 0.5) * (nbundle::dsp::kPi / 180.0);
         const double k = Q * std::tan(halfRad);
         const double r = (-1.0 + std::sqrt(1.0 + 4.0 * k * k)) / std::max(1.0e-9, 2.0 * k);
-        omegaC = omega0 / std::max(1.0e-5, r);
+        omegaC = std::min(250.0, omega0 / std::max(1.0e-5, r));
     }
 
     s0.setFromOmegaC(omegaC, Q);
@@ -212,26 +243,20 @@ void Processor::updateLowBandCoeffs(double lowPhaseDeg, double lowXoverHz)
             st.setButterworthHP(fc, sr);
 
     const double clampedDeg = std::clamp(lowPhaseDeg, -180.0, 180.0);
-    if (std::abs(clampedDeg) <= 0.1)
-    {
-        for (auto& chStages : lowAllPass)
-            for (auto& st : chStages)
-                st.setUnity();
-        return;
-    }
-
-    // Map [-180, +180] deg to [0, 360) deg lag at f0 = fc * 0.5
-    const double theta = (clampedDeg < 0.0) ? -clampedDeg : (360.0 - clampedDeg);
+    // Map [-180, +180] deg to [0, 360) deg lag at f0 = fc * 0.5; 0 deg maps continuously to omegaC = 250 (unity)
+    const double theta = (std::abs(clampedDeg) <= 0.01)
+        ? 0.0
+        : ((clampedDeg < 0.0) ? -clampedDeg : (360.0 - clampedDeg));
     const double f0 = std::clamp(fc * 0.5, 20.0, sr * 0.45);
     for (auto& chStages : lowAllPass)
         configureAllPassPair(chStages[0], chStages[1], theta, f0, sr);
 }
 
-inline double Processor::applyTargetPhase(int ch, double x) noexcept
+inline double Processor::applyTargetPhase(int ch, double x, bool fullActive) noexcept
 {
     const size_t c = static_cast<size_t>(ch);
     const double apFull = allPass[c][1].process(allPass[c][0].process(x));
-    const double full = x + smoothedPhaseWet * (apFull - x);
+    const double full = fullActive ? apFull : x;
 
     const double low = xoverLP[c][1].process(xoverLP[c][0].process(full));
     const double high = xoverHP[c][1].process(xoverHP[c][0].process(full));
@@ -287,9 +312,6 @@ void Processor::process(juce::AudioBuffer<float>& mainBuffer,
     atomFocusHpf.store(focusHpf, std::memory_order_relaxed);
     atomFocusLpf.store(focusLpf, std::memory_order_relaxed);
 
-    updateAllPassCoeffs(phaseDeg, phaseFreq);
-    updateLowBandCoeffs(lowPhaseDeg, lowXoverHz);
-    const double phaseWetTarget = (phaseDeg <= 0.1) ? 0.0 : std::clamp((phaseDeg - 0.1) / 1.9, 0.0, 1.0);
     const double lowPhaseWetTarget = (std::abs(lowPhaseDeg) <= 0.1) ? 0.0 : std::clamp((std::abs(lowPhaseDeg) - 0.1) / 1.9, 0.0, 1.0);
 
     // RT-safe Auto-Track state management (uses internal smoothed offset, never mutates APVTS on audio thread)
@@ -304,7 +326,27 @@ void Processor::process(juce::AudioBuffer<float>& mainBuffer,
     }
 
     const double pdcBiasTarget = pdcModeOn ? std::round(0.020 * sr) : 0.0;
-    const double polSign = invertPol ? -1.0 : 1.0;
+    const double polSignTarget = invertPol ? -1.0 : 1.0;
+    const double powerTarget = powerOn ? 1.0 : 0.0;
+
+    if (firstBlockAfterReset)
+    {
+        firstBlockAfterReset = false;
+        const double initDelayMs = autoTrackActive ? static_cast<double>(autoTrackDelayMs) : delayMsParam;
+        smoothedDelaySamples = initDelayMs * (sr * 0.001) + fineSamples;
+        smoothedPdcBias = pdcBiasTarget;
+        smoothedMix = mixTarget;
+        smoothedTrimLin = trimTarget;
+        smoothedPolSign = polSignTarget;
+        smoothedPower = powerTarget;
+        smoothedPhaseDeg = phaseDeg;
+        smoothedPhaseFreq = phaseFreq;
+        smoothedLowPhaseDeg = lowPhaseDeg;
+        smoothedLowXoverHz = lowXoverHz;
+        smoothedLowPhaseWet = lowPhaseWetTarget;
+        updateAllPassCoeffs(smoothedPhaseDeg, smoothedPhaseFreq);
+        updateLowBandCoeffs(smoothedLowPhaseDeg, smoothedLowXoverHz);
+    }
 
     float peakInL = 0.0f, peakInR = 0.0f;
     float peakOutL = 0.0f, peakOutR = 0.0f;
@@ -321,8 +363,20 @@ void Processor::process(juce::AudioBuffer<float>& mainBuffer,
         smoothedPdcBias += delaySmoothCoeff * (pdcBiasTarget - smoothedPdcBias);
         smoothedMix += paramSmoothCoeff * (mixTarget - smoothedMix);
         smoothedTrimLin += paramSmoothCoeff * (trimTarget - smoothedTrimLin);
-        smoothedPhaseWet += paramSmoothCoeff * (phaseWetTarget - smoothedPhaseWet);
+        smoothedPolSign += paramSmoothCoeff * (polSignTarget - smoothedPolSign);
+        smoothedPower += paramSmoothCoeff * (powerTarget - smoothedPower);
+        smoothedPhaseDeg += paramSmoothCoeff * (phaseDeg - smoothedPhaseDeg);
+        smoothedPhaseFreq += paramSmoothCoeff * (phaseFreq - smoothedPhaseFreq);
+        smoothedLowPhaseDeg += paramSmoothCoeff * (lowPhaseDeg - smoothedLowPhaseDeg);
+        smoothedLowXoverHz += paramSmoothCoeff * (lowXoverHz - smoothedLowXoverHz);
         smoothedLowPhaseWet += paramSmoothCoeff * (lowPhaseWetTarget - smoothedLowPhaseWet);
+
+        if (std::abs(smoothedPhaseDeg - lastPhaseDeg) > 1.0e-3 || std::abs(smoothedPhaseFreq - lastPhaseFreq) > 1.0e-2)
+            updateAllPassCoeffs(smoothedPhaseDeg, smoothedPhaseFreq);
+        if (std::abs(smoothedLowPhaseDeg - lastLowPhaseDeg) > 1.0e-3 || std::abs(smoothedLowXoverHz - lastLowXoverHz) > 1.0e-2)
+            updateLowBandCoeffs(smoothedLowPhaseDeg, smoothedLowXoverHz);
+
+        const bool fullPhaseActive = (phaseDeg > 0.02) || (smoothedPhaseDeg > 0.02);
 
         const double inL = static_cast<double>(mainBuffer.getSample(0, i));
         const double inR = (numCh > 1) ? static_cast<double>(mainBuffer.getSample(1, i)) : inL;
@@ -363,8 +417,8 @@ void Processor::process(juce::AudioBuffer<float>& mainBuffer,
             ? ((sidechainBuffer->getNumChannels() > 1) ? 0.5 * (scDelL + scDelR) : scDelL)
             : dryL;
 
-        double outL = dryL;
-        double outR = dryR;
+        double procL = dryL;
+        double procR = dryR;
 
         // Reference & Target signals for off-thread correlation estimator
         double refRawSample = inL;
@@ -372,68 +426,66 @@ void Processor::process(juce::AudioBuffer<float>& mainBuffer,
         double refPostSample = dryL;
         double tgtPostSample = dryR;
 
-        if (powerOn)
+        if (mode == 0) // STEREO L/R: L is Reference, R is Target
         {
-            if (mode == 0) // STEREO L/R: L is Reference, R is Target
+            if (numCh > 1)
             {
-                if (numCh > 1)
-                {
-                    const double rawDelayR = smoothedPdcBias + smoothedDelaySamples;
-                    const double delayL = (rawDelayR < 0.0) ? (smoothedPdcBias - rawDelayR) : smoothedPdcBias;
-                    const double delayR = (rawDelayR >= 0.0) ? rawDelayR : 0.0;
+                // In PDC mode, keep L strictly locked to reported PDC latency (clamp R >= 0 when delayMs=-20ms + fine=-50)
+                const double rawDelayR = smoothedPdcBias + smoothedDelaySamples;
+                const double delayL = pdcModeOn
+                    ? smoothedPdcBias
+                    : ((rawDelayR < 0.0) ? (smoothedPdcBias - rawDelayR) : smoothedPdcBias);
+                const double delayR = (rawDelayR >= 0.0) ? rawDelayR : 0.0;
 
-                    const double delL = delayLines[0].readFractional(delayL);
-                    const double delR = delayLines[1].readFractional(delayR);
+                const double delL = delayLines[0].readFractional(delayL);
+                const double delR = delayLines[1].readFractional(delayR);
 
-                    // Apply polarity & multi-band all-pass phase rotation to Target (R)
-                    const double wetR = applyTargetPhase(1, delR * polSign);
+                // Keep all-pass & crossover warm; apply smoothed polarity & phase rotation to Target (R)
+                const double wetR = applyTargetPhase(1, delR * smoothedPolSign, fullPhaseActive);
 
-                    outL = (dryL + smoothedMix * (delL - dryL)) * smoothedTrimLin;
-                    outR = (dryR + smoothedMix * (wetR - dryR)) * smoothedTrimLin;
-
-                    refRawSample = inL;
-                    tgtRawSample = inR;
-                    refPostSample = outL;
-                    tgtPostSample = outR;
-                }
-                else
-                {
-                    const double delayM = std::max(0.0, smoothedPdcBias + smoothedDelaySamples);
-                    const double wetM = applyTargetPhase(0, delayLines[0].readFractional(delayM) * polSign);
-
-                    outL = (dryL + smoothedMix * (wetM - dryL)) * smoothedTrimLin;
-                    outR = outL;
-                    refRawSample = inL;
-                    tgtRawSample = inL;
-                    refPostSample = dryL;
-                    tgtPostSample = outL;
-                }
+                procL = (dryL + smoothedMix * (delL - dryL)) * smoothedTrimLin;
+                procR = (dryR + smoothedMix * (wetR - dryR)) * smoothedTrimLin;
             }
-            else // EXT SIDECHAIN: Sidechain is Reference, Main L/R is Target
+            else
             {
-                // With PDC +/-20ms enabled, smoothedPdcBias = +20 ms so negative delays genuinely advance Target!
-                const double delayMain = std::max(0.0, smoothedPdcBias + smoothedDelaySamples);
-                const double delL = delayLines[0].readFractional(delayMain);
-                const double delR = (numCh > 1) ? delayLines[1].readFractional(delayMain) : delL;
+                const double delayM = std::max(0.0, smoothedPdcBias + smoothedDelaySamples);
+                const double wetM = applyTargetPhase(0, delayLines[0].readFractional(delayM) * smoothedPolSign, fullPhaseActive);
 
-                const double wetL = applyTargetPhase(0, delL * polSign);
-                const double wetR = (numCh > 1) ? applyTargetPhase(1, delR * polSign) : wetL;
-
-                outL = (dryL + smoothedMix * (wetL - dryL)) * smoothedTrimLin;
-                outR = (dryR + smoothedMix * (wetR - dryR)) * smoothedTrimLin;
-
-                refRawSample = hasSidechain ? scMono : inL;
-                tgtRawSample = (numCh > 1) ? 0.5 * (inL + inR) : inL;
-                refPostSample = hasSidechain ? scDelMono : dryL;
-                tgtPostSample = (numCh > 1) ? 0.5 * (outL + outR) : outL;
+                procL = (dryL + smoothedMix * (wetM - dryL)) * smoothedTrimLin;
+                procR = procL;
             }
+        }
+        else // EXT SIDECHAIN: Sidechain is Reference, Main L/R is Target
+        {
+            // With PDC +/-20ms enabled, smoothedPdcBias = +20 ms so negative delays genuinely advance Target!
+            const double delayMain = std::max(0.0, smoothedPdcBias + smoothedDelaySamples);
+            const double delL = delayLines[0].readFractional(delayMain);
+            const double delR = (numCh > 1) ? delayLines[1].readFractional(delayMain) : delL;
+
+            const double wetL = applyTargetPhase(0, delL * smoothedPolSign, fullPhaseActive);
+            const double wetR = (numCh > 1) ? applyTargetPhase(1, delR * smoothedPolSign, fullPhaseActive) : wetL;
+
+            procL = (dryL + smoothedMix * (wetL - dryL)) * smoothedTrimLin;
+            procR = (dryR + smoothedMix * (wetR - dryR)) * smoothedTrimLin;
+        }
+
+        // Click-free powerOn crossfade
+        const double outL = dryL + smoothedPower * (procL - dryL);
+        const double outR = dryR + smoothedPower * (procR - dryR);
+
+        if (mode == 0)
+        {
+            refRawSample = inL;
+            tgtRawSample = (numCh > 1) ? inR : inL;
+            refPostSample = (numCh > 1) ? outL : dryL;
+            tgtPostSample = (numCh > 1) ? outR : outL;
         }
         else
         {
-            refRawSample = (mode == 1 && hasSidechain) ? scMono : inL;
-            tgtRawSample = (numCh > 1 && mode == 0) ? inR : ((numCh > 1) ? 0.5 * (inL + inR) : inL);
-            refPostSample = (mode == 1 && hasSidechain) ? scDelMono : dryL;
-            tgtPostSample = (numCh > 1 && mode == 0) ? dryR : ((numCh > 1) ? 0.5 * (dryL + dryR) : dryL);
+            refRawSample = hasSidechain ? scMono : inL;
+            tgtRawSample = (numCh > 1) ? 0.5 * (inL + inR) : inL;
+            refPostSample = hasSidechain ? scDelMono : dryL;
+            tgtPostSample = (numCh > 1) ? 0.5 * (outL + outR) : outL;
         }
 
         // Reference Audition Monitor routing (TARGET / SUM (R+T) / REF / DIFF)
@@ -564,7 +616,7 @@ void Processor::runAnalysisNow()
 {
     std::lock_guard<std::mutex> lock(analysisMutex);
     const uint32_t w = fifoWritePos.load(std::memory_order_acquire);
-    if (w >= static_cast<uint32_t>(kCorrWin))
+    if (w >= static_cast<uint32_t>(corrWin))
     {
         runCrossCorrelationFromFifo(w);
         lastAnalyzedPos.store(w, std::memory_order_release);
@@ -573,15 +625,18 @@ void Processor::runAnalysisNow()
 
 void Processor::runCrossCorrelationFromFifo(uint32_t writePos)
 {
-    const double curSr = std::max(8000.0, atomSampleRate.load(std::memory_order_relaxed));
-    const int maxLag = std::min(2800, static_cast<int>(std::round(0.020 * curSr)));
-    constexpr int kMeterWin = 2048;
+    if (fft == nullptr || corrWin <= 0)
+        return;
 
-    // 1) Compute broadband before/after correlation over latest kMeterWin samples
+    const double curSr = std::max(8000.0, atomSampleRate.load(std::memory_order_relaxed));
+    const int maxLag = std::min(corrWin - 64, static_cast<int>(std::round(0.020 * curSr)));
+    const int meterWin = std::max(2048, corrWin / 2);
+
+    // 1) Compute broadband before/after correlation over latest meterWin samples
     double eRef = 0.0, eRaw = 0.0, eRefPost = 0.0, ePost = 0.0;
     double dotBefore = 0.0, dotAfter = 0.0;
 
-    for (int n = 0; n < kMeterWin; ++n)
+    for (int n = 0; n < meterWin; ++n)
     {
         const size_t idx = static_cast<size_t>((writePos - 1u - static_cast<uint32_t>(n)) & kFifoMask);
         const double r = static_cast<double>(fifoRefRaw[idx]);
@@ -596,7 +651,7 @@ void Processor::runCrossCorrelationFromFifo(uint32_t writePos)
         dotAfter += rPost * tPost;
     }
 
-    const double minEnergy = 1.0e-7 * static_cast<double>(kMeterWin);
+    const double minEnergy = 1.0e-7 * static_cast<double>(meterWin);
     if (eRef < minEnergy || eRaw < minEnergy)
     {
         atomDetValid.store(false, std::memory_order_relaxed);
@@ -611,9 +666,9 @@ void Processor::runCrossCorrelationFromFifo(uint32_t writePos)
     atomCorrBefore.store(corrBefore, std::memory_order_relaxed);
     atomCorrAfter.store(corrAfter, std::memory_order_relaxed);
 
-    // 2) Copy kCorrWin (4096) samples chronologically: oldest at [0], newest at [kCorrWin - 1]
-    const uint32_t startPos = writePos - static_cast<uint32_t>(kCorrWin);
-    for (int i = 0; i < kCorrWin; ++i)
+    // 2) Copy corrWin samples chronologically: oldest at [0], newest at [corrWin - 1]
+    const uint32_t startPos = writePos - static_cast<uint32_t>(corrWin);
+    for (int i = 0; i < corrWin; ++i)
     {
         const size_t idx = static_cast<size_t>((startPos + static_cast<uint32_t>(i)) & kFifoMask);
         workRef[static_cast<size_t>(i)] = fifoRefRaw[idx];
@@ -639,7 +694,7 @@ void Processor::runCrossCorrelationFromFifo(uint32_t writePos)
             lpfRef.setButterworthLP(lpfHz, curSr);
             lpfTgt.setButterworthLP(lpfHz, curSr);
         }
-        for (int i = 0; i < kCorrWin; ++i)
+        for (int i = 0; i < corrWin; ++i)
         {
             double r = static_cast<double>(workRef[static_cast<size_t>(i)]);
             double t = static_cast<double>(workTgt[static_cast<size_t>(i)]);
@@ -656,7 +711,7 @@ void Processor::runCrossCorrelationFromFifo(uint32_t writePos)
 
     double eRefWin = 0.0;
     double eTgtWin = 0.0;
-    for (int n = 0; n < kCorrWin; ++n)
+    for (int n = 0; n < corrWin; ++n)
     {
         const float w = hannWindow[static_cast<size_t>(n)];
         const float r = workRef[static_cast<size_t>(n)] * w;
@@ -673,13 +728,13 @@ void Processor::runCrossCorrelationFromFifo(uint32_t writePos)
         return;
     }
 
-    fft.perform(fftInRef.data(), fftOutRef.data(), false);
-    fft.perform(fftInTgt.data(), fftOutTgt.data(), false);
+    fft->perform(fftInRef.data(), fftOutRef.data(), false);
+    fft->perform(fftInTgt.data(), fftOutTgt.data(), false);
 
     const bool useGccPhat = (atomDetectMode.load(std::memory_order_relaxed) == 0);
 
     float maxCrossMag = 0.0f;
-    for (int k = 0; k < kFftSize; ++k)
+    for (int k = 0; k < fftSize; ++k)
     {
         const auto g = fftOutRef[static_cast<size_t>(k)] * std::conj(fftOutTgt[static_cast<size_t>(k)]);
         fftProd[static_cast<size_t>(k)] = g;
@@ -694,7 +749,7 @@ void Processor::runCrossCorrelationFromFifo(uint32_t writePos)
     if (useGccPhat)
     {
         const float eps = std::max(1.0e-12f, maxCrossMag * 1.0e-2f); // -40 dB regularization floor
-        for (int k = 0; k < kFftSize; ++k)
+        for (int k = 0; k < fftSize; ++k)
         {
             const auto g = fftProd[static_cast<size_t>(k)];
             const float mag = std::abs(g);
@@ -702,12 +757,12 @@ void Processor::runCrossCorrelationFromFifo(uint32_t writePos)
         }
     }
 
-    fft.perform(fftProd.data(), fftCorr.data(), true);
+    fft->perform(fftProd.data(), fftCorr.data(), true);
 
     // IFFT(X * conj(Y))[lag] = sum_n x[n] * y[n - lag]
     auto corrAtLag = [&](int lag) -> double
     {
-        const int fftIdx = (lag >= 0) ? lag : (kFftSize + lag);
+        const int fftIdx = (lag >= 0) ? lag : (fftSize + lag);
         return static_cast<double>(fftCorr[static_cast<size_t>(fftIdx)].real());
     };
 
@@ -745,7 +800,7 @@ void Processor::runCrossCorrelationFromFifo(uint32_t writePos)
     // 7) Compute normalized broadband correlation at bestLag for display scaling
     double dotBest = 0.0, eRBest = 0.0, eTBest = 0.0;
     const int nStart = std::max(0, bestLag);
-    const int nEnd = std::min(kCorrWin, kCorrWin + bestLag);
+    const int nEnd = std::min(corrWin, corrWin + bestLag);
     for (int n = nStart; n < nEnd; ++n)
     {
         const double r = static_cast<double>(workRef[static_cast<size_t>(n)]);
@@ -786,25 +841,27 @@ bool Processor::computeOptimalPhase(double phaseFreqHz,
     const double curSr = std::max(8000.0, atomSampleRate.load(std::memory_order_relaxed));
     const double delaySamples = currentDelayMs * (curSr * 0.001) + currentFineSamples;
     const int margin = static_cast<int>(std::ceil(std::abs(delaySamples))) + 64;
-    constexpr int kPhaseWin = 2048;
-    constexpr int kSettle = 256;
-    const int totalNeeded = kPhaseWin + 2 * margin;
+    const int phaseWin = std::clamp(static_cast<int>(std::round(curSr * 0.0427)), 2048, 8192);
+    const int settle = std::max(256, phaseWin / 8);
+    const int totalNeeded = phaseWin + 2 * margin;
     if (totalNeeded >= static_cast<int>(kFifoSize))
-        return false;
-
-    const uint32_t w = fifoWritePos.load(std::memory_order_acquire);
-    if (w < static_cast<uint32_t>(totalNeeded))
         return false;
 
     std::vector<double> refBuf(static_cast<size_t>(totalNeeded), 0.0);
     std::vector<double> tgtBuf(static_cast<size_t>(totalNeeded), 0.0);
-    const uint32_t startPos = w - static_cast<uint32_t>(totalNeeded);
-
-    for (int i = 0; i < totalNeeded; ++i)
     {
-        const size_t idx = static_cast<size_t>((startPos + static_cast<uint32_t>(i)) & kFifoMask);
-        refBuf[static_cast<size_t>(i)] = static_cast<double>(fifoRefRaw[idx]);
-        tgtBuf[static_cast<size_t>(i)] = static_cast<double>(fifoTgtRaw[idx]);
+        std::lock_guard<std::mutex> lock(analysisMutex);
+        const uint32_t w = fifoWritePos.load(std::memory_order_acquire);
+        if (w < static_cast<uint32_t>(totalNeeded))
+            return false;
+
+        const uint32_t startPos = w - static_cast<uint32_t>(totalNeeded);
+        for (int i = 0; i < totalNeeded; ++i)
+        {
+            const size_t idx = static_cast<size_t>((startPos + static_cast<uint32_t>(i)) & kFifoMask);
+            refBuf[static_cast<size_t>(i)] = static_cast<double>(fifoRefRaw[idx]);
+            tgtBuf[static_cast<size_t>(i)] = static_cast<double>(fifoTgtRaw[idx]);
+        }
     }
 
     // Apply band-focus filters if active so AUTO PHASE honors Focus HPF/LPF
@@ -828,12 +885,12 @@ bool Processor::computeOptimalPhase(double phaseFreqHz,
         }
     }
 
-    // Build delay-aligned Ref & Tgt arrays of length kPhaseWin
-    std::vector<double> alignedRef(static_cast<size_t>(kPhaseWin), 0.0);
-    std::vector<double> alignedTgt(static_cast<size_t>(kPhaseWin), 0.0);
+    // Build delay-aligned Ref & Tgt arrays of length phaseWin
+    std::vector<double> alignedRef(static_cast<size_t>(phaseWin), 0.0);
+    std::vector<double> alignedTgt(static_cast<size_t>(phaseWin), 0.0);
     double eRef = 0.0, eTgt = 0.0;
 
-    for (int n = 0; n < kPhaseWin; ++n)
+    for (int n = 0; n < phaseWin; ++n)
     {
         const double r = refBuf[static_cast<size_t>(margin + n)];
         const double tgtPos = static_cast<double>(margin + n) - delaySamples;
@@ -844,14 +901,14 @@ bool Processor::computeOptimalPhase(double phaseFreqHz,
 
         alignedRef[static_cast<size_t>(n)] = r;
         alignedTgt[static_cast<size_t>(n)] = t;
-        if (n >= kSettle)
+        if (n >= settle)
         {
             eRef += r * r;
             eTgt += t * t;
         }
     }
 
-    const double minEnergy = 1.0e-7 * static_cast<double>(kPhaseWin - kSettle);
+    const double minEnergy = 1.0e-7 * static_cast<double>(phaseWin - settle);
     if (eRef < minEnergy || eTgt < minEnergy)
         return false;
 
@@ -860,14 +917,13 @@ bool Processor::computeOptimalPhase(double phaseFreqHz,
         AllPassStage s0, s1;
         configureAllPassPair(s0, s1, deg, phaseFreqHz, curSr);
         const double pol = inv ? -1.0 : 1.0;
-        const double wet = (deg <= 0.1) ? 0.0 : std::clamp((deg - 0.1) / 1.9, 0.0, 1.0);
+        const bool active = (deg > 0.02);
         double sumE = 0.0;
-        for (int n = 0; n < kPhaseWin; ++n)
+        for (int n = 0; n < phaseWin; ++n)
         {
             const double x = alignedTgt[static_cast<size_t>(n)] * pol;
-            const double ap = s1.process(s0.process(x));
-            const double y = x + wet * (ap - x);
-            if (n >= kSettle)
+            const double y = active ? s1.process(s0.process(x)) : x;
+            if (n >= settle)
             {
                 const double s = alignedRef[static_cast<size_t>(n)] + y;
                 sumE += s * s;
@@ -932,7 +988,7 @@ MeterSnapshot Processor::getMeterSnapshot() const noexcept
     m.detectorValid = atomDetValid.load(std::memory_order_relaxed);
     m.extSidechainActive = atomExtSc.load(std::memory_order_relaxed);
     m.pdcActive = atomPdcActive.load(std::memory_order_relaxed);
-    m.sampleRate = sr;
+    m.sampleRate = atomSampleRate.load(std::memory_order_relaxed);
     return m;
 }
 

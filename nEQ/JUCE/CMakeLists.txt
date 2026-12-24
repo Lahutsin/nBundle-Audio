@@ -9,7 +9,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 option(NEQ_FETCH_JUCE "Fetch JUCE via FetchContent" ON)
 option(NEQ_ENABLE_TESTS "Build nEQ JUCE tests" OFF)
 option(NEQ_BUILD_ANALYSIS "Build the nEQ offline DSP analysis harness" ON)
-option(NEQ_COPY_PLUGIN_AFTER_BUILD "Copy built plug-ins to standard system folders" ON)
+option(NEQ_COPY_PLUGIN_AFTER_BUILD "Copy built plug-ins to standard system folders" OFF)
 
 include(FetchContent)
 
@@ -32,7 +32,9 @@ else()
   find_package(juce 7 CONFIG REQUIRED)
 endif()
 
-add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions" "${CMAKE_CURRENT_BINARY_DIR}/clap-juce-extensions" EXCLUDE_FROM_ALL)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions/CMakeLists.txt")
+  add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions" "${CMAKE_CURRENT_BINARY_DIR}/clap-juce-extensions" EXCLUDE_FROM_ALL)
+endif()
 
 juce_add_plugin(nEQ
   VERSION ${PROJECT_VERSION}
@@ -88,10 +90,12 @@ target_link_libraries(nEQ
     ${NEQ_PRIVATE_LIBS}
 )
 
-clap_juce_extensions_plugin(TARGET nEQ
-  CLAP_ID "com.opensource.neq"
-  CLAP_FEATURES audio-effect equalizer
-)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions/CMakeLists.txt")
+  clap_juce_extensions_plugin(TARGET nEQ
+    CLAP_ID "com.opensource.neq"
+    CLAP_FEATURES audio-effect equalizer
+  )
+endif()
 
 if(NEQ_BUILD_ANALYSIS)
   juce_add_console_app(nEQAnalysis

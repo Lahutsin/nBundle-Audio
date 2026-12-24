@@ -32,7 +32,9 @@ else()
   find_package(juce 7 CONFIG REQUIRED)
 endif()
 
-add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions" "${CMAKE_CURRENT_BINARY_DIR}/clap-juce-extensions" EXCLUDE_FROM_ALL)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions/CMakeLists.txt")
+  add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions" "${CMAKE_CURRENT_BINARY_DIR}/clap-juce-extensions" EXCLUDE_FROM_ALL)
+endif()
 
 juce_add_plugin(nDelay
   VERSION ${PROJECT_VERSION}
@@ -88,10 +90,12 @@ target_link_libraries(nDelay
     ${NDELAY_PRIVATE_LIBS}
 )
 
-clap_juce_extensions_plugin(TARGET nDelay
-  CLAP_ID "com.nbundleaudio.ndelay"
-  CLAP_FEATURES audio-effect delay stereo
-)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions/CMakeLists.txt")
+  clap_juce_extensions_plugin(TARGET nDelay
+    CLAP_ID "com.nbundleaudio.ndelay"
+    CLAP_FEATURES audio-effect delay stereo
+  )
+endif()
 
 if(NDELAY_BUILD_ANALYSIS)
   juce_add_console_app(nDelayAnalysis

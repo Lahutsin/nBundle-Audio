@@ -8,6 +8,7 @@ NTuneAudioProcessor::NTuneAudioProcessor()
       apvts(*this, &undoManager, "PARAMETERS", NTune::params::createParameterLayout())
 {
     NTune::presets::applyPreset(apvts, 0, false);
+    dsp.bindParameters(apvts);
     slotAState = apvts.copyState();
     slotBState = apvts.copyState();
 }
@@ -40,6 +41,9 @@ bool NTuneAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) con
 void NTuneAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
     juce::ScopedNoDenormals noDenormals;
+    if (getTotalNumInputChannels() < 2 && buffer.getNumChannels() >= 2)
+        buffer.copyFrom(1, 0, buffer, 0, 0, buffer.getNumSamples());
+
     dsp.process(buffer, midiMessages, apvts);
     latencyReporter.report(dsp.getLatencySamples());
     safetyGuard.process(buffer);

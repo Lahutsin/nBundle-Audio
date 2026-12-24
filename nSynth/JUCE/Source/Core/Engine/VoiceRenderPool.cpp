@@ -156,8 +156,24 @@ void VoiceRenderPool::renderItems (int itemCount, int workerCount, void* context
         function (context, item, 0);
     }
 
+    // Brief bounded spin-pause avoids kernel mutex waits on fast audio blocks,
+    // falling back to WaitableEvent if a worker is preempted.
+    int spins = 0;
     while (remainingWorkers.load (std::memory_order_acquire) != 0)
-        completed.wait();
+    {
+        if (++spins < 256)
+        {
+           #if defined (__aarch64__) || defined (__arm64__)
+            asm volatile ("yield" ::: "memory");
+           #elif defined (__x86_64__) || defined (_M_X64)
+            __builtin_ia32_pause();
+           #endif
+        }
+        else
+        {
+            completed.wait (1);
+        }
+    }
 }
 
 void VoiceRenderPool::stopWorkers()

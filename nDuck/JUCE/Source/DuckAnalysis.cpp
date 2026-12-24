@@ -37,6 +37,8 @@ void DuckAnalysis::prepare(double newSampleRate)
     constexpr double q = 0.70710678118654752;
     lpMeterTrack.design(dsp::Biquad::Type::lowPass, sampleRate, kMeterCutoffHz, q);
     lpMeterSc = lpMeterTrack;
+    hilbert.prepare(sampleRate);
+    displayHilbert.prepare(sampleRate);
     designMatchFilters();
 
     reset();
@@ -127,13 +129,16 @@ DuckAnalysis::MatchResult DuckAnalysis::takeMatchResult() noexcept
 void DuckAnalysis::push(const Sample& s, bool scActive) noexcept
 {
     // Same phase shift as the audio path after the rotator (Bass Mono allpass on the mid).
-    const float chained = chainMonoOn ? chainMono.allpass(s.raw) : s.raw;
+    const double chained = chainMonoOn ? chainMono.allpass(static_cast<double>(s.raw)) : static_cast<double>(s.raw);
 
     // Scopes ----------------------------------------------------------------------------
     {
-        float re, im;
+        double re = 0.0, im = 0.0;
         displayHilbert.process(chained, re, im);
-        curveScope.push(s.curvePhase, { s.sc, s.trackGain * chained, s.trackGain * re, s.trackGain * im });
+        curveScope.push(s.curvePhase, { s.sc,
+                                        s.trackGain * static_cast<float>(chained),
+                                        s.trackGain * static_cast<float>(re),
+                                        s.trackGain * static_cast<float>(im) });
     }
 
     const double window = blockScopeWindow;
@@ -153,15 +158,15 @@ void DuckAnalysis::push(const Sample& s, bool scActive) noexcept
     else if (scPresentHold > 0)
         --scPresentHold;
 
-    float trackLow = chained, scLow = s.sc;
+    double trackLow = chained, scLow = static_cast<double>(s.sc);
     for (auto& f : lpMatchTrack) trackLow = f.process(trackLow);
     for (auto& f : lpMatchSc) scLow = f.process(scLow);
 
-    float re, im;
+    double re = 0.0, im = 0.0;
     hilbert.process(trackLow, re, im);
 
     // Only the moments when the kick plays matter for the kick/bass phase relation.
-    const float level = std::abs(scLow);
+    const float level = static_cast<float>(std::abs(scLow));
     kickEnvelope = level > kickEnvelope ? level : kickEnvelope * envelopeRelease;
     kickPeak = juce::jmax(kickEnvelope, kickPeak * peakRelease);
     const bool kickPlaying = scPresentHold > 0 && kickPeak > 1.0e-4f && kickEnvelope > kKickGateRatio * kickPeak;
@@ -169,11 +174,11 @@ void DuckAnalysis::push(const Sample& s, bool scActive) noexcept
     ca *= slowDecay; cb *= slowDecay; c0 *= slowDecay; pTrack *= slowDecay; pSc *= slowDecay;
     if (kickPlaying)
     {
-        ca += static_cast<double>(re) * scLow;
-        cb += static_cast<double>(im) * scLow;
-        c0 += static_cast<double>(trackLow) * scLow;
-        pTrack += static_cast<double>(trackLow) * trackLow;
-        pSc += static_cast<double>(scLow) * scLow;
+        ca += re * scLow;
+        cb += im * scLow;
+        c0 += trackLow * scLow;
+        pTrack += trackLow * trackLow;
+        pSc += scLow * scLow;
     }
 
     if (sessionTarget > 0)
@@ -181,11 +186,11 @@ void DuckAnalysis::push(const Sample& s, bool scActive) noexcept
         ++sessionElapsed;
         if (kickPlaying)
         {
-            sa += static_cast<double>(re) * scLow;
-            sb += static_cast<double>(im) * scLow;
-            s0 += static_cast<double>(trackLow) * scLow;
-            sTrack += static_cast<double>(trackLow) * trackLow;
-            sSc += static_cast<double>(scLow) * scLow;
+            sa += re * scLow;
+            sb += im * scLow;
+            s0 += trackLow * scLow;
+            sTrack += trackLow * trackLow;
+            sSc += scLow * scLow;
             ++sessionCount;
         }
     }

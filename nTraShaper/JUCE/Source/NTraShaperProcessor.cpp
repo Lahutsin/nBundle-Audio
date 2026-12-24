@@ -12,6 +12,42 @@ inline double msToCoeff(double ms, double sr) noexcept
 }
 } // namespace
 
+void Processor::bindParameters(juce::AudioProcessorValueTreeState& state) noexcept
+{
+    pCache.power.bind(state, params::power, 1.0f);
+    pCache.mode.bind(state, params::mode, 1.0f);
+    pCache.channelMode.bind(state, params::channelMode, 0.0f);
+    pCache.lowXover.bind(state, params::lowXover, 180.0f);
+    pCache.highXover.bind(state, params::highXover, 3200.0f);
+    pCache.speed.bind(state, params::speed, 55.0f);
+    pCache.sustainSpeed.bind(state, params::sustainSpeed, 55.0f);
+    pCache.extSc.bind(state, params::extSc, 0.0f);
+    pCache.scHpf.bind(state, params::scHpf, 20.0f);
+    pCache.scLpf.bind(state, params::scLpf, 20000.0f);
+    pCache.lookahead.bind(state, params::lookahead, 1.0f);
+    pCache.softClip.bind(state, params::softClip, 1.0f);
+    pCache.clipCeiling.bind(state, params::clipCeiling, -0.3f);
+    pCache.autoGain.bind(state, params::autoGain, 0.0f);
+    pCache.delta.bind(state, params::delta, 0.0f);
+    pCache.mix.bind(state, params::mix, 100.0f);
+    pCache.output.bind(state, params::output, 0.0f);
+    pCache.attTilt.bind(state, params::attTilt, 0.0f);
+    pCache.susTilt.bind(state, params::susTilt, 0.0f);
+
+    for (int b = 0; b < params::kNumBands; ++b)
+    {
+        const size_t ub = static_cast<size_t>(b);
+        pCache.attack[ub].bind(state, params::kAttackIds[ub], 0.0f);
+        pCache.sustain[ub].bind(state, params::kSustainIds[ub], 0.0f);
+        pCache.gain[ub].bind(state, params::kGainIds[ub], 0.0f);
+        pCache.solo[ub].bind(state, params::kSoloIds[ub], 0.0f);
+        pCache.mute[ub].bind(state, params::kMuteIds[ub], 0.0f);
+        pCache.shape[ub].bind(state, params::kShapeIds[ub], 1.0f);
+    }
+
+    boundState = &state;
+}
+
 void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
 {
     sr = std::max(8000.0, sampleRate);
@@ -67,8 +103,10 @@ void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
 
     clipOversampler.initProcessing(static_cast<size_t>(kOsChunkSize));
     clipOsBuffer.setSize(2, kOsChunkSize, false, true, true);
-    clipOsLatencySamples = static_cast<int>(std::lround(clipOversampler.getLatencyInSamples()));
+    clipOsLatencyExact = static_cast<double>(clipOversampler.getLatencyInSamples());
+    clipOsLatencySamples = static_cast<int>(std::lround(clipOsLatencyExact));
     clipOsActiveLastChunk = false;
+    clipGuardRelCoeff = 1.0 - msToCoeff(15.0, sr);
 
     lastLowXoverHz = -1.0;
     lastHighXoverHz = -1.0;
@@ -115,6 +153,10 @@ void Processor::reset()
     clipOversampler.reset();
     clipOsBuffer.clear();
     clipOsActiveLastChunk = false;
+    dryOsDelayBuf[0].fill(0.0);
+    dryOsDelayBuf[1].fill(0.0);
+    dryOsDelayWritePos = 0;
+    clipGuardGain = 1.0;
 
     kwInMs = 1.0e-7;
     kwOutMs = 1.0e-7;
@@ -249,28 +291,31 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     if (numChannels <= 0 || numSamples <= 0)
         return;
 
-    const bool isPowerOn = nbundle::dsp::loadBool(state, params::power, true);
-    const int modeIdx = nbundle::dsp::loadInt(state, params::mode, 1);
+    if (boundState != &state)
+        bindParameters(state);
+
+    const bool isPowerOn = pCache.power.loadBool();
+    const int modeIdx = pCache.mode.loadInt();
     const bool isMultiband = (modeIdx != 0);
-    const int chModeIdx = std::clamp(nbundle::dsp::loadInt(state, params::channelMode, 0), 0, params::kChannelModeCount - 1);
-    const double lowXoverHz = static_cast<double>(nbundle::dsp::loadFloat(state, params::lowXover, 180.0f));
-    const double highXoverHz = static_cast<double>(nbundle::dsp::loadFloat(state, params::highXover, 3200.0f));
-    const double speedVal = static_cast<double>(nbundle::dsp::loadFloat(state, params::speed, 55.0f)) * 0.01;
-    const double susSpeedVal = static_cast<double>(nbundle::dsp::loadFloat(state, params::sustainSpeed, 55.0f)) * 0.01;
+    const int chModeIdx = std::clamp(pCache.channelMode.loadInt(), 0, params::kChannelModeCount - 1);
+    const double lowXoverHz = static_cast<double>(pCache.lowXover.load());
+    const double highXoverHz = static_cast<double>(pCache.highXover.load());
+    const double speedVal = static_cast<double>(pCache.speed.load()) * 0.01;
+    const double susSpeedVal = static_cast<double>(pCache.sustainSpeed.load()) * 0.01;
 
-    const bool extScReq = nbundle::dsp::loadBool(state, params::extSc, false);
-    const double scHpfHz = static_cast<double>(nbundle::dsp::loadFloat(state, params::scHpf, 20.0f));
-    const double scLpfHz = static_cast<double>(nbundle::dsp::loadFloat(state, params::scLpf, 20000.0f));
+    const bool extScReq = pCache.extSc.loadBool();
+    const double scHpfHz = static_cast<double>(pCache.scHpf.load());
+    const double scLpfHz = static_cast<double>(pCache.scLpf.load());
 
-    const bool lookaheadOn = nbundle::dsp::loadBool(state, params::lookahead, true);
-    const bool softClipOn = nbundle::dsp::loadBool(state, params::softClip, true);
-    const double clipCeilDb = static_cast<double>(nbundle::dsp::loadFloat(state, params::clipCeiling, -0.3f));
-    const bool autoGainOn = nbundle::dsp::loadBool(state, params::autoGain, false);
-    const bool deltaOn = nbundle::dsp::loadBool(state, params::delta, false);
-    const double mixVal = static_cast<double>(nbundle::dsp::loadFloat(state, params::mix, 100.0f)) * 0.01;
-    const double outDb = static_cast<double>(nbundle::dsp::loadFloat(state, params::output, 0.0f));
-    const double attTiltDb = static_cast<double>(nbundle::dsp::loadFloat(state, params::attTilt, 0.0f));
-    const double susTiltDb = static_cast<double>(nbundle::dsp::loadFloat(state, params::susTilt, 0.0f));
+    const bool lookaheadOn = pCache.lookahead.loadBool();
+    const bool softClipOn = pCache.softClip.loadBool();
+    const double clipCeilDb = static_cast<double>(pCache.clipCeiling.load());
+    const bool autoGainOn = pCache.autoGain.loadBool();
+    const bool deltaOn = pCache.delta.loadBool();
+    const double mixVal = static_cast<double>(pCache.mix.load()) * 0.01;
+    const double outDb = static_cast<double>(pCache.output.load());
+    const double attTiltDb = static_cast<double>(pCache.attTilt.load());
+    const double susTiltDb = static_cast<double>(pCache.susTilt.load());
 
     const bool hasExtScBus = (sidechainBuffer != nullptr
                               && sidechainBuffer->getNumChannels() > 0
@@ -287,8 +332,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     std::array<bool, params::kNumBands> mute {};
     for (int b = 0; b < params::kNumBands; ++b)
     {
-        solo[static_cast<size_t>(b)] = nbundle::dsp::loadBool(state, params::kSoloIds[static_cast<size_t>(b)], false);
-        mute[static_cast<size_t>(b)] = nbundle::dsp::loadBool(state, params::kMuteIds[static_cast<size_t>(b)], false);
+        solo[static_cast<size_t>(b)] = pCache.solo[static_cast<size_t>(b)].loadBool();
+        mute[static_cast<size_t>(b)] = pCache.mute[static_cast<size_t>(b)].loadBool();
         if (solo[static_cast<size_t>(b)])
             anySolo = true;
     }
@@ -326,15 +371,14 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     for (int b = 0; b < params::kNumBands; ++b)
     {
         const size_t ub = static_cast<size_t>(b);
-        setSmooth(attackSmooth[ub], static_cast<double>(nbundle::dsp::loadFloat(state, params::kAttackIds[ub], 0.0f)));
-        setSmooth(sustainSmooth[ub], static_cast<double>(nbundle::dsp::loadFloat(state, params::kSustainIds[ub], 0.0f)));
-        setSmooth(bandGainSmooth[ub], nbundle::dsp::dbToLin(
-            static_cast<double>(nbundle::dsp::loadFloat(state, params::kGainIds[ub], 0.0f))));
+        setSmooth(attackSmooth[ub], static_cast<double>(pCache.attack[ub].load()));
+        setSmooth(sustainSmooth[ub], static_cast<double>(pCache.sustain[ub].load()));
+        setSmooth(bandGainSmooth[ub], nbundle::dsp::dbToLin(static_cast<double>(pCache.gain[ub].load())));
 
         const bool active = anySolo ? solo[ub] : !mute[ub];
         setSmooth(bandActiveSmooth[ub], active ? 1.0 : 0.0);
 
-        const int shapeIdx = std::clamp(nbundle::dsp::loadInt(state, params::kShapeIds[ub], 1), 0, params::kShapeCount - 1);
+        const int shapeIdx = std::clamp(pCache.shape[ub].loadInt(), 0, params::kShapeCount - 1);
         targetShapeScales[ub] = params::kShapeScales[static_cast<size_t>(shapeIdx)];
         setSmooth(shapeScaleSmooth[ub], targetShapeScales[ub]);
     }
@@ -445,10 +489,10 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                 bShape[ub] = shapeScaleSmooth[ub].getNextValue();
             }
 
-            // Update filter & envelope coefficients every 16 samples when automated
-            if ((i & 15) == 0)
+            // Smooth TPT SVF crossover & filter updates (every 4 samples when smoothing for zero-click live sweeps)
+            if ((i & 3) == 0)
             {
-                if (std::abs(curLowX - lastLowXoverHz) > 0.05 || std::abs(curHighX - lastHighXoverHz) > 0.1)
+                if (std::abs(curLowX - lastLowXoverHz) > 0.02 || std::abs(curHighX - lastHighXoverHz) > 0.05)
                 {
                     lastLowXoverHz = curLowX;
                     lastHighXoverHz = curHighX;
@@ -458,7 +502,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                         detXover[static_cast<size_t>(ch)].setCrossovers(sr, lastLowXoverHz, lastHighXoverHz);
                     }
                 }
-                if (std::abs(curScHpf - lastScHpfHz) > 0.1 || std::abs(curScLpf - lastScLpfHz) > 0.5)
+                if (std::abs(curScHpf - lastScHpfHz) > 0.05 || std::abs(curScLpf - lastScLpfHz) > 0.25)
                 {
                     lastScHpfHz = curScHpf;
                     lastScLpfHz = curScLpf;
@@ -471,6 +515,9 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                         scLpfFilterB[uch].setLowpass(sr, lastScLpfHz, 0.70710678);
                     }
                 }
+            }
+            if ((i & 15) == 0)
+            {
                 bool envDirty = (std::abs(curSpeed - lastSpeedVal) > 1.0e-4
                               || std::abs(curSusSpeed - lastSusSpeedVal) > 1.0e-4);
                 for (int b = 0; b < params::kNumBands; ++b)
@@ -542,7 +589,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             const std::array<double, params::kNumBands> bDetL { detLoL, detMidL, detHiL };
             const std::array<double, params::kNumBands> bDetR { detLoR, detMidR, detHiR };
 
-            // --- Click-free 1.5 ms Lookahead delay ring (crossfades 0-delay vs lookahead tap) ---
+            // --- Comb-free 1.5 ms Lookahead delay ring (single fractional read tap slews smoothly from 0 to lookaheadSamples) ---
             double dryL = inL;
             double dryR = inR;
             std::array<double, params::kNumBands> dInL { loL, midL, hiL };
@@ -559,16 +606,41 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                 delayRing[wBase + 6] = hiL;
                 delayRing[wBase + 7] = hiR;
 
-                const int rPos = (delayWritePos - lookaheadSamples) & delayMask;
-                const size_t rBase = static_cast<size_t>(rPos * kDelayChannels);
-                dryL    = inL  + laBlend * (delayRing[rBase + 0] - inL);
-                dryR    = inR  + laBlend * (delayRing[rBase + 1] - inR);
-                dInL[0] = loL  + laBlend * (delayRing[rBase + 2] - loL);
-                dInR[0] = loR  + laBlend * (delayRing[rBase + 3] - loR);
-                dInL[1] = midL + laBlend * (delayRing[rBase + 4] - midL);
-                dInR[1] = midR + laBlend * (delayRing[rBase + 5] - midR);
-                dInL[2] = hiL  + laBlend * (delayRing[rBase + 6] - hiL);
-                dInR[2] = hiR  + laBlend * (delayRing[rBase + 7] - hiR);
+                const double delayF = laBlend * static_cast<double>(lookaheadSamples);
+                if (delayF <= 1.0e-4)
+                {
+                    // Zero-latency tap (exact passthrough)
+                }
+                else if (delayF >= static_cast<double>(lookaheadSamples) - 1.0e-4)
+                {
+                    const int rPos = (delayWritePos - lookaheadSamples) & delayMask;
+                    const size_t rBase = static_cast<size_t>(rPos * kDelayChannels);
+                    dryL    = delayRing[rBase + 0];
+                    dryR    = delayRing[rBase + 1];
+                    dInL[0] = delayRing[rBase + 2];
+                    dInR[0] = delayRing[rBase + 3];
+                    dInL[1] = delayRing[rBase + 4];
+                    dInR[1] = delayRing[rBase + 5];
+                    dInL[2] = delayRing[rBase + 6];
+                    dInR[2] = delayRing[rBase + 7];
+                }
+                else
+                {
+                    // Single-tap linear fractional delay slew (zero comb-filtering during toggle!)
+                    const int d0 = static_cast<int>(std::floor(delayF));
+                    const int d1 = std::min(lookaheadSamples, d0 + 1);
+                    const double frac = delayF - static_cast<double>(d0);
+                    const size_t r0 = static_cast<size_t>(((delayWritePos - d0) & delayMask) * kDelayChannels);
+                    const size_t r1 = static_cast<size_t>(((delayWritePos - d1) & delayMask) * kDelayChannels);
+                    dryL    = delayRing[r0 + 0] + frac * (delayRing[r1 + 0] - delayRing[r0 + 0]);
+                    dryR    = delayRing[r0 + 1] + frac * (delayRing[r1 + 1] - delayRing[r0 + 1]);
+                    dInL[0] = delayRing[r0 + 2] + frac * (delayRing[r1 + 2] - delayRing[r0 + 2]);
+                    dInR[0] = delayRing[r0 + 3] + frac * (delayRing[r1 + 3] - delayRing[r0 + 3]);
+                    dInL[1] = delayRing[r0 + 4] + frac * (delayRing[r1 + 4] - delayRing[r0 + 4]);
+                    dInR[1] = delayRing[r0 + 5] + frac * (delayRing[r1 + 5] - delayRing[r0 + 5]);
+                    dInL[2] = delayRing[r0 + 6] + frac * (delayRing[r1 + 6] - delayRing[r0 + 6]);
+                    dInR[2] = delayRing[r0 + 7] + frac * (delayRing[r1 + 7] - delayRing[r0 + 7]);
+                }
 
                 delayWritePos = (delayWritePos + 1) & delayMask;
             }
@@ -716,7 +788,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                 anyClipInChunk = true;
         }
 
-        // 2x Oversampled Polyphase Half-Band ADAA1 Soft Clip (engaged only when Soft Clip active)
+        // 2x Oversampled Polyphase Half-Band ADAA1 Soft Clip (phase-aligned clip crossfade INSIDE OS!)
         if (anyClipInChunk)
         {
             double* osInL = clipOsBuffer.getWritePointer(0);
@@ -737,10 +809,18 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             {
                 const size_t baseIdx = std::min(static_cast<size_t>(chunkLen - 1), osIdx >> 1);
                 const double safeCeil = std::max(0.05, clipCeilChunk[baseIdx]);
-                const double driveCeil = safeCeil * 0.99;
+                const double driveCeil = safeCeil * 0.985;
                 const double invDrive = 1.0 / driveCeil;
-                upL[osIdx] = driveCeil * softClipper[0].process(upL[osIdx] * invDrive);
-                upR[osIdx] = driveCeil * softClipper[1].process(upR[osIdx] * invDrive);
+                const double cBlend = clipBlendChunk[baseIdx];
+
+                const double xL = upL[osIdx];
+                const double xR = upR[osIdx];
+                const double yL = driveCeil * softClipper[0].process(xL * invDrive);
+                const double yR = driveCeil * softClipper[1].process(xR * invDrive);
+
+                // Phase-coherent clip blend inside oversampler (eliminates OS latency mismatch!)
+                upL[osIdx] = xL + cBlend * (yL - xL);
+                upR[osIdx] = xR + cBlend * (yR - xR);
             }
 
             clipOversampler.processSamplesDown(baseBlock);
@@ -751,11 +831,17 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             clipOversampler.reset();
             softClipper[0].reset();
             softClipper[1].reset();
+            clipGuardGain = 1.0;
             clipOsActiveLastChunk = false;
         }
 
         const double* clippedBufL = clipOsBuffer.getReadPointer(0);
         const double* clippedBufR = clipOsBuffer.getReadPointer(1);
+
+        // Fractional delay helper to align Dry Bypass with 2x OS latency when Soft Clip is active
+        const int osD0 = static_cast<int>(std::floor(clipOsLatencyExact));
+        const int osD1 = osD0 + 1;
+        const double osDFrac = clipOsLatencyExact - static_cast<double>(osD0);
 
         for (int k = 0; k < chunkLen; ++k)
         {
@@ -765,21 +851,48 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             double stageL = stageChunk[0][uk];
             double stageR = stageChunk[1][uk];
 
+            // Keep dry bypass ring always fed so Dry Bypass matches OS latency seamlessly
+            dryOsDelayBuf[0][static_cast<size_t>(dryOsDelayWritePos)] = dryChunk[0][uk];
+            dryOsDelayBuf[1][static_cast<size_t>(dryOsDelayWritePos)] = dryChunk[1][uk];
+            double dryL = dryChunk[0][uk];
+            double dryR = dryChunk[1][uk];
+
             if (anyClipInChunk)
             {
                 const double safeClipCeil = std::max(0.05, clipCeilChunk[uk]);
-                const double clippedL = std::clamp(clippedBufL[k], -safeClipCeil, safeClipCeil);
-                const double clippedR = std::clamp(clippedBufR[k], -safeClipCeil, safeClipCeil);
                 if (clipBlendChunk[uk] > 0.5 && (std::abs(stageL) > safeClipCeil * 0.78 || std::abs(stageR) > safeClipCeil * 0.78))
                     blockClipped = true;
 
-                stageL = stageL + clipBlendChunk[uk] * (clippedL - stageL);
-                stageR = stageR + clipBlendChunk[uk] * (clippedR - stageR);
+                // Smooth micro-gain ceiling guard instead of un-antialiased 1x hard std::clamp
+                const double outL2x = clippedBufL[k];
+                const double outR2x = clippedBufR[k];
+                const double pk = std::max(std::abs(outL2x), std::abs(outR2x));
+                if (clipBlendChunk[uk] > 0.5 && pk > safeClipCeil)
+                {
+                    const double req = safeClipCeil / std::max(1.0e-7, pk);
+                    if (req < clipGuardGain)
+                        clipGuardGain = req;
+                }
+                else if (clipGuardGain < 1.0)
+                {
+                    clipGuardGain += clipGuardRelCoeff * (1.0 - clipGuardGain);
+                    if (clipGuardGain > 0.99995)
+                        clipGuardGain = 1.0;
+                }
+                stageL = outL2x * clipGuardGain;
+                stageR = outR2x * clipGuardGain;
+
+                // Delay-align dry bypass path to match 2x OS latency
+                const int r0 = (dryOsDelayWritePos - osD0) & kDryOsDelayMask;
+                const int r1 = (dryOsDelayWritePos - osD1) & kDryOsDelayMask;
+                dryL = dryOsDelayBuf[0][static_cast<size_t>(r0)]
+                     + osDFrac * (dryOsDelayBuf[0][static_cast<size_t>(r1)] - dryOsDelayBuf[0][static_cast<size_t>(r0)]);
+                dryR = dryOsDelayBuf[1][static_cast<size_t>(r0)]
+                     + osDFrac * (dryOsDelayBuf[1][static_cast<size_t>(r1)] - dryOsDelayBuf[1][static_cast<size_t>(r0)]);
             }
+            dryOsDelayWritePos = (dryOsDelayWritePos + 1) & kDryOsDelayMask;
 
             // Power bypass crossfade (latency-aligned dry buffer)
-            const double dryL = dryChunk[0][uk];
-            const double dryR = dryChunk[1][uk];
             const double pwr = pwrChunk[uk];
             const double finalL = dryL + pwr * (stageL - dryL);
             const double finalR = dryR + pwr * (stageR - dryR);
@@ -806,15 +919,15 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             if (++scopeSampleCounter >= scopeHopSamples)
             {
                 scopeSampleCounter = 0;
-                const uint32_t wp = scopeWritePos.load(std::memory_order_relaxed);
-                scopeRing[wp % static_cast<uint32_t>(kScopeSize)] = ScopeFrame {
+                const int wp = scopeWritePos.load(std::memory_order_relaxed);
+                scopeRing[static_cast<size_t>(wp)] = ScopeFrame {
                     std::clamp(accumInPeak, 0.0f, 1.25f),
                     std::clamp(accumOutPeak, 0.0f, 1.25f),
                     static_cast<float>(std::clamp(accumAttDb, -18.0f, 18.0f)),
                     static_cast<float>(std::clamp(accumSusDb, -18.0f, 18.0f)),
                     static_cast<float>(std::clamp(accumTotalDb, -18.0f, 18.0f))
                 };
-                scopeWritePos.store(wp + 1u, std::memory_order_release);
+                scopeWritePos.store((wp + 1) % kScopeSize, std::memory_order_release);
 
                 accumInPeak = accumOutPeak = 0.0f;
                 accumAttDb = accumSusDb = accumTotalDb = 0.0f;
@@ -885,9 +998,9 @@ void Processor::copyScopeHistory(ScopeFrame* dest, int count) const noexcept
     if (dest == nullptr || count <= 0)
         return;
     const int n = std::min(count, kScopeSize);
-    const uint32_t wp = scopeWritePos.load(std::memory_order_acquire);
-    const uint32_t start = wp - static_cast<uint32_t>(n);
+    const int wp = scopeWritePos.load(std::memory_order_acquire);
+    const int start = (wp - n + kScopeSize) % kScopeSize;
     for (int i = 0; i < n; ++i)
-        dest[i] = scopeRing[(start + static_cast<uint32_t>(i)) % static_cast<uint32_t>(kScopeSize)];
+        dest[i] = scopeRing[static_cast<size_t>((start + i) % kScopeSize)];
 }
 } // namespace NTraShaper

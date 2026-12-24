@@ -8,6 +8,8 @@ NGateAudioProcessor::NGateAudioProcessor()
                          .withInput("Sidechain", juce::AudioChannelSet::stereo(), false)),
       apvts(*this, &undoManager, "PARAMETERS", NGate::params::createParameterLayout())
 {
+    pLookahead.bind(apvts, NGate::params::kLookahead, 2.0f);
+    dsp.bindParameters(apvts);
     NGate::presets::applyPreset(apvts, 0, false);
     slotAState = apvts.copyState();
     slotBState = apvts.copyState();
@@ -16,10 +18,13 @@ NGateAudioProcessor::NGateAudioProcessor()
 void NGateAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
     activeSampleRate = std::max(8000.0, sampleRate);
+    dsp.bindParameters(apvts);
     dsp.prepare(activeSampleRate, samplesPerBlock);
     safetyGuard.prepare(activeSampleRate);
 
-    const double lookMs = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, NGate::params::kLookahead, 2.0f)), 0.0, 10.0);
+    cachedHasSidechain = (getBusCount(true) > 1 && getBus(true, 1) != nullptr && getBus(true, 1)->isEnabled());
+
+    const double lookMs = std::clamp(static_cast<double>(pLookahead.load()), 0.0, 10.0);
     latencyReporter.reportImmediate(static_cast<int>(std::lround(lookMs * 0.001 * activeSampleRate)));
 }
 
@@ -51,7 +56,7 @@ void NGateAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
 {
     juce::ScopedNoDenormals noDenormals;
 
-    const double lookMs = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, NGate::params::kLookahead, 2.0f)), 0.0, 10.0);
+    const double lookMs = std::clamp(static_cast<double>(pLookahead.load()), 0.0, 10.0);
     latencyReporter.report(static_cast<int>(std::lround(lookMs * 0.001 * activeSampleRate)));
 
     auto mainIn  = getBusBuffer(buffer, true, 0);
@@ -59,10 +64,12 @@ void NGateAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     const int inCh = mainIn.getNumChannels();
     const int outCh = mainOut.getNumChannels();
     const int numSamples = mainOut.getNumSamples();
+    if (outCh <= 0 || numSamples <= 0)
+        return;
 
     const juce::AudioBuffer<float>* scPtr = nullptr;
     juce::AudioBuffer<float> scBuf;
-    if (getBusCount(true) > 1)
+    if (cachedHasSidechain && getBusCount(true) > 1)
     {
         if (const auto* scBus = getBus(true, 1); scBus != nullptr && scBus->isEnabled())
         {
@@ -72,17 +79,28 @@ void NGateAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         }
     }
 
-    if (inCh == 1 && outCh > 1)
+    if (inCh == 1 && outCh >= 2)
     {
-        dsp.process(mainIn, apvts, scPtr, &midiMessages);
         if (mainOut.getWritePointer(0) != mainIn.getReadPointer(0))
             mainOut.copyFrom(0, 0, mainIn, 0, 0, numSamples);
+        float* monoPtr = mainOut.getWritePointer(0);
+        juce::AudioBuffer<float> monoView(&monoPtr, 1, numSamples);
+        dsp.process(monoView, apvts, scPtr, &midiMessages);
         for (int ch = 1; ch < outCh; ++ch)
-            mainOut.copyFrom(ch, 0, mainIn, 0, 0, numSamples);
+            mainOut.copyFrom(ch, 0, mainOut, 0, 0, numSamples);
         safetyGuard.process(mainOut);
     }
     else
     {
+        const int copyCh = std::min(inCh, outCh);
+        for (int ch = 0; ch < copyCh; ++ch)
+        {
+            if (mainOut.getWritePointer(ch) != mainIn.getReadPointer(ch))
+                mainOut.copyFrom(ch, 0, mainIn, ch, 0, numSamples);
+        }
+        for (int ch = copyCh; ch < outCh; ++ch)
+            mainOut.clear(ch, 0, numSamples);
+
         dsp.process(mainOut, apvts, scPtr, &midiMessages);
         safetyGuard.process(mainOut);
     }

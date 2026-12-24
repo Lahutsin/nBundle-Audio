@@ -34,6 +34,14 @@ private:
 
     int activeEqHandle { 0 }; // 0=none, 1=HPF, 2=LPF
     int hoverEqHandle  { 0 };
+    juce::RangedAudioParameter* activeEqParam { nullptr };
+
+    mutable NVerDel::Processor::ColorEqModel cachedColorEq;
+    mutable int cachedColorMode { -1 };
+    mutable float cachedRevHpf { -1.0f };
+    mutable float cachedRevLpf { -1.0f };
+    mutable double cachedSr { -1.0 };
+    void ensureColorEqCurrent() const noexcept;
 
     NVerDelAudioProcessor& processor;
     NVerDel::MeterSnapshot latestMeters {};
@@ -71,9 +79,11 @@ private:
 
     NVerDelAudioProcessor& processor;
     nbundle::LookAndFeel lookAndFeel;
+    juce::TooltipWindow tooltipWindow { this, 500 };
     int scaleIndex { 1 }; // 0=75%, 1=100%, 2=125%, 3=150%
     NVerDel::MeterSnapshot currentMeters {};
     std::unique_ptr<juce::FileChooser> fileChooser;
+    uint64_t lastReadoutHash { 0 };
 
     // Header Bar
     juce::ToggleButton powerBtn;

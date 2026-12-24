@@ -44,8 +44,9 @@ NDuckAudioProcessor::NDuckAudioProcessor()
                                .withInput("Input", juce::AudioChannelSet::stereo(), true)
                                .withOutput("Output", juce::AudioChannelSet::stereo(), true)
                                .withInput("Sidechain", juce::AudioChannelSet::stereo(), false))
-    , apvts(*this, nullptr, "nduck_params", NDuck::params::createLayout())
+    , apvts(*this, &undoManager, "nduck_params", NDuck::params::createLayout())
 {
+    cachedParams.bind(apvts);
     for (const auto* id : NDuck::params::kAllParamIds)
         apvts.addParameterListener(id, this);
 
@@ -106,40 +107,38 @@ bool NDuckAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) con
 NDuck::DuckEngine::Settings NDuckAudioProcessor::readSettings() const noexcept
 {
     using namespace NDuck::params;
-    const auto get = [this] (const char* id) { return apvts.getRawParameterValue(id)->load(); };
-    const auto on = [&get] (const char* id) { return get(id) > 0.5f; };
 
     NDuck::DuckEngine::Settings s;
-    s.power = on(power);
-    s.mode = static_cast<TriggerMode>(juce::jlimit(0, 2, juce::roundToInt(get(mode))));
-    s.cycleQuarterNotes = rateQuarterNotes(juce::roundToInt(get(rate)));
-    s.depth = get(depth) * 0.01f;
-    s.offset = get(offset) * 0.01f;
-    s.smoothMs = get(smooth);
-    s.fadeMs = get(fade);
-    s.mix = get(mix) * 0.01f;
-    s.outputDb = get(output);
+    s.power = cachedParams.power.loadBool();
+    s.mode = static_cast<TriggerMode>(juce::jlimit(0, 2, cachedParams.mode.loadInt()));
+    s.cycleQuarterNotes = rateQuarterNotes(cachedParams.rate.loadInt());
+    s.depth = cachedParams.depth.load() * 0.01f;
+    s.offset = cachedParams.offset.load() * 0.01f;
+    s.smoothMs = cachedParams.smooth.load();
+    s.fadeMs = cachedParams.fade.load();
+    s.mix = cachedParams.mix.load() * 0.01f;
+    s.outputDb = cachedParams.output.load();
 
-    s.thresholdDb = get(threshold);
-    s.holdMs = get(hold);
-    s.lookaheadMs = get(lookahead);
-    s.scGainDb = get(scGain);
-    s.scFilter = static_cast<ScFilterType>(juce::jlimit(0, 3, juce::roundToInt(get(scFilter))));
-    s.scFreq = get(scFreq);
-    s.scQ = get(scQ);
-    s.scListen = on(scListen);
+    s.thresholdDb = cachedParams.threshold.load();
+    s.holdMs = cachedParams.hold.load();
+    s.lookaheadMs = cachedParams.lookahead.load();
+    s.scGainDb = cachedParams.scGain.load();
+    s.scFilter = static_cast<ScFilterType>(juce::jlimit(0, 3, cachedParams.scFilter.loadInt()));
+    s.scFreq = cachedParams.scFreq.load();
+    s.scQ = cachedParams.scQ.load();
+    s.scListen = cachedParams.scListen.loadBool();
 
-    s.splitMode = on(splitMode);
-    s.splitFreq = get(splitFreq);
-    s.highDepth = get(highDepth) * 0.01f;
-    s.channelMode = static_cast<ChannelMode>(juce::jlimit(0, 2, juce::roundToInt(get(channelMode))));
-    s.delta = on(delta);
+    s.splitMode = cachedParams.splitMode.loadBool();
+    s.splitFreq = cachedParams.splitFreq.load();
+    s.highDepth = cachedParams.highDepth.load() * 0.01f;
+    s.channelMode = static_cast<ChannelMode>(juce::jlimit(0, 2, cachedParams.channelMode.loadInt()));
+    s.delta = cachedParams.delta.loadBool();
 
-    s.rotateOn = on(rotateOn);
-    s.rotateDeg = get(rotateAngle);
-    s.bassMono = on(bassMono);
-    s.bassMonoFreq = get(bassMonoFreq);
-    s.matchFreq = get(matchFreq);
+    s.rotateOn = cachedParams.rotateOn.loadBool();
+    s.rotateDeg = cachedParams.rotateAngle.load();
+    s.bassMono = cachedParams.bassMono.loadBool();
+    s.bassMonoFreq = cachedParams.bassMonoFreq.load();
+    s.matchFreq = cachedParams.matchFreq.load();
     return s;
 }
 

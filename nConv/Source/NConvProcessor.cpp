@@ -32,7 +32,22 @@ inline double hermite4d(double ym1, double y0, double y1, double y2, double t) n
 
 inline double readDelayHermite(const std::vector<float>& buf, int bufSize, int writePos, double delaySamps) noexcept
 {
-    double rp = static_cast<double>(writePos) - delaySamps;
+    const double clampedDelay = std::clamp(delaySamps, 0.0, static_cast<double>(bufSize - 4));
+
+    // For delays < 2.0 samples, avoid reading past writePos (which would fetch stale wrap-around samples!).
+    // Linear interpolation between writePos (d=0), writePos-1 (d=1), writePos-2 (d=2) is exact and continuous at d=2.0.
+    if (clampedDelay < 2.0)
+    {
+        const int dInt = static_cast<int>(std::floor(clampedDelay));
+        const double frac = clampedDelay - static_cast<double>(dInt);
+        const int idx0 = (writePos - dInt + bufSize) % bufSize;
+        const int idx1 = (writePos - dInt - 1 + bufSize) % bufSize;
+        const double s0 = static_cast<double>(buf[static_cast<size_t>(idx0)]);
+        const double s1 = static_cast<double>(buf[static_cast<size_t>(idx1)]);
+        return s0 + frac * (s1 - s0);
+    }
+
+    double rp = static_cast<double>(writePos) - clampedDelay;
     while (rp < 0.0)
         rp += static_cast<double>(bufSize);
     while (rp >= static_cast<double>(bufSize))
@@ -71,6 +86,59 @@ inline juce::AudioBuffer<float> promoteToFourChannels(const juce::AudioBuffer<fl
 }
 } // namespace
 
+void Processor::CachedParams::ensureBound(juce::AudioProcessorValueTreeState& apvts) noexcept
+{
+    if (boundApvts == &apvts)
+        return;
+    boundApvts = &apvts;
+    power.bind(apvts, params::kPower, 1.0f);
+    irBank.bind(apvts, params::kIrBank, 1.0f);
+    irBankB.bind(apvts, params::kIrBankB, 2.0f);
+    irBlend.bind(apvts, params::kIrBlend, 0.0f);
+    irAutoNorm.bind(apvts, params::kIrAutoNorm, 0.0f);
+    preDelay.bind(apvts, params::kPreDelay, 12.0f);
+    preDelaySync.bind(apvts, params::kPreDelaySync, 0.0f);
+    preDelayDiv.bind(apvts, params::kPreDelayDiv, 3.0f);
+    irStart.bind(apvts, params::kIrStart, 0.0f);
+    irTrim.bind(apvts, params::kIrTrim, 100.0f);
+    irAttack.bind(apvts, params::kIrAttack, 0.0f);
+    irStretch.bind(apvts, params::kIrStretch, 1.0f);
+    decay.bind(apvts, params::kDecay, 100.0f);
+    reverse.bind(apvts, params::kReverse, 0.0f);
+    hpf.bind(apvts, params::kHpf, 60.0f);
+    eqLowGain.bind(apvts, params::kEqLowGain, 0.0f);
+    eqMidGain.bind(apvts, params::kEqMidGain, 0.0f);
+    eqHighGain.bind(apvts, params::kEqHighGain, 0.0f);
+    lpf.bind(apvts, params::kLpf, 14000.0f);
+    width.bind(apvts, params::kWidth, 100.0f);
+    tailMod.bind(apvts, params::kTailMod, 0.0f);
+    duck.bind(apvts, params::kDuck, 0.0f);
+    extSc.bind(apvts, params::kExtSc, 0.0f);
+    mix.bind(apvts, params::kMix, 38.0f);
+    killDry.bind(apvts, params::kKillDry, 0.0f);
+    output.bind(apvts, params::kOutput, 0.0f);
+}
+
+void Processor::TailEqModel::configure(double srIn, float hpfHz, float lpfHz,
+                                       float eqLowDb, float eqMidDb, float eqHighDb) noexcept
+{
+    sampleRate = std::max(8000.0, srIn);
+    hp.setHighpass(sampleRate, static_cast<double>(hpfHz), 0.70710678);
+    low.setShelf(sampleRate, params::kEqLowFreqHz, params::kEqShelfQ, static_cast<double>(eqLowDb), false);
+    mid.setPeak(sampleRate, params::kEqMidFreqHz, params::kEqMidQ, static_cast<double>(eqMidDb));
+    high.setShelf(sampleRate, params::kEqHighFreqHz, params::kEqShelfQ, static_cast<double>(eqHighDb), true);
+    lp.setLowpass(sampleRate, static_cast<double>(lpfHz), 0.70710678);
+}
+
+double Processor::TailEqModel::magnitudeAt(double freqHz) const noexcept
+{
+    return hp.magnitudeAt(freqHz, sampleRate)
+         * low.magnitudeAt(freqHz, sampleRate)
+         * mid.magnitudeAt(freqHz, sampleRate)
+         * high.magnitudeAt(freqHz, sampleRate)
+         * lp.magnitudeAt(freqHz, sampleRate);
+}
+
 void Processor::IrWorkerThread::run()
 {
     while (!threadShouldExit())
@@ -84,6 +152,7 @@ void Processor::IrWorkerThread::run()
             const int    bank     = owner.reqIrBank.load(std::memory_order_relaxed);
             const int    bankB    = owner.reqIrBankB.load(std::memory_order_relaxed);
             const float  blend    = owner.reqIrBlend.load(std::memory_order_relaxed);
+            const bool   autoNorm = owner.reqIrAutoNorm.load(std::memory_order_relaxed);
             const float  startPct = owner.reqIrStart.load(std::memory_order_relaxed);
             const float  trimPct  = owner.reqIrTrim.load(std::memory_order_relaxed);
             const float  attackMs = owner.reqIrAttack.load(std::memory_order_relaxed);
@@ -92,27 +161,40 @@ void Processor::IrWorkerThread::run()
             const bool   rev      = owner.reqReverse.load(std::memory_order_relaxed);
             const double targetSr = owner.reqSampleRate.load(std::memory_order_relaxed);
 
-            owner.rebuildAndLoadIr(bank, bankB, blend, startPct, trimPct, attackMs,
+            owner.rebuildAndLoadIr(bank, bankB, blend, autoNorm, startPct, trimPct, attackMs,
                                    stretch, decay, rev, targetSr);
         }
+    }
+}
+
+void Processor::stopWorkerSafely()
+{
+    if (workerThread.isThreadRunning())
+    {
+        workerThread.signalThreadShouldExit();
+        irWakeEvent.signal();
+        workerThread.stopThread(5000);
     }
 }
 
 Processor::Processor()
     : workerThread(*this)
 {
+    for (auto& w : irWaveform)
+        w.store(0.0f, std::memory_order_relaxed);
     workerThread.startThread(juce::Thread::Priority::normal);
 }
 
 Processor::~Processor()
 {
-    workerThread.signalThreadShouldExit();
-    irWakeEvent.signal();
-    workerThread.stopThread(2000);
+    stopWorkerSafely();
 }
 
 void Processor::prepare(double sampleRate, int maxBlockSize)
 {
+    // Stop background IR worker BEFORE mutating convL/convR (fixes P0 data race with loadImpulseResponse!)
+    stopWorkerSafely();
+
     sr = std::max(8000.0, sampleRate);
     maxBlock = std::max(16, maxBlockSize);
     reqSampleRate.store(sr, std::memory_order_relaxed);
@@ -124,6 +206,8 @@ void Processor::prepare(double sampleRate, int maxBlockSize)
 
     convL.prepare(spec);
     convR.prepare(spec);
+    const int lat = static_cast<int>(std::max(convL.getLatency(), convR.getLatency()));
+    reportedLatencySamples.store(lat, std::memory_order_release);
 
     // Up to 1.05s pre-delay to support tempo-synced divisions (e.g. 1/4 at 60 BPM = 1000 ms)
     preDelayMaxSamples = static_cast<int>(std::ceil(sr * 1.05)) + 64;
@@ -137,6 +221,8 @@ void Processor::prepare(double sampleRate, int maxBlockSize)
     modWritePos = 0;
     modPhaseL = 0.0;
     modPhaseR = 0.25;
+    modPhase2L = 0.13;
+    modPhase2R = 0.67;
 
     duckEnv = 0.0;
     duckAttCoeff = std::exp(-1.0 / (0.008 * sr));
@@ -157,6 +243,11 @@ void Processor::prepare(double sampleRate, int maxBlockSize)
         lpfFilter[idx].reset();
         dcBlocker[idx].prepare(sr, 5.0);
     }
+    lastToneHpf = -1.0f;
+    lastToneLpf = -1.0f;
+    lastToneLow = -999.0f;
+    lastToneMid = -999.0f;
+    lastToneHigh = -999.0f;
 
     smoothMix.reset(sr, 0.015);
     smoothWidth.reset(sr, 0.015);
@@ -164,12 +255,16 @@ void Processor::prepare(double sampleRate, int maxBlockSize)
     smoothPreDelaySamp.reset(sr, 0.025);
     smoothTailMod.reset(sr, 0.020);
     smoothDuck.reset(sr, 0.020);
-    smoothAutoNormGain.reset(sr, 0.025);
+    smoothPower.reset(sr, 0.015);
+    smoothKillDry.reset(sr, 0.015);
+    firstBlockAfterPrepare = true;
 
     lastIrBank = -1;
     lastIrBankB = -1;
     forceRebuild.store(true, std::memory_order_release);
     irDirty.store(true, std::memory_order_release);
+
+    workerThread.startThread(juce::Thread::Priority::normal);
     irWakeEvent.signal();
 }
 
@@ -186,7 +281,10 @@ void Processor::reset()
     modWritePos = 0;
     modPhaseL = 0.0;
     modPhaseR = 0.25;
+    modPhase2L = 0.13;
+    modPhase2R = 0.67;
     duckEnv = 0.0;
+    firstBlockAfterPrepare = true;
 
     for (int ch = 0; ch < 2; ++ch)
     {
@@ -413,8 +511,9 @@ juce::String Processor::getCustomIrName(bool slotB) const
     return {};
 }
 
-juce::AudioBuffer<float> Processor::resampleBufferHermite(const juce::AudioBuffer<float>& src,
-                                                          double srcSr, double dstSr)
+// Anti-aliased Blackman-windowed sinc resampler (eliminates Hermite aliasing on downsampling & time-stretch)
+juce::AudioBuffer<float> Processor::resampleBufferAntiAliased(const juce::AudioBuffer<float>& src,
+                                                              double srcSr, double dstSr) const
 {
     const int srcLen = src.getNumSamples();
     const int numCh = src.getNumChannels();
@@ -431,25 +530,52 @@ juce::AudioBuffer<float> Processor::resampleBufferHermite(const juce::AudioBuffe
                                   static_cast<int>(dstSr * 16.0));
     juce::AudioBuffer<float> out(numCh, dstLen);
 
+    const double cutoff = std::min(1.0, ratio) * 0.92;
+    const int baseHalfWidth = 8;
+    const int halfWidth = (ratio < 1.0)
+        ? std::min(32, static_cast<int>(std::ceil(static_cast<double>(baseHalfWidth) / std::max(0.25, ratio))))
+        : baseHalfWidth;
+    const double invHalfWidth = 1.0 / static_cast<double>(halfWidth);
+
     for (int ch = 0; ch < numCh; ++ch)
     {
         const float* s = src.getReadPointer(ch);
         float* d = out.getWritePointer(ch);
         for (int i = 0; i < dstLen; ++i)
         {
+            if ((i & 4095) == 0 && workerThread.threadShouldExit())
+                return out;
+
             const double pos = static_cast<double>(i) / ratio;
-            const int i0 = std::clamp(static_cast<int>(std::floor(pos)), 0, srcLen - 1);
-            const int im1 = std::max(0, i0 - 1);
-            const int i1  = std::min(srcLen - 1, i0 + 1);
-            const int i2  = std::min(srcLen - 1, i0 + 2);
-            const float frac = static_cast<float>(pos - i0);
-            d[i] = hermite4f(s[im1], s[i0], s[i1], s[i2], frac);
+            const int center = static_cast<int>(std::floor(pos));
+            const int kMin = std::max(0, center - halfWidth + 1);
+            const int kMax = std::min(srcLen - 1, center + halfWidth);
+
+            double acc = 0.0;
+            double wSum = 0.0;
+            for (int k = kMin; k <= kMax; ++k)
+            {
+                const double x = pos - static_cast<double>(k);
+                const double ax = std::abs(x);
+                if (ax >= static_cast<double>(halfWidth))
+                    continue;
+                const double u = ax * invHalfWidth;
+                // Blackman window
+                const double win = 0.42 + 0.50 * std::cos(nbundle::dsp::kPi * u)
+                                 + 0.08 * std::cos(nbundle::dsp::kTwoPi * u);
+                const double pix = nbundle::dsp::kPi * cutoff * x;
+                const double sinc = (std::abs(pix) < 1.0e-7) ? 1.0 : (std::sin(pix) / pix);
+                const double w = win * sinc * cutoff;
+                acc += static_cast<double>(s[k]) * w;
+                wSum += w;
+            }
+            d[i] = (std::abs(wSum) > 1.0e-9) ? static_cast<float>(acc / wSum) : 0.0f;
         }
     }
     return out;
 }
 
-juce::AudioBuffer<float> Processor::generateBuiltInIr(int irBank, double sampleRate)
+juce::AudioBuffer<float> Processor::generateBuiltInIr(int irBank, double sampleRate) const
 {
     const double fs = std::max(8000.0, sampleRate);
 
@@ -523,6 +649,8 @@ juce::AudioBuffer<float> Processor::generateBuiltInIr(int irBank, double sampleR
 
         for (int i = 0; i < n; ++i)
         {
+            if ((i & 8191) == 0 && workerThread.threadShouldExit())
+                return ir;
             const double t = static_cast<double>(i) / fs;
             const double normT = static_cast<double>(i) / static_cast<double>(n - 1);
 
@@ -629,11 +757,14 @@ juce::AudioBuffer<float> Processor::generateBuiltInIr(int irBank, double sampleR
     return ir;
 }
 
-void Processor::rebuildAndLoadIr(int irBank, int irBankB, float irBlendPct,
+void Processor::rebuildAndLoadIr(int irBank, int irBankB, float irBlendPct, bool irAutoNorm,
                                  float startPct, float trimPct, float attackMs,
                                  float stretchFactor, float decayPct, bool reverseIr,
                                  double targetSr)
 {
+    if (workerThread.threadShouldExit())
+        return;
+
     const double fs = std::max(8000.0, targetSr);
     const bool useCustomA = customIrActive.load(std::memory_order_acquire);
     const bool useCustomB = customIrBActive.load(std::memory_order_acquire);
@@ -673,13 +804,17 @@ void Processor::rebuildAndLoadIr(int irBank, int irBankB, float irBlendPct,
     {
         double srA = fs, srB = fs;
         auto irA = fetchSlot(false, irBank, srA);
+        if (workerThread.threadShouldExit()) return;
         auto irB = fetchSlot(true, irBankB, srB);
+        if (workerThread.threadShouldExit()) return;
 
-        // Align both slots to targetSr via 4-point Hermite cubic resampling if needed
+        // Align both slots to targetSr via anti-aliased windowed-sinc resampling if needed
         if (std::abs(srA - fs) >= 1.0)
-            irA = resampleBufferHermite(irA, srA, fs);
+            irA = resampleBufferAntiAliased(irA, srA, fs);
+        if (workerThread.threadShouldExit()) return;
         if (std::abs(srB - fs) >= 1.0)
-            irB = resampleBufferHermite(irB, srB, fs);
+            irB = resampleBufferAntiAliased(irB, srB, fs);
+        if (workerThread.threadShouldExit()) return;
 
         const int outCh = (irA.getNumChannels() >= 4 || irB.getNumChannels() >= 4) ? 4 : 2;
         if (outCh == 4)
@@ -720,33 +855,26 @@ void Processor::rebuildAndLoadIr(int irBank, int irBankB, float irBlendPct,
         irSr = fs;
     }
 
-    // Apply IR time stretch (0.5x .. 2.0x) using 4-point Hermite cubic interpolation
+    if (workerThread.threadShouldExit())
+        return;
+
+    // Resample custom IR to target sample rate using anti-aliased windowed-sinc before stretching
+    if (std::abs(irSr - fs) >= 1.0)
+    {
+        baseIr = resampleBufferAntiAliased(baseIr, irSr, fs);
+        irSr = fs;
+        if (workerThread.threadShouldExit())
+            return;
+    }
+
+    // Apply IR time stretch (0.5x .. 2.0x) using anti-aliased windowed-sinc resampling (eliminates compression aliasing!)
     const int irChannels = (baseIr.getNumChannels() >= 4) ? 4 : 2;
     const float stretch = std::clamp(stretchFactor, 0.5f, 2.0f);
     if (std::abs(stretch - 1.0f) > 0.005f)
     {
-        const int srcLen = baseIr.getNumSamples();
-        const int dstLen = std::clamp(static_cast<int>(std::round(srcLen * stretch)),
-                                      32,
-                                      static_cast<int>(irSr * 16.0));
-        juce::AudioBuffer<float> stretched(irChannels, dstLen);
-        const int srcCh = baseIr.getNumChannels();
-        for (int ch = 0; ch < irChannels; ++ch)
-        {
-            const float* src = baseIr.getReadPointer(ch < srcCh ? ch : 0);
-            float* dst = stretched.getWritePointer(ch);
-            for (int i = 0; i < dstLen; ++i)
-            {
-                const double srcPos = static_cast<double>(i) / static_cast<double>(stretch);
-                const int i0 = std::clamp(static_cast<int>(std::floor(srcPos)), 0, srcLen - 1);
-                const int im1 = std::max(0, i0 - 1);
-                const int i1  = std::min(srcLen - 1, i0 + 1);
-                const int i2  = std::min(srcLen - 1, i0 + 2);
-                const float frac = static_cast<float>(srcPos - i0);
-                dst[i] = hermite4f(src[im1], src[i0], src[i1], src[i2], frac);
-            }
-        }
-        baseIr = std::move(stretched);
+        baseIr = resampleBufferAntiAliased(baseIr, irSr, irSr * static_cast<double>(stretch));
+        if (workerThread.threadShouldExit())
+            return;
     }
 
     // Start Trim (0..50%) & End Trim (10..100%)
@@ -862,13 +990,18 @@ void Processor::rebuildAndLoadIr(int irBank, int irBankB, float irBlendPct,
         if (wfMax > 1.0e-6f)
             for (float& v : wf) v /= wfMax;
 
-        const juce::SpinLock::ScopedLockType sl(waveformLock);
-        irWaveform = wf;
+        for (size_t p = 0; p < kWaveformPoints; ++p)
+            irWaveform[p].store(wf[p], std::memory_order_relaxed);
     }
+
+    if (workerThread.threadShouldExit())
+        return;
 
     activeIrLengthMs.store(static_cast<float>(trimmedSamples * 1000.0 / irSr), std::memory_order_relaxed);
 
-    auto computeKWeightedAutoNorm = [&](const juce::AudioBuffer<float>& buf, double bufSr, double engineScale) -> float
+    // Compute K-weighted perceptual LUFS trim clamped strictly to +/- 24 dB ([0.0625, 16.0])
+    // and bake normalization directly into the prepared IR buffer before atomic swap (ZERO async volume jumps!)
+    auto computeClampedKWeightTrim = [&](const juce::AudioBuffer<float>& buf, double bufSr) -> float
     {
         const int chCount = buf.getNumChannels();
         const int nSamps = buf.getNumSamples();
@@ -880,16 +1013,18 @@ void Processor::rebuildAndLoadIr(int irBank, int irBankB, float irBlendPct,
             const float* ptr = buf.getReadPointer(ch);
             for (int i = 0; i < nSamps; ++i)
             {
-                const double y = kw.process(static_cast<double>(ptr[i]) * engineScale);
+                if ((i & 8191) == 0 && workerThread.threadShouldExit())
+                    return 1.0f;
+                const double y = kw.process(static_cast<double>(ptr[i]));
                 kEnergyTotal += y * y;
             }
         }
-        // Mean K-weighted energy per stereo output channel (both 2-ch and 4-ch sum to 2 outputs)
         const double meanKEnergy = kEnergyTotal * 0.5;
         const double kRms = std::sqrt(std::max(0.0, meanKEnergy));
         if (kRms <= 1.0e-7)
             return 1.0f;
-        return static_cast<float>(std::clamp(0.125 / kRms, 0.01, 4096.0));
+        // Sensible +/-24 dB perceptual trim range (0.0625 .. 16.0)
+        return static_cast<float>(std::clamp(0.125 / kRms, 0.0625, 16.0));
     };
 
     if (irChannels == 4)
@@ -904,14 +1039,19 @@ void Processor::rebuildAndLoadIr(int irBank, int irBankB, float irBlendPct,
                 energySum += static_cast<double>(ptr[i]) * static_cast<double>(ptr[i]);
         }
         const double meanChannelEnergy = energySum / 4.0;
-        if (meanChannelEnergy > 1.0e-12)
+        if (meanChannelEnergy > 1.0e-10)
         {
-            // Match JUCE's 0.125/sqrt(E) normalization, scaled by 1/sqrt(2) for 2-engine sum
             const float normGain = static_cast<float>((0.125 / std::sqrt(2.0)) / std::sqrt(meanChannelEnergy));
             shaped.applyGain(normGain);
         }
 
-        irAutoNormGain.store(computeKWeightedAutoNorm(shaped, irSr, 1.0), std::memory_order_release);
+        if (irAutoNorm)
+        {
+            const float kTrim = computeClampedKWeightTrim(shaped, irSr);
+            if (workerThread.threadShouldExit())
+                return;
+            shaped.applyGain(kTrim);
+        }
 
         juce::AudioBuffer<float> irL(2, trimmedSamples);
         juce::AudioBuffer<float> irR(2, trimmedSamples);
@@ -932,23 +1072,40 @@ void Processor::rebuildAndLoadIr(int irBank, int irBankB, float irBlendPct,
     }
     else
     {
-        // Account for JUCE Convolution::Normalise::yes exact scaling (0.125 / sqrt(maxSumSq) when >= 1e-8)
-        double maxSumSq = 0.0;
-        for (int ch = 0; ch < 2; ++ch)
+        if (irAutoNorm)
         {
-            double chSumSq = 0.0;
-            const float* ptr = shaped.getReadPointer(ch);
-            for (int i = 0; i < trimmedSamples; ++i)
-                chSumSq += static_cast<double>(ptr[i]) * static_cast<double>(ptr[i]);
-            maxSumSq = std::max(maxSumSq, chSumSq);
-        }
-        const double juceNormScale = (maxSumSq < 1.0e-8) ? 1.0 : (0.125 / std::sqrt(maxSumSq));
-        irAutoNormGain.store(computeKWeightedAutoNorm(shaped, irSr, juceNormScale), std::memory_order_release);
+            double maxSumSq = 0.0;
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                double chSumSq = 0.0;
+                const float* ptr = shaped.getReadPointer(ch);
+                for (int i = 0; i < trimmedSamples; ++i)
+                    chSumSq += static_cast<double>(ptr[i]) * static_cast<double>(ptr[i]);
+                maxSumSq = std::max(maxSumSq, chSumSq);
+            }
+            // Energy-normalize non-silent IRs (> -100 dB) to nominal 0.125 reference,
+            // then bake clamped +/-24 dB K-weighted LUFS trim directly into the IR before swap!
+            if (maxSumSq > 1.0e-10)
+            {
+                shaped.applyGain(static_cast<float>(0.125 / std::sqrt(maxSumSq)));
+                const float kTrim = computeClampedKWeightTrim(shaped, irSr);
+                if (workerThread.threadShouldExit())
+                    return;
+                shaped.applyGain(kTrim);
+            }
 
-        convL.loadImpulseResponse(std::move(shaped), irSr,
-                                  juce::dsp::Convolution::Stereo::yes,
-                                  juce::dsp::Convolution::Trim::no,
-                                  juce::dsp::Convolution::Normalise::yes);
+            convL.loadImpulseResponse(std::move(shaped), irSr,
+                                      juce::dsp::Convolution::Stereo::yes,
+                                      juce::dsp::Convolution::Trim::no,
+                                      juce::dsp::Convolution::Normalise::no);
+        }
+        else
+        {
+            convL.loadImpulseResponse(std::move(shaped), irSr,
+                                      juce::dsp::Convolution::Stereo::yes,
+                                      juce::dsp::Convolution::Trim::no,
+                                      juce::dsp::Convolution::Normalise::yes);
+        }
         trueStereoActive.store(false, std::memory_order_release);
     }
 }
@@ -963,33 +1120,34 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     if (numCh <= 0 || numSamples <= 0)
         return;
 
-    const bool  power        = nbundle::dsp::loadBool (apvts, params::kPower,        true);
-    const int   irBank       = nbundle::dsp::loadInt  (apvts, params::kIrBank,       1);
-    const int   irBankB      = nbundle::dsp::loadInt  (apvts, params::kIrBankB,      2);
-    const float irBlend      = nbundle::dsp::loadFloat(apvts, params::kIrBlend,      0.0f);
-    const bool  irAutoNorm   = nbundle::dsp::loadBool (apvts, params::kIrAutoNorm,   false);
-    const float preDelayMs   = nbundle::dsp::loadFloat(apvts, params::kPreDelay,     12.0f);
-    const bool  preDelaySync = nbundle::dsp::loadBool (apvts, params::kPreDelaySync, false);
-    const int   preDelayDiv  = std::clamp(nbundle::dsp::loadInt(apvts, params::kPreDelayDiv, 3),
-                                          0, params::kPreDelayDivCount - 1);
-    const float irStart      = nbundle::dsp::loadFloat(apvts, params::kIrStart,      0.0f);
-    const float irTrim       = nbundle::dsp::loadFloat(apvts, params::kIrTrim,       100.0f);
-    const float irAttack     = nbundle::dsp::loadFloat(apvts, params::kIrAttack,     0.0f);
-    const float irStretch    = nbundle::dsp::loadFloat(apvts, params::kIrStretch,    1.0f);
-    const float decay        = nbundle::dsp::loadFloat(apvts, params::kDecay,        100.0f);
-    const bool  reverseIr    = nbundle::dsp::loadBool (apvts, params::kReverse,      false);
-    const float hpfHz        = nbundle::dsp::loadFloat(apvts, params::kHpf,          60.0f);
-    const float eqLowDb      = nbundle::dsp::loadFloat(apvts, params::kEqLowGain,    0.0f);
-    const float eqMidDb      = nbundle::dsp::loadFloat(apvts, params::kEqMidGain,    0.0f);
-    const float eqHighDb     = nbundle::dsp::loadFloat(apvts, params::kEqHighGain,   0.0f);
-    const float lpfHz        = nbundle::dsp::loadFloat(apvts, params::kLpf,          14000.0f);
-    const float widthPct     = nbundle::dsp::loadFloat(apvts, params::kWidth,        100.0f);
-    const float tailModPct   = nbundle::dsp::loadFloat(apvts, params::kTailMod,      0.0f);
-    const float duckPct      = nbundle::dsp::loadFloat(apvts, params::kDuck,         0.0f);
-    const bool  extSc        = nbundle::dsp::loadBool (apvts, params::kExtSc,        false);
-    const float mixPct       = nbundle::dsp::loadFloat(apvts, params::kMix,          38.0f);
-    const bool  killDry      = nbundle::dsp::loadBool (apvts, params::kKillDry,      false);
-    const float outDb        = nbundle::dsp::loadFloat(apvts, params::kOutput,       0.0f);
+    cachedParams.ensureBound(apvts);
+
+    const bool  power        = cachedParams.power.loadBool();
+    const int   irBank       = cachedParams.irBank.loadInt();
+    const int   irBankB      = cachedParams.irBankB.loadInt();
+    const float irBlend      = cachedParams.irBlend.load();
+    const bool  irAutoNorm   = cachedParams.irAutoNorm.loadBool();
+    const float preDelayMs   = cachedParams.preDelay.load();
+    const bool  preDelaySync = cachedParams.preDelaySync.loadBool();
+    const int   preDelayDiv  = std::clamp(cachedParams.preDelayDiv.loadInt(), 0, params::kPreDelayDivCount - 1);
+    const float irStart      = cachedParams.irStart.load();
+    const float irTrim       = cachedParams.irTrim.load();
+    const float irAttack     = cachedParams.irAttack.load();
+    const float irStretch    = cachedParams.irStretch.load();
+    const float decay        = cachedParams.decay.load();
+    const bool  reverseIr    = cachedParams.reverse.loadBool();
+    const float hpfHz        = cachedParams.hpf.load();
+    const float eqLowDb      = cachedParams.eqLowGain.load();
+    const float eqMidDb      = cachedParams.eqMidGain.load();
+    const float eqHighDb     = cachedParams.eqHighGain.load();
+    const float lpfHz        = cachedParams.lpf.load();
+    const float widthPct     = cachedParams.width.load();
+    const float tailModPct   = cachedParams.tailMod.load();
+    const float duckPct      = cachedParams.duck.load();
+    const bool  extSc        = cachedParams.extSc.loadBool();
+    const float mixPct       = cachedParams.mix.load();
+    const bool  killDry      = cachedParams.killDry.loadBool();
+    const float outDb        = cachedParams.output.load();
 
     // Measure input peak
     float inPeakL = 0.0f, inPeakR = 0.0f;
@@ -1014,6 +1172,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                           || (irBank != lastIrBank && !curCustomActive)
                           || (irBankB != lastIrBankB && !curCustomBActive && blendActive)
                           || std::abs(irBlend - lastIrBlend) > 0.25f
+                          || (irAutoNorm != lastIrAutoNorm)
                           || std::abs(irStart - lastIrStart) > 0.25f
                           || std::abs(irTrim - lastIrTrim) > 0.25f
                           || std::abs(irAttack - lastIrAttack) > 0.25f
@@ -1030,6 +1189,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         lastIrBank = irBank;
         lastIrBankB = irBankB;
         lastIrBlend = irBlend;
+        lastIrAutoNorm = irAutoNorm;
         lastIrStart = irStart;
         lastIrTrim = irTrim;
         lastIrAttack = irAttack;
@@ -1044,6 +1204,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         reqIrBank.store(irBank, std::memory_order_relaxed);
         reqIrBankB.store(irBankB, std::memory_order_relaxed);
         reqIrBlend.store(irBlend, std::memory_order_relaxed);
+        reqIrAutoNorm.store(irAutoNorm, std::memory_order_relaxed);
         reqIrStart.store(irStart, std::memory_order_relaxed);
         reqIrTrim.store(irTrim, std::memory_order_relaxed);
         reqIrAttack.store(irAttack, std::memory_order_relaxed);
@@ -1056,7 +1217,52 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         irWakeEvent.signal();
     }
 
-    if (!power)
+    // Compute effective pre-delay (ms or tempo-synced)
+    double effPreDelayMs = static_cast<double>(preDelayMs);
+    if (preDelaySync)
+    {
+        const double clampedBpm = std::clamp(hostBpm > 1.0 ? hostBpm : 120.0, 20.0, 300.0);
+        const double beatMs = 60000.0 / clampedBpm;
+        effPreDelayMs = std::clamp(beatMs * params::kPreDelayDivBeats[static_cast<size_t>(preDelayDiv)], 0.0, 1000.0);
+    }
+    activePreDelayMs.store(static_cast<float>(effPreDelayMs), std::memory_order_relaxed);
+
+    const float targetMix = std::clamp(mixPct * 0.01f, 0.0f, 1.0f);
+    const float targetWidth = std::clamp(widthPct * 0.01f, 0.0f, 2.0f);
+    const float targetOutGain = static_cast<float>(nbundle::dsp::dbToLin(static_cast<double>(outDb)));
+    const float targetPreDelaySamp = static_cast<float>(std::clamp(effPreDelayMs * 0.001 * sr,
+                                                                   0.0,
+                                                                   static_cast<double>(preDelayMaxSamples - 8)));
+    const float targetTailMod = std::clamp(tailModPct * 0.01f, 0.0f, 1.0f);
+    const float targetDuck = std::clamp(duckPct * 0.01f, 0.0f, 1.0f);
+    const float targetPower = power ? 1.0f : 0.0f;
+    const float targetKillDry = killDry ? 1.0f : 0.0f;
+
+    if (firstBlockAfterPrepare)
+    {
+        firstBlockAfterPrepare = false;
+        smoothMix.setCurrentAndTargetValue(targetMix);
+        smoothWidth.setCurrentAndTargetValue(targetWidth);
+        smoothOutGain.setCurrentAndTargetValue(targetOutGain);
+        smoothPreDelaySamp.setCurrentAndTargetValue(targetPreDelaySamp);
+        smoothTailMod.setCurrentAndTargetValue(targetTailMod);
+        smoothDuck.setCurrentAndTargetValue(targetDuck);
+        smoothPower.setCurrentAndTargetValue(targetPower);
+        smoothKillDry.setCurrentAndTargetValue(targetKillDry);
+    }
+    else
+    {
+        smoothMix.setTargetValue(targetMix);
+        smoothWidth.setTargetValue(targetWidth);
+        smoothOutGain.setTargetValue(targetOutGain);
+        smoothPreDelaySamp.setTargetValue(targetPreDelaySamp);
+        smoothTailMod.setTargetValue(targetTailMod);
+        smoothDuck.setTargetValue(targetDuck);
+        smoothPower.setTargetValue(targetPower);
+        smoothKillDry.setTargetValue(targetKillDry);
+    }
+
+    if (!power && smoothPower.getCurrentValue() <= 1.0e-5f)
     {
         meterInL.store(peakToDb(inPeakL), std::memory_order_relaxed);
         meterInR.store(peakToDb(inPeakR), std::memory_order_relaxed);
@@ -1068,36 +1274,32 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         return;
     }
 
-    // Compute effective pre-delay (ms or tempo-synced)
-    double effPreDelayMs = static_cast<double>(preDelayMs);
-    if (preDelaySync)
+    // Update tone filters (HPF, 3-band Tail EQ, LPF) ONLY when parameters change
+    if (std::abs(hpfHz - lastToneHpf) > 0.1f)
     {
-        const double clampedBpm = std::clamp(hostBpm > 1.0 ? hostBpm : 120.0, 20.0, 300.0);
-        const double beatMs = 60000.0 / clampedBpm;
-        effPreDelayMs = std::clamp(beatMs * params::kPreDelayDivBeats[static_cast<size_t>(preDelayDiv)], 0.0, 1000.0);
+        for (auto& f : hpfFilter) f.setHighpass(sr, static_cast<double>(hpfHz), 0.70710678);
+        lastToneHpf = hpfHz;
     }
-    activePreDelayMs.store(static_cast<float>(effPreDelayMs), std::memory_order_relaxed);
-
-    // Update tone filters (HPF, 3-band Tail EQ, LPF) & smoothed parameters
-    for (int ch = 0; ch < 2; ++ch)
+    if (std::abs(eqLowDb - lastToneLow) > 0.01f)
     {
-        const auto idx = static_cast<size_t>(ch);
-        hpfFilter[idx].setHighpass(sr, static_cast<double>(hpfHz), 0.70710678);
-        eqLowFilter[idx].setShelf(sr, params::kEqLowFreqHz, params::kEqShelfQ, static_cast<double>(eqLowDb), false);
-        eqMidFilter[idx].setPeak(sr, params::kEqMidFreqHz, params::kEqMidQ, static_cast<double>(eqMidDb));
-        eqHighFilter[idx].setShelf(sr, params::kEqHighFreqHz, params::kEqShelfQ, static_cast<double>(eqHighDb), true);
-        lpfFilter[idx].setLowpass(sr, static_cast<double>(lpfHz), 0.70710678);
+        for (auto& f : eqLowFilter) f.setShelf(sr, params::kEqLowFreqHz, params::kEqShelfQ, static_cast<double>(eqLowDb), false);
+        lastToneLow = eqLowDb;
     }
-
-    smoothMix.setTargetValue(killDry ? 1.0f : std::clamp(mixPct * 0.01f, 0.0f, 1.0f));
-    smoothWidth.setTargetValue(std::clamp(widthPct * 0.01f, 0.0f, 2.0f));
-    smoothOutGain.setTargetValue(static_cast<float>(nbundle::dsp::dbToLin(static_cast<double>(outDb))));
-    smoothPreDelaySamp.setTargetValue(static_cast<float>(std::clamp(effPreDelayMs * 0.001 * sr,
-                                                                     0.0,
-                                                                     static_cast<double>(preDelayMaxSamples - 8))));
-    smoothTailMod.setTargetValue(std::clamp(tailModPct * 0.01f, 0.0f, 1.0f));
-    smoothDuck.setTargetValue(std::clamp(duckPct * 0.01f, 0.0f, 1.0f));
-    smoothAutoNormGain.setTargetValue(irAutoNorm ? irAutoNormGain.load(std::memory_order_acquire) : 1.0f);
+    if (std::abs(eqMidDb - lastToneMid) > 0.01f)
+    {
+        for (auto& f : eqMidFilter) f.setPeak(sr, params::kEqMidFreqHz, params::kEqMidQ, static_cast<double>(eqMidDb));
+        lastToneMid = eqMidDb;
+    }
+    if (std::abs(eqHighDb - lastToneHigh) > 0.01f)
+    {
+        for (auto& f : eqHighFilter) f.setShelf(sr, params::kEqHighFreqHz, params::kEqShelfQ, static_cast<double>(eqHighDb), true);
+        lastToneHigh = eqHighDb;
+    }
+    if (std::abs(lpfHz - lastToneLpf) > 0.5f)
+    {
+        for (auto& f : lpfFilter) f.setLowpass(sr, static_cast<double>(lpfHz), 0.70710678);
+        lastToneLpf = lpfHz;
+    }
 
     const bool useExtSc = extSc && sidechainBuffer != nullptr
                        && sidechainBuffer->getNumChannels() > 0
@@ -1176,7 +1378,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             const float pdSamp = smoothPreDelaySamp.getNextValue();
             const float tailMod = smoothTailMod.getNextValue();
             const float duckAmt = smoothDuck.getNextValue();
-            const double autoNormGain = static_cast<double>(smoothAutoNormGain.getNextValue());
+            const float pwr = smoothPower.getNextValue();
+            const float kd = smoothKillDry.getNextValue();
 
             // Write convolved wet to pre-delay ring buffer
             preDelayBufL[static_cast<size_t>(preDelayWritePos)] = wetL[i];
@@ -1184,15 +1387,12 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
 
             double delL = static_cast<double>(wetL[i]);
             double delR = static_cast<double>(wetR[i]);
-            if (pdSamp > 0.5f)
+            if (pdSamp > 0.01f)
             {
                 delL = readDelayHermite(preDelayBufL, preDelayMaxSamples, preDelayWritePos, static_cast<double>(pdSamp));
                 delR = readDelayHermite(preDelayBufR, preDelayMaxSamples, preDelayWritePos, static_cast<double>(pdSamp));
             }
             preDelayWritePos = (preDelayWritePos + 1) % preDelayMaxSamples;
-
-            delL *= autoNormGain;
-            delR *= autoNormGain;
 
             // Tone filters (HPF -> 3-band Tail EQ -> LPF -> DC block) on wet
             double fL = hpfFilter[0].process(delL);
@@ -1207,27 +1407,29 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             fR = eqHighFilter[1].process(fR);
             fR = dcBlocker[1].process(lpfFilter[1].process(fR));
 
-            // Stereo Tail Modulation (4-point Hermite cubic chorus / pitch-drift)
+            // Coherent Series Stereo Tail Modulation (100% wet modulated delay with dual incommensurate LFOs -> ZERO 6 ms comb filter!)
             modBufL[static_cast<size_t>(modWritePos)] = static_cast<float>(fL);
             modBufR[static_cast<size_t>(modWritePos)] = static_cast<float>(fR);
-            if (tailMod > 0.001f)
+            if (tailMod > 0.0005f)
             {
-                const double lfoHz = 0.45 + 0.75 * static_cast<double>(tailMod);
-                const double phaseInc = lfoHz / sr;
-                modPhaseL += phaseInc;
-                if (modPhaseL >= 1.0) modPhaseL -= 1.0;
-                modPhaseR += phaseInc;
-                if (modPhaseR >= 1.0) modPhaseR -= 1.0;
+                const double lfoHz = 0.42 + 0.68 * static_cast<double>(tailMod);
+                const double phaseInc1 = lfoHz / sr;
+                const double phaseInc2 = (lfoHz * 0.6180339) / sr;
+                modPhaseL  += phaseInc1; if (modPhaseL  >= 1.0) modPhaseL  -= 1.0;
+                modPhaseR  += phaseInc1; if (modPhaseR  >= 1.0) modPhaseR  -= 1.0;
+                modPhase2L += phaseInc2; if (modPhase2L >= 1.0) modPhase2L -= 1.0;
+                modPhase2R += phaseInc2; if (modPhase2R >= 1.0) modPhase2R -= 1.0;
 
-                const double modDepthMs = 3.5 * static_cast<double>(tailMod);
-                const double delSampL = (6.0 + modDepthMs * std::sin(nbundle::dsp::kTwoPi * modPhaseL)) * 0.001 * sr;
-                const double delSampR = (6.0 + modDepthMs * std::sin(nbundle::dsp::kTwoPi * modPhaseR)) * 0.001 * sr;
+                const double oscL = 0.72 * std::sin(nbundle::dsp::kTwoPi * modPhaseL)
+                                  + 0.28 * std::sin(nbundle::dsp::kTwoPi * modPhase2L);
+                const double oscR = 0.72 * std::sin(nbundle::dsp::kTwoPi * modPhaseR)
+                                  + 0.28 * std::sin(nbundle::dsp::kTwoPi * modPhase2R);
+                const double modAmount = static_cast<double>(tailMod);
+                const double delSampL = std::max(0.0, (2.6 * modAmount + 2.1 * modAmount * oscL) * 0.001 * sr);
+                const double delSampR = std::max(0.0, (2.6 * modAmount + 2.1 * modAmount * oscR) * 0.001 * sr);
 
-                const double mL = readDelayHermite(modBufL, modMaxSamples, modWritePos, delSampL);
-                const double mR = readDelayHermite(modBufR, modMaxSamples, modWritePos, delSampR);
-                const double modMix = 0.65 * static_cast<double>(tailMod);
-                fL = fL * (1.0 - modMix) + mL * modMix;
-                fR = fR * (1.0 - modMix) + mR * modMix;
+                fL = readDelayHermite(modBufL, modMaxSamples, modWritePos, delSampL);
+                fR = readDelayHermite(modBufR, modMaxSamples, modWritePos, delSampR);
             }
             modWritePos = (modWritePos + 1) % modMaxSamples;
 
@@ -1258,9 +1460,12 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             wetPeakL = std::max(wetPeakL, std::abs(wL));
             wetPeakR = std::max(wetPeakR, std::abs(wR));
 
-            const float dryGain = killDry ? 0.0f : (1.0f - mix);
-            const float finalL = (dryL[i] * dryGain + wL * mix) * outGain;
-            const float finalR = (dryR[i] * dryGain + wR * mix) * outGain;
+            const float dryGain = (1.0f - kd) * (1.0f - mix);
+            const float wetGain = kd + (1.0f - kd) * mix;
+            const float procL = (dryL[i] * dryGain + wL * wetGain) * outGain;
+            const float procR = (dryR[i] * dryGain + wR * wetGain) * outGain;
+            const float finalL = dryL[i] + pwr * (procL - dryL[i]);
+            const float finalR = dryR[i] + pwr * (procR - dryR[i]);
 
             outL[i] = finalL;
             outPeakL = std::max(outPeakL, std::abs(finalL));
@@ -1305,23 +1510,17 @@ MeterSnapshot Processor::getMeterSnapshot() const noexcept
 
 std::array<float, Processor::kWaveformPoints> Processor::getIrWaveform() const noexcept
 {
-    const juce::SpinLock::ScopedLockType sl(waveformLock);
-    return irWaveform;
+    std::array<float, kWaveformPoints> out {};
+    for (size_t i = 0; i < kWaveformPoints; ++i)
+        out[i] = irWaveform[i].load(std::memory_order_relaxed);
+    return out;
 }
 
 double Processor::getColorEqMagnitude(double freqHz, float hpfHz, float lpfHz,
                                       float eqLowDb, float eqMidDb, float eqHighDb) const noexcept
 {
-    nbundle::dsp::Biquad64 hp, low, mid, high, lp;
-    hp.setHighpass(sr, static_cast<double>(hpfHz), 0.70710678);
-    low.setShelf(sr, params::kEqLowFreqHz, params::kEqShelfQ, static_cast<double>(eqLowDb), false);
-    mid.setPeak(sr, params::kEqMidFreqHz, params::kEqMidQ, static_cast<double>(eqMidDb));
-    high.setShelf(sr, params::kEqHighFreqHz, params::kEqShelfQ, static_cast<double>(eqHighDb), true);
-    lp.setLowpass(sr, static_cast<double>(lpfHz), 0.70710678);
-    return hp.magnitudeAt(freqHz, sr)
-         * low.magnitudeAt(freqHz, sr)
-         * mid.magnitudeAt(freqHz, sr)
-         * high.magnitudeAt(freqHz, sr)
-         * lp.magnitudeAt(freqHz, sr);
+    TailEqModel model;
+    model.configure(sr, hpfHz, lpfHz, eqLowDb, eqMidDb, eqHighDb);
+    return model.magnitudeAt(freqHz);
 }
 } // namespace NConv

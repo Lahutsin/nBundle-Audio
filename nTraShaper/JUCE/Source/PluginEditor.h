@@ -47,8 +47,13 @@ private:
 
     NTraShaperAudioProcessor& processor;
     nbundle::LookAndFeel lookAndFeel;
+    juce::TooltipWindow tooltipWindow { this, 500 };
     int scaleIndex { 1 }; // 0=75%, 1=100%, 2=125%, 3=150%
     NTraShaper::MeterSnapshot currentMeters {};
+    NTraShaper::MeterSnapshot lastPaintedMeters {};
+    int lastModeIdx { -1 };
+    int lastChModeIdx { -1 };
+    bool lastClipOn { true };
     std::unique_ptr<juce::FileChooser> fileChooser;
 
     // Header bar

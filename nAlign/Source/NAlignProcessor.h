@@ -146,77 +146,50 @@ private:
 
     struct AllPassStage
     {
-        double b0 { 1.0 }, b1 { 0.0 }, b2 { 0.0 };
-        double a1 { 0.0 }, a2 { 0.0 };
-        double z1 { 0.0 }, z2 { 0.0 };
+        nbundle::dsp::TptSvf64 svf;
 
-        void reset() noexcept { z1 = 0.0; z2 = 0.0; }
-        void setUnity() noexcept { b0 = 1.0; b1 = 0.0; b2 = 0.0; a1 = 0.0; a2 = 0.0; }
+        void reset() noexcept { svf.reset(); }
+        void setUnity() noexcept { svf.setUnity(); }
 
         void setFromOmegaC(double omegaC, double q = 0.70710678) noexcept
         {
-            const double g = std::clamp(omegaC, 1.0e-5, 1.0e3);
-            const double g2 = g * g;
-            const double gOverQ = g / std::max(0.2, q);
-            const double denom = 1.0 + gOverQ + g2;
-            b0 = (1.0 - gOverQ + g2) / denom;
-            b1 = 2.0 * (g2 - 1.0) / denom;
-            b2 = 1.0;
-            a1 = b1;
-            a2 = b0;
+            const double g = std::clamp(omegaC, 1.0e-5, 250.0);
+            const double k = 1.0 / std::max(0.2, q);
+            svf.g = g;
+            svf.k = k;
+            svf.a1 = 1.0 / (1.0 + g * (g + k));
+            svf.a2 = g * svf.a1;
+            svf.a3 = g * svf.a2;
+            svf.m0 = 1.0;
+            svf.m1 = -2.0 * k;
+            svf.m2 = 0.0;
         }
 
         inline double process(double x) noexcept
         {
-            const double y = b0 * x + z1;
-            z1 = b1 * x - a1 * y + z2;
-            z2 = b2 * x - a2 * y;
-            return y;
+            return svf.process(x);
         }
     };
 
     struct BiquadFilter
     {
-        double b0 { 1.0 }, b1 { 0.0 }, b2 { 0.0 };
-        double a1 { 0.0 }, a2 { 0.0 };
-        double z1 { 0.0 }, z2 { 0.0 };
+        nbundle::dsp::TptSvf64 svf;
 
-        void reset() noexcept { z1 = 0.0; z2 = 0.0; }
+        void reset() noexcept { svf.reset(); }
 
         void setButterworthLP(double fc, double sampleRate) noexcept
         {
-            const double f = std::clamp(fc, 20.0, sampleRate * 0.45);
-            const double g = std::tan(nbundle::dsp::kPi * f / sampleRate);
-            const double g2 = g * g;
-            constexpr double sqrt2 = 1.4142135623730951;
-            const double denom = 1.0 + sqrt2 * g + g2;
-            b0 = g2 / denom;
-            b1 = 2.0 * g2 / denom;
-            b2 = b0;
-            a1 = 2.0 * (g2 - 1.0) / denom;
-            a2 = (1.0 - sqrt2 * g + g2) / denom;
+            svf.setLowpass(sampleRate, fc, 0.7071067811865476);
         }
 
         void setButterworthHP(double fc, double sampleRate) noexcept
         {
-            const double f = std::clamp(fc, 20.0, sampleRate * 0.45);
-            const double g = std::tan(nbundle::dsp::kPi * f / sampleRate);
-            const double g2 = g * g;
-            constexpr double sqrt2 = 1.4142135623730951;
-            const double denom = 1.0 + sqrt2 * g + g2;
-            b0 = 1.0 / denom;
-            b1 = -2.0 / denom;
-            b2 = b0;
-            a1 = 2.0 * (g2 - 1.0) / denom;
-            a2 = (1.0 - sqrt2 * g + g2) / denom;
+            svf.setHighpass(sampleRate, fc, 0.7071067811865476);
         }
 
         inline double process(double x) noexcept
         {
-            const double y = b0 * x + z1;
-            z1 = b1 * x - a1 * y + z2;
-            z2 = b2 * x - a2 * y;
-            return y;
+            return svf.process(x);
         }
     };
 
@@ -224,7 +197,8 @@ private:
                                      double phaseDeg, double phaseFreqHz, double sampleRate) noexcept;
     void updateAllPassCoeffs(double phaseDeg, double phaseFreqHz);
     void updateLowBandCoeffs(double lowPhaseDeg, double lowXoverHz);
-    inline double applyTargetPhase(int ch, double x) noexcept;
+    void allocateAnalysisBuffersLocked(double sampleRate);
+    inline double applyTargetPhase(int ch, double x, bool fullActive) noexcept;
     void runCrossCorrelationFromFifo(uint32_t writePos);
 
     double sr { 48000.0 };
@@ -240,7 +214,12 @@ private:
     double smoothedPdcBias { 0.0 };
     double smoothedMix { 1.0 };
     double smoothedTrimLin { 1.0 };
-    double smoothedPhaseWet { 0.0 };
+    double smoothedPolSign { 1.0 };
+    double smoothedPower { 1.0 };
+    double smoothedPhaseDeg { 0.0 };
+    double smoothedPhaseFreq { 250.0 };
+    double smoothedLowPhaseDeg { 0.0 };
+    double smoothedLowXoverHz { 160.0 };
     double smoothedLowPhaseWet { 0.0 };
     double delaySmoothCoeff { 0.05 };
     double paramSmoothCoeff { 0.01 };
@@ -248,6 +227,7 @@ private:
     double lastPhaseFreq { -1.0 };
     double lastLowPhaseDeg { -999.0 };
     double lastLowXoverHz { -1.0 };
+    bool firstBlockAfterReset { true };
 
     // RT-safe Auto-Track state (no APVTS mutation on audio thread)
     int autoTrackIntervalSamples { 9600 }; // ~200 ms at 48 kHz
@@ -259,26 +239,28 @@ private:
     std::atomic<bool>  autoTrackParamDirty { false };
 
     // Lock-free SPSC ring buffer (Audio thread writes, AnalysisWorker / AutoPhase reads)
-    static constexpr uint32_t kFifoSize = 16384;
+    // Sized for 192 kHz (16384-sample corr window + margin)
+    static constexpr uint32_t kFifoSize = 65536;
     static constexpr uint32_t kFifoMask = kFifoSize - 1u;
-    std::array<float, kFifoSize> fifoRefRaw {};
-    std::array<float, kFifoSize> fifoTgtRaw {};
-    std::array<float, kFifoSize> fifoRefPost {};
-    std::array<float, kFifoSize> fifoTgtPost {};
+    std::vector<float> fifoRefRaw;
+    std::vector<float> fifoTgtRaw;
+    std::vector<float> fifoRefPost;
+    std::vector<float> fifoTgtPost;
     std::atomic<uint32_t> fifoWritePos { 0 };
     std::atomic<uint32_t> lastAnalyzedPos { 0 };
 
     // Detector parameters published from audio thread to worker thread
-    std::atomic<int>    atomDetectMode { 0 };
-    std::atomic<float>  atomFocusHpf { 20.0f };
-    std::atomic<float>  atomFocusLpf { 20000.0f };
-    std::atomic<double> atomSampleRate { 48000.0 };
+    std::atomic<int>      atomDetectMode { 0 };
+    std::atomic<float>    atomFocusHpf { 20.0f };
+    std::atomic<float>    atomFocusLpf { 20000.0f };
+    std::atomic<double>   atomSampleRate { 48000.0 };
+    std::atomic<uint32_t> atomHopSamples { 2048u };
 
     // Off-audio-thread FFT GCC-PHAT workspace (only touched under analysisMutex, NEVER on audio thread)
-    static constexpr int kFftOrder = 13;
-    static constexpr int kFftSize  = 1 << kFftOrder; // 8192
-    static constexpr int kCorrWin  = 4096;           // Symmetric Hann-windowed block zero-padded to 8192
-    juce::dsp::FFT fft { kFftOrder };
+    int fftOrder { 13 };
+    int fftSize  { 8192 };
+    int corrWin  { 4096 };
+    std::unique_ptr<juce::dsp::FFT> fft;
     std::vector<std::complex<float>> fftInRef;
     std::vector<std::complex<float>> fftInTgt;
     std::vector<std::complex<float>> fftOutRef;

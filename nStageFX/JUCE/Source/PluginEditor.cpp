@@ -48,11 +48,7 @@ void StageOledDisplay::paint(juce::Graphics& g)
     using namespace nbundle::theme;
     const auto bounds = getLocalBounds().toFloat();
 
-    g.setGradientFill(juce::ColourGradient(kSurfaceWell.darker(0.2f), bounds.getX(), bounds.getY(),
-                                           kSurfaceWell.brighter(0.05f), bounds.getX(), bounds.getBottom(), false));
-    g.fillRoundedRectangle(bounds, 7.0f);
-    g.setColour(latestMeters.rampActive ? kEmerald : kCardBorder);
-    g.drawRoundedRectangle(bounds.reduced(0.5f), 7.0f, latestMeters.rampActive ? 1.4f : 1.0f);
+    nbundle::theme::drawOledFrame(g, bounds, latestMeters.rampActive ? kEmerald : kGold, 7.0f);
 
     const auto inner = bounds.reduced(10.0f, 8.0f);
     const auto topRow = inner.withHeight(18.0f);
@@ -261,16 +257,19 @@ void PadTouchStrip::setPosFromMouse(float x)
 
 void PadTouchStrip::mouseDown(const juce::MouseEvent& e)
 {
+    auto& st = processor.getState();
     if (e.mods.isRightButtonDown())
     {
-        const bool curHold = nbundle::dsp::loadBool(processor.getState(), NStageFX::params::kPadHold, false);
-        nbundle::dsp::setParamPlain(processor.getState(), NStageFX::params::kPadHold, curHold ? 0.0f : 1.0f);
+        const bool curHold = nbundle::dsp::loadBool(st, NStageFX::params::kPadHold, false);
+        nbundle::dsp::setParamPlain(st, NStageFX::params::kPadHold, curHold ? 0.0f : 1.0f);
         setPosFromMouse(static_cast<float>(e.x));
         return;
     }
     dragging = true;
+    if (auto* p = st.getParameter(NStageFX::params::kPadPos))    p->beginChangeGesture();
+    if (auto* p = st.getParameter(NStageFX::params::kPadActive)) p->beginChangeGesture();
     setPosFromMouse(static_cast<float>(e.x));
-    nbundle::dsp::setParamPlain(processor.getState(), NStageFX::params::kPadActive, 1.0f);
+    nbundle::dsp::setParamPlain(st, NStageFX::params::kPadActive, 1.0f);
     isActive = true;
     repaint();
 }
@@ -285,8 +284,11 @@ void PadTouchStrip::mouseUp(const juce::MouseEvent&)
 {
     if (!dragging) return;
     dragging = false;
-    nbundle::dsp::setParamPlain(processor.getState(), NStageFX::params::kPadActive, 0.0f);
-    isActive = nbundle::dsp::loadBool(processor.getState(), NStageFX::params::kPadHold, false);
+    auto& st = processor.getState();
+    nbundle::dsp::setParamPlain(st, NStageFX::params::kPadActive, 0.0f);
+    if (auto* p = st.getParameter(NStageFX::params::kPadActive)) p->endChangeGesture();
+    if (auto* p = st.getParameter(NStageFX::params::kPadPos))    p->endChangeGesture();
+    isActive = nbundle::dsp::loadBool(st, NStageFX::params::kPadHold, false);
     repaint();
 }
 
@@ -363,14 +365,16 @@ void ExitLeverComponent::updateState(bool active, float prog, int modeIdx)
 
 void ExitLeverComponent::mouseDown(const juce::MouseEvent& e)
 {
+    auto& st = processor.getState();
     if (e.mods.isRightButtonDown())
     {
-        const bool cur = nbundle::dsp::loadBool(processor.getState(), NStageFX::params::kExitTrigger, false);
-        nbundle::dsp::setParamPlain(processor.getState(), NStageFX::params::kExitTrigger, cur ? 0.0f : 1.0f);
+        const bool cur = nbundle::dsp::loadBool(st, NStageFX::params::kExitTrigger, false);
+        nbundle::dsp::setParamPlain(st, NStageFX::params::kExitTrigger, cur ? 0.0f : 1.0f);
         return;
     }
     mouseHeld = true;
-    nbundle::dsp::setParamPlain(processor.getState(), NStageFX::params::kExitTrigger, 1.0f);
+    if (auto* p = st.getParameter(NStageFX::params::kExitTrigger)) p->beginChangeGesture();
+    nbundle::dsp::setParamPlain(st, NStageFX::params::kExitTrigger, 1.0f);
     isActive = true;
     repaint();
 }
@@ -379,7 +383,9 @@ void ExitLeverComponent::mouseUp(const juce::MouseEvent&)
 {
     if (!mouseHeld) return;
     mouseHeld = false;
-    nbundle::dsp::setParamPlain(processor.getState(), NStageFX::params::kExitTrigger, 0.0f);
+    auto& st = processor.getState();
+    nbundle::dsp::setParamPlain(st, NStageFX::params::kExitTrigger, 0.0f);
+    if (auto* p = st.getParameter(NStageFX::params::kExitTrigger)) p->endChangeGesture();
     isActive = false;
     repaint();
 }
@@ -527,8 +533,8 @@ NStageFXAudioProcessorEditor::NStageFXAudioProcessorEditor(NStageFXAudioProcesso
     addAndMakeVisible(monoSubBtn);
 
     nbundle::configureRotary(inputGainSlider,  "eab354", true,  0.0);
-    nbundle::configureRotary(fxDuckSlider,     "f0a038", false, 25.0);
-    nbundle::configureRotary(buildWidthSlider, "42b8d4", false, 35.0);
+    nbundle::configureRotary(fxDuckSlider,     "eab354", false, 25.0);
+    nbundle::configureRotary(buildWidthSlider, "4ea8e8", false, 35.0);
     nbundle::configureRotary(mixSlider,        "eab354", false, 100.0);
     nbundle::configureRotary(outputGainSlider, "eab354", true,  0.0);
     nbundle::configureRotary(manualBpmSlider,  "4ea8e8", false, 128.0);
@@ -540,7 +546,7 @@ NStageFXAudioProcessorEditor::NStageFXAudioProcessorEditor(NStageFXAudioProcesso
     addAndMakeVisible(manualBpmSlider);
 
     // Card 1: Band FX
-    styleButton(bandOnBtn, "42c288", false);
+    styleButton(bandOnBtn, "eab354", false);
     addAndMakeVisible(bandOnBtn);
 
     for (int i = 0; i < NStageFX::params::kBandModeCount; ++i)
@@ -559,15 +565,15 @@ NStageFXAudioProcessorEditor::NStageFXAudioProcessorEditor(NStageFXAudioProcesso
     nbundle::configureRotary(bandLowSlider,  "e87b4a", true,  0.0);
     nbundle::configureRotary(bandMidSlider,  "eab354", true,  0.0);
     nbundle::configureRotary(bandHighSlider, "4ea8e8", true,  0.0);
-    nbundle::configureRotary(bandSubSlider,  "c78cff", false, 50.0);
+    nbundle::configureRotary(bandSubSlider,  "eab354", false, 50.0);
     addAndMakeVisible(bandLowSlider);
     addAndMakeVisible(bandMidSlider);
     addAndMakeVisible(bandHighSlider);
     addAndMakeVisible(bandSubSlider);
 
     // Card 2: Macro FX + Freeze + Auto-Build Ramp
-    styleButton(macroOnBtn, "42c288", false);
-    styleButton(macroFreezeBtn, "42b8d4", false);
+    styleButton(macroOnBtn, "eab354", false);
+    styleButton(macroFreezeBtn, "4ea8e8", false);
     addAndMakeVisible(macroOnBtn);
     addAndMakeVisible(macroFreezeBtn);
 
@@ -575,7 +581,7 @@ NStageFXAudioProcessorEditor::NStageFXAudioProcessorEditor(NStageFXAudioProcesso
     {
         auto& btn = macroModeBtns[static_cast<size_t>(i)];
         btn.setButtonText(NStageFX::params::kMacroModeNames[static_cast<size_t>(i)]);
-        styleButton(btn, i < 5 ? "42c288" : "4ea8e8", false);
+        styleButton(btn, i < 5 ? "eab354" : "4ea8e8", false);
         btn.onClick = [this, i]
         {
             nbundle::dsp::setParamPlain(processor.getState(), NStageFX::params::kMacroMode, static_cast<float>(i));
@@ -585,13 +591,14 @@ NStageFXAudioProcessorEditor::NStageFXAudioProcessorEditor(NStageFXAudioProcesso
     }
 
     nbundle::configureRotary(macroAmountSlider, "eab354", false, 0.0);
-    nbundle::configureRotary(macroSub1Slider,   "42c288", false, 50.0);
+    macroAmountSlider.getProperties().set("hero", true);
+    nbundle::configureRotary(macroSub1Slider,   "eab354", false, 50.0);
     nbundle::configureRotary(macroSub2Slider,   "4ea8e8", false, 50.0);
     addAndMakeVisible(macroAmountSlider);
     addAndMakeVisible(macroSub1Slider);
     addAndMakeVisible(macroSub2Slider);
 
-    styleButton(rampTriggerBtn, "42c288", true);
+    styleButton(rampTriggerBtn, "eab354", true);
     styleButton(rampAutoDropBtn, "e05252", false);
     styleButton(rampPadRollBtn, "eab354", false);
     addAndMakeVisible(rampTriggerBtn);
@@ -602,7 +609,7 @@ NStageFXAudioProcessorEditor::NStageFXAudioProcessorEditor(NStageFXAudioProcesso
     {
         auto& btn = rampBarsBtns[static_cast<size_t>(i)];
         btn.setButtonText(NStageFX::params::kRampBarsNames[static_cast<size_t>(i)]);
-        styleButton(btn, "42c288", false);
+        styleButton(btn, "eab354", false);
         btn.onClick = [this, i]
         {
             nbundle::dsp::setParamPlain(processor.getState(), NStageFX::params::kRampBars, static_cast<float>(i));
@@ -614,7 +621,7 @@ NStageFXAudioProcessorEditor::NStageFXAudioProcessorEditor(NStageFXAudioProcesso
     {
         auto& btn = rampCurveBtns[static_cast<size_t>(i)];
         btn.setButtonText(NStageFX::params::kRampCurveNames[static_cast<size_t>(i)]);
-        styleButton(btn, "4ea8e8", false);
+        styleButton(btn, "eab354", false);
         btn.onClick = [this, i]
         {
             nbundle::dsp::setParamPlain(processor.getState(), NStageFX::params::kRampCurve, static_cast<float>(i));
@@ -665,9 +672,9 @@ NStageFXAudioProcessorEditor::NStageFXAudioProcessorEditor(NStageFXAudioProcesso
         const int slot = nbundle::dsp::loadInt(processor.getState(), NStageFX::params::kPadSlot, 0);
         if (slot >= 0 && slot < 4)
             processor.clearCustomSampleSlot(slot);
-        repaint();
+        repaint(padCard);
     };
-    styleButton(padRoutingBtn, "42b8d4", false);
+    styleButton(padRoutingBtn, "eab354", false);
     padRoutingBtn.onClick = [this]
     {
         const int cur = nbundle::dsp::loadInt(processor.getState(), NStageFX::params::kPadRouting, 0);
@@ -681,14 +688,22 @@ NStageFXAudioProcessorEditor::NStageFXAudioProcessorEditor(NStageFXAudioProcesso
     padTouchStrip = std::make_unique<PadTouchStrip>(processor);
     addAndMakeVisible(*padTouchStrip);
 
-    nbundle::configureRotary(padPitchSlider, "c78cff", true,  0.0);
-    nbundle::configureRotary(padDecaySlider, "42c288", false, 100.0);
+    nbundle::configureRotary(padPitchSlider, "eab354", true,  0.0);
+    nbundle::configureRotary(padDecaySlider, "eab354", false, 100.0);
     nbundle::configureRotary(padToneSlider,  "4ea8e8", true,  0.0);
     nbundle::configureRotary(padLevelSlider, "eab354", false, 80.0);
     addAndMakeVisible(padPitchSlider);
     addAndMakeVisible(padDecaySlider);
     addAndMakeVisible(padToneSlider);
     addAndMakeVisible(padLevelSlider);
+
+    for (auto* s : { &inputGainSlider, &fxDuckSlider, &buildWidthSlider, &mixSlider, &outputGainSlider, &manualBpmSlider,
+                     &bandLowSlider, &bandMidSlider, &bandHighSlider, &bandSubSlider,
+                     &macroAmountSlider, &macroSub1Slider, &macroSub2Slider, &exitTimeSlider,
+                     &padPitchSlider, &padDecaySlider, &padToneSlider, &padLevelSlider })
+    {
+        s->onValueChange = [this] { repaint(); };
+    }
 
     styleButton(padHoldBtn,    "eab354", false);
     styleButton(padOverdubBtn, "e87b4a", false);
@@ -933,18 +948,21 @@ void NStageFXAudioProcessorEditor::savePresetDialog()
 {
     auto dir = getUserPresetDir();
     fileChooser = std::make_unique<juce::FileChooser>("Save nStageFX Preset", dir, "*.xml");
+    juce::Component::SafePointer<NStageFXAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-                             [this](const juce::FileChooser& fc)
+                             [safeThis](const juce::FileChooser& fc)
                              {
+                                 if (safeThis == nullptr)
+                                     return;
                                  auto f = fc.getResult();
                                  if (f != juce::File())
                                  {
                                      if (!f.hasFileExtension(".xml"))
                                          f = f.withFileExtension(".xml");
-                                     if (processor.savePresetToFile(f))
+                                     if (safeThis->processor.savePresetToFile(f))
                                      {
-                                         currentUserPresetPath = f.getFullPathName();
-                                         updatePresetDisplay();
+                                         safeThis->currentUserPresetPath = f.getFullPathName();
+                                         safeThis->updatePresetDisplay();
                                      }
                                  }
                              });
@@ -958,14 +976,17 @@ void NStageFXAudioProcessorEditor::loadCustomSampleDialog()
     fileChooser = std::make_unique<juce::FileChooser>("Load Custom Audio Sample for Pad Slot",
                                                       juce::File::getSpecialLocation(juce::File::userMusicDirectory),
                                                       "*.wav;*.aiff;*.aif;*.flac;*.mp3;*.ogg");
+    juce::Component::SafePointer<NStageFXAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                             [this, slot](const juce::FileChooser& fc)
+                             [safeThis, slot](const juce::FileChooser& fc)
                              {
+                                 if (safeThis == nullptr)
+                                     return;
                                  auto f = fc.getResult();
                                  if (f.existsAsFile())
                                  {
-                                     processor.loadCustomSampleFromFile(slot, f);
-                                     repaint();
+                                     safeThis->processor.loadCustomSampleFromFile(slot, f);
+                                     safeThis->repaint(safeThis->padCard);
                                  }
                              });
 }
@@ -1041,37 +1062,25 @@ void NStageFXAudioProcessorEditor::refreshControlStates()
     manualBpmSlider.setEnabled(!syncOn);
 
     const bool isDrumSlot = (padSlot < 4);
+    const bool hasCustom = isDrumSlot && processor.getDsp().hasCustomSample(padSlot);
     loadSampleBtn.setEnabled(isDrumSlot);
-    resetSampleBtn.setEnabled(isDrumSlot && processor.getDsp().hasCustomSample(padSlot));
+    resetSampleBtn.setEnabled(hasCustom);
 
-    repaint();
+    if (macroMode != lastMacroMode)
+    {
+        lastMacroMode = macroMode;
+        repaint(macroCard);
+    }
+    if (padSlot != lastPadSlot || hasCustom != lastHasCustomSample)
+    {
+        lastPadSlot = padSlot;
+        lastHasCustomSample = hasCustom;
+        repaint(padCard);
+    }
 }
 
 void NStageFXAudioProcessorEditor::timerCallback()
 {
-    processor.tickSnapshotMorph();
-
-    // Handle MIDI-triggered Snapshots & Freeze toggle
-    const int midiSnap = processor.getDsp().consumePendingMidiSnapshot();
-    if (midiSnap >= 0 && midiSnap < NStageFXAudioProcessor::kNumSnapshots)
-        processor.recallSnapshot(midiSnap);
-
-    if (processor.getDsp().consumePendingMidiFreezeToggle())
-    {
-        const bool cur = nbundle::dsp::loadBool(processor.getState(), NStageFX::params::kMacroFreeze, false);
-        nbundle::dsp::setParamPlain(processor.getState(), NStageFX::params::kMacroFreeze, cur ? 0.0f : 1.0f);
-    }
-
-    if (processor.getDsp().consumePendingRampComplete())
-        nbundle::dsp::setParamPlain(processor.getState(), NStageFX::params::kRampTrigger, 0.0f);
-
-    if (processor.getDsp().consumePendingAutoReset())
-    {
-        nbundle::dsp::setParamPlain(processor.getState(), NStageFX::params::kMacroAmount, 0.0f);
-        nbundle::dsp::setParamPlain(processor.getState(), NStageFX::params::kPadHold, 0.0f);
-        nbundle::dsp::setParamPlain(processor.getState(), NStageFX::params::kPadActive, 0.0f);
-    }
-
     currentMeters = processor.getDsp().getMeters();
     if (oledDisplay)
         oledDisplay->updateData(currentMeters);
@@ -1255,10 +1264,10 @@ void NStageFXAudioProcessorEditor::paint(juce::Graphics& g)
 
     drawBrandBadge(g, { 14, 6, 124, 36 }, "nStageFX", "PERFORMANCE MULTI-FX");
 
-    // Draw Module Cards
+    // Draw Module Cards (Obsidian & Champagne Gold discipline)
     nbundle::drawCard(g, upperGlobalCard, "MASTER / DUCK", kGold);
-    nbundle::drawCard(g, bandCard,  "BAND FX  |  3-BAND ISOLATOR", kCoral);
-    nbundle::drawCard(g, macroCard, "MACRO FX  |  BUILD-UP / BREAK-DOWN", kEmerald);
+    nbundle::drawCard(g, bandCard,  "BAND FX  |  3-BAND ISOLATOR", kGold);
+    nbundle::drawCard(g, macroCard, "MACRO FX  |  BUILD-UP / BREAK-DOWN", kGold);
     nbundle::drawCard(g, exitCard,  "EXIT FX  |  BAIL-OUT", kRedAlert);
     nbundle::drawCard(g, padCard,   "PAD ROLL  |  SAMPLER & LIVE OVERDUB", dragHoveringPad ? kGoldBright : kGold);
 

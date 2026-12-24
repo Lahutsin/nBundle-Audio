@@ -64,7 +64,7 @@ float VerbOledDisplay::dbToY(float db, juce::Rectangle<float> plot, float minDb,
     return plot.getBottom() - norm * plot.getHeight();
 }
 
-juce::Point<float> VerbOledDisplay::getHandlePosition(EqHandle handle, juce::Rectangle<float> plot) const noexcept
+void VerbOledDisplay::ensureResponseModelCurrent() const noexcept
 {
     auto& state = processor.getState();
     const float dampHz      = getParamPlain(state, NVerb::params::dampFreq, 6800.0f);
@@ -74,18 +74,37 @@ juce::Point<float> VerbOledDisplay::getHandlePosition(EqHandle handle, juce::Rec
     const float highShelfDb = getParamPlain(state, NVerb::params::highShelfDb, 0.0f);
     const float sr          = static_cast<float>(processor.getActiveSampleRate());
 
+    if (std::abs(hpfHz - cachedHpfHz) > 0.05f
+        || std::abs(lpfHz - cachedLpfHz) > 0.05f
+        || std::abs(lowShelfDb - cachedLowShelfDb) > 0.01f
+        || std::abs(highShelfDb - cachedHighShelfDb) > 0.01f
+        || std::abs(dampHz - cachedDampHz) > 0.05f
+        || std::abs(sr - cachedSr) > 1.0f)
+    {
+        cachedResponseModel.configure(hpfHz, lpfHz, lowShelfDb, highShelfDb, dampHz, sr);
+        cachedHpfHz = hpfHz;
+        cachedLpfHz = lpfHz;
+        cachedLowShelfDb = lowShelfDb;
+        cachedHighShelfDb = highShelfDb;
+        cachedDampHz = dampHz;
+        cachedSr = sr;
+    }
+}
+
+juce::Point<float> VerbOledDisplay::getHandlePosition(EqHandle handle, juce::Rectangle<float> plot) const noexcept
+{
+    ensureResponseModelCurrent();
     float fHz = 1000.0f;
     switch (handle)
     {
-        case kHandleHpf:       fHz = hpfHz; break;
+        case kHandleHpf:       fHz = cachedHpfHz; break;
         case kHandleLowShelf:  fHz = static_cast<float>(NVerb::Processor::kLowShelfHz); break;
         case kHandleHighShelf: fHz = static_cast<float>(NVerb::Processor::kHighShelfHz); break;
-        case kHandleLpf:       fHz = lpfHz; break;
+        case kHandleLpf:       fHz = cachedLpfHz; break;
         default: break;
     }
 
-    const float respDb = NVerb::Processor::computeTailResponseDb(
-        fHz, hpfHz, lpfHz, lowShelfDb, highShelfDb, dampHz, sr);
+    const float respDb = cachedResponseModel.evaluateDb(fHz);
     return { freqToX(fHz, plot), dbToY(respDb, plot, kEqMinDb, kEqMaxDb) };
 }
 
@@ -257,29 +276,21 @@ void VerbOledDisplay::paint(juce::Graphics& g)
     const auto bounds = getLocalBounds().toFloat().reduced(0.5f);
 
     // Recessed OLED well
-    g.setGradientFill(juce::ColourGradient(kSurfaceWell.darker(0.20f), bounds.getX(), bounds.getY(),
-                                           kSurfaceWell.brighter(0.04f), bounds.getX(), bounds.getBottom(), false));
-    g.fillRoundedRectangle(bounds, 7.0f);
+    drawOledFrame(g, bounds, kGold, 7.0f);
 
-    g.setColour(juce::Colours::black.withAlpha(0.50f));
-    g.drawHorizontalLine(juce::roundToInt(bounds.getY() + 1.0f), bounds.getX() + 6.0f, bounds.getRight() - 6.0f);
-
-    g.setColour(kCardBorder.brighter(0.12f));
-    g.drawRoundedRectangle(bounds, 7.0f, 1.0f);
-
+    ensureResponseModelCurrent();
     auto& state = processor.getState();
     const int   modeIdx     = juce::jlimit(0, NVerb::params::kModeCount - 1,
                                            static_cast<int>(std::lround(getParamPlain(state, NVerb::params::mode, 1.0f))));
     const float decaySec    = getParamPlain(state, NVerb::params::decay, 2.4f);
     const float preDelay    = getParamPlain(state, NVerb::params::preDelay, 22.0f);
     const bool  preSync     = getParamPlain(state, NVerb::params::preDelaySync, 0.0f) >= 0.5f;
-    const float dampHz      = getParamPlain(state, NVerb::params::dampFreq, 6800.0f);
-    const float hpfHz       = getParamPlain(state, NVerb::params::hpfFreq, 85.0f);
-    const float lpfHz       = getParamPlain(state, NVerb::params::lpfFreq, 12500.0f);
-    const float lowShelfDb  = getParamPlain(state, NVerb::params::lowShelfDb, 0.0f);
-    const float highShelfDb = getParamPlain(state, NVerb::params::highShelfDb, 0.0f);
+    const float dampHz      = cachedDampHz;
+    const float hpfHz       = cachedHpfHz;
+    const float lpfHz       = cachedLpfHz;
+    const float lowShelfDb  = cachedLowShelfDb;
+    const float highShelfDb = cachedHighShelfDb;
     const bool  isFrozen    = getParamPlain(state, NVerb::params::freeze, 0.0f) >= 0.5f;
-    const float sr          = static_cast<float>(processor.getActiveSampleRate());
 
     const auto plot = getPlotArea();
 
@@ -401,21 +412,18 @@ void VerbOledDisplay::paint(juce::Graphics& g)
         {
             const float norm = static_cast<float>(i) / static_cast<float>(kSteps);
             const float freq = 20.0f * std::pow(1000.0f, norm); // 20 Hz .. 20 kHz
-            const float respDb = NVerb::Processor::computeTailResponseDb(
-                freq, hpfHz, lpfHz, lowShelfDb, highShelfDb, dampHz, sr);
+            const float respDb = cachedResponseModel.evaluateDb(freq);
             const float x = plot.getX() + norm * plot.getWidth();
             const float y = dbToY(respDb, plot, eqMinDb, eqMaxDb);
             if (i == 0) eqPath.startNewSubPath(x, y);
             else        eqPath.lineTo(x, y);
         }
-        g.setColour(kSky.withAlpha(0.92f));
-        g.strokePath(eqPath, juce::PathStrokeType(1.9f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        drawGlowingPath(g, eqPath, kSky.withAlpha(0.94f), 1.9f, 0.22f);
 
         // Passive damping contour reference marker
         {
             const float mx = freqToX(dampHz, plot);
-            const float respDb = NVerb::Processor::computeTailResponseDb(
-                dampHz, hpfHz, lpfHz, lowShelfDb, highShelfDb, dampHz, sr);
+            const float respDb = cachedResponseModel.evaluateDb(dampHz);
             const float my = dbToY(respDb, plot, eqMinDb, eqMaxDb);
             g.setColour(kCoral.withAlpha(0.35f));
             const float dash[2] = { 3.0f, 3.0f };
@@ -430,8 +438,7 @@ void VerbOledDisplay::paint(juce::Graphics& g)
         auto drawEqNode = [&](EqHandle handle, float fHz, juce::Colour col, const juce::String& tag, const juce::String& valText, bool drawVerticalGuide)
         {
             const float mx = freqToX(fHz, plot);
-            const float respDb = NVerb::Processor::computeTailResponseDb(
-                fHz, hpfHz, lpfHz, lowShelfDb, highShelfDb, dampHz, sr);
+            const float respDb = cachedResponseModel.evaluateDb(fHz);
             const float my = dbToY(respDb, plot, eqMinDb, eqMaxDb);
 
             const bool isActive = (activeHandle == handle);
@@ -499,7 +506,7 @@ void VerbOledDisplay::paint(juce::Graphics& g)
 
     // Header telemetry bar inside OLED
     const auto headerArea = bounds.reduced(12.0f, 6.0f).removeFromTop(16.0f);
-    g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
+    g.setFont(makeMonoFont(9.5f, true));
     g.setColour(kGold);
     const juce::String modeStr = NVerb::params::kModeNames[static_cast<size_t>(modeIdx)];
     const juce::String pdStr = preSync
@@ -871,16 +878,19 @@ void NVerbAudioProcessorEditor::savePresetDialog()
         getUserPresetDir().getChildFile(processor.getCurrentPresetName() + ".nverbpreset"),
         "*.nverbpreset;*.xml");
 
+    juce::Component::SafePointer<NVerbAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-                             [this](const juce::FileChooser& fc)
+                             [safeThis](const juce::FileChooser& fc)
                              {
+                                 if (safeThis == nullptr)
+                                     return;
                                  const auto file = fc.getResult();
                                  if (file != juce::File{})
                                  {
-                                     if (processor.savePresetToFile(file))
+                                     if (safeThis->processor.savePresetToFile(file))
                                      {
-                                         currentUserPresetPath = file.getFullPathName();
-                                         updatePresetDisplay();
+                                         safeThis->currentUserPresetPath = file.getFullPathName();
+                                         safeThis->updatePresetDisplay();
                                      }
                                  }
                              });
@@ -914,7 +924,41 @@ void NVerbAudioProcessorEditor::timerCallback()
         oledDisplay->updateData(currentMeters);
     meterBridge.setMeters(currentMeters);
     refreshControlStates();
-    repaint();
+
+    // Only repaint knob readout cards when a displayed parameter value or toggle actually changed
+    uint64_t hash = 14695981039346656037ULL;
+    auto mixVal = [&](double v) {
+        const auto bits = static_cast<uint64_t>(std::llround(v * 1000.0));
+        hash ^= bits;
+        hash *= 1099511628211ULL;
+    };
+    mixVal(decaySlider.getValue());
+    mixVal(preDelaySlider.getValue());
+    mixVal(preDelaySyncBtn.getToggleState() ? 1.0 : 0.0);
+    mixVal(sizeSlider.getValue());
+    mixVal(diffusionSlider.getValue());
+    mixVal(dampFreqSlider.getValue());
+    mixVal(erLevelSlider.getValue());
+    mixVal(bassMultSlider.getValue());
+    mixVal(highMultSlider.getValue());
+    mixVal(modRateSlider.getValue());
+    mixVal(modDepthSlider.getValue());
+    mixVal(duckAmountSlider.getValue());
+    mixVal(duckReleaseSlider.getValue());
+    mixVal(hpfFreqSlider.getValue());
+    mixVal(lpfFreqSlider.getValue());
+    mixVal(lowShelfSlider.getValue());
+    mixVal(highShelfSlider.getValue());
+    mixVal(widthSlider.getValue());
+    mixVal(outputGainSlider.getValue());
+    mixVal(mixSlider.getValue());
+    mixVal(killDryBtn.getToggleState() ? 1.0 : 0.0);
+
+    if (hash != lastReadoutHash)
+    {
+        lastReadoutHash = hash;
+        repaint(0, spaceCardBounds.getY(), kBaseWidth, kBaseHeight - spaceCardBounds.getY());
+    }
 }
 
 juce::String NVerbAudioProcessorEditor::fmtSec(double sec)

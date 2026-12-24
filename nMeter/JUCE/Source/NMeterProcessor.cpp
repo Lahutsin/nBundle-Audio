@@ -46,7 +46,7 @@ float computeLraFromHistogram(const std::array<uint32_t, N>& counts,
 
     const double ungatedEnergy = totalEnergy / static_cast<double>(totalBlocks);
     const float relGateLufs = energyToLufs(ungatedEnergy) - 20.0f;
-    const int startBin = std::clamp(static_cast<int>(std::floor((relGateLufs + 70.0f) * 10.0f)),
+    const int startBin = std::clamp(static_cast<int>(std::ceil((relGateLufs + 70.0f) * 10.0f)),
                                     0, static_cast<int>(N) - 1);
 
     uint64_t gatedCount = 0;
@@ -96,9 +96,16 @@ Processor::Processor()
     smoothSideSpecDb.fill(-96.0f);
 }
 
+Processor::~Processor()
+{
+    refLoadGeneration.fetch_add(1, std::memory_order_acq_rel);
+    refLoadPool.removeAllJobs(true, 4000);
+}
+
 void Processor::prepare(const juce::dsp::ProcessSpec& spec)
 {
-    sampleRate = std::max(8000.0, spec.sampleRate);
+    const double newSr = std::max(8000.0, spec.sampleRate);
+    sampleRate = newSr;
     samplesPer100ms = std::max(64, static_cast<int>(std::lround(sampleRate * 0.1)));
 
     kwLiveL.prepare(sampleRate);
@@ -111,11 +118,22 @@ void Processor::prepare(const juce::dsp::ProcessSpec& spec)
     crossoverL.setCrossovers(sampleRate, 200.0, 3000.0);
     crossoverR.setCrossovers(sampleRate, 200.0, 3000.0);
 
+    smPower.reset(sampleRate, 0.010);
+    for (auto& sm : smAuditionGain)
+        sm.reset(sampleRate, 0.010);
+
     rmsCoeff     = std::exp(-1.0 / (0.300 * sampleRate));
     corrCoeff    = std::exp(-1.0 / (0.150 * sampleRate));
     tpDecayCoeff = std::exp(-1.0 / (0.450 * sampleRate));
 
     reset();
+
+    // If a reference track is already loaded at a different sample rate, resample it off-thread
+    if (const ReferenceTrack* curRef = activeRefTrack.load(std::memory_order_acquire))
+    {
+        if (std::abs(curRef->sampleRate - sampleRate) > 1.0)
+            resampleCurrentRefForSampleRateAsync(sampleRate);
+    }
 }
 
 void Processor::reset()
@@ -128,6 +146,7 @@ void Processor::reset()
     kwRefMonR.reset();
     crossoverL.reset();
     crossoverR.reset();
+    firstBlockAfterReset = true;
 
     blockSampleCount = 0;
     liveBlockSumSq = 0.0;
@@ -253,6 +272,15 @@ void Processor::setRefLoopB(float normPos) noexcept
     refLoopStartNorm.store(a, std::memory_order_relaxed);
     refLoopEndNorm.store(b, std::memory_order_relaxed);
     refLoopRegionActive.store(true, std::memory_order_release);
+}
+
+void Processor::setRefLoopRegion(float startNorm, float endNorm, bool active) noexcept
+{
+    const float a = std::clamp(startNorm, 0.0f, 0.99f);
+    const float b = std::clamp(endNorm, std::min(1.0f, a + 0.01f), 1.0f);
+    refLoopStartNorm.store(a, std::memory_order_relaxed);
+    refLoopEndNorm.store(b, std::memory_order_relaxed);
+    refLoopRegionActive.store(active && (b > a + 0.005f), std::memory_order_release);
 }
 
 void Processor::clearRefLoopRegion() noexcept
@@ -437,6 +465,25 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     const double totalRefGainTarget = nbundle::dsp::dbToLin(static_cast<double>(refGainDb) + matchDeltaDb);
     const double matchSmoothCoeff = std::exp(-1.0 / (0.080 * sampleRate));
 
+    const float pwrTarget = powerOn ? 1.0f : 0.0f;
+    if (firstBlockAfterReset)
+    {
+        firstBlockAfterReset = false;
+        smPower.setCurrentAndTargetValue(pwrTarget);
+        for (int b = 0; b < NMeter::params::kAuditionBandCount; ++b)
+            smAuditionGain[static_cast<size_t>(b)].setCurrentAndTargetValue(b == auditionBand ? 1.0f : 0.0f);
+    }
+    else
+    {
+        smPower.setTargetValue(pwrTarget);
+        for (int b = 0; b < NMeter::params::kAuditionBandCount; ++b)
+            smAuditionGain[static_cast<size_t>(b)].setTargetValue(b == auditionBand ? 1.0f : 0.0f);
+    }
+    bool auditionSmoothing = false;
+    for (const auto& sm : smAuditionGain)
+        if (sm.isSmoothing())
+            auditionSmoothing = true;
+
     float* chL = buffer.getWritePointer(0);
     float* chR = (numChannels > 1) ? buffer.getWritePointer(1) : nullptr;
 
@@ -474,7 +521,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                 }
                 else if (refPlayhead >= ref->numSamples)
                 {
-                    refPlayhead = ref->numSamples - 1;
+                    // Stop cleanly at EOF (output 0.0f instead of holding final sample as DC offset)
+                    refPlayhead = ref->numSamples;
                 }
             }
         }
@@ -590,11 +638,11 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             const double mEnergyLive = (mCount > 0) ? (mSumLive / static_cast<double>(mCount)) : 0.0;
             liveMomLufs = energyToLufs(mEnergyLive);
 
-            // Live Short-Term (3.0 s = 30 blocks)
+            // Live Short-Term (3.0 s = 30 blocks: always divide by full 3.0s window per EBU Tech 3341)
             double sSumLive = 0.0;
             for (int k = 0; k < liveBlocksFilled; ++k)
                 sSumLive += liveBlockEnergy[static_cast<size_t>(k)];
-            const double sEnergyLive = (liveBlocksFilled > 0) ? (sSumLive / static_cast<double>(liveBlocksFilled)) : 0.0;
+            const double sEnergyLive = sSumLive / static_cast<double>(kShortTermBlocks);
             liveStLufs = energyToLufs(sEnergyLive);
 
             // Live BS.1770-4 Integrated + EBU R128 LRA: ONLY accumulate when monitoring live mix (never polluted by REF)
@@ -610,7 +658,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
 
                     const double ungatedEnergy = histTotalEnergy / static_cast<double>(histTotalBlocks);
                     const float relGateLufs = energyToLufs(ungatedEnergy) - 10.0f;
-                    const int startBin = std::clamp(static_cast<int>(std::floor((relGateLufs + 70.0f) * 10.0f)), 0, kHistBins - 1);
+                    // Use ceil so blocks strictly below -10.0 LU relative gate are excluded
+                    const int startBin = std::clamp(static_cast<int>(std::ceil((relGateLufs + 70.0f) * 10.0f)), 0, kHistBins - 1);
 
                     uint64_t gatedCount = 0;
                     double gatedEnergy = 0.0;
@@ -655,8 +704,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                     sSumRefRaw += refRawBlockEnergy[static_cast<size_t>(idx)];
                     sSumRefMon += refMonBlockEnergy[static_cast<size_t>(idx)];
                 }
-                refRawStLufs = energyToLufs(sSumRefRaw / static_cast<double>(refBlocksFilled));
-                refMonStLufs = energyToLufs(sSumRefMon / static_cast<double>(refBlocksFilled));
+                refRawStLufs = energyToLufs(sSumRefRaw / static_cast<double>(kShortTermBlocks));
+                refMonStLufs = energyToLufs(sSumRefMon / static_cast<double>(kShortTermBlocks));
             }
 
             // Push 100 ms history point for OLED Loudness/TP History view
@@ -707,38 +756,46 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         scopeRingR[scopeW & (kScopeRingSize - 1)] = srcR;
         ++scopeW;
 
-        // Monitor Audition Band processing (applied to output when power is on)
-        float outL = srcL;
-        float outR = srcR;
-        if (powerOn && auditionBand != 0)
+        // Keep LR4 3-band crossover continuously warm & crossfade auditionBand / powerOn cleanly
+        double loL = 0.0, miL = 0.0, hiL = 0.0;
+        double loR = 0.0, miR = 0.0, hiR = 0.0;
+        crossoverL.process(dL, loL, miL, hiL);
+        crossoverR.process(dR, loR, miR, hiR);
+
+        const float monoS = 0.5f * (srcL + srcR);
+        const float sideS = 0.5f * (srcL - srcR);
+        const float pwr = smPower.getNextValue();
+
+        float audL = srcL;
+        float audR = srcR;
+        if (!auditionSmoothing)
         {
-            if (auditionBand >= 1 && auditionBand <= 3)
+            switch (auditionBand)
             {
-                double loL, miL, hiL, loR, miR, hiR;
-                crossoverL.process(dL, loL, miL, hiL);
-                crossoverR.process(dR, loR, miR, hiR);
-                if (auditionBand == 1)      { outL = static_cast<float>(loL); outR = static_cast<float>(loR); }
-                else if (auditionBand == 2) { outL = static_cast<float>(miL); outR = static_cast<float>(miR); }
-                else                        { outL = static_cast<float>(hiL); outR = static_cast<float>(hiR); }
-            }
-            else if (auditionBand == 4) // MONO
-            {
-                const float m = 0.5f * (srcL + srcR);
-                outL = m;
-                outR = m;
-            }
-            else if (auditionBand == 5) // SIDE
-            {
-                const float s = 0.5f * (srcL - srcR);
-                outL = s;
-                outR = -s;
+                case 1: audL = static_cast<float>(loL); audR = static_cast<float>(loR); break;
+                case 2: audL = static_cast<float>(miL); audR = static_cast<float>(miR); break;
+                case 3: audL = static_cast<float>(hiL); audR = static_cast<float>(hiR); break;
+                case 4: audL = monoS; audR = monoS; break;
+                case 5: audL = sideS; audR = -sideS; break;
+                default: break;
             }
         }
-        else if (!powerOn)
+        else
         {
-            outL = liveL;
-            outR = liveR;
+            const float g0 = smAuditionGain[0].getNextValue();
+            const float g1 = smAuditionGain[1].getNextValue();
+            const float g2 = smAuditionGain[2].getNextValue();
+            const float g3 = smAuditionGain[3].getNextValue();
+            const float g4 = smAuditionGain[4].getNextValue();
+            const float g5 = smAuditionGain[5].getNextValue();
+            audL = g0 * srcL + g1 * static_cast<float>(loL) + g2 * static_cast<float>(miL)
+                 + g3 * static_cast<float>(hiL) + g4 * monoS + g5 * sideS;
+            audR = g0 * srcR + g1 * static_cast<float>(loR) + g2 * static_cast<float>(miR)
+                 + g3 * static_cast<float>(hiR) + g4 * monoS - g5 * sideS;
         }
+
+        const float outL = liveL + pwr * (audL - liveL);
+        const float outR = liveR + pwr * (audR - liveR);
 
         outRmsSqL = rmsCoeff * outRmsSqL + (1.0 - rmsCoeff) * (static_cast<double>(outL) * outL);
         outRmsSqR = rmsCoeff * outRmsSqR + (1.0 - rmsCoeff) * (static_cast<double>(outR) * outR);
@@ -803,7 +860,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         outRefLufs.store(ref->integratedLufs, std::memory_order_relaxed);
         outRefStLufs.store((refBlocksFilled >= 4 && refRawStLufs > -55.0f) ? refRawStLufs : ref->integratedLufs,
                            std::memory_order_relaxed);
-        outRefProgress.store(static_cast<float>(refPlayhead) / static_cast<float>(std::max(1, ref->numSamples)),
+        outRefProgress.store(static_cast<float>(std::min<int64_t>(refPlayhead, ref->numSamples))
+                                 / static_cast<float>(std::max(1, ref->numSamples)),
                              std::memory_order_relaxed);
     }
     else
@@ -1126,7 +1184,9 @@ void Processor::pruneRetiredRefTracks()
 
 bool Processor::loadReferenceBuffer(const juce::String& trackName,
                                     const juce::AudioBuffer<float>& source,
-                                    double sourceSampleRate)
+                                    double sourceSampleRate,
+                                    bool resetLoopRegion,
+                                    const juce::String& filePath)
 {
     if (source.getNumChannels() <= 0 || source.getNumSamples() <= 0)
         return false;
@@ -1155,11 +1215,17 @@ bool Processor::loadReferenceBuffer(const juce::String& trackName,
     }
     else
     {
+        // Pad input buffers with +16 trailing zero samples so LagrangeInterpolator never over-reads heap memory!
+        std::vector<float> padL(static_cast<size_t>(srcN + 16), 0.0f);
+        std::vector<float> padR(static_cast<size_t>(srcN + 16), 0.0f);
+        std::copy(srcL, srcL + srcN, padL.begin());
+        std::copy(srcR, srcR + srcN, padR.begin());
+
         juce::LagrangeInterpolator interpL, interpR;
         interpL.reset();
         interpR.reset();
-        interpL.process(ratio, srcL, track->left.data(), dstN);
-        interpR.process(ratio, srcR, track->right.data(), dstN);
+        interpL.process(ratio, padL.data(), track->left.data(), dstN);
+        interpR.process(ratio, padR.data(), track->right.data(), dstN);
     }
 
     analyzeReferenceTrack(*track);
@@ -1177,9 +1243,11 @@ bool Processor::loadReferenceBuffer(const juce::String& trackName,
         }
         currentOwnedRef = std::move(track);
         refTrackName = trackName;
+        refFilePath = filePath;
     }
 
-    clearRefLoopRegion();
+    if (resetLoopRegion)
+        clearRefLoopRegion();
     refResetRequested.store(true, std::memory_order_release);
     outRefLoaded.store(true, std::memory_order_relaxed);
     outRefLufs.store(rawPtr->integratedLufs, std::memory_order_relaxed);
@@ -1220,11 +1288,104 @@ bool Processor::loadReferenceFile(const juce::File& file, juce::String& errorOut
     juce::AudioBuffer<float> temp(numCh, numSamples);
     reader->read(&temp, 0, numSamples, 0, true, numCh > 1);
 
-    return loadReferenceBuffer(file.getFileName(), temp, reader->sampleRate);
+    return loadReferenceBuffer(file.getFileName(), temp, reader->sampleRate, true, file.getFullPathName());
+}
+
+void Processor::loadReferenceFileAsync(const juce::File& file,
+                                       float preserveLoopStart,
+                                       float preserveLoopEnd,
+                                       bool preserveLoopActive)
+{
+    const uint64_t gen = refLoadGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+    refLoadPool.addJob([this, file, gen, preserveLoopStart, preserveLoopEnd, preserveLoopActive]()
+    {
+        if (refLoadGeneration.load(std::memory_order_acquire) != gen)
+            return;
+        if (!file.existsAsFile())
+            return;
+
+        juce::AudioFormatManager fm;
+        fm.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> reader(fm.createReaderFor(file));
+        if (reader == nullptr)
+            return;
+
+        const int64_t maxSamples = static_cast<int64_t>(reader->sampleRate * 720.0);
+        const int numSamples = static_cast<int>(std::min<int64_t>(reader->lengthInSamples, maxSamples));
+        if (numSamples <= 0)
+            return;
+
+        const int numCh = std::min(2, static_cast<int>(reader->numChannels));
+        juce::AudioBuffer<float> temp(numCh, numSamples);
+        reader->read(&temp, 0, numSamples, 0, true, numCh > 1);
+
+        if (refLoadGeneration.load(std::memory_order_acquire) != gen)
+            return;
+
+        if (loadReferenceBuffer(file.getFileName(), temp, reader->sampleRate, !preserveLoopActive, file.getFullPathName()))
+        {
+            if (preserveLoopActive)
+                setRefLoopRegion(preserveLoopStart, preserveLoopEnd, true);
+        }
+    });
+}
+
+void Processor::resampleCurrentRefForSampleRateAsync(double targetSr)
+{
+    juce::String pathCopy;
+    juce::String nameCopy;
+    std::vector<float> srcLCopy, srcRCopy;
+    double oldSr = 48000.0;
+    {
+        std::lock_guard<std::mutex> lock(refMutex);
+        if (!currentOwnedRef || currentOwnedRef->numSamples <= 0)
+            return;
+        if (std::abs(currentOwnedRef->sampleRate - targetSr) <= 1.0)
+            return;
+        pathCopy = refFilePath;
+        nameCopy = currentOwnedRef->name;
+        oldSr    = currentOwnedRef->sampleRate;
+        if (pathCopy.isEmpty())
+        {
+            srcLCopy = currentOwnedRef->left;
+            srcRCopy = currentOwnedRef->right;
+        }
+    }
+
+    const float ls = refLoopStartNorm.load(std::memory_order_relaxed);
+    const float le = refLoopEndNorm.load(std::memory_order_relaxed);
+    const bool  la = refLoopRegionActive.load(std::memory_order_relaxed);
+
+    if (pathCopy.isNotEmpty() && juce::File(pathCopy).existsAsFile())
+    {
+        loadReferenceFileAsync(juce::File(pathCopy), ls, le, la);
+        return;
+    }
+
+    if (srcLCopy.empty())
+        return;
+
+    const uint64_t gen = refLoadGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+    refLoadPool.addJob([this, gen, nameCopy, oldSr, ls, le, la,
+                        lBuf = std::move(srcLCopy), rBuf = std::move(srcRCopy)]()
+    {
+        if (refLoadGeneration.load(std::memory_order_acquire) != gen)
+            return;
+        const int n = static_cast<int>(lBuf.size());
+        juce::AudioBuffer<float> tmp(2, n);
+        std::copy(lBuf.begin(), lBuf.end(), tmp.getWritePointer(0));
+        std::copy(rBuf.begin(), rBuf.end(), tmp.getWritePointer(1));
+        if (loadReferenceBuffer(nameCopy, tmp, oldSr, !la, {}))
+        {
+            if (la)
+                setRefLoopRegion(ls, le, true);
+        }
+    });
 }
 
 void Processor::clearReferenceTrack()
 {
+    refLoadGeneration.fetch_add(1, std::memory_order_acq_rel);
     {
         std::lock_guard<std::mutex> lock(refMutex);
         activeRefTrack.store(nullptr, std::memory_order_seq_cst);
@@ -1236,6 +1397,7 @@ void Processor::clearReferenceTrack()
             retiredRefTracks.push_back(std::move(ret));
         }
         refTrackName.clear();
+        refFilePath.clear();
     }
     clearRefLoopRegion();
     outRefLoaded.store(false, std::memory_order_relaxed);
@@ -1246,5 +1408,11 @@ juce::String Processor::getReferenceTrackName() const
 {
     std::lock_guard<std::mutex> lock(refMutex);
     return refTrackName;
+}
+
+juce::String Processor::getReferenceFilePath() const
+{
+    std::lock_guard<std::mutex> lock(refMutex);
+    return refFilePath;
 }
 } // namespace NMeter

@@ -22,9 +22,9 @@ double Processor::evalSensitivityDb(double freqHz, double sensLowDb, double sens
     if (std::abs(sensLowDb) < 1.0e-5 && std::abs(sensMidDb) < 1.0e-5 && std::abs(sensHighDb) < 1.0e-5)
         return 0.0;
 
-    static const double kLogLow  = std::log2(params::kSensFreqLowHz);
-    static const double kLogMid  = std::log2(params::kSensFreqMidHz);
-    static const double kLogHigh = std::log2(params::kSensFreqHighHz);
+    constexpr double kLogLow  = 10.550746785383243; // log2(1500.0)
+    constexpr double kLogMid  = 12.287712379549449; // log2(5000.0)
+    constexpr double kLogHigh = 13.425215903200974; // log2(11000.0)
 
     const double lf = std::log2(std::max(20.0, freqHz));
     if (lf <= kLogLow)
@@ -57,6 +57,17 @@ Processor::Processor()
         specHann[static_cast<size_t>(i)] = static_cast<float>(
             0.5 * (1.0 - std::cos(nbundle::dsp::kTwoPi * static_cast<double>(i) / static_cast<double>(kSpecFftSize))));
     }
+    for (int n = 0; n <= kSpecIrHalfLen; ++n)
+    {
+        if (n <= kSpecIrFlatLen)
+            specIrWindow[static_cast<size_t>(n)] = 1.0f;
+        else
+        {
+            const double t = static_cast<double>(n - kSpecIrFlatLen)
+                           / static_cast<double>(kSpecIrHalfLen - kSpecIrFlatLen);
+            specIrWindow[static_cast<size_t>(n)] = static_cast<float>(0.5 * (1.0 + std::cos(nbundle::dsp::kPi * t)));
+        }
+    }
     smoothPreDb.fill(-72.0f);
     smoothPostDb.fill(-72.0f);
     smoothGrCurveDb.fill(0.0f);
@@ -75,6 +86,99 @@ Processor::Processor()
         for (int k = 0; k < kResonanceBands; ++k)
             resOverlap[static_cast<size_t>(b)][static_cast<size_t>(k)] = (b == k) ? 1.0 : 0.0;
     }
+}
+
+void Processor::bindParameters(juce::AudioProcessorValueTreeState& state) noexcept
+{
+    boundState = &state;
+    cachedParams.bypass.bind(state, params::bypass, 0.0f);
+    cachedParams.mode.bind(state, params::mode, 0.0f);
+    cachedParams.channelMode.bind(state, params::channelMode, 0.0f);
+    cachedParams.freq.bind(state, params::freq, 6500.0f);
+    cachedParams.width.bind(state, params::width, 1.6f);
+    cachedParams.threshold.bind(state, params::threshold, -20.0f);
+    cachedParams.range.bind(state, params::range, 12.0f);
+    cachedParams.sharpness.bind(state, params::sharpness, 55.0f);
+    cachedParams.attack.bind(state, params::attack, 1.5f);
+    cachedParams.release.bind(state, params::release, 65.0f);
+    cachedParams.lookahead.bind(state, params::lookahead, 1.5f);
+    cachedParams.relative.bind(state, params::relative, 1.0f);
+    cachedParams.delta.bind(state, params::delta, 0.0f);
+    cachedParams.scListen.bind(state, params::scListen, 0.0f);
+    cachedParams.extSc.bind(state, params::extSc, 0.0f);
+    cachedParams.mix.bind(state, params::mix, 100.0f);
+    cachedParams.output.bind(state, params::output, 0.0f);
+    cachedParams.sensLow.bind(state, params::sensLow, 0.0f);
+    cachedParams.sensMid.bind(state, params::sensMid, 0.0f);
+    cachedParams.sensHigh.bind(state, params::sensHigh, 0.0f);
+}
+
+void Processor::clearSpectralState() noexcept
+{
+    for (size_t ch = 0; ch < 2; ++ch)
+    {
+        specInRing[ch].fill(0.0f);
+        specDetRing[ch].fill(0.0f);
+        specOutRing[ch].fill(0.0f);
+        specGrDb[ch].fill(0.0);
+        specGainLin[ch].fill(1.0f);
+    }
+    specVisGrDb.fill(0.0f);
+    specPos = 0;
+    specHopCounter = 0;
+    specLastMaxGrDb = 0.0;
+    specLastDetDb = -72.0;
+}
+
+void Processor::windowSpectralGainMask(const std::array<double, kSpecBins>& grDbArr,
+                                       std::array<float, kSpecBins>& outLinGain) noexcept
+{
+    // Impulse-response windowing of the spectral gain mask:
+    // Converts bin gains -> zero-phase impulse response -> 256-tap Hann window -> linear-convolution-safe gain mask.
+    // Eliminates circular time-aliasing & pre-echo ringing on sharp sibilants while preserving exact unity COLA!
+    bool allUnity = true;
+    specGainWork.fill(0.0f);
+    for (int k = 0; k < kSpecBins; ++k)
+    {
+        const double gr = grDbArr[static_cast<size_t>(k)];
+        if (gr > 1.0e-4)
+            allUnity = false;
+        const float g = static_cast<float>(nbundle::dsp::dbToLin(-gr));
+        specGainWork[static_cast<size_t>(k * 2)] = g;
+        specGainWork[static_cast<size_t>(k * 2 + 1)] = 0.0f;
+    }
+
+    if (allUnity)
+    {
+        outLinGain.fill(1.0f);
+        return;
+    }
+
+    for (int k = 1; k < kSpecFftSize / 2; ++k)
+    {
+        const size_t pos = static_cast<size_t>(k * 2);
+        const size_t neg = static_cast<size_t>((kSpecFftSize - k) * 2);
+        specGainWork[neg]     =  specGainWork[pos];
+        specGainWork[neg + 1] = -specGainWork[pos + 1];
+    }
+
+    specFft.performRealOnlyInverseTransform(specGainWork.data());
+
+    // Symmetric raised-cosine impulse window limiting support to |n| <= kSpecIrHalfLen (128 samples)
+    for (int n = 1; n <= kSpecIrHalfLen; ++n)
+    {
+        const float w = specIrWindow[static_cast<size_t>(n)];
+        specGainWork[static_cast<size_t>(n)] *= w;
+        specGainWork[static_cast<size_t>(kSpecFftSize - n)] *= w;
+    }
+    for (int n = kSpecIrHalfLen + 1; n < kSpecFftSize - kSpecIrHalfLen; ++n)
+        specGainWork[static_cast<size_t>(n)] = 0.0f;
+    std::fill(specGainWork.begin() + kSpecFftSize, specGainWork.end(), 0.0f);
+
+    specFft.performRealOnlyForwardTransform(specGainWork.data(), false);
+
+    for (int k = 0; k < kSpecBins; ++k)
+        outLinGain[static_cast<size_t>(k)] = std::clamp(specGainWork[static_cast<size_t>(k * 2)], 0.01f, 1.0f);
 }
 
 void Processor::prepare(const juce::dsp::ProcessSpec& spec, double initialLookaheadMs, int initialMode)
@@ -150,18 +254,9 @@ void Processor::reset()
         resEffGrDbR[bi] = 0.0;
     }
 
-    for (size_t ch = 0; ch < 2; ++ch)
-    {
-        specInRing[ch].fill(0.0f);
-        specDetRing[ch].fill(0.0f);
-        specOutRing[ch].fill(0.0f);
-        specGrDb[ch].fill(0.0);
-    }
-    specVisGrDb.fill(0.0f);
-    specPos = 0;
-    specHopCounter = 0;
-    specLastMaxGrDb = 0.0;
-    specLastDetDb = -72.0;
+    clearSpectralState();
+    wasSpectralMode = false;
+    specModeFade = 1.0;
 
     dcL.reset();
     dcR.reset();
@@ -745,7 +840,30 @@ void Processor::processSpectralFrame(int chMode, bool useExtSc, bool scListenOn,
         computeChannelGains(detPtrR, detPtrR, 3, bbDbR, 1);
     }
 
-    // Apply per-bin real (linear-phase) attenuation gains or SC Listen focus mask
+    // Impulse-response windowing of bin gain masks prevents circular time-aliasing / pre-echo ringing
+    if (!scListenOn)
+    {
+        if (chMode == params::kChStereo)
+        {
+            windowSpectralGainMask(specGrDb[0], specGainLin[0]);
+            specGainLin[1] = specGainLin[0];
+        }
+        else if (chMode == params::kChMid)
+        {
+            windowSpectralGainMask(specGrDb[0], specGainLin[0]);
+        }
+        else if (chMode == params::kChSide)
+        {
+            windowSpectralGainMask(specGrDb[1], specGainLin[1]);
+        }
+        else
+        {
+            windowSpectralGainMask(specGrDb[0], specGainLin[0]);
+            windowSpectralGainMask(specGrDb[1], specGainLin[1]);
+        }
+    }
+
+    // Apply per-bin impulse-windowed real (linear-phase) attenuation gains or SC Listen focus mask
     double frameMaxGr = 0.0;
     for (int k = 0; k < kSpecBins; ++k)
     {
@@ -792,7 +910,7 @@ void Processor::processSpectralFrame(int chMode, bool useExtSc, bool scListenOn,
         }
         else if (chMode == params::kChMid)
         {
-            const float gM = static_cast<float>(nbundle::dsp::dbToLin(-specGrDb[0][ku]));
+            const float gM = specGainLin[0][ku];
             const float mRe = 0.5f * (specFftL[k2]     + specFftR[k2]);
             const float mIm = 0.5f * (specFftL[k2 + 1] + specFftR[k2 + 1]);
             const float sRe = 0.5f * (specFftL[k2]     - specFftR[k2]);
@@ -802,7 +920,7 @@ void Processor::processSpectralFrame(int chMode, bool useExtSc, bool scListenOn,
         }
         else if (chMode == params::kChSide)
         {
-            const float gS = static_cast<float>(nbundle::dsp::dbToLin(-specGrDb[1][ku]));
+            const float gS = specGainLin[1][ku];
             const float mRe = 0.5f * (specFftL[k2]     + specFftR[k2]);
             const float mIm = 0.5f * (specFftL[k2 + 1] + specFftR[k2 + 1]);
             const float sRe = 0.5f * (specFftL[k2]     - specFftR[k2]);
@@ -812,8 +930,8 @@ void Processor::processSpectralFrame(int chMode, bool useExtSc, bool scListenOn,
         }
         else
         {
-            const float gL = static_cast<float>(nbundle::dsp::dbToLin(-specGrDb[0][ku]));
-            const float gR = static_cast<float>(nbundle::dsp::dbToLin(-specGrDb[1][ku]));
+            const float gL = specGainLin[0][ku];
+            const float gR = specGainLin[1][ku];
             specFftL[k2] *= gL; specFftL[k2 + 1] *= gL;
             specFftR[k2] *= gR; specFftR[k2 + 1] *= gR;
         }
@@ -860,27 +978,39 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     if (numSamples <= 0 || numCh <= 0)
         return;
 
-    const bool bypassed    = nbundle::dsp::loadBool(state, params::bypass, false);
-    const int  mode        = std::clamp(nbundle::dsp::loadInt(state, params::mode, 0), 0, params::kModeCount - 1);
-    const int  chModeParam = std::clamp(nbundle::dsp::loadInt(state, params::channelMode, 0), 0, params::kChCount - 1);
+    if (boundState != &state)
+        bindParameters(state);
+
+    const bool bypassed    = cachedParams.bypass.loadBool();
+    const int  mode        = std::clamp(cachedParams.mode.loadInt(), 0, params::kModeCount - 1);
+    const int  chModeParam = std::clamp(cachedParams.channelMode.loadInt(), 0, params::kChCount - 1);
     const int  chMode      = (numCh > 1) ? chModeParam : params::kChStereo;
-    const double freqHz    = static_cast<double>(nbundle::dsp::loadFloat(state, params::freq, 6500.0f));
-    const double widthQ    = static_cast<double>(nbundle::dsp::loadFloat(state, params::width, 1.6f));
-    const double threshDb  = static_cast<double>(nbundle::dsp::loadFloat(state, params::threshold, -20.0f));
-    const double maxRange  = static_cast<double>(nbundle::dsp::loadFloat(state, params::range, 12.0f));
-    const double sharp01   = static_cast<double>(nbundle::dsp::loadFloat(state, params::sharpness, 55.0f)) * 0.01;
-    const double attackMs  = static_cast<double>(nbundle::dsp::loadFloat(state, params::attack, 1.5f));
-    const double releaseMs = static_cast<double>(nbundle::dsp::loadFloat(state, params::release, 65.0f));
-    const double lookMs    = static_cast<double>(nbundle::dsp::loadFloat(state, params::lookahead, 1.5f));
-    const bool relativeOn  = nbundle::dsp::loadBool(state, params::relative, true);
-    const bool deltaOn     = nbundle::dsp::loadBool(state, params::delta, false);
-    const bool scListenOn  = nbundle::dsp::loadBool(state, params::scListen, false);
-    const bool extScOn     = nbundle::dsp::loadBool(state, params::extSc, false);
-    const double mixTarget = static_cast<double>(nbundle::dsp::loadFloat(state, params::mix, 100.0f)) * 0.01;
-    const double outTarget = nbundle::dsp::dbToLin(static_cast<double>(nbundle::dsp::loadFloat(state, params::output, 0.0f)));
-    const double sensLowDb  = static_cast<double>(nbundle::dsp::loadFloat(state, params::sensLow,  0.0f));
-    const double sensMidDb  = static_cast<double>(nbundle::dsp::loadFloat(state, params::sensMid,  0.0f));
-    const double sensHighDb = static_cast<double>(nbundle::dsp::loadFloat(state, params::sensHigh, 0.0f));
+    const double freqHz    = static_cast<double>(cachedParams.freq.load());
+    const double widthQ    = static_cast<double>(cachedParams.width.load());
+    const double threshDb  = static_cast<double>(cachedParams.threshold.load());
+    const double maxRange  = static_cast<double>(cachedParams.range.load());
+    const double sharp01   = static_cast<double>(cachedParams.sharpness.load()) * 0.01;
+    const double attackMs  = static_cast<double>(cachedParams.attack.load());
+    const double releaseMs = static_cast<double>(cachedParams.release.load());
+    const double lookMs    = static_cast<double>(cachedParams.lookahead.load());
+    const bool relativeOn  = cachedParams.relative.loadBool();
+    const bool deltaOn     = cachedParams.delta.loadBool();
+    const bool scListenOn  = cachedParams.scListen.loadBool();
+    const bool extScOn     = cachedParams.extSc.loadBool();
+    const double mixTarget = static_cast<double>(cachedParams.mix.load()) * 0.01;
+    const double outTarget = nbundle::dsp::dbToLin(static_cast<double>(cachedParams.output.load()));
+    const double sensLowDb  = static_cast<double>(cachedParams.sensLow.load());
+    const double sensMidDb  = static_cast<double>(cachedParams.sensMid.load());
+    const double sensHighDb = static_cast<double>(cachedParams.sensHigh.load());
+
+    // Clear stale SPECTRAL ring buffers on mode switch + arm smooth 15 ms crossfade
+    const bool isSpectral = (mode == params::kSpectral);
+    if (isSpectral && !wasSpectralMode)
+    {
+        clearSpectralState();
+        specModeFade = 0.0;
+    }
+    wasSpectralMode = isSpectral;
 
     // Keep latency CONSTANT on bypass to eliminate PDC jumps and clicks.
     // SPECTRAL mode reports fixed 1024-sample STFT OLA latency; all other modes report lookahead latency.
@@ -1181,7 +1311,10 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
 
             outL = specDryL;
             outR = specDryR;
-            if (activeFade > 1.0e-5)
+            if (specModeFade < 1.0)
+                specModeFade = std::min(1.0, specModeFade + bypassStep);
+            const double effSpecFade = activeFade * specModeFade;
+            if (effSpecFade > 1.0e-5)
             {
                 double procL = specDryL;
                 double procR = specDryR;
@@ -1203,8 +1336,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
 
                 procL = dcL.process(procL);
                 procR = dcR.process(procR);
-                outL = specDryL + activeFade * (procL - specDryL);
-                outR = specDryR + activeFade * (procR - specDryR);
+                outL = specDryL + effSpecFade * (procL - specDryL);
+                outR = specDryR + effSpecFade * (procR - specDryR);
                 instGrDb = specLastMaxGrDb;
                 blockDetDb = std::max(blockDetDb, specLastDetDb);
             }
@@ -1228,6 +1361,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         {
             double wetL = dryL;
             double wetR = dryR;
+            double refDryL = dryL;
+            double refDryR = dryR;
             double scOutL = 0.0;
             double scOutR = 0.0;
 
@@ -1527,11 +1662,15 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                 }
                 else if (mode == params::kSplit)
                 {
+                    // Phase-coherent LR4 reference (low + high) eliminates comb-filter notch in Mix & DELTA!
                     if (chMode == params::kChMid)
                     {
                         const double lowM  = splitLpL2.process(splitLpL1.process(sigM));
                         const double highM = splitHpL2.process(splitHpL1.process(sigM));
+                        const double dryM  = lowM + highM;
                         const double wetM  = lowM + highM * nbundle::dsp::dbToLin(-singleGrDbL);
+                        refDryL = dryM + sigS;
+                        refDryR = dryM - sigS;
                         wetL = wetM + sigS;
                         wetR = wetM - sigS;
                     }
@@ -1539,7 +1678,10 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                     {
                         const double lowS  = splitLpR2.process(splitLpR1.process(sigS));
                         const double highS = splitHpR2.process(splitHpR1.process(sigS));
+                        const double dryS  = lowS + highS;
                         const double wetS  = lowS + highS * nbundle::dsp::dbToLin(-singleGrDbR);
+                        refDryL = sigM + dryS;
+                        refDryR = sigM - dryS;
                         wetL = sigM + wetS;
                         wetR = sigM - wetS;
                     }
@@ -1549,14 +1691,16 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                         const double highL = splitHpL2.process(splitHpL1.process(dryL));
                         const double lowR  = splitLpR2.process(splitLpR1.process(dryR));
                         const double highR = splitHpR2.process(splitHpR1.process(dryR));
+                        refDryL = lowL + highL;
+                        refDryR = lowR + highR;
                         wetL = lowL + highL * nbundle::dsp::dbToLin(-singleGrDbL);
                         wetR = lowR + highR * nbundle::dsp::dbToLin(-singleGrDbR);
                     }
                 }
             }
 
-            double procL = dryL;
-            double procR = dryR;
+            double procL = refDryL;
+            double procR = refDryR;
             if (scListenOn)
             {
                 procL = scOutL * smoothOutGain;
@@ -1564,20 +1708,20 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             }
             else if (deltaOn)
             {
-                procL = (dryL - wetL) * smoothOutGain;
-                procR = (dryR - wetR) * smoothOutGain;
+                procL = (refDryL - wetL) * smoothOutGain;
+                procR = (refDryR - wetR) * smoothOutGain;
             }
             else
             {
-                procL = (dryL * (1.0 - smoothMix) + wetL * smoothMix) * smoothOutGain;
-                procR = (dryR * (1.0 - smoothMix) + wetR * smoothMix) * smoothOutGain;
+                procL = (refDryL * (1.0 - smoothMix) + wetL * smoothMix) * smoothOutGain;
+                procR = (refDryR * (1.0 - smoothMix) + wetR * smoothMix) * smoothOutGain;
             }
 
             procL = dcL.process(procL);
             procR = dcR.process(procR);
 
-            outL = dryL + activeFade * (procL - dryL);
-            outR = dryR + activeFade * (procR - dryR);
+            outL = refDryL + activeFade * (procL - refDryL);
+            outR = refDryR + activeFade * (procR - refDryR);
         }
         else
         {

@@ -10,13 +10,14 @@
 #include "NStageFXProcessor.h"
 #include "PresetLibrary.h"
 
-class NStageFXAudioProcessor : public juce::AudioProcessor
+class NStageFXAudioProcessor : public juce::AudioProcessor,
+                               private juce::AsyncUpdater
 {
 public:
     static constexpr int kNumSnapshots = 4;
 
     NStageFXAudioProcessor();
-    ~NStageFXAudioProcessor() override = default;
+    ~NStageFXAudioProcessor() override;
 
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
     void releaseResources() override;
@@ -49,15 +50,15 @@ public:
     double getActiveSampleRate() const noexcept { return activeSampleRate; }
     double getLastHostBpm() const noexcept { return lastHostBpm.load(std::memory_order_relaxed); }
 
-    // Custom sample loading for Pad slots 0..3
+    // Custom sample loading for Pad slots 0..3 (async background loader available so prepareToPlay never blocks)
     bool loadCustomSampleFromFile(int slotIndex, const juce::File& file);
+    void loadCustomSampleAsync(int slotIndex, const juce::File& file);
     void clearCustomSampleSlot(int slotIndex);
 
     // 4 Performance Snapshots (S1..S4) with smooth parameter morphing
     void storeSnapshot(int index);
     void recallSnapshot(int index);
-    void tickSnapshotMorph(); // called at 30 Hz from editor or smoothly snapped if no editor
-    int getActiveSnapshot() const noexcept { return activeSnapshot; }
+    int getActiveSnapshot() const noexcept { return activeSnapshot.load(std::memory_order_relaxed); }
 
     // Presets
     juce::String getCurrentPresetName() const;
@@ -92,14 +93,18 @@ private:
         float padTone { 0.0f };
     };
 
+    void handleAsyncUpdate() override;
+    void publishSnapshotsToDsp();
     void populateDefaultSnapshotsForPreset(int presetIdx);
     SnapshotData captureCurrentSnapshot() const;
     void applySnapshotInterpolated(const SnapshotData& from, const SnapshotData& to, float alpha);
 
-    juce::AudioProcessorValueTreeState apvts;
     juce::UndoManager undoManager;
+    juce::AudioProcessorValueTreeState apvts;
     NStageFX::Processor dsp;
     juce::AudioFormatManager formatManager;
+    juce::ThreadPool sampleLoadPool { 1 };
+    std::atomic<bool> shuttingDown { false };
 
     double activeSampleRate { 48000.0 };
     std::atomic<double> lastHostBpm { 128.0 };
@@ -109,11 +114,7 @@ private:
     std::array<juce::String, 4> customSamplePaths;
 
     std::array<SnapshotData, kNumSnapshots> snapshots;
-    int activeSnapshot { 0 };
-    bool morphActive { false };
-    SnapshotData morphFrom {};
-    SnapshotData morphTo {};
-    float morphProgress { 1.0f };
+    std::atomic<int> activeSnapshot { 0 };
 
     bool slotBActive { false };
     juce::ValueTree slotAState;

@@ -79,6 +79,7 @@ void Processor::prepare(const juce::dsp::ProcessSpec& spec)
     smMix.reset(sampleRate, 0.015);
     smOutGain.reset(sampleRate, 0.015);
     smBypass.reset(sampleRate, 0.012);
+    smTzfPolarity.reset(sampleRate, 0.025);
 
     smRate.setCurrentAndTargetValue(0.55);
     smDepth.setCurrentAndTargetValue(0.62);
@@ -91,8 +92,36 @@ void Processor::prepare(const juce::dsp::ProcessSpec& spec)
     smMix.setCurrentAndTargetValue(0.50);
     smOutGain.setCurrentAndTargetValue(1.0);
     smBypass.setCurrentAndTargetValue(1.0);
+    smTzfPolarity.setCurrentAndTargetValue(1.0);
 
     reset();
+}
+
+void Processor::bindParameters(juce::AudioProcessorValueTreeState& state) noexcept
+{
+    boundState = &state;
+    pPower.bind(state,        params::power,        1.0f);
+    pMode.bind(state,         params::mode,         0.0f);
+    pSync.bind(state,         params::sync,         0.0f);
+    pRate.bind(state,         params::rate,         0.55f);
+    pSyncDiv.bind(state,      params::syncDiv,      8.0f);
+    pDepth.bind(state,        params::depth,        62.0f);
+    pFeedback.bind(state,     params::feedback,     14.0f);
+    pEnvMod.bind(state,       params::envMod,       0.0f);
+    pEnvInvert.bind(state,    params::envInvert,    0.0f);
+    pExtSc.bind(state,        params::extSc,        0.0f);
+    pTzf.bind(state,          params::tzf,          1.0f);
+    pBarberpole.bind(state,   params::barberpole,   0.0f);
+    pVoices.bind(state,       params::voices,       1.0f);
+    pLfoShape.bind(state,     params::lfoShape,     0.0f);
+    pCenterFreq.bind(state,   params::centerFreq,   50.0f);
+    pHarmonicTrem.bind(state, params::harmonicTrem, 0.0f);
+    pSpread.bind(state,       params::spread,       110.0f);
+    pWarmth.bind(state,       params::warmth,       42.0f);
+    pHpf.bind(state,          params::hpf,          95.0f);
+    pWidth.bind(state,        params::width,        120.0f);
+    pMix.bind(state,          params::mix,          50.0f);
+    pOutput.bind(state,       params::output,       0.0f);
 }
 
 void Processor::reset() noexcept
@@ -109,6 +138,7 @@ void Processor::reset() noexcept
             for (auto& ap : barberStages[c][static_cast<size_t>(v)])
                 ap.reset();
             barberFbState[c][static_cast<size_t>(v)] = 0.0;
+            barberPrevU[c][static_cast<size_t>(v)]   = -1.0;
         }
         phaserFbState[c] = 0.0;
         delayFbState[c]  = 0.0;
@@ -117,6 +147,7 @@ void Processor::reset() noexcept
         bbdPreEmph[c].reset();
         bbdDeEmph[c].reset();
         bbdCompEnv[c] = 0.0;
+        bbdExpEnv[c]  = 0.0;
         warmthSat[c].reset();
         fbSat[c].reset();
         dcBlock[c].reset();
@@ -217,28 +248,31 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     if (numSamples <= 0 || numChannels <= 0)
         return;
 
-    const bool   powered        = nbundle::dsp::loadBool(state, params::power, true);
-    const int    mode           = std::clamp(nbundle::dsp::loadInt(state, params::mode, 0), 0, params::kModeCount - 1);
-    const bool   syncOn         = nbundle::dsp::loadBool(state, params::sync, false);
-    const double rateParam      = static_cast<double>(nbundle::dsp::loadFloat(state, params::rate, 0.55f));
-    const int    divIdx         = std::clamp(nbundle::dsp::loadInt(state, params::syncDiv, 8), 0, 11);
-    const double depthPct       = static_cast<double>(nbundle::dsp::loadFloat(state, params::depth, 62.0f));
-    const double fbPct          = static_cast<double>(nbundle::dsp::loadFloat(state, params::feedback, 14.0f));
-    const double envModPct      = static_cast<double>(nbundle::dsp::loadFloat(state, params::envMod, 0.0f));
-    const bool   envInvertOn    = nbundle::dsp::loadBool(state, params::envInvert, false);
-    const bool   extScOn        = nbundle::dsp::loadBool(state, params::extSc, false);
-    const bool   tzfOn          = nbundle::dsp::loadBool(state, params::tzf, true);
-    const int    barberpoleMode = std::clamp(nbundle::dsp::loadInt(state, params::barberpole, params::kBarberpoleOff), 0, params::kBarberpoleCount - 1);
-    const int    voicesIdx      = std::clamp(nbundle::dsp::loadInt(state, params::voices, 1), 0, params::kVoicesCount - 1);
-    const int    lfoShapeIdx    = std::clamp(nbundle::dsp::loadInt(state, params::lfoShape, params::kLfoSine), 0, params::kLfoShapeCount - 1);
-    const double centerFreqPct  = static_cast<double>(nbundle::dsp::loadFloat(state, params::centerFreq, 50.0f));
-    const bool   harmonicTremOn = nbundle::dsp::loadBool(state, params::harmonicTrem, false);
-    const double spreadDeg      = static_cast<double>(nbundle::dsp::loadFloat(state, params::spread, 110.0f));
-    const double warmthPct      = static_cast<double>(nbundle::dsp::loadFloat(state, params::warmth, 42.0f));
-    const double hpfHz          = static_cast<double>(nbundle::dsp::loadFloat(state, params::hpf, 95.0f));
-    const double widthPct       = static_cast<double>(nbundle::dsp::loadFloat(state, params::width, 120.0f));
-    const double mixPct         = static_cast<double>(nbundle::dsp::loadFloat(state, params::mix, 50.0f));
-    const double outDb          = static_cast<double>(nbundle::dsp::loadFloat(state, params::output, 0.0f));
+    if (boundState != &state)
+        bindParameters(state);
+
+    const bool   powered        = pPower.loadBool();
+    const int    mode           = std::clamp(pMode.loadInt(), 0, params::kModeCount - 1);
+    const bool   syncOn         = pSync.loadBool();
+    const double rateParam      = static_cast<double>(pRate.load());
+    const int    divIdx         = std::clamp(pSyncDiv.loadInt(), 0, 11);
+    const double depthPct       = static_cast<double>(pDepth.load());
+    const double fbPct          = static_cast<double>(pFeedback.load());
+    const double envModPct      = static_cast<double>(pEnvMod.load());
+    const bool   envInvertOn    = pEnvInvert.loadBool();
+    const bool   extScOn        = pExtSc.loadBool();
+    const bool   tzfOn          = pTzf.loadBool();
+    const int    barberpoleMode = std::clamp(pBarberpole.loadInt(), 0, params::kBarberpoleCount - 1);
+    const int    voicesIdx      = std::clamp(pVoices.loadInt(), 0, params::kVoicesCount - 1);
+    const int    lfoShapeIdx    = std::clamp(pLfoShape.loadInt(), 0, params::kLfoShapeCount - 1);
+    const double centerFreqPct  = static_cast<double>(pCenterFreq.load());
+    const bool   harmonicTremOn = pHarmonicTrem.loadBool();
+    const double spreadDeg      = static_cast<double>(pSpread.load());
+    const double warmthPct      = static_cast<double>(pWarmth.load());
+    const double hpfHz          = static_cast<double>(pHpf.load());
+    const double widthPct       = static_cast<double>(pWidth.load());
+    const double mixPct         = static_cast<double>(pMix.load());
+    const double outDb          = static_cast<double>(pOutput.load());
 
     const bool tzfLatencyActive   = (mode == params::kModeFlanger && tzfOn);
     const bool harmonicTremActive = (mode == params::kModeTremolo && harmonicTremOn);
@@ -282,6 +316,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     smMix.setTargetValue(std::clamp(mixPct * 0.01, 0.0, 1.0));
     smOutGain.setTargetValue(nbundle::dsp::dbToLin(outDb));
     smBypass.setTargetValue(powered ? 1.0 : 0.0);
+    smTzfPolarity.setTargetValue((tzfLatencyActive && fbPct < -0.5) ? -1.0 : 1.0);
 
     // Update LR4 crossover (sub-bass protection OR Harmonic Tremolo low/high band split)
     const bool useSubSplit = (hpfHz > 21.0) || harmonicTremActive;
@@ -381,6 +416,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         const double mix      = smMix.getNextValue();
         const double outGain  = smOutGain.getNextValue();
         const double bypassW  = smBypass.getNextValue();
+        const double tzfPol   = smTzfPolarity.getNextValue();
 
         const double manualOff = (manual - 0.5) * 2.0; // -1 .. +1 (0 at default 50%)
 
@@ -450,6 +486,25 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         dryRefDelay[1].push(inR);
         subRefDelay.push(subMono);
 
+        // Authentic Roland/Boss MN3007 BBD compander front-end:
+        // Run soft-knee NE570 compressor + HF pre-emphasis BEFORE the BBD delay line.
+        double bbdInL = modInL;
+        double bbdInR = modInR;
+        if (isBbdMode && warmth > 0.005)
+        {
+            const double axL = std::abs(modInL);
+            const double axR = std::abs(modInR);
+            bbdCompEnv[0] = bbdCompEnv[0] * ((axL > bbdCompEnv[0]) ? bbdAttCoeff : bbdRelCoeff)
+                          + axL * (1.0 - ((axL > bbdCompEnv[0]) ? bbdAttCoeff : bbdRelCoeff));
+            bbdCompEnv[1] = bbdCompEnv[1] * ((axR > bbdCompEnv[1]) ? bbdAttCoeff : bbdRelCoeff)
+                          + axR * (1.0 - ((axR > bbdCompEnv[1]) ? bbdAttCoeff : bbdRelCoeff));
+
+            const double compGainL = 1.0 / (1.0 + warmth * 0.42 * bbdCompEnv[0]);
+            const double compGainR = 1.0 / (1.0 + warmth * 0.42 * bbdCompEnv[1]);
+            bbdInL = bbdPreEmph[0].process(modInL * compGainL);
+            bbdInR = bbdPreEmph[1].process(modInR * compGainR);
+        }
+
         double wetL = modInL;
         double wetR = modInR;
 
@@ -457,8 +512,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         {
             // Juno-style multi-voice BBD chorus
             const double fbAmt = fb * 0.48; // Musical chorus feedback ceiling
-            const double writeL = modInL + fbSat[0].process(delayFbState[0] * fbAmt);
-            const double writeR = modInR + fbSat[1].process(delayFbState[1] * fbAmt);
+            const double writeL = bbdInL + fbSat[0].process(delayFbState[0] * fbAmt);
+            const double writeR = bbdInR + fbSat[1].process(delayFbState[1] * fbAmt);
             mainDelay[0].push(writeL);
             mainDelay[1].push(writeR);
 
@@ -499,8 +554,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         {
             // Classic Roland Dimension D-style cross-coupled stereo widener with ultra-clean mono sum.
             const double fbAmt = fb * 0.30;
-            mainDelay[0].push(modInL + fbSat[0].process(delayFbState[1] * fbAmt));
-            mainDelay[1].push(modInR + fbSat[1].process(delayFbState[0] * fbAmt));
+            mainDelay[0].push(bbdInL + fbSat[0].process(delayFbState[1] * fbAmt));
+            mainDelay[1].push(bbdInR + fbSat[1].process(delayFbState[0] * fbAmt));
 
             const int pairs = std::max(1, numVoices / 2);
             const double invNorm = 1.0 / std::sqrt(static_cast<double>(pairs * 2));
@@ -544,8 +599,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         {
             // Through-Zero / Classic Jet Flanger with smooth bipolar feedback (zero click through 0%)
             const double fbGain = fb * 0.92;
-            const double writeL = modInL + fbSat[0].process(delayFbState[0] * fbGain);
-            const double writeR = modInR + fbSat[1].process(delayFbState[1] * fbGain);
+            const double writeL = bbdInL + fbSat[0].process(delayFbState[0] * fbGain);
+            const double writeR = bbdInR + fbSat[1].process(delayFbState[1] * fbGain);
             mainDelay[0].push(writeL);
             mainDelay[1].push(writeR);
 
@@ -619,6 +674,23 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                     const double uL = sweepUp ? wrap01(uBaseL + vOff) : wrap01(vOff - uBaseL);
                     const double uR = sweepUp ? wrap01(uBaseR + vOff) : wrap01(vOff - uBaseR);
 
+                    // Detect phase wrap at u=0/1 (where raised-cosine window == 0) and cleanly reset
+                    // allpass & feedback state so frequency jump never rings into the rising crossfade.
+                    if (barberPrevU[0][vi] >= 0.0 && std::abs(uL - barberPrevU[0][vi]) > 0.5)
+                    {
+                        for (auto& ap : barberStages[0][vi])
+                            ap.reset();
+                        barberFbState[0][vi] = 0.0;
+                    }
+                    if (barberPrevU[1][vi] >= 0.0 && std::abs(uR - barberPrevU[1][vi]) > 0.5)
+                    {
+                        for (auto& ap : barberStages[1][vi])
+                            ap.reset();
+                        barberFbState[1][vi] = 0.0;
+                    }
+                    barberPrevU[0][vi] = uL;
+                    barberPrevU[1][vi] = uR;
+
                     // Raised-cosine window: 0 at wrap edges (u=0, 1) with zero derivative, 1 at center (u=0.5)
                     const double wL = 0.5 * (1.0 - std::cos(nbundle::dsp::kTwoPi * uL));
                     const double wR = 0.5 * (1.0 - std::cos(nbundle::dsp::kTwoPi * uR));
@@ -631,11 +703,13 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                     const double aL   = (tanL - 1.0) / (tanL + 1.0);
                     const double aR   = (tanR - 1.0) / (tanR + 1.0);
 
-                    // Smoothly damp voice resonance toward zero at wraparound edges to guarantee zero click
+                    // Smoothly crossfade voice input & feedback from zero after reset for pop-free wraparound
                     const double fbScaleL = std::sqrt(wL);
                     const double fbScaleR = std::sqrt(wR);
-                    double xL = modInL + std::tanh(barberFbState[0][vi] * fbGain * fbScaleL);
-                    double xR = modInR + std::tanh(barberFbState[1][vi] * fbGain * fbScaleR);
+                    const double inFadeL  = std::min(1.0, fbScaleL * 4.0);
+                    const double inFadeR  = std::min(1.0, fbScaleR * 4.0);
+                    double xL = modInL * inFadeL + std::tanh(barberFbState[0][vi] * fbGain * fbScaleL);
+                    double xR = modInR * inFadeR + std::tanh(barberFbState[1][vi] * fbGain * fbScaleR);
 
                     for (int st = 0; st < numPhaserStg; ++st)
                     {
@@ -735,27 +809,11 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             lastLfoValR = wR;
         }
 
-        // Analog Warmth stage (BBD soft-knee compander + pre/de-emphasis + ADAA1 tanh saturation + BBD LPF)
+        // Analog Warmth stage (ADAA1 tanh saturation + post-BBD expander/de-emphasis + BBD LPF)
         if (warmth > 0.005)
         {
             wetL = warmthPre[0].process(wetL);
             wetR = warmthPre[1].process(wetR);
-
-            if (isBbdMode)
-            {
-                // Soft-knee NE570-style BBD compander compression + HF pre-emphasis into saturation
-                const double axL = std::abs(wetL);
-                const double axR = std::abs(wetR);
-                bbdCompEnv[0] = bbdCompEnv[0] * ((axL > bbdCompEnv[0]) ? bbdAttCoeff : bbdRelCoeff)
-                              + axL * (1.0 - ((axL > bbdCompEnv[0]) ? bbdAttCoeff : bbdRelCoeff));
-                bbdCompEnv[1] = bbdCompEnv[1] * ((axR > bbdCompEnv[1]) ? bbdAttCoeff : bbdRelCoeff)
-                              + axR * (1.0 - ((axR > bbdCompEnv[1]) ? bbdAttCoeff : bbdRelCoeff));
-
-                const double compGainL = 1.0 / (1.0 + warmth * 0.42 * bbdCompEnv[0]);
-                const double compGainR = 1.0 / (1.0 + warmth * 0.42 * bbdCompEnv[1]);
-                wetL = bbdPreEmph[0].process(wetL * compGainL);
-                wetR = bbdPreEmph[1].process(wetR * compGainR);
-            }
 
             const double drive = 1.0 + warmth * 1.45;
             const double bias  = (mode == params::kModeTremolo) ? (warmth * 0.14) : (warmth * 0.05);
@@ -767,9 +825,15 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
 
             if (isBbdMode)
             {
-                // Complementary HF de-emphasis + partial expander makeup (authentic vintage BBD glue)
-                const double expGainL = 1.0 + warmth * 0.24 * bbdCompEnv[0];
-                const double expGainR = 1.0 + warmth * 0.24 * bbdCompEnv[1];
+                // Post-BBD expander + complementary HF de-emphasis (authentic MN3007/NE570 compander tail)
+                const double exL = std::abs(wetL);
+                const double exR = std::abs(wetR);
+                bbdExpEnv[0] = bbdExpEnv[0] * ((exL > bbdExpEnv[0]) ? bbdAttCoeff : bbdRelCoeff)
+                             + exL * (1.0 - ((exL > bbdExpEnv[0]) ? bbdAttCoeff : bbdRelCoeff));
+                bbdExpEnv[1] = bbdExpEnv[1] * ((exR > bbdExpEnv[1]) ? bbdAttCoeff : bbdRelCoeff)
+                             + exR * (1.0 - ((exR > bbdExpEnv[1]) ? bbdAttCoeff : bbdRelCoeff));
+                const double expGainL = 1.0 + warmth * 0.24 * bbdExpEnv[0];
+                const double expGainR = 1.0 + warmth * 0.24 * bbdExpEnv[1];
                 wetL = bbdDeEmph[0].process(wetL) * expGainL;
                 wetR = bbdDeEmph[1].process(wetR) * expGainR;
             }
@@ -788,6 +852,10 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             wetL = mid + side;
             wetR = mid - side;
         }
+
+        // Smooth polarity inversion for Through-Zero Flanger negative-feedback null cancellation
+        wetL *= tzfPol;
+        wetR *= tzfPol;
 
         // Recombine clean mono sub-bass below HPF into the wet path (time-aligned in TZF mode)
         if (useSubSplit && !harmonicTremActive)

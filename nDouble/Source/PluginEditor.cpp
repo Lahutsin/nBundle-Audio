@@ -428,12 +428,8 @@ NDoubleAudioProcessorEditor::NDoubleAudioProcessorEditor(NDoubleAudioProcessor& 
 
     prevPresetBtn.onClick = [this]
     {
-        const int n = processor.getNumPrograms();
-        const int idx = (processor.getCurrentProgram() - 1 + n) % n;
-        processor.setCurrentProgram(idx);
-        currentUserPresetPath.clear();
-        updatePresetDisplay();
-        refreshControlStates();
+        if (presetBrowser)
+            presetBrowser->step(-1);
     };
     addAndMakeVisible(prevPresetBtn);
 
@@ -446,12 +442,8 @@ NDoubleAudioProcessorEditor::NDoubleAudioProcessorEditor(NDoubleAudioProcessor& 
 
     nextPresetBtn.onClick = [this]
     {
-        const int n = processor.getNumPrograms();
-        const int idx = (processor.getCurrentProgram() + 1) % n;
-        processor.setCurrentProgram(idx);
-        currentUserPresetPath.clear();
-        updatePresetDisplay();
-        refreshControlStates();
+        if (presetBrowser)
+            presetBrowser->step(1);
     };
     addAndMakeVisible(nextPresetBtn);
 
@@ -534,17 +526,27 @@ NDoubleAudioProcessorEditor::NDoubleAudioProcessorEditor(NDoubleAudioProcessor& 
         addAndMakeVisible(btn);
     }
 
+    auto attachKnobRepaint = [this](juce::Slider& s, bool touchesCard2Well)
+    {
+        s.onValueChange = [this, &s, touchesCard2Well]
+        {
+            repaint(s.getBounds().expanded(22, 18));
+            if (touchesCard2Well)
+                repaint(juce::Rectangle<int>(524, 462, 452, 72));
+        };
+    };
+
     nbundle::configureRotary(detuneSlider, "eab354", false, 14.0);
     nbundle::configureRotary(delaySpreadSlider, "4ea8e8", false, 16.0);
     nbundle::configureRotary(preDelaySlider, "4ea8e8", false, 0.0);
     nbundle::configureRotary(modulationSlider, "c78cff", false, 28.0);
     nbundle::configureRotary(formantSpreadSlider, "e87b4a", true, 25.0);
 
-    addAndMakeVisible(detuneSlider);
-    addAndMakeVisible(delaySpreadSlider);
-    addAndMakeVisible(preDelaySlider);
-    addAndMakeVisible(modulationSlider);
-    addAndMakeVisible(formantSpreadSlider);
+    for (auto* s : { &detuneSlider, &delaySpreadSlider, &preDelaySlider, &modulationSlider, &formantSpreadSlider })
+    {
+        attachKnobRepaint(*s, false);
+        addAndMakeVisible(*s);
+    }
 
     preSyncBtn.getProperties().set("accent", "4ea8e8");
     addAndMakeVisible(preSyncBtn);
@@ -577,14 +579,11 @@ NDoubleAudioProcessorEditor::NDoubleAudioProcessorEditor(NDoubleAudioProcessor& 
     nbundle::configureRotary(mixSlider, "eab354", false, 42.0);
     nbundle::configureRotary(outputSlider, "eab354", true, 0.0);
 
-    addAndMakeVisible(hpfSlider);
-    addAndMakeVisible(lpfSlider);
-    addAndMakeVisible(lowMonoSlider);
-    addAndMakeVisible(widthSlider);
-    addAndMakeVisible(duckSlider);
-    addAndMakeVisible(sibGuardSlider);
-    addAndMakeVisible(mixSlider);
-    addAndMakeVisible(outputSlider);
+    for (auto* s : { &hpfSlider, &lpfSlider, &lowMonoSlider, &widthSlider, &duckSlider, &sibGuardSlider, &mixSlider, &outputSlider })
+    {
+        attachKnobRepaint(*s, true);
+        addAndMakeVisible(*s);
+    }
 
     hpfAtt      = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kHpf, hpfSlider);
     lpfAtt      = std::make_unique<SliderAttachment>(processor.getState(), NDouble::params::kLpf, lpfSlider);
@@ -713,6 +712,7 @@ void NDoubleAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
     scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
     const float s = kScales[static_cast<size_t>(scaleIndex)];
     setScaleFactor(s);
+    setSize(kBaseW, kBaseH);
     if (persist)
         nbundle::saveUiScale("nDouble", s);
 }
@@ -721,19 +721,22 @@ void NDoubleAudioProcessorEditor::savePresetDialog()
 {
     fileChooser = std::make_unique<juce::FileChooser>(
         "Save nDouble Preset", getUserPresetDir(), "*.xml");
+    juce::Component::SafePointer<NDoubleAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-        [this](const juce::FileChooser& fc)
+        [safeThis](const juce::FileChooser& fc)
         {
+            if (safeThis == nullptr)
+                return;
             auto file = fc.getResult();
             if (file != juce::File())
             {
                 if (!file.hasFileExtension(".xml"))
                     file = file.withFileExtension(".xml");
-                if (processor.savePresetToFile(file))
+                if (safeThis->processor.savePresetToFile(file))
                 {
-                    currentUserPresetPath = file.getFullPathName();
-                    updatePresetDisplay();
-                    if (presetBrowser) presetBrowser->refresh();
+                    safeThis->currentUserPresetPath = file.getFullPathName();
+                    safeThis->updatePresetDisplay();
+                    if (safeThis->presetBrowser) safeThis->presetBrowser->refresh();
                 }
             }
         });
@@ -770,6 +773,21 @@ void NDoubleAudioProcessorEditor::refreshControlStates()
     slotBBtn.setToggleState(processor.isSlotBActive(), juce::dontSendNotification);
     undoBtn.setEnabled(processor.getUndoManager().canUndo());
     redoBtn.setEnabled(processor.getUndoManager().canRedo());
+
+    const bool powerOn = nbundle::dsp::loadBool(apvts, NDouble::params::kPower, true);
+    if (voiceMode != lastPaintedVoiceMode || harmonyMode != lastPaintedHarmonyMode
+        || killDryOn != lastPaintedKillDry || powerOn != lastPaintedPower || preSyncOn != lastPaintedPreSync)
+    {
+        lastPaintedVoiceMode = voiceMode;
+        lastPaintedHarmonyMode = harmonyMode;
+        lastPaintedKillDry = killDryOn;
+        lastPaintedPower = powerOn;
+        lastPaintedPreSync = preSyncOn;
+        repaint(juce::Rectangle<int>(20, 424, 34, 28));
+        repaint(preDelaySlider.getBounds().expanded(22, 18));
+        repaint(juce::Rectangle<int>(24, 462, 466, 72));
+        repaint(juce::Rectangle<int>(524, 462, 452, 72));
+    }
 }
 
 void NDoubleAudioProcessorEditor::timerCallback()
@@ -781,7 +799,28 @@ void NDoubleAudioProcessorEditor::timerCallback()
                           currentMeters.outLDb, currentMeters.outRDb,
                           currentMeters.duckGrDb, true);
     refreshControlStates();
-    repaint();
+
+    bool voicesChanged = (currentMeters.activeVoices != lastPaintedMeters.activeVoices);
+    for (int v = 0; v < 4 && !voicesChanged; ++v)
+    {
+        const auto& a = currentMeters.voices[static_cast<size_t>(v)];
+        const auto& b = lastPaintedMeters.voices[static_cast<size_t>(v)];
+        if (a.active != b.active || std::abs(a.cents - b.cents) > 0.08f || std::abs(a.delayMs - b.delayMs) > 0.08f)
+            voicesChanged = true;
+    }
+    if (voicesChanged)
+        repaint(juce::Rectangle<int>(24, 462, 466, 72));
+
+    const bool card2Changed = (currentMeters.vocalLockActive != lastPaintedMeters.vocalLockActive)
+        || std::abs(currentMeters.duckGrDb - lastPaintedMeters.duckGrDb) > 0.08f
+        || std::abs(currentMeters.sibGrDb - lastPaintedMeters.sibGrDb) > 0.08f;
+    if (card2Changed)
+        repaint(juce::Rectangle<int>(524, 462, 452, 72));
+
+    if (preSyncBtn.getToggleState() && std::abs(currentMeters.preDelayMs - lastPaintedMeters.preDelayMs) > 0.08f)
+        repaint(preDelaySlider.getBounds().expanded(22, 18));
+
+    lastPaintedMeters = currentMeters;
 }
 
 void NDoubleAudioProcessorEditor::resized()

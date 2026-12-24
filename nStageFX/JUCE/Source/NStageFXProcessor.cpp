@@ -6,33 +6,98 @@ namespace NStageFX
 {
 namespace
 {
-inline float readDelayLinear(const std::vector<float>& buf, int writeIdx, double delaySamples) noexcept
+inline float evalHermite4(float ym1, float y0, float y1, float y2, float t) noexcept
+{
+    const float c0 = y0;
+    const float c1 = 0.5f * (y1 - ym1);
+    const float c2 = ym1 - 2.5f * y0 + 2.0f * y1 - 0.5f * y2;
+    const float c3 = 0.5f * (y2 - ym1) + 1.5f * (y0 - y1);
+    return ((c3 * t + c2) * t + c1) * t + c0;
+}
+
+inline float readDelayHermite(const std::vector<float>& buf, int writeIdx, double delaySamples) noexcept
 {
     const int size = static_cast<int>(buf.size());
-    if (size <= 2)
+    if (size <= 4)
         return 0.0f;
-    const double clamped = std::clamp(delaySamples, 1.0, static_cast<double>(size - 2));
+    const double clamped = std::clamp(delaySamples, 2.0, static_cast<double>(size - 3));
     double rpos = static_cast<double>(writeIdx) - clamped;
     while (rpos < 0.0)
         rpos += static_cast<double>(size);
-    const int i0 = static_cast<int>(rpos) % size;
-    const int i1 = (i0 + 1) % size;
-    const float frac = static_cast<float>(rpos - std::floor(rpos));
-    return buf[static_cast<size_t>(i0)] + frac * (buf[static_cast<size_t>(i1)] - buf[static_cast<size_t>(i0)]);
+    const double fl = std::floor(rpos);
+    const int i0  = static_cast<int>(fl) % size;
+    const int im1 = (i0 - 1 + size) % size;
+    const int i1  = (i0 + 1) % size;
+    const int i2  = (i0 + 2) % size;
+    const float frac = static_cast<float>(rpos - fl);
+    return evalHermite4(buf[static_cast<size_t>(im1)],
+                        buf[static_cast<size_t>(i0)],
+                        buf[static_cast<size_t>(i1)],
+                        buf[static_cast<size_t>(i2)], frac);
 }
 
-inline float readBufferAt(const std::vector<float>& buf, double pos) noexcept
+inline float readBufferHermite(const std::vector<float>& buf, double pos) noexcept
 {
     const int size = static_cast<int>(buf.size());
-    if (size <= 2)
+    if (size <= 4)
         return 0.0f;
     double wrapped = std::fmod(pos, static_cast<double>(size));
     if (wrapped < 0.0)
         wrapped += static_cast<double>(size);
-    const int i0 = static_cast<int>(wrapped) % size;
-    const int i1 = (i0 + 1) % size;
-    const float frac = static_cast<float>(wrapped - std::floor(wrapped));
-    return buf[static_cast<size_t>(i0)] + frac * (buf[static_cast<size_t>(i1)] - buf[static_cast<size_t>(i0)]);
+    const double fl = std::floor(wrapped);
+    const int i0  = static_cast<int>(fl) % size;
+    const int im1 = (i0 - 1 + size) % size;
+    const int i1  = (i0 + 1) % size;
+    const int i2  = (i0 + 2) % size;
+    const float frac = static_cast<float>(wrapped - fl);
+    return evalHermite4(buf[static_cast<size_t>(im1)],
+                        buf[static_cast<size_t>(i0)],
+                        buf[static_cast<size_t>(i1)],
+                        buf[static_cast<size_t>(i2)], frac);
+}
+
+inline float readSampleHermite(const std::vector<float>& buf, double pos) noexcept
+{
+    const int len = static_cast<int>(buf.size());
+    if (len <= 0)
+        return 0.0f;
+    if (len == 1)
+        return buf[0];
+    const double clamped = std::clamp(pos, 0.0, static_cast<double>(len - 1));
+    const double fl = std::floor(clamped);
+    const int i0  = static_cast<int>(fl);
+    const int im1 = std::max(0, i0 - 1);
+    const int i1  = std::min(len - 1, i0 + 1);
+    const int i2  = std::min(len - 1, i0 + 2);
+    const float frac = static_cast<float>(clamped - fl);
+    return evalHermite4(buf[static_cast<size_t>(im1)],
+                        buf[static_cast<size_t>(i0)],
+                        buf[static_cast<size_t>(i1)],
+                        buf[static_cast<size_t>(i2)], frac);
+}
+
+inline uint32_t packOverdubStep(const Processor::OverdubStepData& s) noexcept
+{
+    if (!s.active)
+        return 0u;
+    const uint32_t slotBits = static_cast<uint32_t>(std::clamp(s.slot, 0, 3)) & 0x3u;
+    const uint32_t revBit   = s.reverse ? 1u : 0u;
+    const int pitchTenths   = std::clamp(static_cast<int>(std::lround(s.pitchSt * 10.0f)), -240, 240);
+    const uint32_t pBits    = static_cast<uint32_t>(pitchTenths + 256) & 0x3FFu;
+    return 1u | (slotBits << 1) | (revBit << 3) | (pBits << 4);
+}
+
+inline Processor::OverdubStepData unpackOverdubStep(uint32_t packed) noexcept
+{
+    Processor::OverdubStepData s;
+    if ((packed & 1u) == 0u)
+        return s;
+    s.active  = true;
+    s.slot    = static_cast<int>((packed >> 1) & 0x3u);
+    s.reverse = ((packed >> 3) & 1u) != 0u;
+    const int pitchTenths = static_cast<int>((packed >> 4) & 0x3FFu) - 256;
+    s.pitchSt = static_cast<float>(pitchTenths) * 0.1f;
+    return s;
 }
 } // namespace
 
@@ -56,31 +121,12 @@ void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
     macroReverb.prepare(sr);
     synthesizeFactoryDrums(sr);
 
-    // 3-band Linkwitz-Riley 4th-order crossover (250 Hz & 2800 Hz)
-    constexpr double kLowXo   = 250.0;
-    constexpr double kHighXo  = 2800.0;
-    constexpr double kButterQ = 0.70710678;
-
-    xoLow1L.setLowpass(sr, kLowXo, kButterQ);
-    xoLow2L.setLowpass(sr, kLowXo, kButterQ);
-    xoLow1R.setLowpass(sr, kLowXo, kButterQ);
-    xoLow2R.setLowpass(sr, kLowXo, kButterQ);
-
-    xoHigh1L.setHighpass(sr, kHighXo, kButterQ);
-    xoHigh2L.setHighpass(sr, kHighXo, kButterQ);
-    xoHigh1R.setHighpass(sr, kHighXo, kButterQ);
-    xoHigh2R.setHighpass(sr, kHighXo, kButterQ);
-
-    xoMidHp1L.setHighpass(sr, kLowXo, kButterQ);
-    xoMidHp2L.setHighpass(sr, kLowXo, kButterQ);
-    xoMidHp1R.setHighpass(sr, kLowXo, kButterQ);
-    xoMidHp2R.setHighpass(sr, kLowXo, kButterQ);
-    xoMidLp1L.setLowpass(sr, kHighXo, kButterQ);
-    xoMidLp2L.setLowpass(sr, kHighXo, kButterQ);
-    xoMidLp1R.setLowpass(sr, kHighXo, kButterQ);
-    xoMidLp2R.setLowpass(sr, kHighXo, kButterQ);
+    // Phase-coherent 3-band Linkwitz-Riley 4th-order crossover (250 Hz & 2800 Hz, with allpass match)
+    crossoverL.setCrossovers(sr, 250.0, 2800.0);
+    crossoverR.setCrossovers(sr, 250.0, 2800.0);
 
     // Mono Sub 120 Hz side-channel HPF
+    constexpr double kButterQ = 0.70710678;
     monoSubSideHpf1.setHighpass(sr, 120.0, kButterQ);
     monoSubSideHpf2.setHighpass(sr, 120.0, kButterQ);
 
@@ -99,6 +145,54 @@ void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
     smBuildWidth.prepare(sr, 18.0, 0.35);
 
     reset();
+}
+
+void Processor::bindParameters(juce::AudioProcessorValueTreeState& apvts) noexcept
+{
+    boundState = &apvts;
+    pPower.bind(apvts,         params::kPower,         1.0f);
+    pQuantize.bind(apvts,      params::kQuantize,      1.0f);
+    pBpmSync.bind(apvts,       params::kBpmSync,       1.0f);
+    pManualBpm.bind(apvts,     params::kManualBpm,     128.0f);
+    pInputGain.bind(apvts,     params::kInputGain,     0.0f);
+    pOutputGain.bind(apvts,    params::kOutputGain,    0.0f);
+    pMix.bind(apvts,           params::kMix,           100.0f);
+    pMonoSub.bind(apvts,       params::kMonoSub,       1.0f);
+    pBuildWidth.bind(apvts,    params::kBuildWidth,    35.0f);
+    pFxDuck.bind(apvts,        params::kFxDuck,        25.0f);
+    pFxDuckMode.bind(apvts,    params::kFxDuckMode,    0.0f);
+    pMacroOn.bind(apvts,       params::kMacroOn,       1.0f);
+    pMacroMode.bind(apvts,     params::kMacroMode,     3.0f);
+    pMacroAmount.bind(apvts,   params::kMacroAmount,   0.0f);
+    pMacroSub1.bind(apvts,     params::kMacroSub1,     50.0f);
+    pMacroSub2.bind(apvts,     params::kMacroSub2,     50.0f);
+    pMacroFreeze.bind(apvts,   params::kMacroFreeze,   0.0f);
+    pRampTrigger.bind(apvts,   params::kRampTrigger,   0.0f);
+    pRampBars.bind(apvts,      params::kRampBars,      1.0f);
+    pRampCurve.bind(apvts,     params::kRampCurve,     1.0f);
+    pRampAutoDrop.bind(apvts,  params::kRampAutoDrop,  1.0f);
+    pRampPadRoll.bind(apvts,   params::kRampPadRoll,   1.0f);
+    pBandOn.bind(apvts,        params::kBandOn,        1.0f);
+    pBandMode.bind(apvts,      params::kBandMode,      0.0f);
+    pBandLow.bind(apvts,       params::kBandLow,       0.0f);
+    pBandMid.bind(apvts,       params::kBandMid,       0.0f);
+    pBandHigh.bind(apvts,      params::kBandHigh,      0.0f);
+    pBandSub.bind(apvts,       params::kBandSub,       50.0f);
+    pPadSlot.bind(apvts,       params::kPadSlot,       1.0f);
+    pPadActive.bind(apvts,     params::kPadActive,     0.0f);
+    pPadPos.bind(apvts,        params::kPadPos,        55.0f);
+    pPadPitch.bind(apvts,      params::kPadPitch,      0.0f);
+    pPadDecay.bind(apvts,      params::kPadDecay,      100.0f);
+    pPadTone.bind(apvts,       params::kPadTone,       0.0f);
+    pPadLevel.bind(apvts,      params::kPadLevel,      80.0f);
+    pPadRouting.bind(apvts,    params::kPadRouting,    0.0f);
+    pPadHold.bind(apvts,       params::kPadHold,       0.0f);
+    pPadOverdub.bind(apvts,    params::kPadOverdub,    0.0f);
+    pPadReverse.bind(apvts,    params::kPadReverse,    0.0f);
+    pExitMode.bind(apvts,      params::kExitMode,      0.0f);
+    pExitTrigger.bind(apvts,   params::kExitTrigger,   0.0f);
+    pExitTime.bind(apvts,      params::kExitTime,      50.0f);
+    pExitAutoReset.bind(apvts, params::kExitAutoReset, 1.0f);
 }
 
 void Processor::reset()
@@ -121,10 +215,8 @@ void Processor::reset()
     for (auto& b : bandBuffers)
         b.reset();
 
-    xoLow1L.reset(); xoLow2L.reset(); xoLow1R.reset(); xoLow2R.reset();
-    xoHigh1L.reset(); xoHigh2L.reset(); xoHigh1R.reset(); xoHigh2R.reset();
-    xoMidHp1L.reset(); xoMidHp2L.reset(); xoMidHp1R.reset(); xoMidHp2R.reset();
-    xoMidLp1L.reset(); xoMidLp2L.reset(); xoMidLp1R.reset(); xoMidLp2R.reset();
+    crossoverL.reset();
+    crossoverR.reset();
     monoSubSideHpf1.reset();
     monoSubSideHpf2.reset();
     padToneFiltL.reset();
@@ -137,12 +229,21 @@ void Processor::reset()
     macroNoiseFiltL.reset();
     macroNoiseFiltR.reset();
 
-    for (auto& v : padVoices)
-        v.active = false;
+    for (size_t i = 0; i < padVoices.size(); ++i)
+    {
+        padVoices[i].active = false;
+        padVoices[i].bank = nullptr;
+        voiceBankIds[i].store(0, std::memory_order_release);
+    }
 
     rampRunning = false;
     rampWasTriggered = false;
     rampElapsedBeats = 0.0;
+    autoDropResetActive = false;
+    effectiveFreeze = false;
+    lastParamFreeze = false;
+    dspMorphActive = false;
+    dspSnapshotOverrideActive = false;
     duckEnv = 0.0f;
 
     exitWasActive = false;
@@ -158,10 +259,28 @@ void Processor::reset()
     lastOverdubStep = -1;
 }
 
+void Processor::pruneRetiredBanksLocked()
+{
+    const uint64_t curEpoch = audioProcessEpoch.load(std::memory_order_acquire);
+    retiredBanks.erase(
+        std::remove_if(retiredBanks.begin(), retiredBanks.end(),
+                       [&](const RetiredBankEntry& e)
+                       {
+                           if (!e.bank)
+                               return true;
+                           if (curEpoch < e.retiredAtEpoch + 2)
+                               return false;
+                           const uint64_t bid = e.bank->id;
+                           for (const auto& vid : voiceBankIds)
+                               if (vid.load(std::memory_order_acquire) == bid)
+                                   return false;
+                           return true;
+                       }),
+        retiredBanks.end());
+}
+
 void Processor::synthesizeFactoryDrums(double sampleRate)
 {
-    const juce::SpinLock::ScopedLockType lock(sampleLock);
-
     uint32_t seed = 0x51a9e773u;
     auto randFloat = [&]() -> float
     {
@@ -169,14 +288,16 @@ void Processor::synthesizeFactoryDrums(double sampleRate)
         return static_cast<float>(static_cast<int32_t>(seed)) * (1.0f / 2147483648.0f);
     };
 
+    std::array<std::shared_ptr<StereoSampleBank>, 4> built;
+
     // 0: KICK
     {
         const int len = static_cast<int>(sampleRate * 0.38);
-        auto& bank = factoryBanks[0];
-        bank.name = "SYNTH KICK";
-        bank.isCustom = false;
-        bank.left.resize(static_cast<size_t>(len));
-        bank.right.resize(static_cast<size_t>(len));
+        auto bank = std::make_shared<StereoSampleBank>();
+        bank->name = "SYNTH KICK";
+        bank->isCustom = false;
+        bank->left.resize(static_cast<size_t>(len));
+        bank->right.resize(static_cast<size_t>(len));
 
         double phase = 0.0;
         for (int i = 0; i < len; ++i)
@@ -187,19 +308,20 @@ void Processor::synthesizeFactoryDrums(double sampleRate)
             const double ampEnv = std::exp(-t / 0.135) * (1.0 - std::exp(-t / 0.0008));
             const double click = std::exp(-t / 0.0022) * randFloat() * 0.35;
             const float s = static_cast<float>(std::tanh((std::sin(phase) * 1.35 + click) * ampEnv) * 0.92);
-            bank.left[static_cast<size_t>(i)] = s;
-            bank.right[static_cast<size_t>(i)] = s;
+            bank->left[static_cast<size_t>(i)] = s;
+            bank->right[static_cast<size_t>(i)] = s;
         }
+        built[0] = std::move(bank);
     }
 
     // 1: SNARE
     {
         const int len = static_cast<int>(sampleRate * 0.24);
-        auto& bank = factoryBanks[1];
-        bank.name = "SYNTH SNARE";
-        bank.isCustom = false;
-        bank.left.resize(static_cast<size_t>(len));
-        bank.right.resize(static_cast<size_t>(len));
+        auto bank = std::make_shared<StereoSampleBank>();
+        bank->name = "SYNTH SNARE";
+        bank->isCustom = false;
+        bank->left.resize(static_cast<size_t>(len));
+        bank->right.resize(static_cast<size_t>(len));
 
         nbundle::dsp::Biquad64 bpL, bpR;
         bpL.setBandpass(sampleRate, 2400.0, 0.85);
@@ -216,19 +338,20 @@ void Processor::synthesizeFactoryDrums(double sampleRate)
             const double nL = bpL.process(randFloat()) * wireEnv * 1.15;
             const double nR = bpR.process(randFloat()) * wireEnv * 1.15;
             const double snap = std::exp(-t / 0.002) * 0.35;
-            bank.left[static_cast<size_t>(i)]  = static_cast<float>(std::tanh(body + nL + snap) * 0.85);
-            bank.right[static_cast<size_t>(i)] = static_cast<float>(std::tanh(body + nR + snap) * 0.85);
+            bank->left[static_cast<size_t>(i)]  = static_cast<float>(std::tanh(body + nL + snap) * 0.85);
+            bank->right[static_cast<size_t>(i)] = static_cast<float>(std::tanh(body + nR + snap) * 0.85);
         }
+        built[1] = std::move(bank);
     }
 
     // 2: CLAP
     {
         const int len = static_cast<int>(sampleRate * 0.22);
-        auto& bank = factoryBanks[2];
-        bank.name = "SYNTH CLAP";
-        bank.isCustom = false;
-        bank.left.resize(static_cast<size_t>(len));
-        bank.right.resize(static_cast<size_t>(len));
+        auto bank = std::make_shared<StereoSampleBank>();
+        bank->name = "SYNTH CLAP";
+        bank->isCustom = false;
+        bank->left.resize(static_cast<size_t>(len));
+        bank->right.resize(static_cast<size_t>(len));
 
         nbundle::dsp::Biquad64 bpL, bpR;
         bpL.setBandpass(sampleRate, 1450.0, 1.3);
@@ -250,19 +373,20 @@ void Processor::synthesizeFactoryDrums(double sampleRate)
             }
             const double nL = bpL.process(randFloat()) * burst * 1.45;
             const double nR = bpR.process(randFloat()) * burst * 1.45;
-            bank.left[static_cast<size_t>(i)]  = static_cast<float>(std::tanh(nL) * 0.82);
-            bank.right[static_cast<size_t>(i)] = static_cast<float>(std::tanh(nR) * 0.82);
+            bank->left[static_cast<size_t>(i)]  = static_cast<float>(std::tanh(nL) * 0.82);
+            bank->right[static_cast<size_t>(i)] = static_cast<float>(std::tanh(nR) * 0.82);
         }
+        built[2] = std::move(bank);
     }
 
     // 3: HI-HAT
     {
         const int len = static_cast<int>(sampleRate * 0.11);
-        auto& bank = factoryBanks[3];
-        bank.name = "SYNTH HAT";
-        bank.isCustom = false;
-        bank.left.resize(static_cast<size_t>(len));
-        bank.right.resize(static_cast<size_t>(len));
+        auto bank = std::make_shared<StereoSampleBank>();
+        bank->name = "SYNTH HAT";
+        bank->isCustom = false;
+        bank->left.resize(static_cast<size_t>(len));
+        bank->right.resize(static_cast<size_t>(len));
 
         nbundle::dsp::Biquad64 hpL, hpR;
         hpL.setHighpass(sampleRate, 6800.0, 0.9);
@@ -282,10 +406,24 @@ void Processor::synthesizeFactoryDrums(double sampleRate)
             const double env = std::exp(-t / 0.028);
             const double sL = hpL.process(metal * 0.55 + randFloat() * 0.65) * env;
             const double sR = hpR.process(metal * 0.55 + randFloat() * 0.65) * env;
-            bank.left[static_cast<size_t>(i)]  = static_cast<float>(std::tanh(sL * 1.5) * 0.72);
-            bank.right[static_cast<size_t>(i)] = static_cast<float>(std::tanh(sR * 1.5) * 0.72);
+            bank->left[static_cast<size_t>(i)]  = static_cast<float>(std::tanh(sL * 1.5) * 0.72);
+            bank->right[static_cast<size_t>(i)] = static_cast<float>(std::tanh(sR * 1.5) * 0.72);
         }
+        built[3] = std::move(bank);
     }
+
+    // Lock-free atomic publish (message/prepare thread only)
+    std::lock_guard<std::mutex> lock(bankEditMutex);
+    const uint64_t ep = audioProcessEpoch.load(std::memory_order_acquire);
+    for (size_t i = 0; i < 4; ++i)
+    {
+        built[i]->id = nextBankId++;
+        if (ownedFactoryBanks[i])
+            retiredBanks.push_back({ ownedFactoryBanks[i], ep });
+        ownedFactoryBanks[i] = built[i];
+        activeFactorySlot[i].store(ownedFactoryBanks[i].get(), std::memory_order_release);
+    }
+    pruneRetiredBanksLocked();
 }
 
 bool Processor::loadCustomSample(int slotIndex, const juce::AudioBuffer<float>& sampleData, double fileSampleRate, const juce::String& name)
@@ -300,11 +438,11 @@ bool Processor::loadCustomSample(int slotIndex, const juce::AudioBuffer<float>& 
     const int maxOutLen = static_cast<int>(dstSr * 4.0);
     const int dstLen = std::clamp(static_cast<int>(std::round(static_cast<double>(srcLen) / ratio)), 1, maxOutLen);
 
-    StereoSampleBank bank;
-    bank.name = name;
-    bank.isCustom = true;
-    bank.left.resize(static_cast<size_t>(dstLen));
-    bank.right.resize(static_cast<size_t>(dstLen));
+    auto bank = std::make_shared<StereoSampleBank>();
+    bank->name = name;
+    bank->isCustom = true;
+    bank->left.resize(static_cast<size_t>(dstLen));
+    bank->right.resize(static_cast<size_t>(dstLen));
 
     const float* srcL = sampleData.getReadPointer(0);
     const float* srcR = sampleData.getNumChannels() > 1 ? sampleData.getReadPointer(1) : srcL;
@@ -314,12 +452,14 @@ bool Processor::loadCustomSample(int slotIndex, const juce::AudioBuffer<float>& 
     {
         const double sp = static_cast<double>(i) * ratio;
         const int i0 = std::clamp(static_cast<int>(sp), 0, srcLen - 1);
+        const int im1 = std::max(0, i0 - 1);
         const int i1 = std::min(i0 + 1, srcLen - 1);
+        const int i2 = std::min(i0 + 2, srcLen - 1);
         const float frac = static_cast<float>(sp - std::floor(sp));
-        const float l = srcL[i0] + frac * (srcL[i1] - srcL[i0]);
-        const float r = srcR[i0] + frac * (srcR[i1] - srcR[i0]);
-        bank.left[static_cast<size_t>(i)] = l;
-        bank.right[static_cast<size_t>(i)] = r;
+        const float l = evalHermite4(srcL[im1], srcL[i0], srcL[i1], srcL[i2], frac);
+        const float r = evalHermite4(srcR[im1], srcR[i0], srcR[i1], srcR[i2], frac);
+        bank->left[static_cast<size_t>(i)] = l;
+        bank->right[static_cast<size_t>(i)] = r;
         peak = std::max(peak, std::max(std::abs(l), std::abs(r)));
     }
 
@@ -328,13 +468,21 @@ bool Processor::loadCustomSample(int slotIndex, const juce::AudioBuffer<float>& 
         const float norm = 0.95f / peak;
         for (int i = 0; i < dstLen; ++i)
         {
-            bank.left[static_cast<size_t>(i)] *= norm;
-            bank.right[static_cast<size_t>(i)] *= norm;
+            bank->left[static_cast<size_t>(i)] *= norm;
+            bank->right[static_cast<size_t>(i)] *= norm;
         }
     }
 
-    const juce::SpinLock::ScopedLockType lock(sampleLock);
-    customBanks[static_cast<size_t>(slotIndex)] = std::move(bank);
+    // Atomic pointer swap + deferred retirement (never blocks or frees on the audio thread)
+    std::lock_guard<std::mutex> lock(bankEditMutex);
+    const size_t s = static_cast<size_t>(slotIndex);
+    bank->id = nextBankId++;
+    const uint64_t ep = audioProcessEpoch.load(std::memory_order_acquire);
+    if (ownedCustomBanks[s])
+        retiredBanks.push_back({ ownedCustomBanks[s], ep });
+    ownedCustomBanks[s] = bank;
+    activeCustomSlot[s].store(ownedCustomBanks[s].get(), std::memory_order_release);
+    pruneRetiredBanksLocked();
     return true;
 }
 
@@ -342,31 +490,72 @@ void Processor::clearCustomSample(int slotIndex)
 {
     if (slotIndex < 0 || slotIndex >= 4)
         return;
-    const juce::SpinLock::ScopedLockType lock(sampleLock);
-    customBanks[static_cast<size_t>(slotIndex)] = StereoSampleBank {};
+    std::lock_guard<std::mutex> lock(bankEditMutex);
+    const size_t s = static_cast<size_t>(slotIndex);
+    const uint64_t ep = audioProcessEpoch.load(std::memory_order_acquire);
+    activeCustomSlot[s].store(nullptr, std::memory_order_release);
+    if (ownedCustomBanks[s])
+    {
+        retiredBanks.push_back({ ownedCustomBanks[s], ep });
+        ownedCustomBanks[s].reset();
+    }
+    pruneRetiredBanksLocked();
 }
 
 juce::String Processor::getSlotSampleName(int slotIndex) const
 {
     if (slotIndex < 0 || slotIndex >= 4)
         return "INPUT ROLL";
-    const juce::SpinLock::ScopedLockType lock(sampleLock);
-    if (customBanks[static_cast<size_t>(slotIndex)].isCustom)
-        return customBanks[static_cast<size_t>(slotIndex)].name;
-    return factoryBanks[static_cast<size_t>(slotIndex)].name;
+    std::lock_guard<std::mutex> lock(bankEditMutex);
+    const size_t s = static_cast<size_t>(slotIndex);
+    if (ownedCustomBanks[s] && ownedCustomBanks[s]->isCustom)
+        return ownedCustomBanks[s]->name;
+    if (ownedFactoryBanks[s])
+        return ownedFactoryBanks[s]->name;
+    return "SYNTH";
 }
 
 bool Processor::hasCustomSample(int slotIndex) const
 {
     if (slotIndex < 0 || slotIndex >= 4)
         return false;
-    const juce::SpinLock::ScopedLockType lock(sampleLock);
-    return customBanks[static_cast<size_t>(slotIndex)].isCustom;
+    std::lock_guard<std::mutex> lock(bankEditMutex);
+    const size_t s = static_cast<size_t>(slotIndex);
+    return ownedCustomBanks[s] && ownedCustomBanks[s]->isCustom;
 }
 
 void Processor::clearOverdub()
 {
     clearOverdubFlag.store(true, std::memory_order_release);
+}
+
+std::array<Processor::OverdubStepData, Processor::kOverdubSteps> Processor::getOverdubPatternSnapshot() const
+{
+    std::array<OverdubStepData, kOverdubSteps> out {};
+    for (int s = 0; s < kOverdubSteps; ++s)
+        out[static_cast<size_t>(s)] = unpackOverdubStep(overdubPackedAtomic[static_cast<size_t>(s)].load(std::memory_order_acquire));
+    return out;
+}
+
+void Processor::loadOverdubPattern(const std::array<OverdubStepData, kOverdubSteps>& pattern)
+{
+    std::lock_guard<std::mutex> lock(overdubStateMutex);
+    pendingOverdubLoad = pattern;
+    for (int s = 0; s < kOverdubSteps; ++s)
+    {
+        const auto& st = pattern[static_cast<size_t>(s)];
+        overdubPackedAtomic[static_cast<size_t>(s)].store(packOverdubStep(st), std::memory_order_release);
+        overdubMaskAtomic[static_cast<size_t>(s)].store(st.active ? 1 : 0, std::memory_order_relaxed);
+    }
+    hasPendingOverdubLoad.store(true, std::memory_order_release);
+}
+
+void Processor::publishSnapshots(const std::array<DspSnapshot, 4>& snaps)
+{
+    const int cur = activeSnapshotBank.load(std::memory_order_acquire);
+    const int next = 1 - cur;
+    dspSnapshots[static_cast<size_t>(next)] = snaps;
+    activeSnapshotBank.store(next, std::memory_order_release);
 }
 
 void Processor::panicClear()
@@ -379,40 +568,44 @@ void Processor::triggerPadVoice(int slot, float pitchSt, bool reverse, float gai
     if (slot < 0 || slot >= 4)
         return;
 
-    const auto& bank = customBanks[static_cast<size_t>(slot)].isCustom
-        ? customBanks[static_cast<size_t>(slot)]
-        : factoryBanks[static_cast<size_t>(slot)];
-    if (bank.left.empty())
+    const size_t s = static_cast<size_t>(slot);
+    const StereoSampleBank* bank = activeCustomSlot[s].load(std::memory_order_acquire);
+    if (bank == nullptr)
+        bank = activeFactorySlot[s].load(std::memory_order_acquire);
+    if (bank == nullptr || bank->left.empty())
         return;
 
-    PadVoice* chosen = &padVoices[0];
-    for (auto& v : padVoices)
+    int chosenIdx = 0;
+    for (int idx = 0; idx < kMaxPadVoices; ++idx)
     {
-        if (!v.active)
+        if (!padVoices[static_cast<size_t>(idx)].active)
         {
-            chosen = &v;
+            chosenIdx = idx;
             break;
         }
     }
 
-    chosen->active = true;
-    chosen->slot = slot;
-    chosen->reverse = reverse;
-    chosen->step = std::pow(2.0, static_cast<double>(pitchSt) / 12.0);
-    chosen->readPos = reverse ? static_cast<double>(bank.left.size() - 1) : 0.0;
-    chosen->gain = gain;
-    chosen->ageSamples = 0;
-    chosen->envGain = 1.0f;
+    auto& chosen = padVoices[static_cast<size_t>(chosenIdx)];
+    chosen.active = true;
+    chosen.slot = slot;
+    chosen.bank = bank;
+    voiceBankIds[static_cast<size_t>(chosenIdx)].store(bank->id, std::memory_order_release);
+    chosen.reverse = reverse;
+    chosen.step = std::pow(2.0, static_cast<double>(pitchSt) / 12.0);
+    chosen.readPos = reverse ? static_cast<double>(bank->left.size() - 1) : 0.0;
+    chosen.gain = gain;
+    chosen.ageSamples = 0;
+    chosen.envGain = 1.0f;
 
     // Decay shaper: 1.0 = full natural sample, 0.1 = ultra-tight 25 ms decay for 1/32 rolls
     if (decayNorm >= 0.99f)
     {
-        chosen->decayCoeff = 1.0f;
+        chosen.decayCoeff = 1.0f;
     }
     else
     {
         const double decaySec = 0.025 + 0.45 * static_cast<double>(decayNorm * decayNorm);
-        chosen->decayCoeff = static_cast<float>(std::exp(-1.0 / (decaySec * sr)));
+        chosen.decayCoeff = static_cast<float>(std::exp(-1.0 / (decaySec * sr)));
     }
 }
 
@@ -435,20 +628,113 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     if (numSamples <= 0 || numChannels <= 0)
         return;
 
+    if (boundState != &apvts)
+        bindParameters(apvts);
+
     if (panicClearFlag.exchange(false, std::memory_order_acq_rel))
         reset();
+
+    if (hasPendingOverdubLoad.exchange(false, std::memory_order_acq_rel))
+    {
+        int cnt = 0;
+        for (int s = 0; s < kOverdubSteps; ++s)
+        {
+            overdubPattern[static_cast<size_t>(s)] = unpackOverdubStep(overdubPackedAtomic[static_cast<size_t>(s)].load(std::memory_order_acquire));
+            if (overdubPattern[static_cast<size_t>(s)].active)
+                ++cnt;
+        }
+        meterOverdubCount.store(cnt, std::memory_order_relaxed);
+    }
 
     if (clearOverdubFlag.exchange(false, std::memory_order_acq_rel))
     {
         for (int s = 0; s < kOverdubSteps; ++s)
         {
             overdubPattern[static_cast<size_t>(s)] = OverdubStepData {};
+            overdubPackedAtomic[static_cast<size_t>(s)].store(0u, std::memory_order_release);
             overdubMaskAtomic[static_cast<size_t>(s)].store(0, std::memory_order_relaxed);
         }
         meterOverdubCount.store(0, std::memory_order_relaxed);
     }
 
-    // MIDI Map:
+    // Load cached atomic parameters (zero APVTS string lookup on audio thread)
+    const bool power       = pPower.loadBool();
+    const bool quantize    = pQuantize.loadBool();
+    const bool bpmSync     = pBpmSync.loadBool();
+    const double manualBpm = static_cast<double>(pManualBpm.load());
+    const double bpm       = std::clamp(bpmSync ? hostBpm : manualBpm, 40.0, 240.0);
+    meterEffectiveBpm.store(bpm, std::memory_order_relaxed);
+
+    const float inGainLin   = static_cast<float>(nbundle::dsp::dbToLin(pInputGain.load()));
+    const float outGainLin  = static_cast<float>(nbundle::dsp::dbToLin(pOutputGain.load()));
+    const float mixTarget   = pMix.load() * 0.01f;
+    const bool monoSubOn    = pMonoSub.loadBool();
+    float buildWidthT       = pBuildWidth.load() * 0.01f;
+    float fxDuckT           = pFxDuck.load() * 0.01f;
+    const int fxDuckMode    = std::clamp(pFxDuckMode.loadInt(), 0, params::kDuckModeCount - 1);
+
+    const bool macroOn     = pMacroOn.loadBool();
+    int macroMode          = std::clamp(pMacroMode.loadInt(), 0, params::kMacroModeCount - 1);
+    const float paramMacroRaw = pMacroAmount.load();
+    float macroAmtB        = macroOn ? (paramMacroRaw * 0.01f) : 0.0f;
+    float macroSub1T       = pMacroSub1.load() * 0.01f;
+    float macroSub2T       = pMacroSub2.load() * 0.01f;
+    const bool paramFreeze = pMacroFreeze.loadBool();
+
+    const bool rampTrigParam = pRampTrigger.loadBool();
+    const int rampBarsIdx    = std::clamp(pRampBars.loadInt(), 0, params::kRampBarsCount - 1);
+    const double rampTotalBeats = params::kRampBarsBeats[static_cast<size_t>(rampBarsIdx)];
+    const int rampCurveIdx   = std::clamp(pRampCurve.loadInt(), 0, params::kRampCurveCount - 1);
+    const bool rampAutoDrop  = pRampAutoDrop.loadBool();
+    const bool rampPadRoll   = pRampPadRoll.loadBool();
+
+    const bool bandOn      = pBandOn.loadBool();
+    int bandMode           = std::clamp(pBandMode.loadInt(), 0, params::kBandModeCount - 1);
+    float bandLowB         = bandOn ? (pBandLow.load() * 0.01f) : 0.0f;
+    float bandMidT         = bandOn ? (pBandMid.load() * 0.01f) : 0.0f;
+    float bandHighT        = bandOn ? (pBandHigh.load() * 0.01f) : 0.0f;
+    float bandSubT         = pBandSub.load() * 0.01f;
+
+    const int padSlotParam = std::clamp(pPadSlot.loadInt(), 0, params::kPadSlotCount - 1);
+    const bool paramPadAct  = pPadActive.loadBool();
+    const bool paramPadHold = pPadHold.loadBool();
+    const float padPosPctB  = pPadPos.load();
+    float padPitchParam     = pPadPitch.load();
+    float padDecayN         = std::clamp(pPadDecay.load() * 0.01f, 0.1f, 1.0f);
+    float padToneB          = pPadTone.load() * 0.01f;
+    const float padLevelT   = pPadLevel.load() * 0.01f;
+    const int padRouting    = std::clamp(pPadRouting.loadInt(), 0, params::kPadRoutingCount - 1);
+    const bool padOverdub   = pPadOverdub.loadBool();
+    const bool padReverse   = pPadReverse.loadBool();
+
+    const int exitMode      = std::clamp(pExitMode.loadInt(), 0, params::kExitModeCount - 1);
+    const bool paramExitAct = pExitTrigger.loadBool();
+    const float exitTimeN   = pExitTime.load() * 0.01f;
+    const bool exitAutoRst  = pExitAutoReset.loadBool();
+
+    // Sync headless Freeze latch when APVTS parameter changes externally
+    if (paramFreeze != lastParamFreeze)
+    {
+        effectiveFreeze = paramFreeze;
+        lastParamFreeze = paramFreeze;
+    }
+
+    // Release headless Auto-Drop reset latch if host/user moves Macro or retriggers Pad
+    if (autoDropResetActive)
+    {
+        if (std::abs(paramMacroRaw - lastParamMacroAmt) > 0.25f
+            || (paramPadHold && !lastParamPadHold)
+            || (paramPadAct && !lastParamPadActive)
+            || (rampTrigParam && !rampWasTriggered))
+        {
+            autoDropResetActive = false;
+        }
+    }
+    lastParamMacroAmt = paramMacroRaw;
+    lastParamPadHold = paramPadHold;
+    lastParamPadActive = paramPadAct;
+
+    // MIDI Map (all performance state handled directly in DSP so plugin works identically headless!):
     // 36..40 (C1..E1): Pad Slots (Kick, Snare, Clap, Hat, In Roll)
     // 41 (F1): Exit Lever
     // 42 (F#1): Auto-Build Ramp Trigger
@@ -465,6 +751,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             {
                 midiPadHeld = true;
                 midiPadSlot = note - 36;
+                autoDropResetActive = false;
             }
             else if (note == 41)
             {
@@ -473,19 +760,51 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             else if (note == 42)
             {
                 midiRampTriggerPulse = true;
+                autoDropResetActive = false;
             }
             else if (note == 43)
             {
+                effectiveFreeze = !effectiveFreeze;
                 pendingMidiFreezeToggle.store(true, std::memory_order_release);
+                syncFreezeState.store(effectiveFreeze ? 1 : 0, std::memory_order_release);
             }
             else if (note >= 44 && note <= 47)
             {
-                pendingMidiSnapshot.store(note - 44, std::memory_order_release);
+                const int snapIdx = note - 44;
+                pendingMidiSnapshot.store(snapIdx, std::memory_order_release);
+                syncMidiSnapshot.store(snapIdx, std::memory_order_release);
+
+                const auto& snaps = dspSnapshots[static_cast<size_t>(activeSnapshotBank.load(std::memory_order_acquire))];
+                if (snaps[static_cast<size_t>(snapIdx)].valid)
+                {
+                    dspMorphFrom.valid       = true;
+                    dspMorphFrom.macroMode   = macroMode;
+                    dspMorphFrom.macroAmount = macroAmtB * 100.0f;
+                    dspMorphFrom.macroSub1   = macroSub1T * 100.0f;
+                    dspMorphFrom.macroSub2   = macroSub2T * 100.0f;
+                    dspMorphFrom.macroFreeze = effectiveFreeze;
+                    dspMorphFrom.bandMode    = bandMode;
+                    dspMorphFrom.bandLow     = bandLowB * 100.0f;
+                    dspMorphFrom.bandMid     = bandMidT * 100.0f;
+                    dspMorphFrom.bandHigh    = bandHighT * 100.0f;
+                    dspMorphFrom.bandSub     = bandSubT * 100.0f;
+                    dspMorphFrom.fxDuck      = fxDuckT * 100.0f;
+                    dspMorphFrom.buildWidth  = buildWidthT * 100.0f;
+                    dspMorphFrom.padPitch    = padPitchParam;
+                    dspMorphFrom.padDecay    = padDecayN * 100.0f;
+                    dspMorphFrom.padTone     = padToneB * 100.0f;
+
+                    dspMorphTo = snaps[static_cast<size_t>(snapIdx)];
+                    dspMorphElapsedSec = 0.0;
+                    dspMorphActive = true;
+                    dspSnapshotOverrideActive = true;
+                }
             }
             else if (note >= 48 && note <= 72)
             {
                 midiChromaticHeld = true;
                 midiChromaticOffsetSt = static_cast<float>(note - 60);
+                autoDropResetActive = false;
             }
         }
         else if (msg.isNoteOff())
@@ -506,62 +825,71 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         }
     }
 
-    // Load parameters
-    const bool power       = nbundle::dsp::loadBool(apvts, params::kPower, true);
-    const bool quantize    = nbundle::dsp::loadBool(apvts, params::kQuantize, true);
-    const bool bpmSync     = nbundle::dsp::loadBool(apvts, params::kBpmSync, true);
-    const double manualBpm = static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kManualBpm, 128.0f));
-    const double bpm       = std::clamp(bpmSync ? hostBpm : manualBpm, 40.0, 240.0);
-    meterEffectiveBpm.store(bpm, std::memory_order_relaxed);
+    // Advance sampleRate-accurate 200 ms DSP snapshot morph (works identically headless / editor closed)
+    if (dspMorphActive)
+    {
+        constexpr double kMorphDurSec = 0.200;
+        dspMorphElapsedSec += static_cast<double>(numSamples) / sr;
+        const float rawT = static_cast<float>(std::clamp(dspMorphElapsedSec / kMorphDurSec, 0.0, 1.0));
+        const float u = rawT * rawT * (3.0f - 2.0f * rawT);
+        auto lerp = [u](float a, float b) { return a + (b - a) * u; };
 
-    const float inGainLin   = static_cast<float>(nbundle::dsp::dbToLin(nbundle::dsp::loadFloat(apvts, params::kInputGain, 0.0f)));
-    const float outGainLin  = static_cast<float>(nbundle::dsp::dbToLin(nbundle::dsp::loadFloat(apvts, params::kOutputGain, 0.0f)));
-    const float mixTarget   = nbundle::dsp::loadFloat(apvts, params::kMix, 100.0f) * 0.01f;
-    const bool monoSubOn    = nbundle::dsp::loadBool(apvts, params::kMonoSub, true);
-    const float buildWidthT = nbundle::dsp::loadFloat(apvts, params::kBuildWidth, 35.0f) * 0.01f;
-    const float fxDuckT     = nbundle::dsp::loadFloat(apvts, params::kFxDuck, 25.0f) * 0.01f;
-    const int fxDuckMode    = std::clamp(nbundle::dsp::loadInt(apvts, params::kFxDuckMode, 0), 0, params::kDuckModeCount - 1);
+        dspOverride = (u >= 0.5f) ? dspMorphTo : dspMorphFrom;
+        dspOverride.macroAmount = lerp(dspMorphFrom.macroAmount, dspMorphTo.macroAmount);
+        dspOverride.macroSub1   = lerp(dspMorphFrom.macroSub1,   dspMorphTo.macroSub1);
+        dspOverride.macroSub2   = lerp(dspMorphFrom.macroSub2,   dspMorphTo.macroSub2);
+        dspOverride.bandLow     = lerp(dspMorphFrom.bandLow,     dspMorphTo.bandLow);
+        dspOverride.bandMid     = lerp(dspMorphFrom.bandMid,     dspMorphTo.bandMid);
+        dspOverride.bandHigh    = lerp(dspMorphFrom.bandHigh,    dspMorphTo.bandHigh);
+        dspOverride.bandSub     = lerp(dspMorphFrom.bandSub,     dspMorphTo.bandSub);
+        dspOverride.fxDuck      = lerp(dspMorphFrom.fxDuck,      dspMorphTo.fxDuck);
+        dspOverride.buildWidth  = lerp(dspMorphFrom.buildWidth,  dspMorphTo.buildWidth);
+        dspOverride.padPitch    = lerp(dspMorphFrom.padPitch,    dspMorphTo.padPitch);
+        dspOverride.padDecay    = lerp(dspMorphFrom.padDecay,    dspMorphTo.padDecay);
+        dspOverride.padTone     = lerp(dspMorphFrom.padTone,     dspMorphTo.padTone);
 
-    const bool macroOn     = nbundle::dsp::loadBool(apvts, params::kMacroOn, true);
-    const int macroMode    = std::clamp(nbundle::dsp::loadInt(apvts, params::kMacroMode, 3), 0, params::kMacroModeCount - 1);
-    const float macroAmtB  = macroOn ? (nbundle::dsp::loadFloat(apvts, params::kMacroAmount, 0.0f) * 0.01f) : 0.0f;
-    const float macroSub1T = nbundle::dsp::loadFloat(apvts, params::kMacroSub1, 50.0f) * 0.01f;
-    const float macroSub2T = nbundle::dsp::loadFloat(apvts, params::kMacroSub2, 50.0f) * 0.01f;
-    const bool macroFreeze = nbundle::dsp::loadBool(apvts, params::kMacroFreeze, false);
+        if (rawT >= 1.0f)
+        {
+            dspMorphActive = false;
+            effectiveFreeze = dspMorphTo.macroFreeze;
+        }
+    }
 
-    const bool rampTrigParam = nbundle::dsp::loadBool(apvts, params::kRampTrigger, false);
-    const int rampBarsIdx    = std::clamp(nbundle::dsp::loadInt(apvts, params::kRampBars, 1), 0, params::kRampBarsCount - 1);
-    const double rampTotalBeats = params::kRampBarsBeats[static_cast<size_t>(rampBarsIdx)];
-    const int rampCurveIdx   = std::clamp(nbundle::dsp::loadInt(apvts, params::kRampCurve, 1), 0, params::kRampCurveCount - 1);
-    const bool rampAutoDrop  = nbundle::dsp::loadBool(apvts, params::kRampAutoDrop, true);
-    const bool rampPadRoll   = nbundle::dsp::loadBool(apvts, params::kRampPadRoll, true);
+    if (dspSnapshotOverrideActive)
+    {
+        macroMode   = std::clamp(dspOverride.macroMode, 0, params::kMacroModeCount - 1);
+        macroAmtB   = macroOn ? (dspOverride.macroAmount * 0.01f) : 0.0f;
+        macroSub1T  = dspOverride.macroSub1 * 0.01f;
+        macroSub2T  = dspOverride.macroSub2 * 0.01f;
+        effectiveFreeze = dspOverride.macroFreeze;
+        bandMode    = std::clamp(dspOverride.bandMode, 0, params::kBandModeCount - 1);
+        bandLowB    = bandOn ? (dspOverride.bandLow * 0.01f) : 0.0f;
+        bandMidT    = bandOn ? (dspOverride.bandMid * 0.01f) : 0.0f;
+        bandHighT   = bandOn ? (dspOverride.bandHigh * 0.01f) : 0.0f;
+        bandSubT    = dspOverride.bandSub * 0.01f;
+        fxDuckT     = dspOverride.fxDuck * 0.01f;
+        buildWidthT = dspOverride.buildWidth * 0.01f;
+        padPitchParam = dspOverride.padPitch;
+        padDecayN   = std::clamp(dspOverride.padDecay * 0.01f, 0.1f, 1.0f);
+        padToneB    = dspOverride.padTone * 0.01f;
 
-    const bool bandOn      = nbundle::dsp::loadBool(apvts, params::kBandOn, true);
-    const int bandMode     = std::clamp(nbundle::dsp::loadInt(apvts, params::kBandMode, 0), 0, params::kBandModeCount - 1);
-    const float bandLowB   = bandOn ? (nbundle::dsp::loadFloat(apvts, params::kBandLow, 0.0f) * 0.01f) : 0.0f;
-    const float bandMidT   = bandOn ? (nbundle::dsp::loadFloat(apvts, params::kBandMid, 0.0f) * 0.01f) : 0.0f;
-    const float bandHighT  = bandOn ? (nbundle::dsp::loadFloat(apvts, params::kBandHigh, 0.0f) * 0.01f) : 0.0f;
-    const float bandSubT   = nbundle::dsp::loadFloat(apvts, params::kBandSub, 50.0f) * 0.01f;
+        if (!dspMorphActive)
+        {
+            // Release override once host/APVTS catches up
+            if (std::abs(paramMacroRaw - dspMorphTo.macroAmount) < 0.5f)
+                dspSnapshotOverrideActive = false;
+        }
+    }
 
-    const int padSlotParam  = std::clamp(nbundle::dsp::loadInt(apvts, params::kPadSlot, 1), 0, params::kPadSlotCount - 1);
-    const int padSlot       = midiPadHeld ? midiPadSlot : padSlotParam;
-    const bool padUserAct   = nbundle::dsp::loadBool(apvts, params::kPadActive, false)
-                           || nbundle::dsp::loadBool(apvts, params::kPadHold, false)
-                           || midiPadHeld || midiChromaticHeld;
-    const float padPosPctB  = nbundle::dsp::loadFloat(apvts, params::kPadPos, 55.0f);
-    const float padPitchB   = nbundle::dsp::loadFloat(apvts, params::kPadPitch, 0.0f)
-                           + (midiChromaticHeld ? midiChromaticOffsetSt : 0.0f);
-    const float padDecayN   = std::clamp(nbundle::dsp::loadFloat(apvts, params::kPadDecay, 100.0f) * 0.01f, 0.1f, 1.0f);
-    const float padToneB    = nbundle::dsp::loadFloat(apvts, params::kPadTone, 0.0f) * 0.01f;
-    const float padLevelT   = nbundle::dsp::loadFloat(apvts, params::kPadLevel, 80.0f) * 0.01f;
-    const int padRouting    = std::clamp(nbundle::dsp::loadInt(apvts, params::kPadRouting, 0), 0, params::kPadRoutingCount - 1);
-    const bool padOverdub   = nbundle::dsp::loadBool(apvts, params::kPadOverdub, false);
-    const bool padReverse   = nbundle::dsp::loadBool(apvts, params::kPadReverse, false);
+    if (autoDropResetActive)
+        macroAmtB = 0.0f;
 
-    const int exitMode      = std::clamp(nbundle::dsp::loadInt(apvts, params::kExitMode, 0), 0, params::kExitModeCount - 1);
-    const bool exitUserAct  = nbundle::dsp::loadBool(apvts, params::kExitTrigger, false) || midiExitHeld;
-    const float exitTimeN   = nbundle::dsp::loadFloat(apvts, params::kExitTime, 50.0f) * 0.01f;
-    const bool exitAutoRst  = nbundle::dsp::loadBool(apvts, params::kExitAutoReset, true);
+    const bool macroFreeze = effectiveFreeze;
+    const int padSlot      = midiPadHeld ? midiPadSlot : padSlotParam;
+    const bool padUserAct  = ((!autoDropResetActive) && (paramPadAct || paramPadHold))
+                          || midiPadHeld || midiChromaticHeld;
+    const float padPitchB  = padPitchParam + (midiChromaticHeld ? midiChromaticOffsetSt : 0.0f);
+    const bool exitUserAct = paramExitAct || midiExitHeld;
 
     meterFreezeActive.store(macroFreeze, std::memory_order_relaxed);
 
@@ -626,10 +954,9 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         padToneFiltR.setUnity();
     }
 
-    // Precompute block-rate Macro Filter coefficients
+    // Helper to update smooth TptSvf64 macro filter coefficients at control sub-rate (every 8 samples)
+    auto updateMacroFilters = [&](float m, float s2) noexcept
     {
-        const float m = static_cast<float>(smMacroAmt.value);
-        const float s2 = static_cast<float>(smMacroSub2.value);
         if (macroMode == params::MacroBpfEcho)
         {
             const double fc = 260.0 * std::pow(18.0, static_cast<double>(m));
@@ -678,10 +1005,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             macroFilterL.setUnity();
             macroFilterR.setUnity();
         }
-    }
-
-    const juce::SpinLock::ScopedTryLockType sampleTryLock(sampleLock);
-    const bool canReadSamples = sampleTryLock.isLocked();
+    };
+    updateMacroFilters(static_cast<float>(smMacroAmt.value), static_cast<float>(smMacroSub2.value));
 
     const float* scL = (sidechainBuffer && sidechainBuffer->getNumChannels() > 0) ? sidechainBuffer->getReadPointer(0) : nullptr;
     const float* scR = (sidechainBuffer && sidechainBuffer->getNumChannels() > 1) ? sidechainBuffer->getReadPointer(1) : scL;
@@ -760,12 +1085,17 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                 rampRunning = false;
                 rampElapsedBeats = 0.0;
                 pendingRampComplete.store(true, std::memory_order_release);
+                syncRampComplete.store(true, std::memory_order_release);
                 if (rampAutoDrop)
+                {
+                    autoDropResetActive = true;
                     pendingAutoReset.store(true, std::memory_order_release);
+                    syncAutoReset.store(true, std::memory_order_release);
+                }
             }
         }
 
-        const float effMacroTarget = rampRunning ? std::max(macroAmtB, rampShaped) : macroAmtB;
+        const float effMacroTarget = rampRunning ? std::max(macroAmtB, rampShaped) : (autoDropResetActive ? 0.0f : macroAmtB);
         const float effBandLowT    = (rampRunning && bandMode == params::BandCutAdd)
                                         ? std::min(bandLowB, -0.75f * rampShaped)
                                         : bandLowB;
@@ -773,6 +1103,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         const float mAmt   = static_cast<float>(smMacroAmt.next(effMacroTarget));
         const float mSub1  = static_cast<float>(smMacroSub1.next(macroSub1T));
         const float mSub2  = static_cast<float>(smMacroSub2.next(macroSub2T));
+        if ((i & 7) == 0)
+            updateMacroFilters(macroFreeze ? std::max(mAmt, 0.55f) : mAmt, mSub2);
         const float bLow   = static_cast<float>(smBandLow.next(effBandLowT));
         const float bMid   = static_cast<float>(smBandMid.next(bandMidT));
         const float bHigh  = static_cast<float>(smBandHigh.next(bandHighT));
@@ -838,6 +1170,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                     step.slot = padSlot;
                     step.pitchSt = effPadPitch;
                     step.reverse = padReverse;
+                    overdubPackedAtomic[static_cast<size_t>(curStep)].store(packOverdubStep(step), std::memory_order_release);
                     overdubMaskAtomic[static_cast<size_t>(curStep)].store(1, std::memory_order_relaxed);
 
                     int cnt = 0;
@@ -848,45 +1181,48 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                 else
                 {
                     const auto& step = overdubPattern[static_cast<size_t>(curStep)];
-                    if (step.active && canReadSamples)
+                    if (step.active)
                         triggerPadVoice(step.slot, step.pitchSt, step.reverse, pLvl, padDecayN);
                 }
             }
         }
 
-        if (firePad && canReadSamples)
+        if (firePad)
             triggerPadVoice(padSlot, effPadPitch, padReverse, pLvl, padDecayN);
 
         float padBusL = 0.0f, padBusR = 0.0f;
-        if (canReadSamples)
+        for (size_t vi = 0; vi < padVoices.size(); ++vi)
         {
-            for (auto& v : padVoices)
+            auto& v = padVoices[vi];
+            if (!v.active || v.bank == nullptr) continue;
+            const auto& bank = *v.bank;
+            const int len = static_cast<int>(bank.left.size());
+            if (len <= 1 || v.readPos < 0.0 || v.readPos >= static_cast<double>(len))
             {
-                if (!v.active) continue;
-                const auto& bank = customBanks[static_cast<size_t>(v.slot)].isCustom
-                    ? customBanks[static_cast<size_t>(v.slot)]
-                    : factoryBanks[static_cast<size_t>(v.slot)];
-                const int len = static_cast<int>(bank.left.size());
-                if (len <= 1) { v.active = false; continue; }
-
-                const int i0 = static_cast<int>(v.readPos);
-                if (i0 < 0 || i0 >= len) { v.active = false; continue; }
-                const int i1 = std::min(i0 + 1, len - 1);
-                const float frac = static_cast<float>(v.readPos - std::floor(v.readPos));
-                const float sL = bank.left[static_cast<size_t>(i0)] + frac * (bank.left[static_cast<size_t>(i1)] - bank.left[static_cast<size_t>(i0)]);
-                const float sR = bank.right[static_cast<size_t>(i0)] + frac * (bank.right[static_cast<size_t>(i1)] - bank.right[static_cast<size_t>(i0)]);
-
-                padBusL += sL * v.gain * v.envGain;
-                padBusR += sR * v.gain * v.envGain;
-
-                v.envGain *= v.decayCoeff;
-                v.readPos += v.reverse ? -v.step : v.step;
-                if (v.readPos < 0.0 || v.readPos >= static_cast<double>(len - 1) || v.envGain < 0.0005f)
-                    v.active = false;
+                v.active = false;
+                v.bank = nullptr;
+                voiceBankIds[vi].store(0, std::memory_order_release);
+                continue;
             }
-            padBusL = static_cast<float>(padToneFiltL.process(padBusL));
-            padBusR = static_cast<float>(padToneFiltR.process(padBusR));
+
+            // 4-point cubic Hermite sample interpolation
+            const float sL = readSampleHermite(bank.left, v.readPos);
+            const float sR = readSampleHermite(bank.right, v.readPos);
+
+            padBusL += sL * v.gain * v.envGain;
+            padBusR += sR * v.gain * v.envGain;
+
+            v.envGain *= v.decayCoeff;
+            v.readPos += v.reverse ? -v.step : v.step;
+            if (v.readPos < 0.0 || v.readPos >= static_cast<double>(len - 1) || v.envGain < 0.0005f)
+            {
+                v.active = false;
+                v.bank = nullptr;
+                voiceBankIds[vi].store(0, std::memory_order_release);
+            }
         }
+        padBusL = static_cast<float>(padToneFiltL.process(padBusL));
+        padBusR = static_cast<float>(padToneFiltR.process(padBusR));
 
         float sigL = dryL;
         float sigR = dryR;
@@ -897,7 +1233,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             sigR += padBusR;
         }
 
-        // Input Roll (Slot 4)
+        // Input Roll (Slot 4) with 4-pt Hermite interpolation + click-free loop-seam crossfade
         if (padActive && padSlot == params::SlotInRoll)
         {
             const double rollLenSamp = std::clamp(padDivBeats * samplesPerBeat, 64.0, static_cast<double>(maxDelaySamples - 64));
@@ -909,8 +1245,26 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             }
             const double pitchRatio = std::pow(2.0, static_cast<double>(effPadPitch) / 12.0);
             const double readIdx = inRollStart + inRollPos;
-            const float rL = readBufferAt(inRollL, readIdx);
-            const float rR = readBufferAt(inRollR, readIdx);
+            float rL = readBufferHermite(inRollL, readIdx);
+            float rR = readBufferHermite(inRollR, readIdx);
+
+            // Click-free micro-crossfade across loop seam
+            const double xfLen = std::min(64.0, rollLenSamp * 0.25);
+            if (!padReverse && inRollPos >= rollLenSamp - xfLen)
+            {
+                const float alpha = static_cast<float>(std::clamp((inRollPos - (rollLenSamp - xfLen)) / std::max(1.0, xfLen), 0.0, 1.0));
+                const double headIdx = inRollStart + (inRollPos - rollLenSamp);
+                rL = rL * (1.0f - alpha) + readBufferHermite(inRollL, headIdx) * alpha;
+                rR = rR * (1.0f - alpha) + readBufferHermite(inRollR, headIdx) * alpha;
+            }
+            else if (padReverse && inRollPos < xfLen)
+            {
+                const float alpha = static_cast<float>(std::clamp((xfLen - inRollPos) / std::max(1.0, xfLen), 0.0, 1.0));
+                const double tailIdx = inRollStart + (rollLenSamp + inRollPos);
+                rL = rL * (1.0f - alpha) + readBufferHermite(inRollL, tailIdx) * alpha;
+                rR = rR * (1.0f - alpha) + readBufferHermite(inRollR, tailIdx) * alpha;
+            }
+
             sigL = sigL * (1.0f - pLvl) + rL * pLvl;
             sigR = sigR * (1.0f - pLvl) + rR * pLvl;
 
@@ -925,15 +1279,16 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         inRollWriteIdx = (inRollWriteIdx + 1) % maxDelaySamples;
 
         // =====================================================================
-        // STAGE 2: BAND FX (3-Band LR4 Isolator / Chop-Roll / Gate-Drive)
+        // STAGE 2: BAND FX (Phase-Coherent 3-Band LR4 Isolator / Chop-Roll / Gate-Drive)
         // =====================================================================
         const bool anyBandActive = (std::abs(bLow) > 0.002f || std::abs(bMid) > 0.002f || std::abs(bHigh) > 0.002f);
-        float lowL = static_cast<float>(xoLow2L.process(xoLow1L.process(sigL)));
-        float lowR = static_cast<float>(xoLow2R.process(xoLow1R.process(sigR)));
-        float highL = static_cast<float>(xoHigh2L.process(xoHigh1L.process(sigL)));
-        float highR = static_cast<float>(xoHigh2R.process(xoHigh1R.process(sigR)));
-        float midL = static_cast<float>(xoMidLp2L.process(xoMidLp1L.process(xoMidHp2L.process(xoMidHp1L.process(sigL)))));
-        float midR = static_cast<float>(xoMidLp2R.process(xoMidLp1R.process(xoMidHp2R.process(xoMidHp1R.process(sigR)))));
+        double dLowL = 0.0, dMidL = 0.0, dHighL = 0.0;
+        double dLowR = 0.0, dMidR = 0.0, dHighR = 0.0;
+        crossoverL.process(static_cast<double>(sigL), dLowL, dMidL, dHighL);
+        crossoverR.process(static_cast<double>(sigR), dLowR, dMidR, dHighR);
+        float lowL  = static_cast<float>(dLowL),  lowR  = static_cast<float>(dLowR);
+        float midL  = static_cast<float>(dMidL),  midR  = static_cast<float>(dMidR);
+        float highL = static_cast<float>(dHighL), highR = static_cast<float>(dHighR);
 
         accBandLow  = std::max(accBandLow,  std::max(std::abs(lowL),  std::abs(lowR)));
         accBandMid  = std::max(accBandMid,  std::max(std::abs(midL),  std::abs(midR)));
@@ -1004,6 +1359,16 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                         const int rIdx = (bb.rollStart + (bb.rollPos % bb.rollLen)) % maxDelaySamples;
                         sL = bb.bufL[static_cast<size_t>(rIdx)];
                         sR = bb.bufR[static_cast<size_t>(rIdx)];
+                        // Click-free micro-crossfade across band beat-roll loop seam
+                        const int xfLen = std::min(64, std::max(4, bb.rollLen / 4));
+                        const int posInLoop = bb.rollPos % bb.rollLen;
+                        if (posInLoop >= bb.rollLen - xfLen)
+                        {
+                            const float alpha = static_cast<float>(posInLoop - (bb.rollLen - xfLen)) / static_cast<float>(xfLen);
+                            const int headIdx = (bb.rollStart + (posInLoop - bb.rollLen) + maxDelaySamples) % maxDelaySamples;
+                            sL = sL * (1.0f - alpha) + bb.bufL[static_cast<size_t>(headIdx)] * alpha;
+                            sR = sR * (1.0f - alpha) + bb.bufR[static_cast<size_t>(headIdx)] * alpha;
+                        }
                         bb.rollPos = (bb.rollPos + 1) % bb.rollLen;
                     }
                     else
@@ -1075,8 +1440,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             targetDelaySamp = std::clamp(targetDelaySamp, 64.0, static_cast<double>(maxDelaySamples - 64));
             macroDelayReadSmooth += 0.0015 * (targetDelaySamp - macroDelayReadSmooth);
 
-            const float delL = readDelayLinear(macroDelayL, macroDelayWriteIdx, macroDelayReadSmooth);
-            const float delR = readDelayLinear(macroDelayR, macroDelayWriteIdx, macroDelayReadSmooth * (1.0 + 0.015 * static_cast<double>(mSub2)));
+            const float delL = readDelayHermite(macroDelayL, macroDelayWriteIdx, macroDelayReadSmooth);
+            const float delR = readDelayHermite(macroDelayR, macroDelayWriteIdx, macroDelayReadSmooth * (1.0 + 0.015 * static_cast<double>(mSub2)));
 
             const float delayInScale = macroFreeze ? 0.0f : 1.0f;
 
@@ -1288,12 +1653,16 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         {
             exitWasActive = false;
             if (exitAutoRst)
+            {
+                autoDropResetActive = true;
                 pendingAutoReset.store(true, std::memory_order_release);
+                syncAutoReset.store(true, std::memory_order_release);
+            }
         }
 
         const double exitEchoDelaySamp = std::clamp(samplesPerBeat * (0.25 + 0.75 * static_cast<double>(exitTimeN)), 64.0, static_cast<double>(maxDelaySamples - 64));
-        const float exDelL = readDelayLinear(exitEchoL, exitEchoWriteIdx, exitEchoDelaySamp);
-        const float exDelR = readDelayLinear(exitEchoR, exitEchoWriteIdx, exitEchoDelaySamp * 1.01);
+        const float exDelL = readDelayHermite(exitEchoL, exitEchoWriteIdx, exitEchoDelaySamp);
+        const float exDelR = readDelayHermite(exitEchoR, exitEchoWriteIdx, exitEchoDelaySamp * 1.01);
 
         if (!exitActive)
         {
@@ -1323,16 +1692,16 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                 const double speed = std::pow(1.0 - exitProgress, 1.5);
                 exitReadPos += speed;
                 const float fade = (exitProgress > 0.92) ? static_cast<float>((1.0 - exitProgress) / 0.08) : 1.0f;
-                exitOutL = readBufferAt(exitBufL, exitReadPos) * fade;
-                exitOutR = readBufferAt(exitBufR, exitReadPos) * fade;
+                exitOutL = readBufferHermite(exitBufL, exitReadPos) * fade;
+                exitOutR = readBufferHermite(exitBufR, exitReadPos) * fade;
             }
             else if (exitMode == params::ExitBackspin)
             {
                 const double speed = -(0.35 + 2.6 * std::pow(1.0 - exitProgress, 0.8));
                 exitReadPos += speed;
                 const float fade = static_cast<float>(std::pow(1.0 - exitProgress, 0.65));
-                exitOutL = readBufferAt(exitBufL, exitReadPos) * fade;
-                exitOutR = readBufferAt(exitBufR, exitReadPos) * fade;
+                exitOutL = readBufferHermite(exitBufL, exitReadPos) * fade;
+                exitOutR = readBufferHermite(exitBufR, exitReadPos) * fade;
             }
             else
             {
@@ -1405,6 +1774,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     meterRampProgress.store(rampRunning ? static_cast<float>(std::clamp(rampElapsedBeats / rampTotalBeats, 0.0, 1.0)) : 0.0f, std::memory_order_relaxed);
     meterPadTriggered.store(latestPadAct, std::memory_order_relaxed);
     meterActivePadDiv.store(latestPadDiv, std::memory_order_relaxed);
+    audioProcessEpoch.fetch_add(1, std::memory_order_release);
 }
 
 MeterSnapshot Processor::getMeters() const noexcept

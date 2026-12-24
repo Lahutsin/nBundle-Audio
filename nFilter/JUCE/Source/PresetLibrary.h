@@ -49,7 +49,7 @@ inline constexpr std::array<PresetSpec, 16> kFactoryPresets {{
     },
     {
         "Vocal Formant Envelope", "Funk & Envelope",
-        5, 620.0f, 68.0f, 22.0f, 18.0f, 88.0f, 0.0f,
+        6, 620.0f, 68.0f, 22.0f, 18.0f, 88.0f, 0.0f,
         0, false, 0.40f, 8, 12.0f, 30.0f,
         62.0f, 6.0f, 180.0f,
         0.0f, true, 4.0f, 5, { 0.50f, 0.70f, 0.40f, 0.85f, 0.60f, 0.30f, 0.75f, 0.55f }

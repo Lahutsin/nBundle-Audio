@@ -53,9 +53,10 @@ public:
     bool isSlotBActive() const noexcept { return slotBActive; }
 
 private:
-    juce::AudioProcessorValueTreeState apvts;
     juce::UndoManager undoManager;
+    juce::AudioProcessorValueTreeState apvts;
     NStrip::Processor dsp;
+    bool cachedHasSidechain { false };
     double activeSampleRate { 44100.0 };
     nbundle::dsp::AsyncLatencyReporter latencyReporter { *this };
 

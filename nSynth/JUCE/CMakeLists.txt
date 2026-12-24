@@ -29,7 +29,9 @@ else()
   find_package(juce 9 CONFIG REQUIRED)
 endif()
 
-add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions" "${CMAKE_CURRENT_BINARY_DIR}/clap-juce-extensions" EXCLUDE_FROM_ALL)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions/CMakeLists.txt")
+  add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions" "${CMAKE_CURRENT_BINARY_DIR}/clap-juce-extensions" EXCLUDE_FROM_ALL)
+endif()
 
 # DSP/engine sources shared by the plug-in and the test runner. JUCE modules are
 # interface libraries, so the core is compiled into each target instead of being
@@ -150,10 +152,12 @@ target_link_libraries(nSynth
     juce::juce_recommended_warning_flags
 )
 
-clap_juce_extensions_plugin(TARGET nSynth
-  CLAP_ID "com.nbundleaudio.nsynth"
-  CLAP_FEATURES instrument synthesizer polyphonic
-)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions/CMakeLists.txt")
+  clap_juce_extensions_plugin(TARGET nSynth
+    CLAP_ID "com.nbundleaudio.nsynth"
+    CLAP_FEATURES instrument synthesizer polyphonic
+  )
+endif()
 
 function(nsynth_add_engine_tool target source_file)
   juce_add_console_app(${target} PRODUCT_NAME "${target}")
@@ -181,7 +185,7 @@ function(nsynth_add_engine_tool target source_file)
     Source/UiDialogs.h
     ${source_file}
   )
-  target_include_directories(${target} PRIVATE Source)
+  target_include_directories(${target} PRIVATE Source "${CMAKE_CURRENT_SOURCE_DIR}/../../Common")
   target_compile_definitions(${target} PRIVATE ${NSYNTH_DEFINITIONS})
   target_link_libraries(${target}
     PRIVATE

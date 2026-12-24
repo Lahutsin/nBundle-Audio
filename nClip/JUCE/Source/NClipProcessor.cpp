@@ -145,6 +145,36 @@ Processor::Processor()
     os8x = std::make_unique<juce::dsp::Oversampling<double>>(2, 3, FilterType::filterHalfBandFIREquiripple, true, false);
 }
 
+void Processor::bindParameters(juce::AudioProcessorValueTreeState& state) noexcept
+{
+    pCache.bypass.bind(state, params::bypass, 0.0f);
+    pCache.clipMode.bind(state, params::clipMode, 0.0f);
+    pCache.oversampling.bind(state, params::oversampling, 2.0f);
+    pCache.inputDrive.bind(state, params::inputDrive, 0.0f);
+    pCache.ceiling.bind(state, params::ceiling, -0.3f);
+    pCache.knee.bind(state, params::knee, 15.0f);
+    pCache.lowDrive.bind(state, params::lowDrive, 0.0f);
+    pCache.midDrive.bind(state, params::midDrive, 0.0f);
+    pCache.highDrive.bind(state, params::highDrive, 0.0f);
+    pCache.lowXover.bind(state, params::lowXover, 160.0f);
+    pCache.highXover.bind(state, params::highXover, 3200.0f);
+    pCache.mix.bind(state, params::mix, 100.0f);
+    pCache.outputGain.bind(state, params::outputGain, 0.0f);
+    pCache.autoGain.bind(state, params::autoGain, 0.0f);
+    pCache.delta.bind(state, params::delta, 0.0f);
+    pCache.strictCeiling.bind(state, params::strictCeiling, 1.0f);
+    pCache.gainLink.bind(state, params::gainLink, 0.0f);
+    pCache.stereoMode.bind(state, params::stereoMode, 0.0f);
+    pCache.mbCurve.bind(state, params::mbCurve, 0.0f);
+    pCache.lowSolo.bind(state, params::lowSolo, 0.0f);
+    pCache.midSolo.bind(state, params::midSolo, 0.0f);
+    pCache.highSolo.bind(state, params::highSolo, 0.0f);
+    pCache.lowBypass.bind(state, params::lowBypass, 0.0f);
+    pCache.midBypass.bind(state, params::midBypass, 0.0f);
+    pCache.highBypass.bind(state, params::highBypass, 0.0f);
+    boundState = &state;
+}
+
 void Processor::prepare(const juce::dsp::ProcessSpec& spec)
 {
     sampleRate = std::max(8000.0, spec.sampleRate);
@@ -194,20 +224,21 @@ void Processor::reset()
         std::fill(dryDelayBuf[static_cast<size_t>(ch)].begin(), dryDelayBuf[static_cast<size_t>(ch)].end(), 0.0);
         std::fill(preClipDelayBuf[static_cast<size_t>(ch)].begin(), preClipDelayBuf[static_cast<size_t>(ch)].end(), 0.0);
         mainClip[static_cast<size_t>(ch)].reset();
+        mainLinkedDelay[static_cast<size_t>(ch)].reset();
+        mbSumClip[static_cast<size_t>(ch)].reset();
         for (int b = 0; b < 3; ++b)
+        {
             mbClip[static_cast<size_t>(b)][static_cast<size_t>(ch)].reset();
+            mbLinkedDelay[static_cast<size_t>(b)][static_cast<size_t>(ch)].reset();
+        }
         crossover[static_cast<size_t>(ch)].reset();
         kWeightIn[static_cast<size_t>(ch)].reset();
         kWeightOut[static_cast<size_t>(ch)].reset();
         truePeakFir[static_cast<size_t>(ch)].reset();
     }
 
-    mainPrevL = 0.0;
-    mainPrevR = 0.0;
     mainPrevPeak = 0.0;
     mainLinkedInit = false;
-    mbPrevL.fill(0.0);
-    mbPrevR.fill(0.0);
     mbPrevPeak.fill(0.0);
     mbLinkedInit.fill(false);
 
@@ -331,7 +362,8 @@ double Processor::clipChannelCurve(double x, ChannelClipper& st, int curve, doub
 }
 
 void Processor::clipStereoPair(double xL, double xR, std::array<ChannelClipper, 2>& st,
-                               double& prevL, double& prevR, double& prevPeak, bool& linkedInit,
+                               std::array<nbundle::dsp::ThiranHalfSampleDelay, 2>& linkedDelay,
+                               double& prevPeak, bool& linkedInit,
                                int curve, int stereoMode, double ceilingLin, double kneeNorm,
                                double& outL, double& outR) noexcept
 {
@@ -346,22 +378,18 @@ void Processor::clipStereoPair(double xL, double xR, std::array<ChannelClipper, 
         return;
     }
 
-    if (stereoMode == 2) // LINKED (stereo-linked peak clipping)
+    if (stereoMode == 2) // LINKED (stereo-linked peak clipping with flat-magnitude Thiran 0.5-sample alignment)
     {
         const double peak = std::max(std::abs(xL), std::abs(xR));
         if (!linkedInit)
         {
             linkedInit = true;
-            prevL = xL;
-            prevR = xR;
             prevPeak = peak;
         }
 
-        const double midL = 0.5 * (xL + prevL);
-        const double midR = 0.5 * (xR + prevR);
+        const double alignedL = linkedDelay[0].process(xL);
+        const double alignedR = linkedDelay[1].process(xR);
         const double midPeak = 0.5 * (peak + prevPeak);
-        prevL = xL;
-        prevR = xR;
         prevPeak = peak;
 
         const double invCeil = 1.0 / std::max(1.0e-5, ceilingLin);
@@ -378,8 +406,8 @@ void Processor::clipStereoPair(double xL, double xR, std::array<ChannelClipper, 
         }
 
         const double g = (midPeak > 1.0e-9) ? std::min(1.0, std::abs(clippedPeak) / midPeak) : 1.0;
-        outL = midL * g;
-        outR = midR * g;
+        outL = alignedL * g;
+        outR = alignedR * g;
         return;
     }
 
@@ -390,38 +418,52 @@ void Processor::clipStereoPair(double xL, double xR, std::array<ChannelClipper, 
 
 void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorValueTreeState& state)
 {
-    using namespace nbundle::dsp;
-
-    const int numSamples = buffer.getNumSamples();
+    const int totalSamples = buffer.getNumSamples();
     const int numCh = std::min(2, buffer.getNumChannels());
-    if (numSamples <= 0 || numCh <= 0)
+    if (totalSamples <= 0 || numCh <= 0)
         return;
 
-    const bool bypassed       = loadBool(state, params::bypass, false);
-    const int  mode           = std::clamp(loadInt(state, params::clipMode, 0), 0, params::kModeCount - 1);
-    const int  osIndex        = std::clamp(loadInt(state, params::oversampling, 2), 0, params::kOsCount - 1);
-    const double driveDb      = static_cast<double>(loadFloat(state, params::inputDrive, 0.0f));
-    const double ceilDb       = static_cast<double>(loadFloat(state, params::ceiling, -0.3f));
-    const double kneePct      = static_cast<double>(loadFloat(state, params::knee, 15.0f));
-    const double lowDrvDb     = static_cast<double>(loadFloat(state, params::lowDrive, 0.0f));
-    const double midDrvDb     = static_cast<double>(loadFloat(state, params::midDrive, 0.0f));
-    const double highDrvDb    = static_cast<double>(loadFloat(state, params::highDrive, 0.0f));
-    const double lowXHz       = static_cast<double>(loadFloat(state, params::lowXover, 160.0f));
-    const double highXHz      = static_cast<double>(loadFloat(state, params::highXover, 3200.0f));
-    const double mixVal       = std::clamp(static_cast<double>(loadFloat(state, params::mix, 100.0f)) * 0.01, 0.0, 1.0);
-    const double outDb        = static_cast<double>(loadFloat(state, params::outputGain, 0.0f));
-    const bool autoGainOn     = loadBool(state, params::autoGain, false);
-    const bool deltaOn        = loadBool(state, params::delta, false);
-    const bool strictCeilOn   = loadBool(state, params::strictCeiling, true);
-    const bool gainLinkOn     = loadBool(state, params::gainLink, false);
-    const int  stereoMode     = std::clamp(loadInt(state, params::stereoMode, 0), 0, params::kStereoModeCount - 1);
-    const int  mbCurve        = std::clamp(loadInt(state, params::mbCurve, 0), 0, params::kMbCurveCount - 1);
-    const bool lowSoloOn      = loadBool(state, params::lowSolo, false);
-    const bool midSoloOn      = loadBool(state, params::midSolo, false);
-    const bool highSoloOn     = loadBool(state, params::highSolo, false);
-    const bool lowBypassOn    = loadBool(state, params::lowBypass, false);
-    const bool midBypassOn    = loadBool(state, params::midBypass, false);
-    const bool highBypassOn   = loadBool(state, params::highBypass, false);
+    if (boundState != &state)
+        bindParameters(state);
+
+    // Chunk oversized host blocks to maxBlockSize so oversamplers NEVER overflow or reallocate on audio thread
+    const int chunkMax = std::max(1, maxBlockSize);
+    for (int offset = 0; offset < totalSamples; offset += chunkMax)
+    {
+        const int chunk = std::min(chunkMax, totalSamples - offset);
+        processChunk(buffer, offset, chunk, numCh);
+    }
+}
+
+void Processor::processChunk(juce::AudioBuffer<float>& buffer, int startSample, int numSamples, int numCh)
+{
+    using namespace nbundle::dsp;
+
+    const bool bypassed       = pCache.bypass.loadBool();
+    const int  mode           = std::clamp(pCache.clipMode.loadInt(), 0, params::kModeCount - 1);
+    const int  osIndex        = std::clamp(pCache.oversampling.loadInt(), 0, params::kOsCount - 1);
+    const double driveDb      = static_cast<double>(pCache.inputDrive.load());
+    const double ceilDb       = static_cast<double>(pCache.ceiling.load());
+    const double kneePct      = static_cast<double>(pCache.knee.load());
+    const double lowDrvDb     = static_cast<double>(pCache.lowDrive.load());
+    const double midDrvDb     = static_cast<double>(pCache.midDrive.load());
+    const double highDrvDb    = static_cast<double>(pCache.highDrive.load());
+    const double lowXHz       = static_cast<double>(pCache.lowXover.load());
+    const double highXHz      = static_cast<double>(pCache.highXover.load());
+    const double mixVal       = std::clamp(static_cast<double>(pCache.mix.load()) * 0.01, 0.0, 1.0);
+    const double outDb        = static_cast<double>(pCache.outputGain.load());
+    const bool autoGainOn     = pCache.autoGain.loadBool();
+    const bool deltaOn        = pCache.delta.loadBool();
+    const bool strictCeilOn   = pCache.strictCeiling.loadBool();
+    const bool gainLinkOn     = pCache.gainLink.loadBool();
+    const int  stereoMode     = std::clamp(pCache.stereoMode.loadInt(), 0, params::kStereoModeCount - 1);
+    const int  mbCurve        = std::clamp(pCache.mbCurve.loadInt(), 0, params::kMbCurveCount - 1);
+    const bool lowSoloOn      = pCache.lowSolo.loadBool();
+    const bool midSoloOn      = pCache.midSolo.loadBool();
+    const bool highSoloOn     = pCache.highSolo.loadBool();
+    const bool lowBypassOn    = pCache.lowBypass.loadBool();
+    const bool midBypassOn    = pCache.midBypass.loadBool();
+    const bool highBypassOn   = pCache.highBypass.loadBool();
 
     // Handle oversampling switch cleanly
     if (osIndex != activeOsIndex)
@@ -433,8 +475,13 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         for (int ch = 0; ch < 2; ++ch)
         {
             mainClip[static_cast<size_t>(ch)].reset();
+            mainLinkedDelay[static_cast<size_t>(ch)].reset();
+            mbSumClip[static_cast<size_t>(ch)].reset();
             for (int b = 0; b < 3; ++b)
+            {
                 mbClip[static_cast<size_t>(b)][static_cast<size_t>(ch)].reset();
+                mbLinkedDelay[static_cast<size_t>(b)][static_cast<size_t>(ch)].reset();
+            }
             crossover[static_cast<size_t>(ch)].reset();
             truePeakFir[static_cast<size_t>(ch)].reset();
         }
@@ -450,15 +497,14 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
     else if (activeOsIndex == 3) { activeOs = os8x.get(); osFactor = 8; }
 
     // Keep exactLatency constant across bypass so PDC never shifts and bypass stays phase/latency-aligned
+    // Includes 5-sample TruePeak4xFir aligned delay when Strict Ceiling ISP guard is active
     const double osLatency = (activeOs != nullptr)
                                  ? static_cast<double>(activeOs->getLatencyInSamples())
                                  : 0.0;
-    const double exactLatency = osLatency + 0.5 / static_cast<double>(osFactor); // +0.5 OS sample for ADAA1
+    const double ispDelay = strictCeilOn ? static_cast<double>(TruePeak4xFir::kAlignedDelaySamples) : 0.0;
+    const double exactLatency = osLatency + 0.5 / static_cast<double>(osFactor) + ispDelay;
     const int latencySamples = static_cast<int>(std::lround(exactLatency));
     currentLatency.store(latencySamples, std::memory_order_relaxed);
-
-    if (workBuffer.getNumSamples() < numSamples)
-        workBuffer.setSize(2, numSamples, false, false, true);
 
     double blkInPeakL = 0.0, blkInPeakR = 0.0;
     const double targetDriveLin = dbToLin(driveDb);
@@ -487,8 +533,9 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
     for (int i = 0; i < numSamples; ++i)
     {
         smoothDriveLin += smoothAlpha * (targetDriveLin - smoothDriveLin);
-        const double inL = static_cast<double>(buffer.getSample(0, i));
-        const double inR = (numCh > 1) ? static_cast<double>(buffer.getSample(1, i)) : inL;
+        const int srcIdx = startSample + i;
+        const double inL = static_cast<double>(buffer.getSample(0, srcIdx));
+        const double inR = (numCh > 1) ? static_cast<double>(buffer.getSample(1, srcIdx)) : inL;
 
         blkInPeakL = std::max(blkInPeakL, std::abs(inL));
         blkInPeakR = std::max(blkInPeakR, std::abs(inR));
@@ -555,11 +602,11 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
                 double miClipL = 0.0, miClipR = 0.0;
                 double hiClipL = 0.0, hiClipR = 0.0;
 
-                clipStereoPair(loInL, loInR, mbClip[0], mbPrevL[0], mbPrevR[0], mbPrevPeak[0], mbLinkedInit[0],
+                clipStereoPair(loInL, loInR, mbClip[0], mbLinkedDelay[0], mbPrevPeak[0], mbLinkedInit[0],
                                mbCurve, stereoMode, smoothCeilingLin, smoothKneeNorm, loClipL, loClipR);
-                clipStereoPair(miInL, miInR, mbClip[1], mbPrevL[1], mbPrevR[1], mbPrevPeak[1], mbLinkedInit[1],
+                clipStereoPair(miInL, miInR, mbClip[1], mbLinkedDelay[1], mbPrevPeak[1], mbLinkedInit[1],
                                mbCurve, stereoMode, smoothCeilingLin, smoothKneeNorm, miClipL, miClipR);
-                clipStereoPair(hiInL, hiInR, mbClip[2], mbPrevL[2], mbPrevR[2], mbPrevPeak[2], mbLinkedInit[2],
+                clipStereoPair(hiInL, hiInR, mbClip[2], mbLinkedDelay[2], mbPrevPeak[2], mbLinkedInit[2],
                                mbCurve, stereoMode, smoothCeilingLin, smoothKneeNorm, hiClipL, hiClipR);
 
                 // Phase-coherent 0.5-sample delayed unclipped pass for bypassed bands
@@ -593,16 +640,16 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
                     blkHighOutPk = std::max({ blkHighOutPk, std::abs(hiOutL), std::abs(hiOutR) });
                 }
 
-                // Sum solo-weighted bands and apply transparent safety catch at ceiling
+                // Sum solo-weighted bands and apply ADAA1 anti-aliased safety catch at ceiling
                 const double sumL = loOutL * smoothLowSolo + miOutL * smoothMidSolo + hiOutL * smoothHighSolo;
                 const double sumR = loOutR * smoothLowSolo + miOutR * smoothMidSolo + hiOutR * smoothHighSolo;
                 const double invC = 1.0 / std::max(1.0e-5, smoothCeilingLin);
-                yL = AdaaClipper::evalHard(sumL * invC, smoothKneeNorm * 0.35) * smoothCeilingLin;
-                yR = AdaaClipper::evalHard(sumR * invC, smoothKneeNorm * 0.35) * smoothCeilingLin;
+                yL = mbSumClip[0].process(sumL * invC, 0, smoothKneeNorm * 0.35) * smoothCeilingLin;
+                yR = mbSumClip[1].process(sumR * invC, 0, smoothKneeNorm * 0.35) * smoothCeilingLin;
             }
             else
             {
-                clipStereoPair(xL, xR, mainClip, mainPrevL, mainPrevR, mainPrevPeak, mainLinkedInit,
+                clipStereoPair(xL, xR, mainClip, mainLinkedDelay, mainPrevPeak, mainLinkedInit,
                                mode, stereoMode, smoothCeilingLin, smoothKneeNorm, yL, yR);
             }
 
@@ -672,13 +719,14 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         double postL = wL[i];
         double postR = wR[i];
 
-        // Post-OS Strict Ceiling ISP Guard: catches linear-phase FIR downsampling overshoot cleanly
-        const double tpL = truePeakFir[0].processSample(postL);
-        const double tpR = truePeakFir[1].processSample(postR);
+        // Post-OS Strict Ceiling ISP Guard: exact 5-sample time-aligned TruePeak4xFir micro-gain (zero 1x hard-clamp aliasing!)
         if (strictCeilOn)
         {
+            double alignedL = 0.0, alignedR = 0.0;
+            const double tpL = truePeakFir[0].processSampleAligned(postL, alignedL);
+            const double tpR = truePeakFir[1].processSampleAligned(postR, alignedR);
             const double ceilLim = std::max(1.0e-5, smoothCeilingLin);
-            const double tpMax = std::max({ tpL, tpR, std::abs(postL), std::abs(postR) });
+            const double tpMax = std::max({ tpL, tpR, std::abs(alignedL), std::abs(alignedR) });
             if (tpMax > ceilLim)
             {
                 const double req = ceilLim / std::max(1.0e-6, tpMax);
@@ -691,8 +739,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
                 if (ispGain > 0.9999)
                     ispGain = 1.0;
             }
-            postL = std::clamp(postL * ispGain, -ceilLim, ceilLim);
-            postR = std::clamp(postR * ispGain, -ceilLim, ceilLim);
+            postL = alignedL * ispGain;
+            postR = alignedR * ispGain;
         }
         else if (ispGain < 1.0)
         {
@@ -743,9 +791,9 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         blkOutPeakL = std::max(blkOutPeakL, std::abs(outL));
         blkOutPeakR = std::max(blkOutPeakR, std::abs(outR));
 
-        buffer.setSample(0, i, static_cast<float>(outL));
+        buffer.setSample(0, startSample + i, static_cast<float>(outL));
         if (numCh > 1)
-            buffer.setSample(1, i, static_cast<float>(outR));
+            buffer.setSample(1, startSample + i, static_cast<float>(outR));
 
         // Accumulate OLED waveform history frame (~60 Hz)
         accPrePeak  = std::max(accPrePeak, static_cast<float>(prePk));

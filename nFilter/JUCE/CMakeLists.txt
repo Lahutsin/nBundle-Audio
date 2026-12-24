@@ -30,7 +30,9 @@ else()
   find_package(juce 7 CONFIG REQUIRED)
 endif()
 
-add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions" "${CMAKE_CURRENT_BINARY_DIR}/clap-juce-extensions" EXCLUDE_FROM_ALL)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions/CMakeLists.txt")
+  add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions" "${CMAKE_CURRENT_BINARY_DIR}/clap-juce-extensions" EXCLUDE_FROM_ALL)
+endif()
 
 juce_add_plugin(nFilter
   VERSION ${PROJECT_VERSION}
@@ -48,7 +50,7 @@ juce_add_plugin(nFilter
   COPY_PLUGIN_AFTER_BUILD ${NFILTER_COPY_PLUGIN_AFTER_BUILD}
   PRODUCT_NAME "nFilter"
   VST3_CATEGORIES "Fx" "Filter"
-  AU_MAIN_TYPE kAudioUnitType_Effect
+  AU_MAIN_TYPE kAudioUnitType_MusicEffect
 )
 
 juce_generate_juce_header(nFilter)
@@ -82,10 +84,12 @@ target_link_libraries(nFilter
     juce::juce_dsp
 )
 
-clap_juce_extensions_plugin(TARGET nFilter
-  CLAP_ID "com.nbundleaudio.nfilter"
-  CLAP_FEATURES audio-effect filter modulation
-)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions/CMakeLists.txt")
+  clap_juce_extensions_plugin(TARGET nFilter
+    CLAP_ID "com.nbundleaudio.nfilter"
+    CLAP_FEATURES audio-effect filter modulation
+  )
+endif()
 
 if(NFILTER_BUILD_ANALYSIS)
   juce_add_console_app(nFilterAnalysis

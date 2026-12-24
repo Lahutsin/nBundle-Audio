@@ -25,6 +25,38 @@ constexpr std::array<std::array<int, Processor::kAllpassStages>, Processor::kNum
 }};
 } // namespace
 
+void Processor::bindParameters(juce::AudioProcessorValueTreeState& apvts) noexcept
+{
+    cachedParams.power.bind(apvts, params::kPower, 1.0f);
+    cachedParams.voices.bind(apvts, params::kVoices, 1.0f);
+    cachedParams.harmonyMode.bind(apvts, params::kHarmonyMode, 0.0f);
+    cachedParams.harmKey.bind(apvts, params::kHarmKey, 0.0f);
+    cachedParams.harmScale.bind(apvts, params::kHarmScale, 0.0f);
+    cachedParams.detune.bind(apvts, params::kDetune, 14.0f);
+    cachedParams.delaySpread.bind(apvts, params::kDelaySpread, 16.0f);
+    cachedParams.preDelay.bind(apvts, params::kPreDelay, 0.0f);
+    cachedParams.preSync.bind(apvts, params::kPreSync, 0.0f);
+    cachedParams.preSyncDiv.bind(apvts, params::kPreSyncDiv, 2.0f);
+    cachedParams.modulation.bind(apvts, params::kModulation, 28.0f);
+    cachedParams.formantSpread.bind(apvts, params::kFormantSpread, 25.0f);
+    cachedParams.formantLock.bind(apvts, params::kFormantLock, 0.0f);
+    cachedParams.width.bind(apvts, params::kWidth, 120.0f);
+    cachedParams.lowMonoFreq.bind(apvts, params::kLowMonoFreq, 20.0f);
+    cachedParams.hpf.bind(apvts, params::kHpf, 120.0f);
+    cachedParams.lpf.bind(apvts, params::kLpf, 14000.0f);
+    cachedParams.duck.bind(apvts, params::kDuck, 0.0f);
+    cachedParams.sibGuard.bind(apvts, params::kSibGuard, 0.0f);
+    cachedParams.mix.bind(apvts, params::kMix, 42.0f);
+    cachedParams.killDry.bind(apvts, params::kKillDry, 0.0f);
+    cachedParams.output.bind(apvts, params::kOutput, 0.0f);
+    for (int v = 0; v < kNumVoices; ++v)
+    {
+        cachedParams.voicePan[static_cast<size_t>(v)].bind(apvts, params::kVoicePan[static_cast<size_t>(v)], 0.0f);
+        cachedParams.voiceTrim[static_cast<size_t>(v)].bind(apvts, params::kVoiceTrim[static_cast<size_t>(v)], 0.0f);
+    }
+    paramsBound = true;
+}
+
 void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
 {
     sr = std::max(8000.0, sampleRate);
@@ -59,11 +91,27 @@ void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
         ve.smoothedPan = kVoicePanBase[static_cast<size_t>(v)];
         ve.smoothedTrimLin = 1.0;
         ve.smoothedFormantSt = 0.0;
+        ve.cachedRatio = 1.0;
+        ve.cachedFormantRatio = 1.0;
+        const double initPanAngle = (std::clamp(ve.smoothedPan, -1.0, 1.0) * 0.5 + 0.5) * (nbundle::dsp::kPi * 0.5);
+        ve.cachedPanCos = std::cos(initPanAngle) * 1.41421356;
+        ve.cachedPanSin = std::sin(initPanAngle) * 1.41421356;
+        ve.cachedLfo = 0.0;
         ve.psolaBlend = 0.0;
         ve.env = 0.0;
     }
 
-    // Prepare 2x-decimated YIN pitch tracker for VOCAL LOCK & Diatonic Harmonizer
+    // Exact PDC latency & WSOLA/PSOLA alignment (eliminates 23 ms flam/comb mismatch on VOCAL LOCK crossfade)
+    const int psolaLat = voices[0].psola.getLatencySamples();
+    const int granularLat = voices[0].shifter.getLatencySamples();
+    totalLatencySamples = std::max(psolaLat, granularLat);
+    granularAlignSamples = std::max(0, totalLatencySamples - granularLat);
+    for (int v = 0; v < kNumVoices; ++v)
+        voices[static_cast<size_t>(v)].granularAlignDelay.allocate(granularAlignSamples + 32);
+    dryAlignL.allocate(totalLatencySamples + 32);
+    dryAlignR.allocate(totalLatencySamples + 32);
+
+    // Prepare 2x-decimated YIN pitch tracker with 70 Hz HPF + anti-aliasing LPF
     yinSr = sr * 0.5;
     yinMinTau = std::max(2, static_cast<int>(std::floor(yinSr / 1000.0)));
     yinMaxTau = std::min(kYinRingSize / 2 - 16, std::max(yinMinTau + 8, static_cast<int>(std::ceil(yinSr / 65.0))));
@@ -73,6 +121,8 @@ void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
     yinWorkBuf.assign(static_cast<size_t>(yinWindowSize + yinMaxTau + 4), 0.0f);
     yinDiffBuf.assign(static_cast<size_t>(yinMaxTau + 2), 0.0f);
     yinCmndfBuf.assign(static_cast<size_t>(yinMaxTau + 2), 1.0f);
+    yinPreHpf.setHighpass(sr, 70.0, 0.70710678);
+    yinPreLpf.setLowpass(sr, std::min(2200.0, sr * 0.18), 0.70710678);
 
     // Prepare Sibilance Guard bandpass (5-10 kHz center ~7.2 kHz)
     sibBandpass.setBandpass(sr, 7200.0, 1.1);
@@ -101,6 +151,7 @@ void Processor::reset() noexcept
         auto& ve = voices[static_cast<size_t>(v)];
         ve.microDelay.clear();
         ve.shifter.reset(kShifterInitPhases[static_cast<size_t>(v)]);
+        ve.granularAlignDelay.clear();
         ve.psola.reset();
         for (auto& ap : ve.allpass)
             ap.dl.clear();
@@ -109,6 +160,12 @@ void Processor::reset() noexcept
         ve.smoothedPan = kVoicePanBase[static_cast<size_t>(v)];
         ve.smoothedTrimLin = 1.0;
         ve.smoothedFormantSt = 0.0;
+        ve.cachedRatio = 1.0;
+        ve.cachedFormantRatio = 1.0;
+        const double initPanAngle = (std::clamp(ve.smoothedPan, -1.0, 1.0) * 0.5 + 0.5) * (nbundle::dsp::kPi * 0.5);
+        ve.cachedPanCos = std::cos(initPanAngle) * 1.41421356;
+        ve.cachedPanSin = std::sin(initPanAngle) * 1.41421356;
+        ve.cachedLfo = 0.0;
         ve.psolaBlend = 0.0;
         ve.env = 0.0;
     }
@@ -117,15 +174,20 @@ void Processor::reset() noexcept
     std::fill(yinWorkBuf.begin(), yinWorkBuf.end(), 0.0f);
     std::fill(yinDiffBuf.begin(), yinDiffBuf.end(), 0.0f);
     std::fill(yinCmndfBuf.begin(), yinCmndfBuf.end(), 1.0f);
+    yinPreHpf.reset();
+    yinPreLpf.reset();
     yinWritePos = 0;
     yinHopCounter = 0;
-    yinPrevMono = 0.0f;
     yinDecimPhase = 0;
     detectedHz = 180.0;
     isVoiced = false;
     lastDiatonicCentsL = 400.0;
     lastDiatonicCentsR = 400.0;
+    lastDiatonicMidi = -1;
     lastHarmonyMode = 0;
+    lastHarmKey = 0;
+    lastHarmScale = 0;
+    controlCounter = 0;
 
     sibBandpass.reset();
     sibFullEnv = 0.0;
@@ -137,6 +199,8 @@ void Processor::reset() noexcept
 
     preDelayLineL.clear();
     preDelayLineR.clear();
+    dryAlignL.clear();
+    dryAlignR.clear();
     smoothedPreDelaySamples = 0.0;
     duckEnv = 0.0;
     smoothedDuckNorm = 0.0;
@@ -276,7 +340,7 @@ void Processor::runYinDetection() noexcept
 }
 
 void Processor::computeDiatonicCents(int harmonyMode, int harmKey, int harmScale,
-                                     double freqHz, double& outL, double& outR) noexcept
+                                     double freqHz, int& lastMidiRef, double& outL, double& outR) noexcept
 {
     static constexpr std::array<int, 7> kScaleMajor      { 0, 2, 4, 5, 7, 9, 11 };
     static constexpr std::array<int, 7> kScaleMinor      { 0, 2, 3, 5, 7, 8, 10 };
@@ -298,7 +362,15 @@ void Processor::computeDiatonicCents(int harmonyMode, int harmKey, int harmScale
 
     const double safeHz = std::clamp(freqHz, 40.0, 2000.0);
     const double midiFloat = 69.0 + 12.0 * std::log2(safeHz / 440.0);
-    const int nearestMidi = static_cast<int>(std::lround(midiFloat));
+
+    // +/-35 cent hysteresis past the semitone midpoint (+/-0.85 st from locked MIDI note)
+    // prevents vocal vibrato near a scale boundary from jittering harmonies.
+    int nearestMidi = static_cast<int>(std::lround(midiFloat));
+    if (lastMidiRef >= 0 && std::abs(midiFloat - static_cast<double>(lastMidiRef)) < 0.85)
+        nearestMidi = lastMidiRef;
+    else
+        lastMidiRef = nearestMidi;
+
     const int keyPc = std::clamp(harmKey, 0, 11);
     const int relPc = ((nearestMidi - keyPc) % 12 + 12) % 12;
 
@@ -380,37 +452,40 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     if (numCh <= 0 || numSamples <= 0)
         return;
 
-    const bool powerOn = nbundle::dsp::loadBool(apvts, params::kPower, true);
-    const int voiceMode = std::clamp(nbundle::dsp::loadInt(apvts, params::kVoices, 1), 0, 1);
+    if (!paramsBound)
+        bindParameters(apvts);
+
+    const bool powerOn = cachedParams.power.loadBool();
+    const int voiceMode = std::clamp(cachedParams.voices.loadInt(), 0, 1);
     const bool fourVoices = (voiceMode == 1);
-    const int harmonyMode = std::clamp(nbundle::dsp::loadInt(apvts, params::kHarmonyMode, 0), 0, params::kHarmonyModeCount - 1);
-    const int harmKey = std::clamp(nbundle::dsp::loadInt(apvts, params::kHarmKey, 0), 0, params::kHarmKeyCount - 1);
-    const int harmScale = std::clamp(nbundle::dsp::loadInt(apvts, params::kHarmScale, 0), 0, params::kHarmScaleCount - 1);
-    const double detuneCents = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kDetune, 14.0f)), 0.0, 50.0);
-    const double delaySpreadMs = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kDelaySpread, 16.0f)), 0.0, 40.0);
-    const double preDelayManualMs = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kPreDelay, 0.0f)), 0.0, 80.0);
-    const bool preSync = nbundle::dsp::loadBool(apvts, params::kPreSync, false);
-    const int preSyncDiv = std::clamp(nbundle::dsp::loadInt(apvts, params::kPreSyncDiv, 2), 0, params::kPreSyncDivCount - 1);
-    const double modNorm = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kModulation, 28.0f)) * 0.01, 0.0, 1.0);
-    const double formantNorm = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kFormantSpread, 25.0f)) * 0.01, -1.0, 1.0);
-    const bool formantLock = nbundle::dsp::loadBool(apvts, params::kFormantLock, false);
-    const double widthNorm = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kWidth, 120.0f)) * 0.01, 0.0, 2.0);
-    const double lowMonoFreq = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kLowMonoFreq, 20.0f)), 20.0, 250.0);
-    const double hpfHz = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kHpf, 120.0f)), 20.0, 600.0);
-    const double lpfHz = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kLpf, 14000.0f)), 2000.0, 20000.0);
-    const double duckNorm = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kDuck, 0.0f)) * 0.01, 0.0, 1.0);
-    const double sibGuardNorm = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kSibGuard, 0.0f)) * 0.01, 0.0, 1.0);
-    const double mixNorm = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kMix, 42.0f)) * 0.01, 0.0, 1.0);
-    const bool killDry = nbundle::dsp::loadBool(apvts, params::kKillDry, false);
-    const double outGainTarget = nbundle::dsp::dbToLin(std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kOutput, 0.0f)), -12.0, 12.0));
+    const int harmonyMode = std::clamp(cachedParams.harmonyMode.loadInt(), 0, params::kHarmonyModeCount - 1);
+    const int harmKey = std::clamp(cachedParams.harmKey.loadInt(), 0, params::kHarmKeyCount - 1);
+    const int harmScale = std::clamp(cachedParams.harmScale.loadInt(), 0, params::kHarmScaleCount - 1);
+    const double detuneCents = std::clamp(static_cast<double>(cachedParams.detune.load()), 0.0, 50.0);
+    const double delaySpreadMs = std::clamp(static_cast<double>(cachedParams.delaySpread.load()), 0.0, 40.0);
+    const double preDelayManualMs = std::clamp(static_cast<double>(cachedParams.preDelay.load()), 0.0, 80.0);
+    const bool preSync = cachedParams.preSync.loadBool();
+    const int preSyncDiv = std::clamp(cachedParams.preSyncDiv.loadInt(), 0, params::kPreSyncDivCount - 1);
+    const double modNorm = std::clamp(static_cast<double>(cachedParams.modulation.load()) * 0.01, 0.0, 1.0);
+    const double formantNorm = std::clamp(static_cast<double>(cachedParams.formantSpread.load()) * 0.01, -1.0, 1.0);
+    const bool formantLock = cachedParams.formantLock.loadBool();
+    const double widthNorm = std::clamp(static_cast<double>(cachedParams.width.load()) * 0.01, 0.0, 2.0);
+    const double lowMonoFreq = std::clamp(static_cast<double>(cachedParams.lowMonoFreq.load()), 20.0, 250.0);
+    const double hpfHz = std::clamp(static_cast<double>(cachedParams.hpf.load()), 20.0, 600.0);
+    const double lpfHz = std::clamp(static_cast<double>(cachedParams.lpf.load()), 2000.0, 20000.0);
+    const double duckNorm = std::clamp(static_cast<double>(cachedParams.duck.load()) * 0.01, 0.0, 1.0);
+    const double sibGuardNorm = std::clamp(static_cast<double>(cachedParams.sibGuard.load()) * 0.01, 0.0, 1.0);
+    const double mixNorm = std::clamp(static_cast<double>(cachedParams.mix.load()) * 0.01, 0.0, 1.0);
+    const bool killDry = cachedParams.killDry.loadBool();
+    const double outGainTarget = nbundle::dsp::dbToLin(std::clamp(static_cast<double>(cachedParams.output.load()), -12.0, 12.0));
 
     std::array<double, kNumVoices> voicePanTarget {};
     std::array<double, kNumVoices> voiceTrimDb {};
     std::array<double, kNumVoices> voiceTrimLinTarget {};
     for (int v = 0; v < kNumVoices; ++v)
     {
-        const double panOff = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kVoicePan[static_cast<size_t>(v)], 0.0f)), -1.0, 1.0);
-        const double trimDb = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kVoiceTrim[static_cast<size_t>(v)], 0.0f)), -12.0, 6.0);
+        const double panOff = std::clamp(static_cast<double>(cachedParams.voicePan[static_cast<size_t>(v)].load()), -1.0, 1.0);
+        const double trimDb = std::clamp(static_cast<double>(cachedParams.voiceTrim[static_cast<size_t>(v)].load()), -12.0, 6.0);
         voicePanTarget[static_cast<size_t>(v)] = std::clamp(kVoicePanBase[static_cast<size_t>(v)] + panOff, -1.0, 1.0);
         voiceTrimDb[static_cast<size_t>(v)] = trimDb;
         voiceTrimLinTarget[static_cast<size_t>(v)] = nbundle::dsp::dbToLin(trimDb);
@@ -421,12 +496,19 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     const bool yinNeeded = isDiatonicMode || vocalLockNeeded;
     const bool lowMonoActive = (lowMonoFreq > 25.0);
 
-    if (isDiatonicMode && harmonyMode != lastHarmonyMode)
+    if (harmonyMode != lastHarmonyMode || harmKey != lastHarmKey || harmScale != lastHarmScale)
     {
-        const double tonicHz = 261.625565 * std::pow(2.0, static_cast<double>(harmKey) / 12.0);
-        computeDiatonicCents(harmonyMode, harmKey, harmScale, tonicHz, lastDiatonicCentsL, lastDiatonicCentsR);
+        lastDiatonicMidi = -1;
+        if (isDiatonicMode)
+        {
+            const double tonicHz = 261.625565 * std::pow(2.0, static_cast<double>(harmKey) / 12.0);
+            int initMidi = -1;
+            computeDiatonicCents(harmonyMode, harmKey, harmScale, tonicHz, initMidi, lastDiatonicCentsL, lastDiatonicCentsR);
+        }
     }
     lastHarmonyMode = harmonyMode;
+    lastHarmKey = harmKey;
+    lastHarmScale = harmScale;
 
     double targetPreDelayMs = preDelayManualMs;
     if (preSync)
@@ -460,17 +542,18 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         wetLpfR.setLowpass(sr, lpfHz, 0.70710678);
     }
 
-    if (lowMonoActive && std::abs(lowMonoFreq - cachedLowMonoFreq) > 0.25)
+    const double effLowMonoFreq = std::max(25.0, lowMonoFreq);
+    if (std::abs(effLowMonoFreq - cachedLowMonoFreq) > 0.25)
     {
-        cachedLowMonoFreq = lowMonoFreq;
-        lowMonoLp1L.setLowpass(sr, lowMonoFreq, 0.70710678);
-        lowMonoLp2L.setLowpass(sr, lowMonoFreq, 0.70710678);
-        lowMonoHp1L.setHighpass(sr, lowMonoFreq, 0.70710678);
-        lowMonoHp2L.setHighpass(sr, lowMonoFreq, 0.70710678);
-        lowMonoLp1R.setLowpass(sr, lowMonoFreq, 0.70710678);
-        lowMonoLp2R.setLowpass(sr, lowMonoFreq, 0.70710678);
-        lowMonoHp1R.setHighpass(sr, lowMonoFreq, 0.70710678);
-        lowMonoHp2R.setHighpass(sr, lowMonoFreq, 0.70710678);
+        cachedLowMonoFreq = effLowMonoFreq;
+        lowMonoLp1L.setLowpass(sr, effLowMonoFreq, 0.70710678);
+        lowMonoLp2L.setLowpass(sr, effLowMonoFreq, 0.70710678);
+        lowMonoHp1L.setHighpass(sr, effLowMonoFreq, 0.70710678);
+        lowMonoHp2L.setHighpass(sr, effLowMonoFreq, 0.70710678);
+        lowMonoLp1R.setLowpass(sr, effLowMonoFreq, 0.70710678);
+        lowMonoLp2R.setLowpass(sr, effLowMonoFreq, 0.70710678);
+        lowMonoHp1R.setHighpass(sr, effLowMonoFreq, 0.70710678);
+        lowMonoHp2R.setHighpass(sr, effLowMonoFreq, 0.70710678);
     }
 
     if (std::abs(formantNorm - cachedFormant) > 0.002)
@@ -519,14 +602,30 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
 
     std::array<double, kNumVoices> lastCents {};
     std::array<double, kNumVoices> lastDelayMs {};
+    constexpr int kControlStep = 16;
+    const double lfoControlScale = static_cast<double>(kControlStep) / sr;
+    controlCounter = 0;
+
+    float* ch0 = buffer.getWritePointer(0);
+    float* ch1 = (numCh > 1) ? buffer.getWritePointer(1) : nullptr;
 
     for (int i = 0; i < numSamples; ++i)
     {
-        const double dryL = static_cast<double>(buffer.getSample(0, i));
-        const double dryR = (numCh > 1) ? static_cast<double>(buffer.getSample(1, i)) : dryL;
+        const bool controlTick = (controlCounter == 0);
+        if (++controlCounter >= kControlStep)
+            controlCounter = 0;
 
-        inPeakL = std::max(inPeakL, static_cast<float>(std::abs(dryL)));
-        inPeakR = std::max(inPeakR, static_cast<float>(std::abs(dryR)));
+        const double dryRawL = static_cast<double>(ch0[i]);
+        const double dryRawR = (ch1 != nullptr) ? static_cast<double>(ch1[i]) : dryRawL;
+
+        // PDC-aligned dry signal (matches WSOLA + PSOLA wet latency exactly)
+        dryAlignL.write(dryRawL);
+        dryAlignR.write(dryRawR);
+        const double dryL = dryAlignL.readNearest(totalLatencySamples);
+        const double dryR = dryAlignR.readNearest(totalLatencySamples);
+
+        inPeakL = std::max(inPeakL, static_cast<float>(std::abs(dryRawL)));
+        inPeakR = std::max(inPeakR, static_cast<float>(std::abs(dryRawR)));
 
         bypassMix += smoothFast * (targetBypass - bypassMix);
         smoothedFourVoiceBlend += smoothSlow * (targetFourBlend - smoothedFourVoiceBlend);
@@ -537,8 +636,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         smoothedDuckNorm += smoothFast * (duckNorm - smoothedDuckNorm);
         smoothedSibGuardNorm += smoothFast * (sibGuardNorm - smoothedSibGuardNorm);
 
-        const double inLeftFeed  = (numCh > 1) ? (0.78 * dryL + 0.22 * dryR) : dryL;
-        const double inRightFeed = (numCh > 1) ? (0.78 * dryR + 0.22 * dryL) : dryL;
+        const double inLeftFeed  = (numCh > 1) ? (0.78 * dryRawL + 0.22 * dryRawR) : dryRawL;
+        const double inRightFeed = (numCh > 1) ? (0.78 * dryRawR + 0.22 * dryRawL) : dryRawL;
 
         // Shared stereo pre-delay before the 4-voice doubler engine
         preDelayLineL.write(inLeftFeed);
@@ -557,18 +656,18 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             delayedR = inRightFeed + frac * (preDelayLineR.readCubic(2.0) - inRightFeed);
         }
 
-        // Feed shared 2x-decimated YIN pitch tracker when Diatonic Harmony or VOCAL LOCK is active
+        // Feed shared 2x-decimated YIN pitch tracker with 70 Hz HPF + anti-aliasing LPF
         if (yinNeeded)
         {
-            const float monoFeed = static_cast<float>(0.5 * (delayedL + delayedR));
+            const double monoFeed = 0.5 * (delayedL + delayedR);
+            const float yinFiltered = static_cast<float>(yinPreLpf.process(yinPreHpf.process(monoFeed)));
             if (yinDecimPhase == 0)
             {
-                yinPrevMono = monoFeed;
                 yinDecimPhase = 1;
             }
             else
             {
-                yinInputBuf[static_cast<size_t>(yinWritePos)] = 0.5f * (yinPrevMono + monoFeed);
+                yinInputBuf[static_cast<size_t>(yinWritePos)] = yinFiltered;
                 yinWritePos = (yinWritePos + 1) & kYinRingMask;
                 yinDecimPhase = 0;
                 if (++yinHopCounter >= yinHopSize)
@@ -576,7 +675,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                     yinHopCounter = 0;
                     runYinDetection();
                     if (isDiatonicMode && isVoiced)
-                        computeDiatonicCents(harmonyMode, harmKey, harmScale, detectedHz, lastDiatonicCentsL, lastDiatonicCentsR);
+                        computeDiatonicCents(harmonyMode, harmKey, harmScale, detectedHz, lastDiatonicMidi, lastDiatonicCentsL, lastDiatonicCentsR);
                 }
             }
         }
@@ -596,23 +695,39 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
 
         double wetL = 0.0;
         double wetR = 0.0;
+        const bool skipExtraVoices = (!fourVoices && smoothedFourVoiceBlend < 1.0e-4);
 
         for (int v = 0; v < kNumVoices; ++v)
         {
             auto& ve = voices[static_cast<size_t>(v)];
+            if (v >= 2 && skipExtraVoices)
+            {
+                ve.env *= 0.98;
+                if (i == numSamples - 1)
+                {
+                    lastCents[static_cast<size_t>(v)] = ve.smoothedCents;
+                    lastDelayMs[static_cast<size_t>(v)] = ve.smoothedDelaySamples * 1000.0 / sr;
+                }
+                continue;
+            }
+
             const bool isLeftVoice = (v == 0 || v == 2);
             const double voiceIn = isLeftVoice ? delayedL : delayedR;
-
-            // Organic dual-harmonic LFO per voice
-            ve.lfoPhase += ve.lfoRateHz / sr;
-            if (ve.lfoPhase >= 1.0)
-                ve.lfoPhase -= 1.0;
-            const double lfo = 0.72 * std::sin(nbundle::dsp::kTwoPi * ve.lfoPhase)
-                             + 0.28 * std::sin(nbundle::dsp::kTwoPi * (2.0 * ve.lfoPhase + 0.19));
 
             const double delayMult = fourVoices
                 ? kVoiceDelayMult4V[static_cast<size_t>(v)]
                 : kVoiceDelayMult2V[static_cast<size_t>(v)];
+
+            // Control-rate LFO update (every 16 samples -> 3 kHz at 48 kHz)
+            if (controlTick)
+            {
+                ve.lfoPhase += ve.lfoRateHz * lfoControlScale;
+                if (ve.lfoPhase >= 1.0)
+                    ve.lfoPhase -= 1.0;
+                ve.cachedLfo = 0.72 * std::sin(nbundle::dsp::kTwoPi * ve.lfoPhase)
+                             + 0.28 * std::sin(nbundle::dsp::kTwoPi * (2.0 * ve.lfoPhase + 0.19));
+            }
+            const double lfo = ve.cachedLfo;
 
             const double modDriftMs = modNorm * 0.55 * lfo;
             const double targetDelayMs = std::max(0.1, delaySpreadMs * delayMult + modDriftMs);
@@ -637,19 +752,41 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                 : 0.0;
             ve.smoothedFormantSt += smoothSlow * (targetFormantSt - ve.smoothedFormantSt);
 
+            // Per-voice stage pan & level trim smoothing
+            ve.smoothedPan += smoothFast * (voicePanTarget[static_cast<size_t>(v)] - ve.smoothedPan);
+            ve.smoothedTrimLin += smoothFast * (voiceTrimLinTarget[static_cast<size_t>(v)] - ve.smoothedTrimLin);
+
+            // Control-rate pow(2, cents/1200), formant ratio, and equal-power pan sin/cos
+            if (controlTick)
+            {
+                ve.cachedRatio = std::pow(2.0, std::clamp(ve.smoothedCents, -1400.0, 1400.0) / 1200.0);
+                ve.cachedFormantRatio = std::pow(2.0, std::clamp(ve.smoothedFormantSt, -6.0, 6.0) / 12.0);
+                const double pan = std::clamp(ve.smoothedPan, -1.0, 1.0);
+                const double panAngle = (pan * 0.5 + 0.5) * (nbundle::dsp::kPi * 0.5);
+                ve.cachedPanCos = std::cos(panAngle) * 1.41421356;
+                ve.cachedPanSin = std::sin(panAngle) * 1.41421356;
+            }
+
             // 1. Micro-delay
             ve.microDelay.write(voiceIn);
             double sig = ve.microDelay.readCubic(ve.smoothedDelaySamples);
 
-            // 2. WSOLA Granular micro-pitch shifter (+ True PSOLA VOCAL LOCK for harmonies & formant shift)
+            // 2. Latency-aligned WSOLA Granular + True PSOLA VOCAL LOCK (zero 23 ms flam on crossfade!)
             const bool voiceNeedsPsola = formantLock && (std::abs(harmonyCents) > 50.0 || std::abs(targetFormantSt) > 0.05);
             const double targetPsolaBlend = voiceNeedsPsola ? 1.0 : 0.0;
             ve.psolaBlend += smoothSlow * (targetPsolaBlend - ve.psolaBlend);
 
-            const double granularSig = ve.shifter.process(sig, ve.smoothedCents);
+            const double granularRaw = ve.shifter.process(sig, ve.cachedRatio);
+            double granularSig = granularRaw;
+            if (granularAlignSamples > 0)
+            {
+                ve.granularAlignDelay.write(granularRaw);
+                granularSig = ve.granularAlignDelay.readNearest(granularAlignSamples);
+            }
+
             if (ve.psolaBlend > 1.0e-4)
             {
-                const double psolaSig = ve.psola.process(sig, ve.smoothedCents, ve.smoothedFormantSt, detectedHz, isVoiced, sr);
+                const double psolaSig = ve.psola.process(sig, ve.cachedRatio, ve.cachedFormantRatio, detectedHz, isVoiced, sr);
                 sig = granularSig + ve.psolaBlend * (psolaSig - granularSig);
             }
             else
@@ -662,13 +799,9 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             const double eqSig = ve.formantHigh.process(ve.formantLow.process(sig));
             sig = eqSig + ve.psolaBlend * (sig - eqSig);
 
-            // 4. All-pass decorrelation for clean mono sum
+            // 4. All-pass decorrelation for clean mono sum (integer-delay readNearest)
             for (int s = 0; s < kAllpassStages; ++s)
                 sig = ve.allpass[static_cast<size_t>(s)].process(sig);
-
-            // Per-voice stage pan & level trim smoothing
-            ve.smoothedPan += smoothFast * (voicePanTarget[static_cast<size_t>(v)] - ve.smoothedPan);
-            ve.smoothedTrimLin += smoothFast * (voiceTrimLinTarget[static_cast<size_t>(v)] - ve.smoothedTrimLin);
 
             // Voice weight (fade voices 2 & 3 smoothly when switching 2 <-> 4 voices)
             const double baseVoiceGain = (v < 2)
@@ -680,14 +813,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             const double envCoeff = (absSig > ve.env) ? envAttack : envRelease;
             ve.env += envCoeff * (absSig - ve.env);
 
-            // Equal-power-ish stereo pan
-            const double pan = std::clamp(ve.smoothedPan, -1.0, 1.0);
-            const double panAngle = (pan * 0.5 + 0.5) * (nbundle::dsp::kPi * 0.5);
-            const double gL = std::cos(panAngle) * 1.41421356 * voiceGain;
-            const double gR = std::sin(panAngle) * 1.41421356 * voiceGain;
-
-            wetL += sig * gL;
-            wetR += sig * gR;
+            wetL += sig * (ve.cachedPanCos * voiceGain);
+            wetR += sig * (ve.cachedPanSin * voiceGain);
 
             if (i == numSamples - 1)
             {
@@ -706,33 +833,40 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         wetL = mid + side;
         wetR = mid - side;
 
-        // LR4 Phase-Coherent Low Mono Crossover on wet output (keeps chest/sub mono when > 25 Hz)
+        // LR4 Phase-Coherent Low Mono Crossover on wet output (always warm; phase-matched allpass crossfade!)
         smoothedLowMonoBlend += smoothFast * (targetLowMonoBlend - smoothedLowMonoBlend);
-        if (smoothedLowMonoBlend > 1.0e-4)
         {
             const double lowL  = lowMonoLp2L.process(lowMonoLp1L.process(wetL));
             const double highL = lowMonoHp2L.process(lowMonoHp1L.process(wetL));
             const double lowR  = lowMonoLp2R.process(lowMonoLp1R.process(wetR));
             const double highR = lowMonoHp2R.process(lowMonoHp1R.process(wetR));
-            const double lowMono = 0.5 * (lowL + lowR);
-            const double monoedL = lowMono + highL;
-            const double monoedR = lowMono + highR;
-            wetL = wetL + smoothedLowMonoBlend * (monoedL - wetL);
-            wetR = wetR + smoothedLowMonoBlend * (monoedR - wetR);
+            if (smoothedLowMonoBlend > 1.0e-5)
+            {
+                const double lowMono = 0.5 * (lowL + lowR);
+                const double apL = lowL + highL;
+                const double apR = lowR + highR;
+                const double monoedL = lowMono + highL;
+                const double monoedR = lowMono + highR;
+                wetL = apL + smoothedLowMonoBlend * (monoedL - apL);
+                wetR = apR + smoothedLowMonoBlend * (monoedR - apR);
+            }
         }
 
-        // Dry-triggered wet ducking (up to 12 dB GR)
+        // Time-aligned dry-triggered wet ducking (up to 12 dB GR)
         const double dryAbs = std::max(std::abs(dryL), std::abs(dryR));
         const double dCoeff = (dryAbs > duckEnv) ? duckAttack : duckRelease;
         duckEnv += dCoeff * (dryAbs - duckEnv);
-        const double dryEnvDb = nbundle::dsp::linToDb(duckEnv);
-        const double overDb = std::max(0.0, dryEnvDb + 36.0);
-        const double grDb = std::min(12.0 * smoothedDuckNorm, overDb * 0.5 * smoothedDuckNorm);
-        const double duckGain = nbundle::dsp::dbToLin(-grDb);
-        wetL *= duckGain;
-        wetR *= duckGain;
-        if (powerOn)
-            maxDuckGrDb = std::max(maxDuckGrDb, static_cast<float>(grDb));
+        if (smoothedDuckNorm > 1.0e-4)
+        {
+            const double dryEnvDb = nbundle::dsp::linToDb(duckEnv);
+            const double overDb = std::max(0.0, dryEnvDb + 36.0);
+            const double grDb = std::min(12.0 * smoothedDuckNorm, overDb * 0.5 * smoothedDuckNorm);
+            const double duckGain = nbundle::dsp::dbToLin(-grDb);
+            wetL *= duckGain;
+            wetR *= duckGain;
+            if (powerOn)
+                maxDuckGrDb = std::max(maxDuckGrDb, static_cast<float>(grDb));
+        }
 
         // Wet Sibilance Guard (5-10 kHz HF + ZCR consonant duck, up to 12 dB on wet voices only)
         const double dryMono = 0.5 * (dryL + dryR);
@@ -793,9 +927,9 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             scopeWriteIdx.store(idx, std::memory_order_release);
         }
 
-        buffer.setSample(0, i, static_cast<float>(outL));
-        if (numCh > 1)
-            buffer.setSample(1, i, static_cast<float>(outR));
+        ch0[i] = static_cast<float>(outL);
+        if (ch1 != nullptr)
+            ch1[i] = static_cast<float>(outR);
     }
 
     mInLDb.store(static_cast<float>(nbundle::dsp::linToDb(inPeakL)), std::memory_order_relaxed);

@@ -66,8 +66,12 @@ private:
 
     NDoubleAudioProcessor& processor;
     nbundle::LookAndFeel lookAndFeel;
+    juce::TooltipWindow tooltipWindow { this, 500 };
     int scaleIndex { 1 }; // 0=75%, 1=100%, 2=125%, 3=150%
     NDouble::MeterSnapshot currentMeters {};
+    NDouble::MeterSnapshot lastPaintedMeters {};
+    int lastPaintedVoiceMode { -1 }, lastPaintedHarmonyMode { -1 };
+    bool lastPaintedKillDry { false }, lastPaintedPower { true }, lastPaintedPreSync { false };
     std::unique_ptr<juce::FileChooser> fileChooser;
 
     // Header Bar

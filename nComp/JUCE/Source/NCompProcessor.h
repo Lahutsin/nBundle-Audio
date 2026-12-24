@@ -6,6 +6,7 @@
 #include <juce_dsp/juce_dsp.h>
 #include <vector>
 #include "Parameters.h"
+#include "NBundleDsp.h"
 
 namespace NComp
 {
@@ -14,6 +15,7 @@ class NCompProcessor
 public:
     static constexpr int kHistorySize = 128;
 
+    void bindParameters(juce::AudioProcessorValueTreeState& state) noexcept;
     void prepare(const juce::dsp::ProcessSpec& spec);
     void reset() noexcept;
     int getLatencySamples() const noexcept { return currentLookaheadSamples + currentOversamplerLatencySamples; }
@@ -54,11 +56,27 @@ private:
     void prepareLookahead(double sr);
     void resetLookahead() noexcept;
     void setActiveLookaheadSamples(int samples) noexcept;
+    void rebuildLookaheadWindow(int windowLen) noexcept;
+    void processLookaheadGainWindow(double inDbL, double inDbR, double& outDbL, double& outDbR) noexcept;
     void prepareParallelDelay(int maxLatencySamples);
     void setActiveParallelDelaySamples(int latencySamples) noexcept;
     void resetParallelDelay() noexcept;
     void processParallelDelaySample(double inL, double inR, double& outL, double& outR) noexcept;
+    void processRawBypassDelaySample(double inL, double inR, double& outL, double& outR) noexcept;
     void ensureScratchCapacity(int numSamples);
+    void processChunk(float* outL,
+                      float* outR,
+                      const float* inLRead,
+                      const float* inRRead,
+                      const float* scL,
+                      const float* scR,
+                      int numSamples,
+                      bool isMono,
+                      std::atomic<float>& meterL,
+                      std::atomic<float>& meterR,
+                      std::atomic<float>& transferInputDb,
+                      std::atomic<float>& transferOutputDb,
+                      std::atomic<float>& transferReductionDb);
     void resetParameterSmoothers() noexcept;
     void prepareSidechainListenMonitor(double sr) noexcept;
     void resetSidechainListenMonitor() noexcept;
@@ -84,7 +102,23 @@ private:
 
     private:
         void updateCoef() noexcept;
-        double sampleRate { 44100.0 };
+        struct ParamCache
+    {
+        nbundle::dsp::CachedParam link, input1, input2, output1, output2;
+        nbundle::dsp::CachedParam threshold1, threshold2, ratio1, ratio2;
+        nbundle::dsp::CachedParam attack1, attack2, release1, release2;
+        nbundle::dsp::CachedParam mix, character, linkAmount;
+        nbundle::dsp::CachedParam sidechainHpf, sidechainLpf, sidechainTilt, sidechainFocus, sidechainFocusFreq;
+        nbundle::dsp::CachedParam knee, range, drive, lookahead, oversampling;
+        nbundle::dsp::CachedParam mslr, sidechain, sidechainListen, power;
+        nbundle::dsp::CachedParam autoGain, autoRelease, delta, softClip, meterMode;
+    };
+
+    ParamCache paramsCache;
+    const juce::AudioProcessorValueTreeState* boundState { nullptr };
+    int preparedMaxBlockSize { 512 };
+
+    double sampleRate { 44100.0 };
         double ms { 1.0 };
         double coef { 0.0 };
     };
@@ -97,7 +131,23 @@ private:
         double processSample(double in) noexcept;
 
     private:
-        double sampleRate { 44100.0 };
+        struct ParamCache
+    {
+        nbundle::dsp::CachedParam link, input1, input2, output1, output2;
+        nbundle::dsp::CachedParam threshold1, threshold2, ratio1, ratio2;
+        nbundle::dsp::CachedParam attack1, attack2, release1, release2;
+        nbundle::dsp::CachedParam mix, character, linkAmount;
+        nbundle::dsp::CachedParam sidechainHpf, sidechainLpf, sidechainTilt, sidechainFocus, sidechainFocusFreq;
+        nbundle::dsp::CachedParam knee, range, drive, lookahead, oversampling;
+        nbundle::dsp::CachedParam mslr, sidechain, sidechainListen, power;
+        nbundle::dsp::CachedParam autoGain, autoRelease, delta, softClip, meterMode;
+    };
+
+    ParamCache paramsCache;
+    const juce::AudioProcessorValueTreeState* boundState { nullptr };
+    int preparedMaxBlockSize { 512 };
+
+    double sampleRate { 44100.0 };
         // Stage 1: High-shelf (+4 dB @ 1681 Hz)
         double b0s { 1.0 }, b1s { 0.0 }, b2s { 0.0 }, a1s { 0.0 }, a2s { 0.0 };
         double s1z1 { 0.0 }, s1z2 { 0.0 };
@@ -122,7 +172,23 @@ private:
         void updateCoefficients() noexcept;
 
         static constexpr double tiltPivotHz = 1200.0;
-        double sampleRate { 44100.0 };
+        struct ParamCache
+    {
+        nbundle::dsp::CachedParam link, input1, input2, output1, output2;
+        nbundle::dsp::CachedParam threshold1, threshold2, ratio1, ratio2;
+        nbundle::dsp::CachedParam attack1, attack2, release1, release2;
+        nbundle::dsp::CachedParam mix, character, linkAmount;
+        nbundle::dsp::CachedParam sidechainHpf, sidechainLpf, sidechainTilt, sidechainFocus, sidechainFocusFreq;
+        nbundle::dsp::CachedParam knee, range, drive, lookahead, oversampling;
+        nbundle::dsp::CachedParam mslr, sidechain, sidechainListen, power;
+        nbundle::dsp::CachedParam autoGain, autoRelease, delta, softClip, meterMode;
+    };
+
+    ParamCache paramsCache;
+    const juce::AudioProcessorValueTreeState* boundState { nullptr };
+    int preparedMaxBlockSize { 512 };
+
+    double sampleRate { 44100.0 };
         double highPassHz { 80.0 };
         double lowPassHz { 20000.0 };
         double tiltDb { 0.0 };
@@ -233,6 +299,11 @@ private:
         double longRmsState { dcOffset };
         double peakCatcherKeyLin { dcOffset };
         double previousKeyLin { dcOffset };
+        double lfLpfCoef { 0.0 };
+        double lfLpfState { 0.0 };
+        double lfEnergyState { dcOffset };
+        double bbEnergyState { dcOffset };
+        double lfEnergySmoothCoef { 0.0 };
         double releaseProgramState { 0.5 };
         double optoMemoryState { 0.0 };
         double optoMemoryAttackCoef { 0.0 };
@@ -335,6 +406,22 @@ private:
         juce::dsp::Oversampling<double> os8x { 2, 3, juce::dsp::Oversampling<double>::filterHalfBandPolyphaseIIR, true, true };
     };
 
+    struct ParamCache
+    {
+        nbundle::dsp::CachedParam link, input1, input2, output1, output2;
+        nbundle::dsp::CachedParam threshold1, threshold2, ratio1, ratio2;
+        nbundle::dsp::CachedParam attack1, attack2, release1, release2;
+        nbundle::dsp::CachedParam mix, character, linkAmount;
+        nbundle::dsp::CachedParam sidechainHpf, sidechainLpf, sidechainTilt, sidechainFocus, sidechainFocusFreq;
+        nbundle::dsp::CachedParam knee, range, drive, lookahead, oversampling;
+        nbundle::dsp::CachedParam mslr, sidechain, sidechainListen, power;
+        nbundle::dsp::CachedParam autoGain, autoRelease, delta, softClip, meterMode;
+    };
+
+    ParamCache paramsCache;
+    const juce::AudioProcessorValueTreeState* boundState { nullptr };
+    int preparedMaxBlockSize { 512 };
+
     double sampleRate { 44100.0 };
     static constexpr double maxLookaheadMs = 5.0;
     static constexpr double automationSmoothingSeconds = 0.012;
@@ -369,12 +456,20 @@ private:
     int lookaheadWritePos { 0 };
     std::vector<double> lookaheadL;
     std::vector<double> lookaheadR;
+    std::vector<double> laGainHistL;
+    std::vector<double> laGainHistR;
+    std::vector<double> laWindow;
+    int laGainWritePos { 0 };
+    int laWindowLen { 1 };
 
     int maxParallelDelaySamples { 0 };
     int currentOversamplerLatencySamples { 0 };
     int parallelDelayWritePos { 0 };
+    int rawBypassDelayWritePos { 0 };
     std::vector<double> parallelDelayL;
     std::vector<double> parallelDelayR;
+    std::vector<double> rawBypassDelayL;
+    std::vector<double> rawBypassDelayR;
 
     std::vector<double> delayedBlockL;
     std::vector<double> delayedBlockR;
@@ -382,6 +477,8 @@ private:
     std::vector<double> dryBlendBlockR;
     std::vector<double> alignedDryBlockL;
     std::vector<double> alignedDryBlockR;
+    std::vector<double> alignedRawBypassBlockL;
+    std::vector<double> alignedRawBypassBlockR;
     std::vector<double> wetInputBlockL;
     std::vector<double> wetInputBlockR;
     std::vector<double> saturatedBlockL;

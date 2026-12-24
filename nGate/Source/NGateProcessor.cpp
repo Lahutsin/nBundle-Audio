@@ -11,11 +11,45 @@ constexpr double kButterworth4Q1 = 0.5411961001461970;
 constexpr double kButterworth4Q2 = 1.3065629648763766;
 } // namespace
 
+void Processor::bindParameters(juce::AudioProcessorValueTreeState& apvts) noexcept
+{
+    boundApvts = &apvts;
+    pPower.bind(apvts, params::kPower, 1.0f);
+    pMode.bind(apvts, params::kMode, 0.0f);
+    pThreshold.bind(apvts, params::kThreshold, -36.0f);
+    pHysteresis.bind(apvts, params::kHysteresis, 4.0f);
+    pRange.bind(apvts, params::kRange, -60.0f);
+    pAttack.bind(apvts, params::kAttack, 1.5f);
+    pHold.bind(apvts, params::kHold, 80.0f);
+    pRelease.bind(apvts, params::kRelease, 180.0f);
+    pLookahead.bind(apvts, params::kLookahead, 2.0f);
+    pScHpf.bind(apvts, params::kScHpf, 60.0f);
+    pScLpf.bind(apvts, params::kScLpf, 16000.0f);
+    pScListen.bind(apvts, params::kScListen, 0.0f);
+    pExtSc.bind(apvts, params::kExtSc, 0.0f);
+    pDelta.bind(apvts, params::kDelta, 0.0f);
+    pDynClose.bind(apvts, params::kDynClose, 0.0f);
+    pMix.bind(apvts, params::kMix, 100.0f);
+    pOutput.bind(apvts, params::kOutput, 0.0f);
+    pRatio.bind(apvts, params::kRatio, 3.0f);
+    pKnee.bind(apvts, params::kKnee, 0.0f);
+    pScSlope.bind(apvts, params::kScSlope, 1.0f);
+    pStereoMode.bind(apvts, params::kStereoMode, 0.0f);
+    pMidiTrigger.bind(apvts, params::kMidiTrigger, 0.0f);
+    pMidiOut.bind(apvts, params::kMidiOut, 0.0f);
+    pMidiNote.bind(apvts, params::kMidiNote, 36.0f);
+    pTrigMode.bind(apvts, params::kTrigMode, 0.0f);
+    pSplitGate.bind(apvts, params::kSplitGate, 0.0f);
+    pSplitFreq.bind(apvts, params::kSplitFreq, 800.0f);
+}
+
 void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
 {
     sr = std::max(8000.0, sampleRate);
     const int maxLookahead = static_cast<int>(std::ceil(sr * 0.015)) + 16;
     for (auto& dl : lookaheadDelay)
+        dl.allocate(maxLookahead);
+    for (auto& dl : scListenDelay)
         dl.allocate(maxLookahead);
 
     detAttCoeff = 1.0 - std::exp(-1.0 / (sr * 0.0001)); // 0.1 ms fast peak capture
@@ -37,6 +71,8 @@ void Processor::reset() noexcept
 {
     for (auto& dl : lookaheadDelay)
         dl.clear();
+    for (auto& dl : scListenDelay)
+        dl.clear();
     for (auto& f : scHpfA) f.reset();
     for (auto& f : scHpfB) f.reset();
     for (auto& f : scLpfA) f.reset();
@@ -47,12 +83,13 @@ void Processor::reset() noexcept
     for (auto& f : splitLpfB) f.reset();
     for (auto& f : splitHpfA) f.reset();
     for (auto& f : splitHpfB) f.reset();
+    for (auto& f : drySplitAllpass) f.reset();
     for (auto& ch : gateCh)
         ch.reset();
 
     wasHpfActive = false;
     wasLpfActive = false;
-    wasSplitGateActive = false;
+    wasSplitActive = false;
     smoothedSplitGate = 0.0;
 
     smoothedLookaheadSamples = 0.0;
@@ -73,8 +110,14 @@ void Processor::reset() noexcept
     historySampleCounter = 0;
     blockInPeak = 0.0f;
     blockOutPeak = 0.0f;
-    historyRing.fill({});
-    historyWriteIdx.store(0, std::memory_order_relaxed);
+    for (auto& pt : historyRing)
+    {
+        pt.inPeak.store(0.0f, std::memory_order_relaxed);
+        pt.outPeak.store(0.0f, std::memory_order_relaxed);
+        pt.gainDb.store(0.0f, std::memory_order_relaxed);
+        pt.keyDb.store(-72.0f, std::memory_order_relaxed);
+    }
+    historyWriteIdx.store(0, std::memory_order_release);
 }
 
 void Processor::process(juce::AudioBuffer<float>& buffer,
@@ -87,34 +130,37 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     if (numCh <= 0 || numSamples <= 0)
         return;
 
-    const bool power       = nbundle::dsp::loadBool(apvts, params::kPower, true);
-    const int mode         = std::clamp(nbundle::dsp::loadInt(apvts, params::kMode, 0), 0, params::kModeCount - 1);
-    const double threshDb  = static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kThreshold, -36.0f));
-    const double hystDb    = static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kHysteresis, 4.0f));
-    const double rawRange  = static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kRange, -60.0f));
-    const double attackMs  = std::max(0.05, static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kAttack, 1.5f)));
-    const double holdMs    = std::max(0.0, static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kHold, 80.0f)));
-    const double relMs     = std::max(5.0, static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kRelease, 180.0f)));
-    const double lookMs    = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kLookahead, 2.0f)), 0.0, 10.0);
-    const double scHpfHz   = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kScHpf, 60.0f)), 20.0, 2000.0);
-    const double scLpfHz   = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kScLpf, 16000.0f)), 500.0, 20000.0);
-    const bool scListen    = nbundle::dsp::loadBool(apvts, params::kScListen, false);
-    const bool extScReq    = nbundle::dsp::loadBool(apvts, params::kExtSc, false);
-    const bool delta       = nbundle::dsp::loadBool(apvts, params::kDelta, false);
-    const double dynClose  = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kDynClose, 0.0f)) * 0.01, 0.0, 1.0);
-    const double mix       = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kMix, 100.0f)) * 0.01, 0.0, 1.0);
-    const double outGain   = nbundle::dsp::dbToLin(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kOutput, 0.0f)));
+    if (boundApvts != &apvts)
+        bindParameters(apvts);
 
-    const double ratio     = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kRatio, 3.0f)), 1.2, 10.0);
-    const double kneeDb    = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kKnee, 0.0f)), 0.0, 18.0);
-    const int scSlope      = std::clamp(nbundle::dsp::loadInt(apvts, params::kScSlope, 1), 0, 1); // 0=12 dB/oct, 1=24 dB/oct
-    const int stereoMode   = std::clamp(nbundle::dsp::loadInt(apvts, params::kStereoMode, 0), 0, params::kStereoModeCount - 1);
-    const bool midiTrigger = nbundle::dsp::loadBool(apvts, params::kMidiTrigger, false);
-    const bool midiOut     = nbundle::dsp::loadBool(apvts, params::kMidiOut, false);
-    const int midiNote     = std::clamp(nbundle::dsp::loadInt(apvts, params::kMidiNote, 36), 0, 127);
-    const int trigMode     = std::clamp(nbundle::dsp::loadInt(apvts, params::kTrigMode, 0), 0, params::kTrigModeCount - 1);
-    const bool splitGate   = nbundle::dsp::loadBool(apvts, params::kSplitGate, false);
-    const double splitFreqHz = std::clamp(static_cast<double>(nbundle::dsp::loadFloat(apvts, params::kSplitFreq, 800.0f)), 150.0, 4000.0);
+    const bool power         = pPower.loadBool();
+    const int mode           = std::clamp(pMode.loadInt(), 0, params::kModeCount - 1);
+    const double threshDb    = static_cast<double>(pThreshold.load());
+    const double hystDb      = static_cast<double>(pHysteresis.load());
+    const double rawRange    = static_cast<double>(pRange.load());
+    const double attackMs    = std::max(0.05, static_cast<double>(pAttack.load()));
+    const double holdMs      = std::max(0.0, static_cast<double>(pHold.load()));
+    const double relMs       = std::max(5.0, static_cast<double>(pRelease.load()));
+    const double lookMs      = std::clamp(static_cast<double>(pLookahead.load()), 0.0, 10.0);
+    const double scHpfHz     = std::clamp(static_cast<double>(pScHpf.load()), 20.0, 2000.0);
+    const double scLpfHz     = std::clamp(static_cast<double>(pScLpf.load()), 500.0, 20000.0);
+    const bool scListen      = pScListen.loadBool();
+    const bool extScReq      = pExtSc.loadBool();
+    const bool delta         = pDelta.loadBool();
+    const double dynClose    = std::clamp(static_cast<double>(pDynClose.load()) * 0.01, 0.0, 1.0);
+    const double mix         = std::clamp(static_cast<double>(pMix.load()) * 0.01, 0.0, 1.0);
+    const double outGain     = nbundle::dsp::dbToLin(static_cast<double>(pOutput.load()));
+
+    const double ratio       = std::clamp(static_cast<double>(pRatio.load()), 1.2, 10.0);
+    const double kneeDb      = std::clamp(static_cast<double>(pKnee.load()), 0.0, 18.0);
+    const int scSlope        = std::clamp(pScSlope.loadInt(), 0, 1); // 0=12 dB/oct, 1=24 dB/oct
+    const int stereoMode     = std::clamp(pStereoMode.loadInt(), 0, params::kStereoModeCount - 1);
+    const bool midiTrigger   = pMidiTrigger.loadBool();
+    const bool midiOut       = pMidiOut.loadBool();
+    const int midiNote       = std::clamp(pMidiNote.loadInt(), 0, 127);
+    const int trigMode       = std::clamp(pTrigMode.loadInt(), 0, params::kTrigModeCount - 1);
+    const bool splitGate     = pSplitGate.loadBool();
+    const double splitFreqHz = std::clamp(static_cast<double>(pSplitFreq.load()), 150.0, 4000.0);
 
     const bool sc24dB = (scSlope == 1);
     const bool hpfActive = (scHpfHz > 21.0);
@@ -169,8 +215,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     wasHpfActive = hpfActive;
     wasLpfActive = lpfActive;
 
-    // Update LR4 Split-Band crossover coefficients (two cascaded 2nd-order Butterworth stages -> phase-coherent unity sum)
-    if (std::abs(splitFreqHz - lastSplitFreqHz) > 0.5)
+    // Update LR4 Split-Band TPT SVF crossover + matching 2nd-order Butterworth allpass (exact phase match!)
+    if (std::abs(splitFreqHz - lastSplitFreqHz) > 0.25)
     {
         lastSplitFreqHz = splitFreqHz;
         for (int c = 0; c < 2; ++c)
@@ -179,16 +225,19 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             splitLpfB[static_cast<size_t>(c)].setLowpass(sr, splitFreqHz, kInvSqrt2);
             splitHpfA[static_cast<size_t>(c)].setHighpass(sr, splitFreqHz, kInvSqrt2);
             splitHpfB[static_cast<size_t>(c)].setHighpass(sr, splitFreqHz, kInvSqrt2);
+            drySplitAllpass[static_cast<size_t>(c)].setAllpass(sr, splitFreqHz, kInvSqrt2);
         }
     }
-    if (splitGate && !wasSplitGateActive)
+    const bool splitActive = splitGate || (smoothedSplitGate > 1.0e-5);
+    if (!splitActive && wasSplitActive)
     {
         for (auto& f : splitLpfA) f.reset();
         for (auto& f : splitLpfB) f.reset();
         for (auto& f : splitHpfA) f.reset();
         for (auto& f : splitHpfB) f.reset();
+        for (auto& f : drySplitAllpass) f.reset();
     }
-    wasSplitGateActive = splitGate;
+    wasSplitActive = splitActive;
 
     const bool hasExtSc = extScReq && (sidechainBuffer != nullptr)
                           && (sidechainBuffer->getNumChannels() > 0)
@@ -452,15 +501,15 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         maxInL = std::max(maxInL, static_cast<float>(std::abs(inL)));
         maxInR = std::max(maxInR, static_cast<float>(std::abs(inR)));
 
-        // Write main audio into lookahead delay lines
+        // Write main audio into lookahead delay lines (cubic Hermite interpolation preserves HF!)
         lookaheadDelay[0].write(inL);
         if (isStereo)
             lookaheadDelay[1].write(inR);
 
-        const double dryL = lookaheadDelay[0].readLinear(smoothedLookaheadSamples);
-        const double dryR = isStereo ? lookaheadDelay[1].readLinear(smoothedLookaheadSamples) : dryL;
+        const double dryL = lookaheadDelay[0].readCubic(smoothedLookaheadSamples);
+        const double dryR = isStereo ? lookaheadDelay[1].readCubic(smoothedLookaheadSamples) : dryL;
 
-        // Sidechain filtering (un-delayed key, 12 or 24 dB/oct Butterworth, true bypass at extremes)
+        // Sidechain filtering (un-delayed key for lookahead detection, 12 or 24 dB/oct TPT SVF Butterworth)
         double filtKeyL = static_cast<double>(sc0[i]);
         double filtKeyR = static_cast<double>(sc1[i]);
         if (hpfActive)
@@ -484,22 +533,38 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             }
         }
 
+        // Delay-align SC Listen path to match lookahead PDC and guard against hot external key spikes
+        scListenDelay[0].write(filtKeyL);
+        if (isStereo)
+            scListenDelay[1].write(filtKeyR);
+
+        auto guardScLevel = [](double x) noexcept -> double
+        {
+            const double ax = std::abs(x);
+            if (ax <= 1.0)
+                return x;
+            const double limited = 1.0 + 0.25 * std::tanh((ax - 1.0) / 0.25);
+            return std::copysign(limited, x);
+        };
+        const double alignedScL = guardScLevel(scListenDelay[0].readCubic(smoothedLookaheadSamples));
+        const double alignedScR = isStereo ? guardScLevel(scListenDelay[1].readCubic(smoothedLookaheadSamples)) : alignedScL;
+
         double wetL = dryL;
         double wetR = dryR;
         double keyDb = -72.0;
         double dispGainDb = 0.0;
         int dispState = 0;
 
-        auto applyDynClose = [&](double x, double gainLin, OnePoleLpf& lpf) noexcept -> double
+        auto applyDynClose = [&](double x, double gainLin, TptOnePoleLpf& lpf) noexcept -> double
         {
             if (dynClose > 1.0e-4)
             {
                 const double closeAmount = std::clamp((1.0 - std::clamp(gainLin, 0.0, 1.0)) * dynClose, 0.0, 1.0);
                 const double fc = std::clamp(20000.0 * std::pow(600.0 / 20000.0, closeAmount), 20.0, sr * 0.45);
-                const double lpfCoeff = 1.0 - std::exp(-nbundle::dsp::kTwoPi * fc / sr);
-                return lpf.process(x, lpfCoeff);
+                const double g = std::tan(nbundle::dsp::kPi * fc / sr);
+                return lpf.process(x, g);
             }
-            lpf.z1 = x;
+            lpf.snap(x);
             return x;
         };
 
@@ -507,15 +572,15 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         {
             const size_t idx = static_cast<size_t>(chIdx);
             const double filtered = applyDynClose(x, gainLinLow, dynCloseLpf[idx]);
-            const double fullOut = filtered * gainLinLow;
-            if (smoothedSplitGate > 1.0e-5)
+            if (splitActive)
             {
+                // Phase-coherent LR4 split: crossfade high-band gain (never raw dry vs -180deg LR4 sum!)
                 const double lowBand  = splitLpfB[idx].process(splitLpfA[idx].process(filtered));
                 const double highBand = splitHpfB[idx].process(splitHpfA[idx].process(filtered));
-                const double splitOut = lowBand * gainLinLow + highBand * gainLinHigh;
-                return fullOut + smoothedSplitGate * (splitOut - fullOut);
+                const double highGainEff = gainLinLow + smoothedSplitGate * (gainLinHigh - gainLinLow);
+                return lowBand * gainLinLow + highBand * highGainEff;
             }
-            return fullOut;
+            return filtered * gainLinLow;
         };
 
         if (isMidSide)
@@ -611,17 +676,21 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             }
         }
 
-        const double gatedL = dryL * (1.0 - smoothedMix) + wetL * smoothedMix;
-        const double gatedR = dryR * (1.0 - smoothedMix) + wetR * smoothedMix;
+        // Phase-match dry reference to LR4 allpass when Split-Band Gate is active (eliminates Mix/Delta notch!)
+        const double dryRefL = splitActive ? drySplitAllpass[0].process(dryL) : dryL;
+        const double dryRefR = splitActive ? (isStereo ? drySplitAllpass[1].process(dryR) : dryRefL) : dryR;
 
-        // Click-free smoothed Delta and SC Listen crossfades
-        const double deltaL = dryL - gatedL;
-        const double deltaR = dryR - gatedR;
+        const double gatedL = dryRefL * (1.0 - smoothedMix) + wetL * smoothedMix;
+        const double gatedR = dryRefR * (1.0 - smoothedMix) + wetR * smoothedMix;
+
+        // Click-free smoothed Delta and time-aligned, level-guarded SC Listen crossfades
+        const double deltaL = dryRefL - gatedL;
+        const double deltaR = dryRefR - gatedR;
         double procL = gatedL + smoothedDelta * (deltaL - gatedL);
         double procR = gatedR + smoothedDelta * (deltaR - gatedR);
 
-        procL = procL + smoothedScListen * (filtKeyL - procL);
-        procR = procR + smoothedScListen * (filtKeyR - procR);
+        procL = procL + smoothedScListen * (alignedScL - procL);
+        procR = procR + smoothedScListen * (alignedScR - procR);
 
         const double outL = dryL * (1.0 - bypassBlend) + procL * bypassBlend;
         const double outR = dryR * (1.0 - bypassBlend) + procR * bypassBlend;
@@ -639,14 +708,13 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         if (++historySampleCounter >= historyHopSamples)
         {
             historySampleCounter = 0;
-            const uint32_t w = historyWriteIdx.load(std::memory_order_relaxed);
-            historyRing[w % static_cast<uint32_t>(kHistorySize)] = {
-                std::clamp(blockInPeak, 0.0f, 1.0f),
-                std::clamp(blockOutPeak, 0.0f, 1.0f),
-                static_cast<float>(dispGainDb),
-                static_cast<float>(keyDb)
-            };
-            historyWriteIdx.store(w + 1, std::memory_order_release);
+            const int w = historyWriteIdx.load(std::memory_order_relaxed);
+            auto& slot = historyRing[static_cast<size_t>(w)];
+            slot.inPeak.store(std::clamp(blockInPeak, 0.0f, 1.0f), std::memory_order_relaxed);
+            slot.outPeak.store(std::clamp(blockOutPeak, 0.0f, 1.0f), std::memory_order_relaxed);
+            slot.gainDb.store(static_cast<float>(dispGainDb), std::memory_order_relaxed);
+            slot.keyDb.store(static_cast<float>(keyDb), std::memory_order_relaxed);
+            historyWriteIdx.store((w + 1) % kHistorySize, std::memory_order_release);
             blockInPeak = 0.0f;
             blockOutPeak = 0.0f;
         }
@@ -668,8 +736,13 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         }
     }
 
-    if (midiMessages != nullptr && !midiOutScratch.isEmpty())
-        midiMessages->addEvents(midiOutScratch, 0, numSamples, 0);
+    // Replace buffer with generated gate MIDI output only (prevents MIDI pass-through duplication)
+    if (midiMessages != nullptr)
+    {
+        midiMessages->clear();
+        if (!midiOutScratch.isEmpty())
+            midiMessages->addEvents(midiOutScratch, 0, numSamples, 0);
+    }
 
     const float meterDecay = 0.85f;
     meterInL  = std::max(maxInL,  meterInL  * meterDecay);
@@ -710,11 +783,17 @@ MeterSnapshot Processor::getMeterSnapshot() const noexcept
 std::array<HistoryPoint, Processor::kHistorySize> Processor::getHistory() const noexcept
 {
     std::array<HistoryPoint, kHistorySize> out {};
-    const uint32_t w = historyWriteIdx.load(std::memory_order_acquire);
+    const int w = historyWriteIdx.load(std::memory_order_acquire);
     for (int i = 0; i < kHistorySize; ++i)
     {
-        const uint32_t idx = (w + static_cast<uint32_t>(i)) % static_cast<uint32_t>(kHistorySize);
-        out[static_cast<size_t>(i)] = historyRing[idx];
+        const int idx = (w + i) % kHistorySize;
+        const auto& slot = historyRing[static_cast<size_t>(idx)];
+        out[static_cast<size_t>(i)] = {
+            slot.inPeak.load(std::memory_order_relaxed),
+            slot.outPeak.load(std::memory_order_relaxed),
+            slot.gainDb.load(std::memory_order_relaxed),
+            slot.keyDb.load(std::memory_order_relaxed)
+        };
     }
     return out;
 }

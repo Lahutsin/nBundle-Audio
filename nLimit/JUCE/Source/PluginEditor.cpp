@@ -78,7 +78,7 @@ void LimiterOledDisplay::paint(juce::Graphics& g)
 
     auto dbToY = [&](float db) -> float {
         const float norm = juce::jlimit(0.0f, 1.0f, (db + 42.0f) / 42.0f);
-        return plot.getBottom() - norm * (plot.getHeight() - 18.0f);
+        return plot.getBottom() - norm * (plot.getHeight() - 24.0f);
     };
 
     // Horizontal dB grid lines
@@ -166,9 +166,10 @@ void LimiterOledDisplay::paint(juce::Graphics& g)
     const float dashLengths[2] = { 5.0f, 4.0f };
     g.drawDashedLine(juce::Line<float>(wavePlot.getX(), yCeil, wavePlot.getRight(), yCeil), dashLengths, 2, 1.2f);
 
-    // Ceiling pill on right of plot
+    // Ceiling pill on right of plot (clamped below status pill strip so pills never overlap border or each other)
     const juce::String ceilTxt = juce::String(ceilingDb, 1) + " dBTP";
-    const auto ceilPill = juce::Rectangle<float>(wavePlot.getRight() - 58.0f, yCeil - 9.0f, 56.0f, 15.0f);
+    const float ceilPillY = juce::jlimit(yTop + 2.0f, plot.getBottom() - 16.0f, yCeil - 7.5f);
+    const auto ceilPill = juce::Rectangle<float>(wavePlot.getRight() - 58.0f, ceilPillY, 56.0f, 15.0f);
     g.setColour(kSurfaceWell.withAlpha(0.88f));
     g.fillRoundedRectangle(ceilPill, 3.0f);
     g.setColour(kCoral.withAlpha(0.75f));
@@ -177,8 +178,9 @@ void LimiterOledDisplay::paint(juce::Graphics& g)
     g.setColour(kCoral.brighter(0.2f));
     g.drawText(ceilTxt, ceilPill, juce::Justification::centred);
 
-    // Top-left OLED status pills
-    auto pillRow = juce::Rectangle<int>(static_cast<int>(wavePlot.getX()) + 4, static_cast<int>(plot.getY()) + 2, 340, 16);
+    // Top-left OLED status pills (dedicated header strip cleanly above the 0 dB graph border)
+    auto pillRow = juce::Rectangle<int>(static_cast<int>(wavePlot.getX()) + 2, static_cast<int>(plot.getY()) + 1,
+                                        std::max(120, static_cast<int>(wavePlot.getWidth()) - 4), 15);
     auto drawPill = [&](const juce::String& text, juce::Colour col)
     {
         g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
@@ -727,20 +729,23 @@ void NLimitAudioProcessorEditor::savePresetDialog()
 {
     fileChooser = std::make_unique<juce::FileChooser>(
         "Save nLimit Preset", getUserPresetDir(), "*.nlimitpreset;*.xml");
+    juce::Component::SafePointer<NLimitAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-        [this](const juce::FileChooser& fc)
+        [safeThis](const juce::FileChooser& fc)
         {
+            if (safeThis == nullptr)
+                return;
             auto file = fc.getResult();
             if (file != juce::File())
             {
                 if (!file.hasFileExtension("nlimitpreset") && !file.hasFileExtension("xml"))
                     file = file.withFileExtension("nlimitpreset");
-                if (processor.savePresetToFile(file))
+                if (safeThis->processor.savePresetToFile(file))
                 {
-                    currentUserPresetPath = file.getFullPathName();
-                    updatePresetDisplay();
-                    if (presetBrowser && presetBrowser->isVisible())
-                        presetBrowser->refresh();
+                    safeThis->currentUserPresetPath = file.getFullPathName();
+                    safeThis->updatePresetDisplay();
+                    if (safeThis->presetBrowser && safeThis->presetBrowser->isVisible())
+                        safeThis->presetBrowser->refresh();
                 }
             }
         });

@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <vector>
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_audio_processors/juce_audio_processors.h>
@@ -42,10 +43,39 @@ public:
     static constexpr int kWaveHistorySize = 128;
     static constexpr int kOverdubSteps = 32; // 1 bar @ 1/32 resolution
 
+    struct OverdubStepData
+    {
+        bool active { false };
+        int slot { 0 };
+        float pitchSt { 0.0f };
+        bool reverse { false };
+    };
+
+    struct DspSnapshot
+    {
+        bool valid { false };
+        int macroMode { 3 };
+        float macroAmount { 0.0f };
+        float macroSub1 { 50.0f };
+        float macroSub2 { 50.0f };
+        bool macroFreeze { false };
+        int bandMode { 0 };
+        float bandLow { 0.0f };
+        float bandMid { 0.0f };
+        float bandHigh { 0.0f };
+        float bandSub { 50.0f };
+        float fxDuck { 25.0f };
+        float buildWidth { 35.0f };
+        float padPitch { 0.0f };
+        float padDecay { 100.0f };
+        float padTone { 0.0f };
+    };
+
     Processor() = default;
 
     void prepare(double sampleRate, int maxBlockSize);
     void reset();
+    void bindParameters(juce::AudioProcessorValueTreeState& apvts) noexcept;
 
     void process(juce::AudioBuffer<float>& buffer,
                  juce::MidiBuffer& midi,
@@ -55,20 +85,38 @@ public:
                  double hostPpq,
                  const juce::AudioBuffer<float>* sidechainBuffer = nullptr);
 
-    // Custom sample management (called from message thread)
+    // Custom sample management (called from message or background thread; lock-free publish to audio thread)
     bool loadCustomSample(int slotIndex, const juce::AudioBuffer<float>& sampleData, double fileSampleRate, const juce::String& name);
     void clearCustomSample(int slotIndex);
     juce::String getSlotSampleName(int slotIndex) const;
     bool hasCustomSample(int slotIndex) const;
 
-    // Overdub management
+    // Overdub management & persistence
     void clearOverdub();
+    std::array<OverdubStepData, kOverdubSteps> getOverdubPatternSnapshot() const;
+    void loadOverdubPattern(const std::array<OverdubStepData, kOverdubSteps>& pattern);
 
-    // Handshakes for UI/Processor thread
+    // Lock-free DSP snapshot publishing (so MIDI snapshots S1-S4 work identically with editor closed)
+    void publishSnapshots(const std::array<DspSnapshot, 4>& snaps);
+
+    // Handshakes for tests / processor async sync
     bool consumePendingAutoReset() noexcept { return pendingAutoReset.exchange(false, std::memory_order_acq_rel); }
     bool consumePendingRampComplete() noexcept { return pendingRampComplete.exchange(false, std::memory_order_acq_rel); }
     int  consumePendingMidiSnapshot() noexcept { return pendingMidiSnapshot.exchange(-1, std::memory_order_acq_rel); }
     bool consumePendingMidiFreezeToggle() noexcept { return pendingMidiFreezeToggle.exchange(false, std::memory_order_acq_rel); }
+
+    // Headless processor-side APVTS sync handshakes (separate from test handshakes)
+    bool consumeSyncAutoReset() noexcept { return syncAutoReset.exchange(false, std::memory_order_acq_rel); }
+    bool consumeSyncRampComplete() noexcept { return syncRampComplete.exchange(false, std::memory_order_acq_rel); }
+    int  consumeSyncMidiSnapshot() noexcept { return syncMidiSnapshot.exchange(-1, std::memory_order_acq_rel); }
+    int  consumeSyncFreezeState() noexcept { return syncFreezeState.exchange(-1, std::memory_order_acq_rel); }
+    bool hasPendingHostSync() const noexcept
+    {
+        return syncAutoReset.load(std::memory_order_relaxed)
+            || syncRampComplete.load(std::memory_order_relaxed)
+            || syncMidiSnapshot.load(std::memory_order_relaxed) >= 0
+            || syncFreezeState.load(std::memory_order_relaxed) >= 0;
+    }
 
     // Clear all tails/buffers immediately
     void panicClear();
@@ -104,12 +152,14 @@ private:
         std::vector<float> right;
         juce::String name;
         bool isCustom { false };
+        uint64_t id { 0 };
     };
 
     struct PadVoice
     {
         bool active { false };
         int slot { 0 };
+        const StereoSampleBank* bank { nullptr };
         double readPos { 0.0 };
         double step { 1.0 };
         bool reverse { false };
@@ -117,14 +167,6 @@ private:
         int ageSamples { 0 };
         float decayCoeff { 1.0f };
         float envGain { 1.0f };
-    };
-
-    struct OverdubStepData
-    {
-        bool active { false };
-        int slot { 0 };
-        float pitchSt { 0.0f };
-        bool reverse { false };
     };
 
     // Dual-head Hann-windowed granular pitch shifter for Spiral & Reverb Up/Down
@@ -283,29 +325,69 @@ private:
     };
 
     void synthesizeFactoryDrums(double sr);
+    void pruneRetiredBanksLocked();
     void triggerPadVoice(int slot, float pitchSt, bool reverse, float gain, float decayNorm);
     float nextNoiseSample() noexcept;
 
     double sr { 48000.0 };
     int maxDelaySamples { 192000 };
 
+    // Cached APVTS atomic parameter pointers (zero string lookup on the audio thread)
+    const juce::AudioProcessorValueTreeState* boundState { nullptr };
+    nbundle::dsp::CachedParam pPower, pQuantize, pBpmSync, pManualBpm, pInputGain, pOutputGain, pMix;
+    nbundle::dsp::CachedParam pMonoSub, pBuildWidth, pFxDuck, pFxDuckMode;
+    nbundle::dsp::CachedParam pMacroOn, pMacroMode, pMacroAmount, pMacroSub1, pMacroSub2, pMacroFreeze;
+    nbundle::dsp::CachedParam pRampTrigger, pRampBars, pRampCurve, pRampAutoDrop, pRampPadRoll;
+    nbundle::dsp::CachedParam pBandOn, pBandMode, pBandLow, pBandMid, pBandHigh, pBandSub;
+    nbundle::dsp::CachedParam pPadSlot, pPadActive, pPadPos, pPadPitch, pPadDecay, pPadTone, pPadLevel;
+    nbundle::dsp::CachedParam pPadRouting, pPadHold, pPadOverdub, pPadReverse;
+    nbundle::dsp::CachedParam pExitMode, pExitTrigger, pExitTime, pExitAutoReset;
+
     // Clock / Beat tracking
     double internalBeatPhase { 0.0 };
     double lastPadTriggerBeat { -100.0 };
     int lastOverdubStep { -1 };
 
-    // Auto-Build Ramp state
+    // Auto-Build Ramp & headless performance latch state (sampleRate-accurate in process())
     bool rampRunning { false };
     bool rampWasTriggered { false };
     double rampElapsedBeats { 0.0 };
+    bool autoDropResetActive { false };
+    float lastParamMacroAmt { 0.0f };
+    bool lastParamPadHold { false };
+    bool lastParamPadActive { false };
+    bool effectiveFreeze { false };
+    bool lastParamFreeze { false };
 
-    // Built-in & Custom Pad Sample Banks (slots 0..3)
-    mutable juce::SpinLock sampleLock;
-    std::array<StereoSampleBank, 4> factoryBanks;
-    std::array<StereoSampleBank, 4> customBanks;
+    // Double-buffered snapshot store & sample-accurate DSP morphing (works headless with editor closed)
+    std::array<std::array<DspSnapshot, 4>, 2> dspSnapshots {};
+    std::atomic<int> activeSnapshotBank { 0 };
+    bool dspMorphActive { false };
+    DspSnapshot dspMorphFrom {};
+    DspSnapshot dspMorphTo {};
+    double dspMorphElapsedSec { 0.0 };
+    bool dspSnapshotOverrideActive { false };
+    DspSnapshot dspOverride {};
+
+    // Lock-free Pad Sample Banks (slots 0..3): audio thread only does atomic pointer loads, never locks or frees!
+    mutable std::mutex bankEditMutex; // Message/background threads ONLY — never locked on audio thread
+    uint64_t nextBankId { 1 };
+    struct RetiredBankEntry
+    {
+        std::shared_ptr<const StereoSampleBank> bank;
+        uint64_t retiredAtEpoch { 0 };
+    };
+    std::array<std::shared_ptr<const StereoSampleBank>, 4> ownedFactoryBanks;
+    std::array<std::shared_ptr<const StereoSampleBank>, 4> ownedCustomBanks;
+    std::vector<RetiredBankEntry> retiredBanks;
+    std::array<std::atomic<const StereoSampleBank*>, 4> activeFactorySlot {};
+    std::array<std::atomic<const StereoSampleBank*>, 4> activeCustomSlot {};
+    std::atomic<uint64_t> audioProcessEpoch { 0 };
+
     static constexpr int kMaxPadVoices = 8;
     std::array<PadVoice, kMaxPadVoices> padVoices;
-    nbundle::dsp::Biquad64 padToneFiltL, padToneFiltR;
+    std::array<std::atomic<uint64_t>, kMaxPadVoices> voiceBankIds {};
+    nbundle::dsp::TptSvf64 padToneFiltL, padToneFiltR;
 
     // Input Roll buffer (Slot 4)
     std::vector<float> inRollL, inRollR;
@@ -314,14 +396,24 @@ private:
     double inRollStart { 0.0 };
     double inRollPos { 0.0 };
 
-    // Overdub 32-step pattern
+    // Overdub 32-step pattern + lock-free state persistence bridge
     std::array<OverdubStepData, kOverdubSteps> overdubPattern {};
+    mutable std::mutex overdubStateMutex;
+    std::array<OverdubStepData, kOverdubSteps> pendingOverdubLoad {};
+    std::atomic<bool> hasPendingOverdubLoad { false };
+    std::array<std::atomic<uint32_t>, kOverdubSteps> overdubPackedAtomic {}; // packed for lock-free state save
+
     std::atomic<bool> clearOverdubFlag { false };
     std::atomic<bool> panicClearFlag { false };
     std::atomic<bool> pendingAutoReset { false };
     std::atomic<bool> pendingRampComplete { false };
     std::atomic<int>  pendingMidiSnapshot { -1 };
     std::atomic<bool> pendingMidiFreezeToggle { false };
+
+    std::atomic<bool> syncAutoReset { false };
+    std::atomic<bool> syncRampComplete { false };
+    std::atomic<int>  syncMidiSnapshot { -1 };
+    std::atomic<int>  syncFreezeState { -1 };
 
     // MIDI live state
     bool midiPadHeld { false };
@@ -331,23 +423,20 @@ private:
     bool midiExitHeld { false };
     bool midiRampTriggerPulse { false };
 
-    // 3-Band LR4 Crossover Filters
-    nbundle::dsp::Biquad64 xoLow1L, xoLow2L, xoLow1R, xoLow2R;
-    nbundle::dsp::Biquad64 xoHigh1L, xoHigh2L, xoHigh1R, xoHigh2R;
-    nbundle::dsp::Biquad64 xoMidHp1L, xoMidHp2L, xoMidHp1R, xoMidHp2R;
-    nbundle::dsp::Biquad64 xoMidLp1L, xoMidLp2L, xoMidLp1R, xoMidLp2R;
+    // 3-Band Phase-Coherent LR4 Crossover (TPT SVF + Allpass phase match)
+    nbundle::dsp::LinkwitzRiley3Band crossoverL, crossoverR;
     std::array<BandRollBuffer, 3> bandBuffers;
     std::array<float, 3> bandChopSmooth { 1.0f, 1.0f, 1.0f };
     std::array<float, 3> bandGateSmooth { 1.0f, 1.0f, 1.0f };
 
-    // Macro FX DSP state
+    // Macro FX DSP state (smooth TptSvf64 filters for artifact-free audio-rate sweeps)
     std::vector<float> macroDelayL, macroDelayR;
     int macroDelayWriteIdx { 0 };
     double macroDelayReadSmooth { 12000.0 };
     GranularPitchShifter macroPitchShifter;
     SimpleFdnReverb macroReverb;
-    nbundle::dsp::Biquad64 macroFilterL, macroFilterR;
-    nbundle::dsp::Biquad64 macroNoiseFiltL, macroNoiseFiltR;
+    nbundle::dsp::TptSvf64 macroFilterL, macroFilterR;
+    nbundle::dsp::TptSvf64 macroNoiseFiltL, macroNoiseFiltR;
     uint32_t rngState { 0x12345678u };
     float crushHoldL { 0.0f }, crushHoldR { 0.0f };
     double crushPhase { 0.0 };

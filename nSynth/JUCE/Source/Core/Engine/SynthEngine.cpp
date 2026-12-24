@@ -51,9 +51,16 @@ SynthEngine::SynthEngine (juce::AudioProcessorValueTreeState& state)
         addBinding (perfParamId (spec.suffix), spec, -1);
 }
 
+SynthEngine::~SynthEngine()
+{
+    waveImportPool.removeAllJobs (true, 4000);
+}
+
 void SynthEngine::prepare (double sampleRate, int maxBlockSize, int requestedRenderWorkers)
 {
-    renderPool.prepare (requestedRenderWorkers, maxBlockSize, sampleRate);
+    const int safeMaxBlock = juce::jmax (1, maxBlockSize);
+    preparedMaxBlockSize = safeMaxBlock;
+    renderPool.prepare (requestedRenderWorkers, safeMaxBlock, sampleRate);
     perfReader.read (perf);
 
     for (int i = 0; i < kNumVoices; ++i)
@@ -61,14 +68,23 @@ void SynthEngine::prepare (double sampleRate, int maxBlockSize, int requestedRen
     audioWaveBanks.fill (nullptr);
 
     for (auto* l : { &upper, &lower })
-        l->prepare (sampleRate, maxBlockSize, renderPool);
+        l->prepare (sampleRate, safeMaxBlock, renderPool);
 
     assignVoices (perf.keyboardMode, perf.singleLayer);
     lastMasterGain = -1.0f;
-    upperBuffer.setSize (2, maxBlockSize);
-    lowerBuffer.setSize (2, maxBlockSize);
+    upperBuffer.setSize (2, safeMaxBlock);
+    lowerBuffer.setSize (2, safeMaxBlock);
+    chunkMidiScratch.ensureSize (2048);
     limiter.prepare (sampleRate);
     prepared = true;
+}
+
+void SynthEngine::reset() noexcept
+{
+    upper.restart();
+    lower.restart();
+    limiter.reset();
+    lastMasterGain = -1.0f;
 }
 
 void SynthEngine::assignVoices (KeyboardMode mode, Layer singleLayer)
@@ -144,6 +160,62 @@ void SynthEngine::process (juce::AudioBuffer<float>& mix, juce::AudioBuffer<floa
                            const juce::MidiBuffer& midi, double hostBpm)
 {
     jassert (prepared);
+    const int totalSamples = mix.getNumSamples();
+    if (totalSamples <= 0 || preparedMaxBlockSize <= 0)
+        return;
+
+    if (totalSamples <= preparedMaxBlockSize)
+    {
+        processChunk (mix, upperOut, lowerOut, midi, hostBpm);
+        return;
+    }
+
+    // Slice oversized host blocks into <= preparedMaxBlockSize chunks so internal buffers never overflow
+    const int mixCh = mix.getNumChannels();
+    const int upCh  = upperOut != nullptr ? upperOut->getNumChannels() : 0;
+    const int loCh  = lowerOut != nullptr ? lowerOut->getNumChannels() : 0;
+
+    std::array<float*, 16> mixPtrs {};
+    std::array<float*, 16> upPtrs {};
+    std::array<float*, 16> loPtrs {};
+    const int clampedMixCh = juce::jmin (mixCh, (int) mixPtrs.size());
+    const int clampedUpCh  = juce::jmin (upCh,  (int) upPtrs.size());
+    const int clampedLoCh  = juce::jmin (loCh,  (int) loPtrs.size());
+
+    for (int offset = 0; offset < totalSamples; offset += preparedMaxBlockSize)
+    {
+        const int chunk = juce::jmin (preparedMaxBlockSize, totalSamples - offset);
+        for (int c = 0; c < clampedMixCh; ++c)
+            mixPtrs[(size_t) c] = mix.getWritePointer (c) + offset;
+        juce::AudioBuffer<float> mixSub (mixPtrs.data(), clampedMixCh, chunk);
+
+        juce::AudioBuffer<float> upSub, loSub;
+        juce::AudioBuffer<float>* upSubPtr = nullptr;
+        juce::AudioBuffer<float>* loSubPtr = nullptr;
+        if (upperOut != nullptr && clampedUpCh > 0)
+        {
+            for (int c = 0; c < clampedUpCh; ++c)
+                upPtrs[(size_t) c] = upperOut->getWritePointer (c) + offset;
+            upSub.setDataToReferTo (upPtrs.data(), clampedUpCh, chunk);
+            upSubPtr = &upSub;
+        }
+        if (lowerOut != nullptr && clampedLoCh > 0)
+        {
+            for (int c = 0; c < clampedLoCh; ++c)
+                loPtrs[(size_t) c] = lowerOut->getWritePointer (c) + offset;
+            loSub.setDataToReferTo (loPtrs.data(), clampedLoCh, chunk);
+            loSubPtr = &loSub;
+        }
+
+        chunkMidiScratch.clear();
+        chunkMidiScratch.addEvents (midi, offset, chunk, -offset);
+        processChunk (mixSub, upSubPtr, loSubPtr, chunkMidiScratch, hostBpm);
+    }
+}
+
+void SynthEngine::processChunk (juce::AudioBuffer<float>& mix, juce::AudioBuffer<float>* upperOut, juce::AudioBuffer<float>* lowerOut,
+                                const juce::MidiBuffer& midi, double hostBpm)
+{
     const int n = mix.getNumSamples();
     beginBlockState();
     if (midiStateRefresh.exchange (false, std::memory_order_acq_rel))

@@ -52,190 +52,6 @@ juce::Rectangle<int> endFilterCardRect()
 } // namespace
 
 // ============================================================================
-// NEQLookAndFeel — Obsidian & Champagne Gold Hardware Styling
-// ============================================================================
-NEQLookAndFeel::NEQLookAndFeel()
-{
-    setColour(juce::PopupMenu::backgroundColourId, juce::Colour::fromRGB(20, 24, 31));
-    setColour(juce::PopupMenu::textColourId, kTextPrimary);
-    setColour(juce::PopupMenu::highlightedBackgroundColourId, kGold.withAlpha(0.22f));
-    setColour(juce::PopupMenu::highlightedTextColourId, kGold);
-}
-
-void NEQLookAndFeel::drawRotarySlider(juce::Graphics& g, int x, int y, int width, int height,
-                                      float sliderPos, float rotaryStartAngle, float rotaryEndAngle,
-                                      juce::Slider& slider)
-{
-    const auto bounds = juce::Rectangle<float>(static_cast<float>(x), static_cast<float>(y),
-                                               static_cast<float>(width), static_cast<float>(height));
-    const float size = juce::jmin(bounds.getWidth(), bounds.getHeight()) - 4.0f;
-    const auto centre = bounds.getCentre();
-    const float outerRadius = size * 0.5f;
-    const float arcRadius = outerRadius - 2.0f;
-    const float knobRadius = outerRadius - 7.0f;
-
-    const auto accentStr = slider.getProperties()["accent"].toString();
-    const auto accent = accentStr.isNotEmpty() ? juce::Colour::fromString(accentStr) : kGold;
-    const bool bipolar = static_cast<bool>(slider.getProperties()["bipolar"]);
-    const bool enabled = slider.isEnabled();
-    const float alphaMul = enabled ? 1.0f : 0.35f;
-
-    const float angle = rotaryStartAngle + sliderPos * (rotaryEndAngle - rotaryStartAngle);
-    const float midAngle = 0.5f * (rotaryStartAngle + rotaryEndAngle);
-
-    // Background track arc
-    juce::Path trackArc;
-    trackArc.addCentredArc(centre.x, centre.y, arcRadius, arcRadius, 0.0f, rotaryStartAngle, rotaryEndAngle, true);
-    g.setColour(juce::Colours::white.withAlpha(0.08f * alphaMul));
-    g.strokePath(trackArc, juce::PathStrokeType(2.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-
-    // Illuminated value arc
-    juce::Path valueArc;
-    if (bipolar)
-    {
-        const float a0 = juce::jmin(midAngle, angle);
-        const float a1 = juce::jmax(midAngle, angle);
-        if (a1 - a0 > 0.01f)
-            valueArc.addCentredArc(centre.x, centre.y, arcRadius, arcRadius, 0.0f, a0, a1, true);
-    }
-    else
-    {
-        if (angle - rotaryStartAngle > 0.01f)
-            valueArc.addCentredArc(centre.x, centre.y, arcRadius, arcRadius, 0.0f, rotaryStartAngle, angle, true);
-    }
-    g.setColour(accent.withAlpha(0.92f * alphaMul));
-    g.strokePath(valueArc, juce::PathStrokeType(2.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-
-    // Drop shadow
-    g.setColour(juce::Colours::black.withAlpha(0.55f));
-    g.fillEllipse(centre.x - knobRadius, centre.y - knobRadius + 2.5f, knobRadius * 2.0f, knobRadius * 2.0f);
-
-    // Machined anodized knob body
-    juce::ColourGradient bodyGrad(juce::Colour::fromRGB(54, 59, 68),
-                                  centre.x - knobRadius * 0.6f, centre.y - knobRadius * 0.8f,
-                                  juce::Colour::fromRGB(22, 25, 30),
-                                  centre.x + knobRadius * 0.6f, centre.y + knobRadius * 0.9f,
-                                  false);
-    g.setGradientFill(bodyGrad);
-    g.fillEllipse(centre.x - knobRadius, centre.y - knobRadius, knobRadius * 2.0f, knobRadius * 2.0f);
-
-    // Subtle specular rim
-    g.setColour(juce::Colours::white.withAlpha(0.14f * alphaMul));
-    g.drawEllipse(centre.x - knobRadius + 0.5f, centre.y - knobRadius + 0.5f,
-                  knobRadius * 2.0f - 1.0f, knobRadius * 2.0f - 1.0f, 1.0f);
-
-    // Inner recessed cap
-    const float capR = knobRadius * 0.72f;
-    juce::ColourGradient capGrad(juce::Colour::fromRGB(36, 40, 48),
-                                 centre.x, centre.y - capR,
-                                 juce::Colour::fromRGB(24, 27, 33),
-                                 centre.x, centre.y + capR,
-                                 false);
-    g.setGradientFill(capGrad);
-    g.fillEllipse(centre.x - capR, centre.y - capR, capR * 2.0f, capR * 2.0f);
-
-    // Crisp pointer indicator
-    juce::Path pointer;
-    pointer.startNewSubPath(0.0f, -knobRadius * 0.25f);
-    pointer.lineTo(0.0f, -knobRadius * 0.86f);
-    g.setColour(enabled ? kTextPrimary : kTextMuted);
-    g.strokePath(pointer,
-                 juce::PathStrokeType(2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded),
-                 juce::AffineTransform::rotation(angle).translated(centre.x, centre.y));
-}
-
-void NEQLookAndFeel::drawButtonBackground(juce::Graphics& g, juce::Button& button,
-                                          const juce::Colour&, bool highlighted, bool down)
-{
-    auto area = button.getLocalBounds().toFloat().reduced(0.5f);
-    const bool active = button.getToggleState();
-    const bool isGoldPill = static_cast<bool>(button.getProperties()["goldPill"]);
-    const auto customAccentStr = button.getProperties()["accent"].toString();
-    const auto accent = customAccentStr.isNotEmpty() ? juce::Colour::fromString(customAccentStr) : kGold;
-
-    if (active)
-    {
-        if (isGoldPill)
-        {
-            g.setColour(accent);
-            g.fillRoundedRectangle(area, 4.0f);
-        }
-        else
-        {
-            g.setColour(accent.withAlpha(0.18f));
-            g.fillRoundedRectangle(area, 4.0f);
-            g.setColour(accent.withAlpha(0.9f));
-            g.drawRoundedRectangle(area, 4.0f, 1.1f);
-        }
-    }
-    else
-    {
-        g.setColour(down ? juce::Colour::fromRGB(38, 43, 52)
-                         : (highlighted ? juce::Colour::fromRGB(34, 39, 48) : juce::Colour::fromRGB(26, 30, 38)));
-        g.fillRoundedRectangle(area, 4.0f);
-        g.setColour(kBorderSubtle);
-        g.drawRoundedRectangle(area, 4.0f, 1.0f);
-    }
-}
-
-void NEQLookAndFeel::drawToggleButton(juce::Graphics& g, juce::ToggleButton& button,
-                                      bool highlighted, bool down)
-{
-    auto area = button.getLocalBounds().toFloat().reduced(0.5f);
-    const bool active = button.getToggleState();
-    const bool isPower = static_cast<bool>(button.getProperties()["powerBtn"]);
-    const auto customAccentStr = button.getProperties()["accent"].toString();
-    const auto accent = customAccentStr.isNotEmpty() ? juce::Colour::fromString(customAccentStr) : kGold;
-
-    if (isPower)
-    {
-        g.setColour(active ? kGold : juce::Colour::fromRGB(32, 36, 44));
-        g.fillRoundedRectangle(area, 6.0f);
-        g.setColour(active ? kGold.brighter(0.2f) : kBorderStrong);
-        g.drawRoundedRectangle(area, 6.0f, 1.0f);
-
-        const auto c = area.getCentre();
-        const float r = juce::jmin(area.getWidth(), area.getHeight()) * 0.28f;
-        juce::Path icon;
-        icon.addCentredArc(c.x, c.y + 0.5f, r, r, 0.0f, 0.6f, juce::MathConstants<float>::twoPi - 0.6f, true);
-        g.setColour(active ? juce::Colour::fromRGB(18, 20, 24) : kTextSecondary);
-        g.strokePath(icon, juce::PathStrokeType(2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        g.drawLine(c.x, c.y - r - 1.5f, c.x, c.y - 1.0f, 2.0f);
-        return;
-    }
-
-    const bool isGoldPill = static_cast<bool>(button.getProperties()["goldPill"]);
-    if (active)
-    {
-        if (isGoldPill)
-        {
-            g.setColour(accent);
-            g.fillRoundedRectangle(area, 4.0f);
-        }
-        else
-        {
-            g.setColour(accent.withAlpha(0.18f));
-            g.fillRoundedRectangle(area, 4.0f);
-            g.setColour(accent.withAlpha(0.95f));
-            g.drawRoundedRectangle(area, 4.0f, 1.1f);
-        }
-    }
-    else
-    {
-        g.setColour(down ? juce::Colour::fromRGB(38, 43, 52)
-                         : (highlighted ? juce::Colour::fromRGB(34, 39, 48) : juce::Colour::fromRGB(26, 30, 38)));
-        g.fillRoundedRectangle(area, 4.0f);
-        g.setColour(kBorderSubtle);
-        g.drawRoundedRectangle(area, 4.0f, 1.0f);
-    }
-
-    g.setColour(active ? (isGoldPill ? juce::Colour::fromRGB(18, 20, 24) : accent.brighter(0.15f))
-                       : kTextSecondary);
-    g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
-    g.drawFittedText(button.getButtonText(), button.getLocalBounds(), juce::Justification::centred, 1);
-}
-
-// ============================================================================
 // EqOledDisplay — Interactive Mastering EQ Curve + Live RTA + Dynamic Curve
 // ============================================================================
 EqOledDisplay::EqOledDisplay(NEQAudioProcessor& proc, std::function<int()> getEditPathFn)
@@ -243,6 +59,21 @@ EqOledDisplay::EqOledDisplay(NEQAudioProcessor& proc, std::function<int()> getEd
 {
     preSpectrumDb.fill(-90.0f);
     postSpectrumDb.fill(-90.0f);
+    setTooltip("Drag band nodes to adjust Frequency & Gain; scroll wheel for Q (Alt+scroll for Dynamic Range); double-click to reset; right-click to bypass");
+}
+
+EqOledDisplay::~EqOledDisplay()
+{
+    if (draggedFreqParam != nullptr)
+    {
+        draggedFreqParam->endChangeGesture();
+        draggedFreqParam = nullptr;
+    }
+    if (draggedGainParam != nullptr)
+    {
+        draggedGainParam->endChangeGesture();
+        draggedGainParam = nullptr;
+    }
 }
 
 juce::Rectangle<float> EqOledDisplay::getPlotArea() const noexcept
@@ -314,17 +145,7 @@ void EqOledDisplay::updateData(const NEQ::MeterSnapshot& meters)
 void EqOledDisplay::paint(juce::Graphics& g)
 {
     const auto bounds = getLocalBounds().toFloat();
-    g.setColour(kBgOled);
-    g.fillRoundedRectangle(bounds, 7.0f);
-
-    // Subtle OLED glass vignette
-    juce::ColourGradient oledGrad(juce::Colour::fromRGBA(255, 255, 255, 7), bounds.getTopLeft(),
-                                  juce::Colours::transparentBlack, bounds.getBottomLeft(), false);
-    g.setGradientFill(oledGrad);
-    g.fillRoundedRectangle(bounds, 7.0f);
-
-    g.setColour(kBorderSubtle);
-    g.drawRoundedRectangle(bounds.reduced(0.5f), 7.0f, 1.0f);
+    nbundle::theme::drawOledFrame(g, bounds, kGold, 7.0f);
 
     const auto plot = getPlotArea();
     const auto params = NEQ::Processor::readParameters(processor.getState());
@@ -477,9 +298,8 @@ void EqOledDisplay::paint(juce::Graphics& g)
     g.setColour(curveColour.withAlpha(0.45f));
     g.strokePath(staticCurve, juce::PathStrokeType(1.3f));
 
-    // Live Dynamic EQ curve (bright crisp trace)
-    g.setColour(curveColour);
-    g.strokePath(dynamicCurve, juce::PathStrokeType(2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    // Live Dynamic EQ curve (bright crisp glowing trace)
+    nbundle::theme::drawGlowingPath(g, dynamicCurve, curveColour, 2.2f, 0.22f);
 
     // Interactive Band Nodes + Dynamic Range Indicator Whiskers
     for (int b = 0; b < NEQ::params::bandCount; ++b)
@@ -526,8 +346,11 @@ void EqOledDisplay::paint(juce::Graphics& g)
     // Top status strip inside OLED
     g.setFont(juce::FontOptions(10.0f, juce::Font::bold));
     juce::String modeLabel = params.midSideMode
-        ? (editPath == 0 ? "M/S  •  EDITING MID" : "M/S  •  EDITING SIDE")
-        : (params.linkChannels ? "STEREO LINKED" : (editPath == 0 ? "DUAL MONO  •  EDITING LEFT" : "DUAL MONO  •  EDITING RIGHT"));
+        ? (editPath == 0 ? juce::String::fromUTF8("M/S  \xE2\x80\xA2  EDITING MID")
+                         : juce::String::fromUTF8("M/S  \xE2\x80\xA2  EDITING SIDE"))
+        : (params.linkChannels ? juce::String("STEREO LINKED")
+                               : (editPath == 0 ? juce::String::fromUTF8("DUAL MONO  \xE2\x80\xA2  EDITING LEFT")
+                                                : juce::String::fromUTF8("DUAL MONO  \xE2\x80\xA2  EDITING RIGHT")));
     g.setColour(curveColour.withAlpha(0.9f));
     g.drawText(modeLabel, 12, 4, 240, 14, juce::Justification::centredLeft);
 
@@ -612,7 +435,9 @@ void EqOledDisplay::adjustBandQOrDyn(int pathIdx, int bandIdx, float delta, bool
         if (auto* p = state.getParameter(dynIds[bandIdx]))
         {
             const float cur = p->convertFrom0to1(p->getValue());
+            p->beginChangeGesture();
             p->setValueNotifyingHost(p->convertTo0to1(juce::jlimit(-12.0f, 12.0f, cur + delta * 1.5f)));
+            p->endChangeGesture();
         }
     }
     else
@@ -623,7 +448,9 @@ void EqOledDisplay::adjustBandQOrDyn(int pathIdx, int bandIdx, float delta, bool
         if (auto* p = state.getParameter(qIds[bandIdx]))
         {
             const float cur = p->convertFrom0to1(p->getValue());
+            p->beginChangeGesture();
             p->setValueNotifyingHost(p->convertTo0to1(juce::jlimit(minQ, maxQ, cur * (1.0f + delta * 0.15f))));
+            p->endChangeGesture();
         }
     }
 }
@@ -634,7 +461,11 @@ void EqOledDisplay::toggleBandEnable(int pathIdx, int bandIdx)
     const auto ids = NEQ::params::idsForPath(pathIdx);
     const juce::String enIds[4] { ids.lfEnable, ids.lmfEnable, ids.hmfEnable, ids.hfEnable };
     if (auto* p = state.getParameter(enIds[bandIdx]))
+    {
+        p->beginChangeGesture();
         p->setValueNotifyingHost(p->getValue() >= 0.5f ? 0.0f : 1.0f);
+        p->endChangeGesture();
+    }
 }
 
 void EqOledDisplay::mouseDown(const juce::MouseEvent& e)
@@ -649,6 +480,16 @@ void EqOledDisplay::mouseDown(const juce::MouseEvent& e)
         toggleBandEnable(getEditPath(), hit);
         return;
     }
+
+    auto& state = processor.getState();
+    const auto ids = NEQ::params::idsForPath(getEditPath());
+    const juce::String freqIds[4] { ids.lfFreq, ids.lmfFreq, ids.hmfFreq, ids.hfFreq };
+    const juce::String gainIds[4] { ids.lfGain, ids.lmfGain, ids.hmfGain, ids.hfGain };
+
+    draggedFreqParam = state.getParameter(freqIds[hit]);
+    draggedGainParam = state.getParameter(gainIds[hit]);
+    if (draggedFreqParam != nullptr) draggedFreqParam->beginChangeGesture();
+    if (draggedGainParam != nullptr) draggedGainParam->beginChangeGesture();
 
     draggedBand = hit;
     repaint();
@@ -668,6 +509,16 @@ void EqOledDisplay::mouseDrag(const juce::MouseEvent& e)
 
 void EqOledDisplay::mouseUp(const juce::MouseEvent&)
 {
+    if (draggedFreqParam != nullptr)
+    {
+        draggedFreqParam->endChangeGesture();
+        draggedFreqParam = nullptr;
+    }
+    if (draggedGainParam != nullptr)
+    {
+        draggedGainParam->endChangeGesture();
+        draggedGainParam = nullptr;
+    }
     draggedBand = -1;
     repaint();
 }
@@ -678,9 +529,15 @@ void EqOledDisplay::mouseDoubleClick(const juce::MouseEvent& e)
     const int hit = hitTestBand(e.position, plot);
     if (hit >= 0)
     {
-        const auto params = NEQ::Processor::readParameters(processor.getState());
-        const float curFreq = params.path[static_cast<size_t>(getEditPath())].bands[static_cast<size_t>(hit)].freqHz;
-        setBandParam(getEditPath(), hit, curFreq, 0.0f);
+        auto& state = processor.getState();
+        const auto ids = NEQ::params::idsForPath(getEditPath());
+        const juce::String gainIds[4] { ids.lfGain, ids.lmfGain, ids.hmfGain, ids.hfGain };
+        if (auto* gp = state.getParameter(gainIds[hit]))
+        {
+            gp->beginChangeGesture();
+            gp->setValueNotifyingHost(gp->convertTo0to1(0.0f));
+            gp->endChangeGesture();
+        }
     }
 }
 
@@ -782,10 +639,15 @@ NEQAudioProcessorEditor::NEQAudioProcessorEditor(NEQAudioProcessor& p)
     auto& state = processor.getState();
 
     // Header bar
-    powerButton.getProperties().set("powerBtn", true);
+    powerButton.getProperties().set("powerIcon", true);
+    powerButton.getProperties().set("solidOn", true);
+    powerButton.setTooltip("Master EQ Bypass");
     addAndMakeVisible(powerButton);
     globalButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, NEQ::params::eqIn, powerButton));
 
+    prevPresetBtn.setTooltip("Previous Preset");
+    nextPresetBtn.setTooltip("Next Preset");
+    savePresetBtn.setTooltip("Save User Preset");
     prevPresetBtn.onClick = [this] { if (presetBrowser) presetBrowser->step(-1); };
     nextPresetBtn.onClick = [this] { if (presetBrowser) presetBrowser->step(1); };
     presetDisplay.onClick = [this]
@@ -796,8 +658,8 @@ NEQAudioProcessorEditor::NEQAudioProcessorEditor(NEQAudioProcessor& p)
     };
     savePresetBtn.onClick = [this] { savePresetDialog(); };
 
-    slotABtn.getProperties().set("goldPill", true);
-    slotBBtn.getProperties().set("goldPill", true);
+    slotABtn.getProperties().set("solidOn", true);
+    slotBBtn.getProperties().set("solidOn", true);
     slotABtn.onClick = [this] { processor.selectSlot(false); refreshHeaderState(); };
     slotBBtn.onClick = [this] { processor.selectSlot(true); refreshHeaderState(); };
     copyABBtn.onClick = [this] { processor.copyActiveToInactive(); };
@@ -805,9 +667,16 @@ NEQAudioProcessorEditor::NEQAudioProcessorEditor(NEQAudioProcessor& p)
     undoBtn.onClick = [this] { processor.getUndoManager().undo(); };
     redoBtn.onClick = [this] { processor.getUndoManager().redo(); };
 
-    extScBtn.getProperties().set("accent", kIceBlue.toString());
-    deltaBtn.getProperties().set("accent", kAmberDyn.toString());
-    clipBtn.getProperties().set("accent", juce::Colour::fromRGB(235, 92, 92).toString());
+    extScBtn.getProperties().set("accent", kIceBlue.toDisplayString(false));
+    deltaBtn.getProperties().set("accent", kAmberDyn.toDisplayString(false));
+    clipBtn.getProperties().set("accent", juce::Colour::fromRGB(235, 92, 92).toDisplayString(false));
+    extScBtn.setTooltip("Key Dynamic EQ from External Sidechain Bus");
+    deltaBtn.setTooltip("Audition Latency-Aligned EQ Difference (Wet - Dry)");
+    clipBtn.setTooltip("ADAA Soft-Clipper at -0.3 dBFS");
+    phaseBtn.setTooltip("Phase Mode: MIN / NAT (2x+) / LIN (Linear Phase FFT)");
+    linResBtn.setTooltip("Linear Phase Resolution: LOW / MED / HIGH");
+    osBtn.setTooltip("Oversampling Factor: 1x / 2x / 4x / 8x");
+    scaleBtn.setTooltip("UI Scale Factor");
     globalButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, NEQ::params::extSc, extScBtn));
     globalButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, NEQ::params::delta, deltaBtn));
     globalButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, NEQ::params::softClip, clipBtn));
@@ -823,7 +692,7 @@ NEQAudioProcessorEditor::NEQAudioProcessorEditor(NEQAudioProcessor& p)
         }
     };
 
-    linResBtn.getProperties().set("accent", kGold.toString());
+    linResBtn.getProperties().set("accent", kGold.toDisplayString(false));
     linResBtn.onClick = [this]
     {
         if (auto* param = processor.getState().getParameter(NEQ::params::linPhaseRes))
@@ -883,13 +752,13 @@ NEQAudioProcessorEditor::NEQAudioProcessorEditor(NEQAudioProcessor& p)
     }
 
     // Routing & Global Toggles
-    linkBtn.getProperties().set("goldPill", true);
-    msModeBtn.getProperties().set("accent", kIceBlue.toString());
-    autoGainBtn.getProperties().set("accent", kEmeraldDyn.toString());
-    blackBtn.getProperties().set("accent", kAmberDyn.toString());
-    pathABtn.getProperties().set("goldPill", true);
-    pathBBtn.getProperties().set("goldPill", true);
-    pathBBtn.getProperties().set("accent", kIceBlue.toString());
+    linkBtn.getProperties().set("solidOn", true);
+    msModeBtn.getProperties().set("accent", kIceBlue.toDisplayString(false));
+    autoGainBtn.getProperties().set("accent", kEmeraldDyn.toDisplayString(false));
+    blackBtn.getProperties().set("accent", kAmberDyn.toDisplayString(false));
+    pathABtn.getProperties().set("solidOn", true);
+    pathBBtn.getProperties().set("solidOn", true);
+    pathBBtn.getProperties().set("accent", kIceBlue.toDisplayString(false));
 
     pathABtn.onClick = [this]
     {
@@ -912,10 +781,10 @@ NEQAudioProcessorEditor::NEQAudioProcessorEditor(NEQAudioProcessor& p)
     globalButtonAttachments.emplace_back(std::make_unique<ButtonAttachment>(state, NEQ::params::autoGain, autoGainBtn));
 
     // Global Knobs
-    configureRotary(inputGainSlider, kGold.toString(), true, 0.0);
-    configureRotary(outputGainSlider, kGold.toString(), true, 0.0);
-    configureRotary(driveSlider, kAmberDyn.toString(), false, 0.0);
-    configureRotary(widthSlider, kIceBlue.toString(), true, 100.0);
+    configureRotary(inputGainSlider, kGold.toDisplayString(false), true, 0.0);
+    configureRotary(outputGainSlider, kGold.toDisplayString(false), true, 0.0);
+    configureRotary(driveSlider, kAmberDyn.toDisplayString(false), false, 0.0);
+    configureRotary(widthSlider, kIceBlue.toDisplayString(false), true, 100.0);
 
     for (auto* s : { &inputGainSlider, &outputGainSlider, &driveSlider, &widthSlider })
         addAndMakeVisible(*s);
@@ -926,8 +795,8 @@ NEQAudioProcessorEditor::NEQAudioProcessorEditor(NEQAudioProcessor& p)
     globalSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, NEQ::params::stereoWidth, widthSlider));
 
     // HPF / LPF End Filters
-    configureRotary(hpfFreqSlider, kTextPrimary.toString(), false, 25.0);
-    configureRotary(lpfFreqSlider, kTextPrimary.toString(), false, 22000.0);
+    configureRotary(hpfFreqSlider, kTextPrimary.toDisplayString(false), false, 25.0);
+    configureRotary(lpfFreqSlider, kTextPrimary.toDisplayString(false), false, 22000.0);
     hpfSlopeBtn.onClick = [this]
     {
         const auto ids = NEQ::params::idsForPath(activeEditPath);
@@ -957,13 +826,13 @@ NEQAudioProcessorEditor::NEQAudioProcessorEditor(NEQAudioProcessor& p)
     for (int b = 0; b < NEQ::params::bandCount; ++b)
     {
         auto& bc = bands[static_cast<size_t>(b)];
-        const auto colStr = kBandColours[static_cast<size_t>(b)].toString();
+        const auto colStr = kBandColours[static_cast<size_t>(b)].toDisplayString(false);
 
         bc.enableButton.setButtonText("ON");
         bc.enableButton.getProperties().set("accent", colStr);
         bc.bellButton.setButtonText("BELL");
         bc.bellButton.getProperties().set("accent", colStr);
-        bc.soloButton.getProperties().set("accent", kAmberDyn.toString());
+        bc.soloButton.getProperties().set("accent", kAmberDyn.toDisplayString(false));
         bc.soloButton.onClick = [this, b]
         {
             if (auto* param = processor.getState().getParameter(NEQ::params::soloBand))
@@ -975,7 +844,7 @@ NEQAudioProcessorEditor::NEQAudioProcessorEditor(NEQAudioProcessor& p)
             }
         };
 
-        bc.placeButton.getProperties().set("accent", kIceBlue.toString());
+        bc.placeButton.getProperties().set("accent", kIceBlue.toDisplayString(false));
         bc.placeButton.onClick = [this, b]
         {
             const auto ids = NEQ::params::idsForPath(activeEditPath);
@@ -992,8 +861,8 @@ NEQAudioProcessorEditor::NEQAudioProcessorEditor(NEQAudioProcessor& p)
         configureRotary(bc.gainSlider, colStr, true, 0.0);
         configureRotary(bc.freqSlider, colStr, false, defFreqs[static_cast<size_t>(b)]);
         configureRotary(bc.qSlider, colStr, false, defQs[static_cast<size_t>(b)]);
-        configureRotary(bc.dynThreshSlider, kAmberDyn.toString(), false, -18.0);
-        configureRotary(bc.dynRangeSlider, kEmeraldDyn.toString(), true, 0.0);
+        configureRotary(bc.dynThreshSlider, kAmberDyn.toDisplayString(false), false, -18.0);
+        configureRotary(bc.dynRangeSlider, kEmeraldDyn.toDisplayString(false), true, 0.0);
 
         addAndMakeVisible(bc.enableButton);
         addAndMakeVisible(bc.soloButton);
@@ -1023,7 +892,7 @@ NEQAudioProcessorEditor::NEQAudioProcessorEditor(NEQAudioProcessor& p)
             {
                 nbundle::PresetEntry e;
                 e.key = "factory:" + juce::String(static_cast<int>(i));
-                e.name = factory[i].name;
+                e.name = juce::String::fromUTF8(factory[i].name);
                 e.category = nbundle::cleanCategoryName(factory[i].category);
                 e.isUser = false;
                 e.factoryIndex = static_cast<int>(i);
@@ -1114,13 +983,10 @@ NEQAudioProcessorEditor::~NEQAudioProcessorEditor()
 
 void NEQAudioProcessorEditor::configureRotary(juce::Slider& s, const juce::String& accentHex, bool bipolar, double defaultVal)
 {
-    s.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
-    s.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+    nbundle::configureRotary(s, accentHex, bipolar, defaultVal);
     s.setRotaryParameters(kRotaryStart, kRotaryEnd, true);
     s.setMouseDragSensitivity(160);
-    s.setDoubleClickReturnValue(true, defaultVal);
-    s.getProperties().set("accent", accentHex);
-    s.getProperties().set("bipolar", bipolar);
+    s.setTooltip("Drag to adjust; double-click to reset; right-click for numeric entry");
 }
 
 void NEQAudioProcessorEditor::rebuildPathAttachments()
@@ -1196,20 +1062,23 @@ void NEQAudioProcessorEditor::savePresetDialog()
     auto dir = getUserPresetDir();
     dir.createDirectory();
     fileChooser = std::make_unique<juce::FileChooser>("Save nEQ Preset", dir, "*.neqpreset");
+    juce::Component::SafePointer<NEQAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-        [this](const juce::FileChooser& fc)
+        [safeThis](const juce::FileChooser& fc)
         {
+            if (safeThis == nullptr)
+                return;
             auto f = fc.getResult();
             if (f != juce::File())
             {
                 if (!f.hasFileExtension("neqpreset"))
                     f = f.withFileExtension("neqpreset");
-                if (processor.savePresetToFile(f))
+                if (safeThis->processor.savePresetToFile(f))
                 {
-                    currentUserPresetPath = f.getFullPathName();
-                    if (presetBrowser)
-                        presetBrowser->refresh();
-                    refreshHeaderState();
+                    safeThis->currentUserPresetPath = f.getFullPathName();
+                    if (safeThis->presetBrowser)
+                        safeThis->presetBrowser->refresh();
+                    safeThis->refreshHeaderState();
                 }
             }
         });
@@ -1268,7 +1137,7 @@ void NEQAudioProcessorEditor::refreshHeaderState()
         const int place = ap.bands[static_cast<size_t>(b)].placement;
         bc.placeButton.setButtonText(NEQ::params::kBandPlacementNames[static_cast<size_t>(place)]);
         bc.placeButton.setToggleState(place != NEQ::params::placeStereo, juce::dontSendNotification);
-        bc.placeButton.getProperties().set("accent", (place == NEQ::params::placeMid ? kGold : kIceBlue).toString());
+        bc.placeButton.getProperties().set("accent", (place == NEQ::params::placeMid ? kGold : kIceBlue).toDisplayString(false));
     }
 }
 
@@ -1308,12 +1177,12 @@ void NEQAudioProcessorEditor::drawKnobReadout(juce::Graphics& g, const juce::Sli
                                               const juce::String& label, const juce::String& valueText)
 {
     const auto b = s.getBounds();
-    g.setFont(juce::FontOptions(9.0f, juce::Font::bold));
+    g.setFont(nbundle::theme::makeUiFont(9.0f, true));
     g.setColour(kTextMuted);
     g.drawText(label, b.getX() - 6, b.getY() - 13, b.getWidth() + 12, 12, juce::Justification::centred);
 
-    g.setFont(juce::FontOptions(10.0f, juce::Font::plain));
-    g.setColour(s.isEnabled() ? kTextPrimary : kTextMuted);
+    g.setFont(nbundle::theme::makeMonoFont(9.8f, s.isMouseOverOrDragging()));
+    g.setColour(s.isEnabled() ? (s.isMouseOverOrDragging() ? nbundle::theme::kGoldBright : kTextPrimary) : kTextMuted);
     g.drawText(valueText, b.getX() - 8, b.getBottom() + 1, b.getWidth() + 16, 13, juce::Justification::centred);
 }
 

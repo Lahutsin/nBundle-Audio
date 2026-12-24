@@ -16,8 +16,23 @@ void Sample::analyse() {
         peaks[i]=data.getMagnitude(a,std::max(1,b-a));
     }
 }
-void Pad::fade() {
-    for(auto& v:voices) if(v.left && !v.release) v.release=48;
+namespace {
+inline float evalHermite4(float ym1, float y0, float y1, float y2, float t) noexcept {
+    const float c0 = y0;
+    const float c1 = 0.5f * (y1 - ym1);
+    const float c2 = ym1 - 2.5f * y0 + 2.0f * y1 - 0.5f * y2;
+    const float c3 = 0.5f * (y2 - ym1) + 1.5f * (y0 - y1);
+    return ((c3 * t + c2) * t + c1) * t + c0;
+}
+}
+void Pad::prepare(double sr) {
+    padRate = std::max(8000.0, sr);
+    smCoeff = float(std::exp(-1.0 / (0.005 * padRate))); // 5 ms smooth per-pad gain/pan
+    smInit = false;
+}
+void Pad::fade(double sr) {
+    const int chokeSamples = std::max(16, int(std::lround(std::max(8000.0, sr) * 0.001))); // 1.0 ms (48 @ 48k)
+    for(auto& v:voices) if(v.left && !v.release) { v.release=chokeSamples; v.releaseTotal=chokeSamples; }
 }
 Envelope Pad::envelope(double rate,int length) const {
     return Envelope::fromMs(rate,length,attack->get(),hold->get(),fall->get(),sustain->get(),tail->get(),gate->get());
@@ -32,11 +47,22 @@ void Pad::trigger(const Sample& sample,float velocity,double sr,int key) {
     v.pos=reverse->get()?finish-1:begin;
     v.step=reverse->get()?-step:step;
     v.length=v.left=int(std::ceil((finish-begin)/step));
+    v.endFade=std::max(16,int(std::lround(std::max(8000.0,sr)*0.0006667))); // 0.67 ms (32 @ 48k)
     v.key=key;
     v.env=ampEnabled->get()?envelope(sr,v.length):Envelope{0,0,0,0,v.length,1,false};
     v.level=velocity;
     v.multiplier=std::exp(-8*(1-decay->get()*.01f)/v.length);
     v.release=0;
+    v.releaseTotal=std::max(16,int(std::lround(std::max(8000.0,sr)*0.001)));
+    v.aaL=0.f; v.aaR=0.f;
+    // Gentle pitch-up anti-aliasing 1-pole LPF (bypassed at unity/downward pitch for bit-exact transient fidelity)
+    v.useAa=(step>1.02);
+    if(v.useAa) {
+        const double fc=std::clamp(0.42*sr/step, 1200.0, 0.45*sr);
+        v.aaAlpha=float(1.0-std::exp(-nbundle::dsp::kTwoPi*fc/sr));
+    } else {
+        v.aaAlpha=1.f;
+    }
     latest=int(&v-voices.data());
     ++flash;
 }
@@ -45,26 +71,47 @@ void Pad::render(const Sample& sample,AudioBuffer<float>& output,int offset,int 
     auto* r=output.getWritePointer(1,offset);
     auto* a=sample.data.getReadPointer(0);
     auto* b=sample.data.getReadPointer(sample.data.getNumChannels()-1);
-    float volume=Decibels::decibelsToGain(gain->get(),-60.f);
+    const float volume=Decibels::decibelsToGain(gain->get(),-60.f);
     const float balance=pan->get();
-    float gl=volume*std::min(100.f,100.f-balance)/100.f;
-    float gr=volume*std::min(100.f,100.f+balance)/100.f;
-    int last=sample.data.getNumSamples()-1;
-    for(auto& v:voices) {
-        for(int j=0;j<frames && v.left>0;++j) {
-            int i=jlimit(0,last,int(v.pos)), next=std::min(i+1,last);
-            float frac=float(v.pos-i);
-            int age=v.length-v.left;
-            if(age>=v.env.off+v.env.release) {v.left=0;break;}
-            float amp=v.level*v.env.value(age)*std::min(1.f,v.left/32.f);
-            if(v.release) amp*=v.release/48.f;
-            l[j]+=gl*amp*(a[i]+frac*(a[next]-a[i]));
-            r[j]+=gr*amp*(b[i]+frac*(b[next]-b[i]));
+    const float tgtGl=volume*std::min(100.f,100.f-balance)/100.f;
+    const float tgtGr=volume*std::min(100.f,100.f+balance)/100.f;
+    if(!smInit) { smGl=tgtGl; smGr=tgtGr; smInit=true; }
+    const int last=sample.data.getNumSamples()-1;
+    for(int j=0;j<frames;++j) {
+        smGl=tgtGl+smCoeff*(smGl-tgtGl);
+        smGr=tgtGr+smCoeff*(smGr-tgtGr);
+        float sumL=0.f, sumR=0.f;
+        for(auto& v:voices) {
+            if(v.left<=0) continue;
+            const int age=v.length-v.left;
+            if(age>=v.env.off+v.env.release) {v.left=0;continue;}
+            // Clamped 4-point Hermite cubic interpolation (eliminates frac overshoot bug)
+            const double clampedPos=std::clamp(v.pos,0.0,double(last));
+            const double fl=std::floor(clampedPos);
+            const int i0=jlimit(0,last,int(fl));
+            const int im1=std::max(0,i0-1);
+            const int i1=std::min(last,i0+1);
+            const int i2=std::min(last,i0+2);
+            const float frac=float(std::clamp(clampedPos-fl,0.0,1.0));
+            float sL=evalHermite4(a[im1],a[i0],a[i1],a[i2],frac);
+            float sR=evalHermite4(b[im1],b[i0],b[i1],b[i2],frac);
+            if(v.useAa) {
+                v.aaL+=v.aaAlpha*(sL-v.aaL);
+                v.aaR+=v.aaAlpha*(sR-v.aaR);
+                sL=v.aaL;
+                sR=v.aaR;
+            }
+            float amp=v.level*v.env.value(age)*std::min(1.f,float(v.left)/float(std::max(1,v.endFade)));
+            if(v.release) amp*=float(v.release)/float(std::max(1,v.releaseTotal));
+            sumL+=amp*sL;
+            sumR+=amp*sR;
             v.pos+=v.step;
             v.level*=v.multiplier;
             --v.left;
             if(v.release && !--v.release) v.left=0;
         }
+        l[j]+=smGl*sumL;
+        r[j]+=smGr*sumR;
     }
     if(latest>=0) {
         auto& active=voices[latest];
@@ -84,7 +131,8 @@ bool Processor::isBusesLayoutSupported(const BusesLayout& layout) const {
     for(auto& set:layout.outputBuses) if(!set.isDisabled() && set!=AudioChannelSet::stereo()) return false;
     return true;
 }
-Processor::Processor():AudioProcessor(outputs()),kit(factoryKit()) {
+Processor::Processor():AudioProcessor(outputs()),ownedKit(std::make_shared<Kit>(factoryKit())) {
+    activeKitPtr.store(ownedKit.get(),std::memory_order_release);
     for(int i=0;i<count;++i) {
         auto& pad=pads[i];
         auto prefix="Pad "+String(i+1)+" ";
@@ -122,6 +170,27 @@ Processor::Processor():AudioProcessor(outputs()),kit(factoryKit()) {
     }
     loadBrowserSettings();
 }
+Processor::~Processor() {
+    std::lock_guard<std::mutex> lock(stateMutex);
+    activeKitPtr.store(nullptr,std::memory_order_release);
+    activeListenPtr.store(nullptr,std::memory_order_release);
+    retiredKits.clear();
+    retiredListens.clear();
+}
+void Processor::pruneRetiredLocked() {
+    const uint64_t ep=audioEpoch.load(std::memory_order_acquire);
+    retiredKits.erase(std::remove_if(retiredKits.begin(),retiredKits.end(),
+        [ep](const RetiredKit& r){return ep>=r.retiredEpoch+2;}),retiredKits.end());
+    retiredListens.erase(std::remove_if(retiredListens.begin(),retiredListens.end(),
+        [ep](const RetiredSound& r){return ep>=r.retiredEpoch+2;}),retiredListens.end());
+}
+void Processor::publishKitLocked(std::shared_ptr<const Kit> next) {
+    const uint64_t ep=audioEpoch.load(std::memory_order_acquire);
+    if(ownedKit) retiredKits.push_back({ownedKit,ep});
+    ownedKit=std::move(next);
+    activeKitPtr.store(ownedKit.get(),std::memory_order_release);
+    pruneRetiredLocked();
+}
 void Processor::loadBrowserSettings() {
     auto xml=XmlDocument::parse(browserSettings);
     if(!xml || !xml->hasTagName("browser")) return;
@@ -144,6 +213,7 @@ double Processor::getTailLengthSeconds() const {return 48;}
 void Processor::prepareToPlay(double sr,int) {
     rate=sr;
     previewGain.reset(sr,.01);
+    for(auto& p:pads) p.prepare(sr);
     for(auto& g:guards) g.prepare(sr);
     reset();
 }
@@ -153,24 +223,26 @@ void Processor::reset() {
     previewOff=0;
 }
 Sound Processor::sound(int i) {
-    const SpinLock::ScopedLockType guard(kitLock);
-    return kit[i];
+    std::lock_guard<std::mutex> lock(stateMutex);
+    return ownedKit?(*ownedKit)[i]:Sound{};
 }
 void Processor::replace(int i,Sound sample) {
     {
-        const SpinLock::ScopedLockType guard(kitLock);
-        kit[i].swap(sample);
-        pads[i].silence();
+        std::lock_guard<std::mutex> lock(stateMutex);
+        auto next=std::make_shared<Kit>(ownedKit?*ownedKit:Kit{});
+        (*next)[i]=std::move(sample);
+        publishKitLocked(std::move(next));
+        pendingPadSilenceMask.fetch_or(uint32_t(1)<<i,std::memory_order_release);
     }
     ++revision;
 }
 void Processor::resetKit(bool factory) {
-    Kit next=factory?factoryKit():Kit{};
+    auto next=std::make_shared<Kit>(factory?factoryKit():Kit{});
     for(auto* p:getParameters()) p->setValueNotifyingHost(p->getDefaultValue());
     {
-        const SpinLock::ScopedLockType guard(kitLock);
-        kit.swap(next);
-        reset();
+        std::lock_guard<std::mutex> lock(stateMutex);
+        publishKitLocked(std::move(next));
+        pendingFullReset.store(true,std::memory_order_release);
     }
     ++revision;
 }
@@ -200,50 +272,66 @@ void Processor::releaseKey(int key) {
     for(auto& p:pads) for(auto& v:p.voices)
         if(v.left && v.key==key) v.env.noteOff(v.length-v.left);
 }
-void Processor::hit(int i,float velocity,int key) {
-    if(!kit[i]) return;
+void Processor::hit(const Kit& curKit,int i,float velocity,int key) {
+    if(!curKit[i]) return;
     auto& pad=pads[i];
     auto group=pad.choke->get();
-    if(group) for(auto& other:pads) if(other.choke->get()==group) other.fade();
-    pad.trigger(*kit[i],velocity,rate,key);
+    if(group) for(auto& other:pads) if(other.choke->get()==group) other.fade(rate);
+    pad.trigger(*curKit[i],velocity,rate,key);
     lastHit=i;
 }
-void Processor::mix(AudioBuffer<float>& output,int start,int frames,bool solo) {
+void Processor::mix(const Kit& curKit,AudioBuffer<float>& output,int start,int frames,bool solo) {
     if(frames<=0) return;
     for(int i=0;i<count;++i) {
         auto& pad=pads[i];
-        if(!kit[i]) continue;
+        if(!curKit[i]) continue;
         if(pad.mute->get() || (solo && !pad.solo->get())) {pad.silence();continue;}
         if(std::none_of(pad.voices.begin(),pad.voices.end(),[](auto& v){return v.left>0;})) continue;
         int bus=pad.output->get()-1;
         auto dest=getBusBuffer(output,false,enabled(bus)?bus:0);
-        pad.render(*kit[i],dest,start,frames);
+        pad.render(*curKit[i],dest,start,frames);
     }
 }
 void Processor::listen(Sound next) {
-    const SpinLock::ScopedLockType guard(listenLock);
-    listening.swap(next);
-    listenCursor=0;
-    listenPosition=listening?0.f:-1.f;
+    std::lock_guard<std::mutex> lock(stateMutex);
+    const uint64_t ep=audioEpoch.load(std::memory_order_acquire);
+    if(ownedListen) retiredListens.push_back({ownedListen,ep});
+    ownedListen=std::move(next);
+    activeListenPtr.store(ownedListen.get(),std::memory_order_release);
+    listenGen.fetch_add(1,std::memory_order_release);
+    listenPosition=ownedListen?0.f:-1.f;
+    pruneRetiredLocked();
 }
 void Processor::mixListen(AudioBuffer<float>& output) {
     if(listenPosition.load()<0 || isNonRealtime()) return;
-    const SpinLock::ScopedTryLockType guard(listenLock);
-    if(!guard.isLocked() || !listening) return;
+    const uint64_t gen=listenGen.load(std::memory_order_acquire);
+    const Sample* sample=activeListenPtr.load(std::memory_order_acquire);
+    if(!sample) { listenPosition=-1.f; return; }
+    if(gen!=audioListenGen) {
+        audioListenGen=gen;
+        listenCursor=0.0;
+    }
     const float gain=Decibels::decibelsToGain(previewDb.load(),-60.f);
     if(listenCursor==0) previewGain.setCurrentAndTargetValue(gain);
     else previewGain.setTargetValue(gain);
-    const auto& data=listening->data;
+    const auto& data=sample->data;
     const int size=data.getNumSamples();
-    const double step=listening->rate/rate;
+    const int last=size-1;
+    const double step=sample->rate/rate;
     const auto* a=data.getReadPointer(0);
     const auto* b=data.getReadPointer(data.getNumChannels()-1);
+    const double fadeSamples=std::max(16.0,rate*0.00067)*step;
     for(int j=0;j<output.getNumSamples() && listenCursor<size;++j) {
-        const int i=int(listenCursor),next=std::min(size-1,i+1);
-        const float f=float(listenCursor-i);
-        const float level=previewGain.getNextValue()*std::min(1.f,float((size-listenCursor)/(32*step)));
-        output.addSample(0,j,level*(a[i]+f*(a[next]-a[i])));
-        output.addSample(1,j,level*(b[i]+f*(b[next]-b[i])));
+        const double cl=std::clamp(listenCursor,0.0,double(last));
+        const double fl=std::floor(cl);
+        const int i0=jlimit(0,last,int(fl));
+        const int im1=std::max(0,i0-1);
+        const int i1=std::min(last,i0+1);
+        const int i2=std::min(last,i0+2);
+        const float f=float(std::clamp(cl-fl,0.0,1.0));
+        const float level=previewGain.getNextValue()*std::min(1.f,float((size-listenCursor)/fadeSamples));
+        output.addSample(0,j,level*evalHermite4(a[im1],a[i0],a[i1],a[i2],f));
+        output.addSample(1,j,level*evalHermite4(b[im1],b[i0],b[i1],b[i2],f));
         listenCursor+=step;
     }
     listenPosition=listenCursor<size?float(listenCursor/size):-1.f;
@@ -251,12 +339,23 @@ void Processor::mixListen(AudioBuffer<float>& output) {
 void Processor::processBlock(AudioBuffer<float>& output,MidiBuffer& midi) {
     ScopedNoDenormals noDenormals;
     output.clear();
-    const SpinLock::ScopedTryLockType guard(kitLock);
-    if(!guard.isLocked()) {midi.clear();return;}
+    // Lock-free atomic snapshot read: NEVER blocks, NEVER silences audio, NEVER drops MIDI hits!
+    const Kit* curKitPtr=activeKitPtr.load(std::memory_order_acquire);
+    if(!curKitPtr) {
+        midi.clear();
+        audioEpoch.fetch_add(1,std::memory_order_release);
+        return;
+    }
+    const Kit& curKit=*curKitPtr;
+
+    if(pendingFullReset.exchange(false,std::memory_order_acq_rel)) reset();
+    if(uint32_t silMask=pendingPadSilenceMask.exchange(0,std::memory_order_acq_rel)) {
+        for(int i=0;i<count;++i) if(silMask & (uint32_t(1)<<i)) pads[i].silence();
+    }
     if(panic.exchange(false)) {reset();listenPosition=-1;}
     bool solo=std::any_of(pads.begin(),pads.end(),[](auto& p){return p.solo->get();});
     auto pending=audition.exchange(0);
-    for(int i=0;i<count;++i) if(pending & (uint32_t(1)<<i)) hit(i,1,-1-i);
+    for(int i=0;i<count;++i) if(pending & (uint32_t(1)<<i)) hit(curKit,i,1,-1-i);
     auto up=previewOff.exchange(0);
     for(int i=0;i<count;++i) if(up & (uint32_t(1)<<i)) releaseKey(-1-i);
     int cursor=0;
@@ -265,21 +364,29 @@ void Processor::processBlock(AudioBuffer<float>& output,MidiBuffer& midi) {
         auto msg=event.getMessage();
         if(!msg.isNoteOn() && !msg.isNoteOff() && !msg.isAllNotesOff() && !msg.isAllSoundOff()) continue;
         int position=jlimit(cursor,output.getNumSamples(),event.samplePosition);
-        mix(output,cursor,position-cursor,solo);
+        mix(curKit,output,cursor,position-cursor,solo);
         cursor=position;
         if(msg.isAllNotesOff() || msg.isAllSoundOff()) {reset();continue;}
         const int key=msg.getChannel()*128+msg.getNoteNumber();
         if(msg.isNoteOff()) {releaseKey(key);continue;}
         int index=msg.getNoteNumber()-firstNote;
-        if(isPositiveAndBelow(index,count)) hit(index,msg.getFloatVelocity(),key);
+        if(isPositiveAndBelow(index,count)) hit(curKit,index,msg.getFloatVelocity(),key);
     }
-    mix(output,cursor,output.getNumSamples()-cursor,solo);
+    mix(curKit,output,cursor,output.getNumSamples()-cursor,solo);
     mixListen(output);
     midi.clear();
+    float pkL=0.f, pkR=0.f;
     for(int i=0;i<count;++i) if(enabled(i)) {
         auto bus=getBusBuffer(output,false,i);
         guards[i].process(bus);
+        if(bus.getNumChannels()>=2 && bus.getNumSamples()>0) {
+            pkL=std::max(pkL,bus.getMagnitude(0,0,bus.getNumSamples()));
+            pkR=std::max(pkR,bus.getMagnitude(1,0,bus.getNumSamples()));
+        }
     }
+    outPeakDbL.store(float(nbundle::dsp::linToDb(pkL)),std::memory_order_relaxed);
+    outPeakDbR.store(float(nbundle::dsp::linToDb(pkR)),std::memory_order_relaxed);
+    audioEpoch.fetch_add(1,std::memory_order_release);
 }
 }
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() {return new drumix::Processor();}
@@ -289,8 +396,8 @@ namespace drumix {
 void Processor::getStateInformation(MemoryBlock& data) {
     Kit snapshot;
     {
-        const SpinLock::ScopedLockType guard(kitLock);
-        snapshot=kit;
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if(ownedKit) snapshot=*ownedKit;
     }
     MemoryOutputStream out(data,false);
     out.write("NDK2",4);
@@ -360,9 +467,9 @@ bool Processor::restore(const void* ptr,int size) {
         ++i;
     }
     {
-        const SpinLock::ScopedLockType guard(kitLock);
-        kit.swap(next);
-        reset();
+        std::lock_guard<std::mutex> lock(stateMutex);
+        publishKitLocked(std::make_shared<Kit>(std::move(next)));
+        pendingFullReset.store(true,std::memory_order_release);
     }
     ++revision;
     return true;

@@ -109,11 +109,50 @@ struct AdaaAtan
     }
 };
 
+// First-order Antiderivative Antialiasing (ADAA1) C-infinity smooth sqrt warp: f(u) = sqrt(u^2 + 0.25) - 0.5
+struct AdaaSmoothSqrt
+{
+    double xPrev { 0.0 };
+    bool initialized { false };
+
+    void reset() noexcept { xPrev = 0.0; initialized = false; }
+
+    static inline double f(double u) noexcept
+    {
+        return std::sqrt(u * u + 0.25) - 0.5;
+    }
+
+    static inline double F(double u) noexcept
+    {
+        const double r = std::sqrt(u * u + 0.25);
+        return 0.5 * (u * r + 0.25 * std::asinh(2.0 * u)) - 0.5 * u;
+    }
+
+    inline double process(double x) noexcept
+    {
+        if (!initialized)
+        {
+            initialized = true;
+            xPrev = x;
+            return f(x);
+        }
+        const double dx = x - xPrev;
+        double y = 0.0;
+        if (std::abs(dx) < 1.0e-4)
+            y = f(0.5 * (x + xPrev));
+        else
+            y = (F(x) - F(xPrev)) / dx;
+        xPrev = x;
+        return y;
+    }
+};
+
 class Processor
 {
 public:
     Processor() = default;
 
+    void bindParameters(juce::AudioProcessorValueTreeState& state) noexcept;
     void prepare(const juce::dsp::ProcessSpec& spec);
     void reset();
     void process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorValueTreeState& state);
@@ -125,11 +164,26 @@ public:
     static double evalTransferCurve(int modelIdx, double x, double drive01, double biasNorm) noexcept;
 
 private:
+    struct CachedParams
+    {
+        nbundle::dsp::CachedParam power, model, multiband, lowXover, highXover;
+        nbundle::dsp::CachedParam lowDrive, lowLevel, lowSolo, lowBypass, lowModel;
+        nbundle::dsp::CachedParam midDrive, midLevel, midSolo, midBypass, midModel;
+        nbundle::dsp::CachedParam highDrive, highLevel, highSolo, highBypass, highModel;
+        nbundle::dsp::CachedParam bias, sag, envDrive, wowFlutter, tone, msBalance, preHpf, postLpf;
+        nbundle::dsp::CachedParam oversampling, autoGain, delta, mix, output;
+    };
+
     struct BandShaper
     {
         nbundle::dsp::AdaaTanh tanhShaper;
+        nbundle::dsp::AdaaTanh hystShaper;
         AdaaAtan atanShaper;
         AdaaHardClip hardClipShaper;
+        AdaaSmoothSqrt triodeWarp;
+        nbundle::dsp::ThiranHalfSampleDelay dryDelay;
+        nbundle::dsp::ThiranHalfSampleDelay dryDelay2;
+        nbundle::dsp::ThiranHalfSampleDelay cascadeDelay;
         nbundle::dsp::DcBlocker dcBlock;
         nbundle::dsp::Biquad64 tapePreEmph;
         nbundle::dsp::Biquad64 tapeDeEmph;
@@ -163,8 +217,13 @@ private:
         void reset() noexcept
         {
             tanhShaper.reset();
+            hystShaper.reset();
             atanShaper.reset();
             hardClipShaper.reset();
+            triodeWarp.reset();
+            dryDelay.reset();
+            dryDelay2.reset();
+            cascadeDelay.reset();
             dcBlock.reset();
             tapePreEmph.reset();
             tapeDeEmph.reset();
@@ -225,23 +284,42 @@ private:
     };
 
     double processShaper(BandShaper& sh, int modelIdx, double x, double drive01, double biasNorm, double sag01, double envDriveNorm, double osSr) noexcept;
+    void processChunk(juce::AudioBuffer<float>& buffer,
+                      bool powerOn, bool mbOn, double lowXo, double highXo,
+                      const std::array<double, 3>& targetDrive,
+                      const std::array<double, 3>& targetBandGain,
+                      const std::array<bool, 3>& bandSolo,
+                      const std::array<bool, 3>& bandBypass,
+                      const std::array<int, 3>& bandModelIdx,
+                      bool anySolo,
+                      double targetBias, double targetSag, double targetEnvDrive,
+                      double wowPct, double toneDb, double targetMs,
+                      double preHpfHz, double postLpfHz,
+                      bool autoGainOn, bool deltaOn, double targetMix, double targetOut) noexcept;
     void updateOversampledState(int osIdx);
+
+    CachedParams cachedParams;
+    const juce::AudioProcessorValueTreeState* boundState { nullptr };
 
     double baseSampleRate { 48000.0 };
     int maxBlockSize { 512 };
     int activeOsIdx { 1 };
     double activeOsSampleRate { 96000.0 };
 
+    // 4-channel oversamplers: ch 0,1 = wet L/R, ch 2,3 = dry phase-matched L/R
     std::unique_ptr<juce::dsp::Oversampling<float>> os2x;
     std::unique_ptr<juce::dsp::Oversampling<float>> os4x;
+    juce::AudioBuffer<float> osWorkBuf;
 
-    // Per-channel 3-band Linkwitz-Riley crossovers (at oversampled rate)
+    // Per-channel 3-band Linkwitz-Riley crossovers (at oversampled rate): L/R path + dedicated M/S path
     std::array<nbundle::dsp::LinkwitzRiley3Band, 2> crossovers;
+    std::array<nbundle::dsp::LinkwitzRiley3Band, 2> msCrossovers;
     double cachedLowXover { -1.0 };
     double cachedHighXover { -1.0 };
 
-    // Per-channel, per-band shapers (2 channels x 3 bands)
+    // Per-channel, per-band shapers (2 channels x 3 bands): L/R path + dedicated M/S path
     std::array<std::array<BandShaper, 3>, 2> shapers;
+    std::array<std::array<BandShaper, 3>, 2> msShapers;
 
     // Wow & Flutter fractional delay lines (base sample rate)
     static constexpr int kWowBufSize = 2048;
@@ -251,15 +329,15 @@ private:
     std::array<double, 2> flutterPhase { 0.0, 2.1 };
     double smoothedWowDepth { 0.0 };
 
-    // Latency-aligned dry delay buffer (base sample rate)
+    // Latency-aligned dry delay buffer for bypass (base sample rate)
     static constexpr int kDryDelaySize = 1024;
     std::array<std::vector<float>, 2> dryDelayBuf;
     int dryDelayWritePos { 0 };
     juce::AudioBuffer<float> dryAlignedBuffer;
 
-    // Allpass-matched LR4 phase reference for Multiband dry mix & DELTA (base sample rate)
-    std::array<nbundle::dsp::Biquad64, 2> dryApLow;
-    std::array<nbundle::dsp::Biquad64, 2> dryApHigh;
+    // Oversampled-rate TptSvf64 allpass phase reference for exact Multiband dry/DELTA null across all frequencies
+    std::array<nbundle::dsp::TptSvf64, 2> dryApLow;
+    std::array<nbundle::dsp::TptSvf64, 2> dryApHigh;
     bool cachedMbOn { true };
 
     // Pre HPF & Post LPF Tone Guard (base sample rate)

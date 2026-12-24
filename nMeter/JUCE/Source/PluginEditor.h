@@ -64,6 +64,7 @@ private:
 
     NMeterAudioProcessor& processor;
     nbundle::LookAndFeel lnf;
+    juce::TooltipWindow tooltipWindow { this, 500 };
 
     // Header controls
     juce::ToggleButton powerBtn;

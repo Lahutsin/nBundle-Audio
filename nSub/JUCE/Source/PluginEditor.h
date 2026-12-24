@@ -70,7 +70,9 @@ private:
 
     NSubAudioProcessor& processor;
     nbundle::LookAndFeel lookAndFeel;
+    juce::TooltipWindow tooltipWindow { this, 500 };
     int scaleIndex { 1 }; // 0=75%, 1=100%, 2=125%, 3=150%
+    int lastRenderedSubMode { -1 };
     NSub::MeterSnapshot currentMeters {};
     std::unique_ptr<juce::FileChooser> fileChooser;
 

@@ -636,19 +636,22 @@ void NAlignMixAudioProcessorEditor::savePresetDialog()
 {
     fileChooser = std::make_unique<juce::FileChooser>(
         "Save nAlignMix Preset", getUserPresetDir(), "*.xml");
+    juce::Component::SafePointer<NAlignMixAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-        [this](const juce::FileChooser& fc)
+        [safeThis](const juce::FileChooser& fc)
         {
+            if (safeThis == nullptr)
+                return;
             auto file = fc.getResult();
             if (file != juce::File())
             {
                 if (!file.hasFileExtension(".xml"))
                     file = file.withFileExtension(".xml");
-                if (processor.savePresetToFile(file))
+                if (safeThis->processor.savePresetToFile(file))
                 {
-                    currentUserPresetPath = file.getFullPathName();
-                    updatePresetDisplay();
-                    if (presetBrowser) presetBrowser->refresh();
+                    safeThis->currentUserPresetPath = file.getFullPathName();
+                    safeThis->updatePresetDisplay();
+                    if (safeThis->presetBrowser) safeThis->presetBrowser->refresh();
                 }
             }
         });
@@ -703,6 +706,7 @@ void NAlignMixAudioProcessorEditor::refreshControlStates()
 
 void NAlignMixAudioProcessorEditor::timerCallback()
 {
+    processor.syncGroupMembership();
     currentMeters = processor.getDsp().getMeterSnapshot();
     currentGroup  = processor.getGroupStatus();
     currentSol    = processor.getLatestSolutionSnapshot();

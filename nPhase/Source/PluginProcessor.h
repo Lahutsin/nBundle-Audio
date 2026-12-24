@@ -69,8 +69,8 @@ public:
 private:
     int computeLatencySamples() const noexcept;
 
-    juce::AudioProcessorValueTreeState apvts;
     juce::UndoManager undoManager;
+    juce::AudioProcessorValueTreeState apvts;
     NPhase::PluginHostChain hostChain;
     NPhase::PhaseEngine phaseEngine;
     double activeSampleRate { 48000.0 };

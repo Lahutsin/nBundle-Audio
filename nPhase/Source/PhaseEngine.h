@@ -81,41 +81,52 @@ public:
     };
 
     FastPartitionedConvolver();
+    ~FastPartitionedConvolver();
 
     void prepare(double sampleRate);
     void reset();
 
     // Build a new partitioned kernel from 2-channel time-domain FIR (centered at firSize/2).
-    // Safe to call from worker/message thread; audio thread picks it up atomically and crossfades.
+    // Safe to call from worker/message thread; audio thread picks it up lock-free and crossfades.
     void loadKernel(const std::vector<float>& irL,
                     const std::vector<float>& irR,
                     bool instantSwap = false);
 
     void loadIdentity(int firSize, bool instantSwap = true);
 
-    // RT-safe sample-accurate block processing (in-place 2 channels).
+    // RT-safe sample-accurate block processing (in-place 2 channels; 0 locks, 0 allocations/deletes).
     void process(juce::AudioBuffer<float>& buffer) noexcept;
 
     // Reclaim retired kernels safely on message/worker thread.
     void collectGarbage();
 
 private:
-    void retireOnAudioThreadLocked(std::shared_ptr<const Kernel>&& ptr) noexcept;
+    struct OwnedKernelEntry
+    {
+        std::shared_ptr<const Kernel> kernel;
+        uint64_t retireAfterEpoch { 0 };
+        bool retired { false };
+    };
+
+    void reclaimRetiredLocked();
     void computePartitionOutput(const Kernel& k, int ch, std::array<float, kBlockSize>& outBlock) noexcept;
 
     juce::dsp::FFT audioFft { kPartOrder };
     juce::dsp::FFT buildFft { kPartOrder };
 
-    mutable juce::SpinLock swapLock;
-    std::shared_ptr<const Kernel> pendingKernel;
-    bool pendingInstant { false };
-    bool hasPending { false };
+    // Non-RT ownership & off-thread reclamation (NEVER locked on RT audio thread)
+    std::mutex ownerMutex;
+    std::vector<OwnedKernelEntry> ownedKernels;
 
-    std::shared_ptr<const Kernel> activeKernel;
-    std::shared_ptr<const Kernel> fadingKernel;
-    static constexpr size_t kRetiredRingSize = 8;
-    std::array<std::shared_ptr<const Kernel>, kRetiredRingSize> retiredRing {};
-    size_t retiredWriteIdx { 0 };
+    // Lock-free RT-thread handoff & epoch tracking
+    std::atomic<const Kernel*> pendingKernelPtr { nullptr };
+    std::atomic<bool> pendingInstantFlag { false };
+    std::atomic<const Kernel*> rtUsingActive { nullptr };
+    std::atomic<const Kernel*> rtUsingFading { nullptr };
+    std::atomic<uint64_t> rtEpoch { 0 };
+
+    const Kernel* activeKernel { nullptr };
+    const Kernel* fadingKernel { nullptr };
 
     // Overlap-Save audio state (pre-allocated, 0 audio-thread allocations)
     std::array<std::array<float, kBlockSize>, 2> prevIn {};
@@ -159,6 +170,10 @@ public:
     void resetMeasurement();
     void onChainModified(bool hasActiveSlots, bool isLocked);
     void collectGarbage() { convolver.collectGarbage(); }
+
+    // DAW State persistence for calibrated / locked phase correction
+    std::unique_ptr<juce::XmlElement> saveCalibrationToXml() const;
+    bool loadCalibrationFromXml(const juce::XmlElement& xml, juce::AudioProcessorValueTreeState& apvts);
 
     // Synchronous offline helpers (for deterministic CLI tests in nPhaseAnalysis).
     void runAnalysisNow();
@@ -304,6 +319,9 @@ private:
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothMix { 1.0f };
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothTrim { 1.0f };
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothPower { 1.0f };
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothMsBlend { 0.0f };
+    std::array<juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear>, 5> smoothMonGain;
+    bool firstBlockAfterReset { true };
 
     std::atomic<bool> calibrationRequested { false };
     CalState calState { CalState::Idle };

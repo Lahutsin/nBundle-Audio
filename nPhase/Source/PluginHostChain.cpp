@@ -394,7 +394,7 @@ void HostedSlot::openEditorWindow(juce::Rectangle<int> anchorScreenBounds, int s
         return;
     }
 
-    const juce::String title = "nPhase Rack — " + getDisplayName() + " [" + getFormatTag() + "]";
+    const juce::String title = juce::String::fromUTF8("nPhase Rack \xe2\x80\x94 ") + getDisplayName() + " [" + getFormatTag() + "]";
     std::weak_ptr<HostedSlot> weakSelf = shared_from_this();
     editorWindow = std::make_unique<HostedEditorWindow>(
         title, *processor, anchorScreenBounds, slotIndex,
@@ -454,6 +454,7 @@ PluginHostChain::PluginHostChain()
 
 PluginHostChain::~PluginHostChain()
 {
+    aliveFlag->store(false, std::memory_order_release);
     clearAll();
     retiredSnapshots.clear();
 }
@@ -714,10 +715,13 @@ void PluginHostChain::addPluginAsync(const juce::PluginDescription& desc,
         blk = preparedPluginBlockSize;
     }
 
+    auto alive = aliveFlag;
     sharedCatalog->createInstanceAsync(
         desc, sr, blk,
-        [this, desc, cb = std::move(onComplete)](std::unique_ptr<juce::AudioPluginInstance> inst, const juce::String& err)
+        [this, alive, desc, cb = std::move(onComplete)](std::unique_ptr<juce::AudioPluginInstance> inst, const juce::String& err)
         {
+            if (!alive->load(std::memory_order_acquire))
+                return;
             if (!inst)
             {
                 if (cb)

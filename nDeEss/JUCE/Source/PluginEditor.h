@@ -10,10 +10,12 @@
 #include "NBundlePresetDisplay.h"
 #include "NBundlePresetBrowser.h"
 
-class DeEssOledDisplay : public juce::Component
+class DeEssOledDisplay : public juce::Component,
+                         public juce::SettableTooltipClient
 {
 public:
     explicit DeEssOledDisplay(NDeEssAudioProcessor& proc);
+    ~DeEssOledDisplay() override;
 
     void updateData(const NDeEss::MeterSnapshot& meters);
     void paint(juce::Graphics& g) override;
@@ -39,6 +41,9 @@ private:
     float dragStartY { 0.0f };
     int   activeDragSensNode { -1 };
     int   hoveredSensNode { -1 };
+    juce::RangedAudioParameter* draggedSensParam { nullptr };
+    juce::RangedAudioParameter* draggedFreqParam { nullptr };
+    juce::RangedAudioParameter* draggedThreshParam { nullptr };
 };
 
 class NDeEssAudioProcessorEditor : public juce::AudioProcessorEditor,
@@ -65,7 +70,12 @@ private:
 
     NDeEssAudioProcessor& processor;
     nbundle::LookAndFeel lookAndFeel;
+    juce::TooltipWindow tooltipWindow { this, 500 };
     int scaleIndex { 1 }; // 0=75%, 1=100%, 2=125%, 3=150%
+    int lastRenderedMode { -1 };
+    bool lastRenderedRel { true };
+    int lastRenderedLat { -1 };
+    float lastRenderedPeakGr { -1.0f };
     NDeEss::MeterSnapshot currentMeters {};
     std::unique_ptr<juce::FileChooser> fileChooser;
 

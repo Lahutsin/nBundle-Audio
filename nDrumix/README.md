@@ -1,90 +1,38 @@
 # nDrumix
 
-Барабанный сэмплер для AU, VST3 и CLAP. На экране сразу видны 32 пэда. У каждого свой звук, MIDI-нота, настройки и назначение выхода. Инструмент открывается с 32 встроенными синтезированными ударами.
+32-pad multi-output drum sampler instrument from the **nBundle Audio** suite (VST3 / AU / CLAP). All 32 pads are visible at once with built-in synthesized factory drums, drag-and-drop audio import, per-pad AHDSR amplitude envelopes, choke groups, sample browser with live audition, and 32 stereo output buses.
 
-![Рабочее окно nDrumix](docs/Plugin.png)
+![nDrumix](docs/Plugin.png)
 
-## Сыграть первую партию
+## Features
 
-1. Добавьте nDrumix на инструментальную дорожку. Нажмите пэды 01–04 или сыграйте MIDI-ноты 36–39. Вы услышите бочку, малый барабан, закрытый и открытый хэт.
-2. Нажмите 04 и сразу 03. Закрытый хэт остановит открытый, потому что оба входят в группу **Choke 1**. Чтобы звуки играли одновременно, выберите **Off**.
-3. Перетащите несколько файлов на пэд 01. Они заменят звуки начиная с выбранного пэда в порядке, переданном системой. Назначения нот и выходов сохранятся. Если один файл прочитать не удалось, весь прежний набор останется на месте.
-4. Потяните края волны внизу, чтобы убрать тишину. Нажмите пэд ещё раз, чтобы услышать изменение. Сохраните набор кнопкой **Save kit**.
+- **32 Visible Pads (`MIDI 36–67` / `C1–G3`)**:
+  - Ships with 32 synthesized factory drum sounds ready out of the box.
+  - 4-voice polyphony per pad (up to 128 simultaneous voices) with velocity sensitivity.
+  - **4-point Hermite cubic interpolation**, gentle pitch-up anti-aliasing LPF, sample-rate-scaled click-free voice & choke fades, and smoothed per-pad Gain & Pan.
+  - **Lock-free atomic kit & preview swapping**: loading or replacing samples never locks the audio thread, silences output, or drops MIDI hits.
+- **Per-Pad Controls**:
+  - **Gain** (`-60` to `+12 dB`), **Pan** (`-100%` to `+100%`), **Tune** (`-24` to `+24 st`), **Tail** (`0%` to `100%`), **Start / End** waveform trim handles, **Reverse**, **Mute**, **Solo**, **Choke Groups** (`Off`, `Group 1–8`), and **Output** (`Out 01–32`).
+  - Right-click any knob for direct numeric entry; double-click to reset to default.
+- **Per-Pad AHDSR Amplitude Envelope (`Amp Env` & `Gate`)**:
+  - Interactive square-root time-axis curve editor with draggable **A**, **H**, **D / S**, and **R** nodes (`0–5000 ms`, Sustain `0–100%`) plus live playhead indicator.
+  - **One Shot** mode plays through the sample regardless of note-off; **Gate** mode triggers Release immediately on MIDI note-off or pad mouse release.
+- **Integrated Sample Browser**:
+  - Click **Folder...** to browse local folders of `.wav`, `.aif`, `.aiff`, and `.flac` files (mono or stereo, `8–192 kHz`, up to `12 s`).
+  - Click any file to preview through **Out 1** with waveform display and persistent **Vol** control (preview is automatically muted during offline DAW bounce and never pollutes kit state).
+  - Double-click, press **Enter**, or drag any file onto any pad to load it; navigate up via the `..` row.
+- **32 Stereo Multi-Output Routing**:
+  - All pads default to **Out 1**; click **Split 1-32** to route Pad `01–32` to `Out 01–32` (any inactive DAW bus automatically falls back to **Out 1**).
+- **Portable Kits (`.ndkit`) & Flagship UI**:
+  - **Save kit** / **Open kit** embeds imported sample audio into portable `.ndkit` files (backward-compatible with `NDK1` and `NDK2` kit states).
+  - Flagship **Obsidian & Champagne Gold** `nbundle::LookAndFeel`, live stereo **Output Peak Meter** (with peak hold and click-to-reset clip indicator), tooltips, and persistent **UI Scaling (`75% / 85% / 100% / 115%`)** for comfortable use on 13" laptops.
 
-## Браузер Samples
+## Building & Testing
 
-Нажмите **Folder...** слева и выберите папку с WAV, AIFF или FLAC. Двойной клик по подпапке открывает её, **Up** поднимает на уровень выше. **Built-in** возвращает список встроенных ударов. Поиск фильтрует имена в текущей папке. Пока экземпляр плагина загружен, выбранная папка сохраняется при закрытии окна.
-
-1. Выберите пэд. Номер назначения появится на кнопке **Load to pad**.
-2. Один клик по файлу или стрелки ↑ и ↓ в списке запускают предпрослушивание. Под списком видны форма волны, длительность, частота дискретизации и число каналов. **Play** повторяет звук, **Stop** под списком останавливает только его.
-3. Двойной клик по звуку, **Enter** в списке или **Load to pad** заменяют звук выбранного пэда. Можно также перетащить строку на любой пэд. Настройки пэда остаются прежними.
-
-Предпрослушивание идёт через **Out 1** без обработки выбранного пэда. Оно слышно при работающем аудиодвижке DAW, даже если транспорт остановлен. При записи выхода в реальном времени предпрослушивание тоже может попасть в запись. При офлайн-экспорте, о котором хост сообщает плагину, оно отключено.
-
-## Где что находится
-
-| Задача | Действие |
-|---|---|
-| Заменить звук | Правый клик по пэду или **Load sound**. Поддерживаются WAV, AIFF и FLAC, моно или стерео, 8–192 кГц, до 12 секунд на файл. |
-| Назначить контроллер | Выберите пэд, нажмите **Learn** и сыграйте ноту. Доступен и список **MIDI Note**. По умолчанию используются номера 36–67 на любом канале MIDI. Одна нота может запускать несколько пэдов. |
-| Настроить удар | **Gain** меняет уровень, **Pan** баланс, **Tune** высоту и скорость воспроизведения в пределах двух октав вверх или вниз. **Tail** укорачивает хвост, при 100% звучит исходная огибающая. Вращайте ручку перетаскиванием вверх или вниз. Правый клик открывает точный ввод, двойной клик сбрасывает значение. |
-| Обрезать или развернуть | **Start** и **End** задают границы в процентах. **Reverse** проигрывает выделенный участок назад. Начало должно быть раньше конца. |
-| Прослушать отдельно | **Solo** оставляет выбранные пэды, **Mute** заглушает пэд. **Stop** обрывает текущие звуки. Новые ноты из DAW продолжат играть. |
-| Начать заново | **Clear** убирает один звук. Меню **Init** позволяет вернуть встроенные звуки или очистить все пэды. Сначала сохраните свой набор. |
-
-## Как изменить огибающую громкости
-
-Выберите пэд и включите **Amp Env**. Перетаскивание точки или вращение ручки огибающей включает её автоматически. Для сравнения с исходным звуком отключите **Amp Env**. На снимке огибающая включена. В новом наборе она по умолчанию отключена.
-
-| Точка | Что меняется |
-|---|---|
-| **A** | Attack задаёт время нарастания от тишины до полной громкости. Сдвиньте точку вправо, чтобы смягчить начало удара. |
-| **H** | Hold удерживает полную громкость перед спадом. |
-| **D / S** | Двигайте влево или вправо для изменения времени Decay, вверх или вниз для изменения уровня Sustain. |
-| **R** | Сдвиньте влево, чтобы Release начался раньше и длился дольше. |
-
-Время задаётся от 0 до 5000 мс, Sustain от 0 до 100%. Начало графика растянуто для точного редактирования коротких атак. Кривая показывает множитель громкости огибающей. Вертикальная линия отмечает позицию последнего удара. Границы сэмпла и Tune влияют на доступное время. Если сэмпл слишком короткий, часть стадий не прозвучит. Для совпадающих или скрытых точек используйте ручки. Новые значения применяются со следующего удара.
-
-- **One Shot** проигрывает удар независимо от отпускания ноты. Release завершается к концу сэмпла.
-- **Gate** позволяет раньше запустить Release, отпустив клавишу MIDI или кнопку мыши на пэде. Звук не зацикливается. Огибающая не удлиняет исходную запись.
-
-Попробуйте на открытом хэте 04 включить Gate и выставить Attack 0 мс, Hold 25 мс, Decay 120 мс, Sustain 65%, Release 80 мс. Сравните короткое нажатие с удержанием.
-
-Настройки сохраняются отдельно для каждого пэда. Плагин открывает старые наборы NDK1 с выключенной огибающей. Новые наборы сохраняются в формате NDK2.
-
-## Как вывести барабаны в микшер
-
-По умолчанию все пэды играют через **Out 1**. Для общей обработки ничего переключать не нужно.
-
-Для раздельной обработки включите дополнительные стереовыходы инструмента в DAW и нажмите **Split 1-32**. Пэд 01 пойдёт на выход 1, пэд 02 на выход 2 и так далее. **All to Out 1** вернёт общий выход. Для своей схемы назначайте **Output** отдельно, например оба хэта на выход 3.
-
-Индикатор справа вверху показывает число активных стереопар, которые хост предоставил плагину. Если пара отключена на стороне плагина, соответствующий звук идёт на Out 1. В некоторых хостах все порты уже активны, но дорожки для их приёма нужно создать вручную. Доступность всех 32 пар зависит от DAW.
-
-## Наборы и ресурсы
-
-**Save kit** записывает файл `.ndkit`, **Open kit** открывает его. Импортированный звук хранится внутри набора и состояния проекта в виде 32-битных отсчётов. Перемещение исходных файлов не ломает набор. Длинные стереосэмплы увеличивают размер проекта и время сохранения. Встроенные звуки создаются один раз и используются совместно экземплярами одной сборки.
-
-Воспроизведение однократное с учётом силы удара. На пэд доступно четыре голоса, всего до 128 голосов. При пятом ударе заменяется голос с наименьшим оставшимся временем. Файлы декодируются в фоне, целиком загружаются в память. Во время импорта оставьте окно открытым до сообщения о загрузке.
-
-## Установка локальной сборки на macOS
-
-Скопируйте нужный формат в пользовательскую папку плагинов и обновите список инструментов в DAW.
-
-| Формат | Папка |
-|---|---|
-| AU | `~/Library/Audio/Plug-Ins/Components/` |
-| VST3 | `~/Library/Audio/Plug-Ins/VST3/` |
-| CLAP | `~/Library/Audio/Plug-Ins/CLAP/` |
-
-## Сборка и проверка
-
-Из папки nDrumix с CMake 3.22+, C++17 и JUCE 8 выполните
-
-```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --config Release -j 2
-ctest --test-dir build -C Release --output-on-failure
-./build/nDrumixAnalysis_artefacts/Release/nDrumixAnalysis docs/Plugin.png
+```bash
+cmake -S nDrumix -B nDrumix/build -DCMAKE_BUILD_TYPE=Release
+cmake --build nDrumix/build -j4
+./nDrumix/build/nDrumixAnalysis_artefacts/Release/nDrumixAnalysis
 ```
 
-Для локальной копии JUCE добавьте к первой команде `-DFETCHCONTENT_SOURCE_DIR_JUCE=/path/to/JUCE`. Готовые плагины находятся в `build/nDrumix_artefacts/Release/`. AU собирается на macOS. Автоматическое копирование в папки DAW по умолчанию выключено.
+Pass `-DFETCHCONTENT_SOURCE_DIR_JUCE=/path/to/juce-src` for offline builds. Built plug-ins are written to `nDrumix/build/nDrumix_artefacts/Release/`.

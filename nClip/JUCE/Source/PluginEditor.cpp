@@ -23,6 +23,13 @@ float ampToNorm(float lin) noexcept
 ClipperOledDisplay::ClipperOledDisplay(NClipAudioProcessor& proc)
     : processor(proc)
 {
+    setMouseCursor(juce::MouseCursor::PointingHandCursor);
+}
+
+void ClipperOledDisplay::mouseDown(const juce::MouseEvent&)
+{
+    processor.getDspMutable().resetPeakHold();
+    repaint();
 }
 
 void ClipperOledDisplay::updateData(const NClip::MeterSnapshot& meters)
@@ -40,11 +47,7 @@ void ClipperOledDisplay::paint(juce::Graphics& g)
     const auto b = getLocalBounds().toFloat();
 
     // Recessed OLED container
-    g.setGradientFill(juce::ColourGradient(kSurfaceWell.darker(0.25f), b.getX(), b.getY(),
-                                           kSurfaceWell.brighter(0.05f), b.getX(), b.getBottom(), false));
-    g.fillRoundedRectangle(b, 8.0f);
-    g.setColour(kCardBorder);
-    g.drawRoundedRectangle(b.reduced(0.5f), 8.0f, 1.0f);
+    nbundle::theme::drawOledFrame(g, b, kGold, 8.0f);
 
     auto& state = processor.getState();
     const int modeIdx     = std::clamp(loadInt(state, NClip::params::clipMode, 0), 0, NClip::params::kModeCount - 1);
@@ -89,7 +92,7 @@ void ClipperOledDisplay::paint(juce::Graphics& g)
     if (bypassed)
         drawPill("BYPASSED", kTextMuted, false);
     else if (modeIdx == 4)
-        drawPill(juce::String("MULTI · ") + NClip::params::kMbCurveNames[static_cast<size_t>(mbCurveIdx)], kSky, false);
+        drawPill(juce::String::fromUTF8("MULTI \xc2\xb7 ") + NClip::params::kMbCurveNames[static_cast<size_t>(mbCurveIdx)], kSky, false);
     else
         drawPill(NClip::params::kModeNames[static_cast<size_t>(modeIdx)], kGold, false);
 
@@ -240,9 +243,8 @@ void ClipperOledDisplay::paint(juce::Graphics& g)
                                            waveAccent.withAlpha(0.10f), plot.getX(), midY, false));
     g.fillPath(postPath);
 
-    g.setColour(waveAccent.withAlpha(0.90f));
-    g.strokePath(postTopEdge, juce::PathStrokeType(1.35f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-    g.strokePath(postBotEdge, juce::PathStrokeType(1.35f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    nbundle::theme::drawGlowingPath(g, postTopEdge, waveAccent.withAlpha(0.92f), 1.4f, 0.22f);
+    nbundle::theme::drawGlowingPath(g, postBotEdge, waveAccent.withAlpha(0.92f), 1.4f, 0.22f);
 
     // Symmetric Champagne Gold Ceiling Lines (+CEIL and -CEIL)
     const float ceilOff = ampToNorm(ceilLin) * halfH;
@@ -384,7 +386,9 @@ NClipAudioProcessorEditor::NClipAudioProcessorEditor(NClipAudioProcessor& p)
 
     // Upper Deck
     oledDisplay = std::make_unique<ClipperOledDisplay>(processor);
+    oledDisplay->setTooltip("Click to reset Max Clip peak hold");
     addAndMakeVisible(*oledDisplay);
+    meterBridge.addMouseListener(this, false);
     addAndMakeVisible(meterBridge);
 
     // Clip Mode selector buttons
@@ -443,10 +447,16 @@ NClipAudioProcessorEditor::NClipAudioProcessorEditor(NClipAudioProcessor& p)
     addAndMakeVisible(gainLinkBtn);
     buttonAttachments.push_back(std::make_unique<ButtonAttachment>(state, NClip::params::gainLink, gainLinkBtn));
 
-    // Configure rotary knobs
+    // Configure rotary knobs (repaint only knob readout area on change instead of 30 Hz full repaint)
     auto bindKnob = [&](juce::Slider& s, const char* paramId, const juce::String& accentHex, bool bipolar, double defVal)
     {
         nbundle::configureRotary(s, accentHex, bipolar, defVal);
+        s.onValueChange = [this, &s]
+        {
+            const auto r = s.getBounds();
+            repaint(r.getX() - 20, r.getY() - 16, r.getWidth() + 40, r.getHeight() + 34);
+            repaint(infoWellRect);
+        };
         addAndMakeVisible(s);
         sliderAttachments.push_back(std::make_unique<SliderAttachment>(state, paramId, s));
     };
@@ -560,7 +570,14 @@ NClipAudioProcessorEditor::NClipAudioProcessorEditor(NClipAudioProcessor& p)
 NClipAudioProcessorEditor::~NClipAudioProcessorEditor()
 {
     stopTimer();
+    meterBridge.removeMouseListener(this);
     setLookAndFeel(nullptr);
+}
+
+void NClipAudioProcessorEditor::mouseDown(const juce::MouseEvent& e)
+{
+    if (e.eventComponent == &meterBridge)
+        processor.getDspMutable().resetPeakHold();
 }
 
 juce::File NClipAudioProcessorEditor::getUserPresetDir()
@@ -588,20 +605,23 @@ void NClipAudioProcessorEditor::savePresetDialog()
 {
     fileChooser = std::make_unique<juce::FileChooser>(
         "Save nClip Preset", getUserPresetDir(), "*.xml");
+    juce::Component::SafePointer<NClipAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-                             [this](const juce::FileChooser& fc)
+                             [safeThis](const juce::FileChooser& fc)
                              {
+                                 if (safeThis == nullptr)
+                                     return;
                                  auto f = fc.getResult();
                                  if (f != juce::File())
                                  {
                                      if (!f.hasFileExtension(".xml"))
                                          f = f.withFileExtension(".xml");
-                                     if (processor.savePresetToFile(f))
+                                     if (safeThis->processor.savePresetToFile(f))
                                      {
-                                         currentUserPresetPath = f.getFullPathName();
-                                         updatePresetDisplay();
-                                         if (presetBrowser != nullptr)
-                                             presetBrowser->refresh();
+                                         safeThis->currentUserPresetPath = f.getFullPathName();
+                                         safeThis->updatePresetDisplay();
+                                         if (safeThis->presetBrowser != nullptr)
+                                             safeThis->presetBrowser->refresh();
                                      }
                                  }
                              });
@@ -621,7 +641,7 @@ void NClipAudioProcessorEditor::updatePresetDisplay()
     presetDisplay.setContent("FACTORY", processor.getCurrentPresetName(), cat, nbundle::theme::kGold);
 }
 
-void NClipAudioProcessorEditor::refreshControlStates()
+void NClipAudioProcessorEditor::refreshControlStates(bool forceRepaint)
 {
     auto& state = processor.getState();
     const bool bypassed  = nbundle::dsp::loadBool(state, NClip::params::bypass, false);
@@ -660,7 +680,21 @@ void NClipAudioProcessorEditor::refreshControlStates()
 
     undoBtn.setEnabled(processor.getUndoManager().canUndo());
     redoBtn.setEnabled(processor.getUndoManager().canRedo());
-    repaint();
+
+    const bool stateChanged = forceRepaint
+        || modeIdx != lastModeIdx || osIdx != lastOsIdx
+        || stereoIdx != lastStereoIdx || mbCurveIdx != lastMbCurveIdx
+        || bypassed != lastBypassed;
+
+    if (stateChanged)
+    {
+        lastModeIdx = modeIdx;
+        lastOsIdx = osIdx;
+        lastStereoIdx = stereoIdx;
+        lastMbCurveIdx = mbCurveIdx;
+        lastBypassed = bypassed;
+        repaint();
+    }
 }
 
 void NClipAudioProcessorEditor::timerCallback()
@@ -673,7 +707,14 @@ void NClipAudioProcessorEditor::timerCallback()
                           currentMeters.outPeakDbL, currentMeters.outPeakDbR,
                           currentMeters.clipDb, true);
 
-    refreshControlStates();
+    refreshControlStates(false);
+
+    if (std::abs(currentMeters.autoGainDb - lastPaintedMeters.autoGainDb) > 0.05f
+        || currentMeters.latencySmp != lastPaintedMeters.latencySmp)
+    {
+        repaint(infoWellRect);
+        lastPaintedMeters = currentMeters;
+    }
 }
 
 void NClipAudioProcessorEditor::resized()

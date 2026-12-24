@@ -239,6 +239,7 @@ private:
     std::atomic<int> liveTotalLatency { 0 };
     std::atomic<uint64_t> topologyRevision { 1 };
     std::atomic<uint64_t> paramRevision { 1 };
+    std::shared_ptr<std::atomic<bool>> aliveFlag { std::make_shared<std::atomic<bool>>(true) };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(PluginHostChain)
 };

@@ -720,6 +720,52 @@ int main(int argc, char* argv[])
               "CPU=" + std::to_string(cpuPct).substr(0, 5) + "% of real-time");
     }
 
+    // 14. Sub-Octave AUTO PHASE Alignment & PLL Phase-Lock Verification (f0=80 Hz -> f0/2=40 Hz)
+    {
+        proc.setCurrentProgram(0);
+        setParam(state, NSub::params::xoverFreq, 120.0f);
+        setParam(state, NSub::params::subMode, 1.0f); // PLL SYNTH
+        setParam(state, NSub::params::subLevel, 80.0f);
+        setParam(state, NSub::params::subLp, 72.0f);
+        setParam(state, NSub::params::subPhase, 0.0f);
+        setParam(state, NSub::params::harmonics, 0.0f);
+        setParam(state, NSub::params::hpfOn, 0.0f);
+        setParam(state, NSub::params::autoGain, 0.0f);
+
+        juce::dsp::ProcessSpec spec { sr, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        double ph = 0.0;
+        for (int blk = 0; blk < 60; ++blk)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float x = static_cast<float>(0.45 * std::sin(ph));
+                buf.setSample(0, i, x);
+                buf.setSample(1, i, x);
+                ph += nbundle::dsp::kTwoPi * 80.0 / sr;
+            }
+            dsp.process(buf, state);
+        }
+        const auto s1 = dsp.getMeterSnapshot();
+        setParam(state, NSub::params::subPhase, std::round(s1.optimalPhaseDeg));
+        for (int blk = 0; blk < 60; ++blk)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float x = static_cast<float>(0.45 * std::sin(ph));
+                buf.setSample(0, i, x);
+                buf.setSample(1, i, x);
+                ph += nbundle::dsp::kTwoPi * 80.0 / sr;
+            }
+            dsp.process(buf, state);
+        }
+        const auto s2 = dsp.getMeterSnapshot();
+        check("PLL Phase-Lock + Sub-Octave AUTO PHASE", s2.phaseCorr > 0.70f,
+              "solved=" + std::to_string(static_cast<int>(std::round(s1.optimalPhaseDeg)))
+              + " deg -> corr=" + std::to_string(s2.phaseCorr).substr(0, 5));
+    }
+
     std::cout << "\nSummary: " << (failures == 0 ? "ALL GATES PASSED" : (std::to_string(failures) + " FAILED")) << "\n";
     return failures;
 }

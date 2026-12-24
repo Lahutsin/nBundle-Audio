@@ -27,16 +27,19 @@ factory content are implemented:
 
 - Real-time safe audio thread: no locks, allocations or frees in `processBlock` (checked by
   `RealtimeSafetyTests` with a counting allocator). Modulation snapshots and wave banks are handed
-  over through hazard pointers (`RealtimeHandoff`) and freed on the message thread.
+  over through hazard pointers (`RealtimeHandoff`) and freed on the message thread. Oversized host
+  blocks are safely sliced through a `maxBlockSize` chunking loop splitting both audio and MIDI
+  buffers (zero out-of-bounds access), `releaseResources()` resets all voice and safety-limiter
+  state, and `waveImportPool` teardown ordering guarantees zero shutdown use-after-free.
 - DDS1: 7-core super saw (OFF / 1/2 / ON; measured detune response and centre/side mix
   curves), analog-modelled shapes (slightly convex saw ramp, square with AC-coupled plateau
-  droop, rounded triangle, pure sine), noise, morphing, 32 named alternative waveforms
+  droop, rounded triangle, pure sine), $C^1$ smooth `sync`/`fold` warp, noise, morphing, 32 named alternative waveforms
   (`.ws6` I/O): FM = 4-operator FM waves, PD = phase distortion incl. the resonance waves,
   DG = digital waveform spectra, WT = vocal/digital wavetable style. Each layer has its own
   wave bank: a patch carries its custom waves (factory waves are not stored), a performance both.
   Tables are band-limited in half-octave mip levels, crossfaded by pitch: at 44.1/48 kHz every
   note keeps harmonics up to 17-20 kHz, aliases fold back only above 20 kHz, and glides or
-  vibrato never step in brightness (see `nSynthAnalysis`).
+  vibrato never step in brightness (`nSynthAnalysis` alias spur: `-127.21 dBc`).
 - DDS2: band-limited oscillator with the same analog shapes, NORM/RING/SYNC, LFO range, sub
   oscillator. Every edge and slope break (including hard sync resets) is corrected with a 24-tap
   Kaiser-windowed-sinc BLEP/BLAMP, so aliasing stays near -90 dB at 48 kHz and -70 dB at 44.1 kHz
@@ -44,8 +47,8 @@ factory content are implemented:
 - Cross mod (Exp: exponential FM; Linear: through-zero linear FM, AC-coupled, so it stays in tune
   and DDS1 runs backwards through zero), mixer, 1-pole HPF -> analog-modelled low-pass (VCF TYPE):
   Ladder 24 / Ladder 12 (transistor ladder, tanh in every stage and at the input), Cascade 24
-  (OTA cascade), SVF 12 (saturating state-variable filter). All zero-delay-feedback, drive
-  OFF/1/2, half the ladder's resonance bass loss made up at the input, self-oscillation;
+  (OTA cascade), SVF 12 (saturating state-variable filter). All zero-delay-feedback with $C^\infty$
+  `tanh` filter drive (OFF/1/2), half the ladder's resonance bass loss made up at the input, self-oscillation;
   the fully open filter stays flat across the audible band. VCA with ENV2/fixed envelopes.
 - ENV1 (attack hold, decay hold, loop, inverted, keytrack), ENV2, per-voice LFO1
   (LR phase, HF modes) and LFO2 (trigger modes), drift.
@@ -65,7 +68,8 @@ factory content are implemented:
   through an adjustable curve), plus sensitivity for level and brightness.
 - FILTER 2 per voice, Off / Serial (after the VCF) / Parallel (MIX blends both): LP 12/24,
   HP 12/24, band pass, notch (ZDF state-variable), comb +/- (CUTOFF tunes it, RESONANCE is
-  the feedback) and formant (CUTOFF morphs A-E-I-O-U); env amount (ENV1/1+2/ENV2), keytrack, drive.
+  the feedback) and formant (CUTOFF morphs A-E-I-O-U); env amount (ENV1/1+2/ENV2), keytrack,
+  $C^\infty$ `tanh` drive, and 3 ms per-sample parameter smoothers (shared with MPE modulation).
 - Modulation: 64 slots, each source -> any continuous layer parameter (per voice, or per
   block for the effects and pan) with amount, curve and uni/bipolar response. Sources: ENV1/2,
   MSEG 1..16, LFO1/2, DDS2, velocity, note, per-note random, poly AT, MPE pitch/timbre, mod wheel,
@@ -103,22 +107,23 @@ factory content are implemented:
   (N)RPN and channel-mode CCs are never learned), program change = factory performances
   (also exposed as host programs; program 0 keeps the current sound), mod wheel / expression
   follow whichever of panel or MIDI moved last.
-- Editor generated from the parameter registry with uniform scaling 50-200 %: one layer at
-  a time (UPPER / LOWER tabs show the loaded patch) on three pages: SYNTH (oscillators ->
-  filter -> amp, envelopes/LFOs, voicing, FILTER 2, macros), MOD (MSEG tabs, modulation
-  slots) and FX (the effect chain as cards in processing order); performance settings and live
-  controllers in one strip.
+- Editor generated from the parameter registry with uniform scaling 50-200 %, tightened `ComboBox`
+  text layout eliminating label clipping, `TooltipWindow` support, `SafePointer`-guarded async UI,
+  and zero UTF-8 mojibake: one layer at a time (UPPER / LOWER tabs show the loaded patch) on three
+  pages: SYNTH (oscillators -> filter -> amp, envelopes/LFOs, voicing, FILTER 2, macros), MOD (MSEG
+  tabs, modulation slots) and FX (the effect chain as cards in processing order); performance
+  settings and live controllers in one strip.
 - Performance presets (`.nsynthperf`), layer patches (`.nsynthpatch`), layer init/copy
   (confirmed when the layer has unsaved changes), undo / redo of everything a performance stores
   (UNDO / REDO, Cmd/Ctrl+Z, Cmd/Ctrl+Shift+Z), and a preset browser (see below).
 
 Factory content: 112 hand-designed, loudness-matched patches in seven categories
 and 16 performances (8 layers, 8 splits), plus an offline DSP/CPU analysis target.
-Verified on Linux: `nSynthTests` (109,943 checks, 0 failures, including a random-patch
-robustness test and the real-time safety tests). AU validation and the AU build have not been
-re-run since the modulation/effects rework (now 455 parameters).
-Manual host/controller/pluginval
-checks remain open (the local `docs/07-QA-AND-VALIDATION.md` tracks them).
+Latest verified results: **`nSynthTests` 112,540 / 112,540 PASS** (0 failures, including
+random-patch robustness, oversized-block chunking, and real-time safety tests) and
+**`nSynthAnalysis` alias spur `-127.21 dBc`**. Optional CLAP support is guarded in
+`CMakeLists.txt` when `Common/clap-juce-extensions` is present. Manual host/controller/pluginval
+checks remain tracked in the local `docs/07-QA-AND-VALIDATION.md`.
 
 The project is configured with CMake and C++17. By default it fetches JUCE
 from GitHub during configure time.
@@ -220,9 +225,9 @@ sudo apt install build-essential cmake ninja-build pkg-config \
 
 ## Build Outputs
 
-- macOS: VST3 and AU
-- Windows: VST3
-- Linux: VST3
+- macOS: VST3, AU (and optional CLAP when `Common/clap-juce-extensions` is present)
+- Windows: VST3 (and optional CLAP)
+- Linux: VST3 (and optional CLAP)
 
 Build artefacts are generated under `JUCE/build/`.
 

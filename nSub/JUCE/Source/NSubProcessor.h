@@ -31,6 +31,7 @@ public:
     static constexpr int kFftOrder = 13; // 8192-point FFT (~5.86 Hz bin spacing at 48 kHz)
     static constexpr int kFftSize  = 1 << kFftOrder;
 
+    void bindParameters(juce::AudioProcessorValueTreeState& state) noexcept;
     void prepare(const juce::dsp::ProcessSpec& spec);
     void reset();
     void process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorValueTreeState& state);
@@ -47,6 +48,17 @@ private:
 
     void updateFilters(double xoverHz, double subLpHz, double harmCutHz, double hpfHz);
     void updateYinPitch(double maxSubLpHz);
+
+    struct CachedParams
+    {
+        nbundle::dsp::CachedParam bypass, xoverFreq, subLevel, subLp, subPhase, subMode;
+        nbundle::dsp::CachedParam harmonics, oddEven, harmShape, harmCutoff;
+        nbundle::dsp::CachedParam punch, subTight, subLimit, origBass;
+        nbundle::dsp::CachedParam subMono, hpfOn, hpfFreq, soloLow, autoGain, delta, mix, output;
+    };
+
+    CachedParams cachedParams;
+    const juce::AudioProcessorValueTreeState* boundState { nullptr };
 
     double sampleRate { 48000.0 };
 
@@ -78,12 +90,14 @@ private:
     double cachedPhaseA { 1.0 };
     double cachedPhasePol { 1.0 };
 
-    // PLL Synth pitch-tracked sine sub-octave oscillator (4x-decimated low-band YIN)
+    // PLL Synth phase-locked pitch-tracked sine sub-octave oscillator (decimated low-band YIN + 2nd-harmonic phase detector)
     double pllPhase { 0.0 };
     double pllFreqHz { 35.0 };
     double pllTargetFreqHz { 35.0 };
+    double pllPhaseErrLp { 0.0 };
     std::array<double, 3> pllFreqHist { 70.0, 70.0, 70.0 };
     int pllHistIdx { 0 };
+    nbundle::dsp::Biquad64 yinAaLp;
     std::array<float, kYinRingSize> yinRing {};
     std::array<float, kYinRingSize> yinWork {};
     std::array<float, kYinMaxTau + 2> yinCmndf {};
@@ -96,6 +110,7 @@ private:
     bool yinLocked { false };
 
     // Real-time sub-to-dry phase correlation & optimal phase estimator
+    double subPostQuadAllpassZ1 { 0.0 };
     double corrXY { 0.0 };
     double corrXX { 0.0 };
     double corrYY { 0.0 };
@@ -103,7 +118,11 @@ private:
     double refCorr90 { 0.0 };
     double lastSolvedPhaseDeg { 0.0 };
 
-    // Psychoacoustic upper harmonics path (mono)
+    // Psychoacoustic upper harmonics path (mono, ADAA1 anti-aliased)
+    nbundle::dsp::AdaaTanh harmInputSat;
+    nbundle::dsp::AdaaTanh harmEvenAdaa;
+    nbundle::dsp::AdaaTanh harmOddAdaa;
+    nbundle::dsp::AdaaTanh harmH4Sat;
     nbundle::dsp::DcBlocker harmEvenDc;
     nbundle::dsp::DcBlocker harmOddDc;
     nbundle::dsp::DcBlocker harmH4Dc;

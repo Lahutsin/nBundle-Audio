@@ -62,6 +62,13 @@ FastPartitionedConvolver::FastPartitionedConvolver()
     loadIdentity(2048, true);
 }
 
+FastPartitionedConvolver::~FastPartitionedConvolver()
+{
+    pendingKernelPtr.store(nullptr, std::memory_order_seq_cst);
+    std::lock_guard<std::mutex> lock(ownerMutex);
+    ownedKernels.clear();
+}
+
 void FastPartitionedConvolver::prepare(double sampleRate)
 {
     fadeLen = std::max(256, static_cast<int>(std::round(sampleRate * 0.025)));
@@ -129,50 +136,56 @@ void FastPartitionedConvolver::loadKernel(const std::vector<float>& irL,
         }
     }
 
-    // Reclaim retired kernels safely on this non-audio thread before publishing
-    const juce::SpinLock::ScopedLockType sl(swapLock);
-    for (auto& slot : retiredRing)
-        if (slot && slot.use_count() <= 1)
-            slot.reset();
+    // Publish raw pointer lock-free and keep ownership on the non-RT side for safe off-thread reclamation
+    std::lock_guard<std::mutex> lock(ownerMutex);
+    const Kernel* rawNew = kernel.get();
+    pendingInstantFlag.store(instantSwap, std::memory_order_relaxed);
+    pendingKernelPtr.store(rawNew, std::memory_order_seq_cst);
 
-    if (!activeKernel)
+    const uint64_t snapEpoch = rtEpoch.load(std::memory_order_seq_cst);
+    const uint64_t safeEp = ((snapEpoch & 1u) != 0u) ? (snapEpoch + 1u) : snapEpoch;
+
+    for (auto& entry : ownedKernels)
     {
-        activeKernel = std::move(kernel);
+        if (entry.kernel.get() != rawNew)
+        {
+            entry.retired = true;
+            entry.retireAfterEpoch = std::max(entry.retireAfterEpoch, safeEp);
+        }
     }
-    else
-    {
-        pendingKernel = std::move(kernel);
-        pendingInstant = instantSwap;
-        hasPending = true;
-    }
+
+    ownedKernels.push_back({ std::move(kernel), 0u, false });
+    reclaimRetiredLocked();
+}
+
+void FastPartitionedConvolver::reclaimRetiredLocked()
+{
+    const uint64_t curEpoch = rtEpoch.load(std::memory_order_seq_cst);
+    if ((curEpoch & 1u) != 0u)
+        return; // RT thread currently mid-block; defer reclamation to next tick
+
+    const Kernel* inUseA = rtUsingActive.load(std::memory_order_acquire);
+    const Kernel* inUseF = rtUsingFading.load(std::memory_order_acquire);
+    const Kernel* pend   = pendingKernelPtr.load(std::memory_order_acquire);
+
+    ownedKernels.erase(
+        std::remove_if(ownedKernels.begin(), ownedKernels.end(),
+                       [curEpoch, inUseA, inUseF, pend](const OwnedKernelEntry& e)
+                       {
+                           const Kernel* ptr = e.kernel.get();
+                           return e.retired
+                               && curEpoch >= e.retireAfterEpoch
+                               && ptr != inUseA
+                               && ptr != inUseF
+                               && ptr != pend;
+                       }),
+        ownedKernels.end());
 }
 
 void FastPartitionedConvolver::collectGarbage()
 {
-    const juce::SpinLock::ScopedLockType sl(swapLock);
-    for (auto& slot : retiredRing)
-        if (slot && slot.use_count() <= 1)
-            slot.reset();
-}
-
-void FastPartitionedConvolver::retireOnAudioThreadLocked(std::shared_ptr<const Kernel>&& ptr) noexcept
-{
-    if (!ptr)
-        return;
-    // Place in pre-allocated fixed ring (0 heap allocations on audio thread)
-    for (size_t attempt = 0; attempt < kRetiredRingSize; ++attempt)
-    {
-        const size_t idx = (retiredWriteIdx + attempt) % kRetiredRingSize;
-        if (!retiredRing[idx])
-        {
-            retiredRing[idx] = std::move(ptr);
-            retiredWriteIdx = (idx + 1) % kRetiredRingSize;
-            return;
-        }
-    }
-    // Ring full (unlikely): overwrite oldest slot
-    retiredRing[retiredWriteIdx] = std::move(ptr);
-    retiredWriteIdx = (retiredWriteIdx + 1) % kRetiredRingSize;
+    std::lock_guard<std::mutex> lock(ownerMutex);
+    reclaimRetiredLocked();
 }
 
 void FastPartitionedConvolver::computePartitionOutput(const Kernel& k, int ch,
@@ -200,34 +213,36 @@ void FastPartitionedConvolver::computePartitionOutput(const Kernel& k, int ch,
 
 void FastPartitionedConvolver::process(juce::AudioBuffer<float>& buffer) noexcept
 {
-    // Pick up any newly published kernel atomically
+    // Lock-free, allocation-free, deallocation-free RT processing
+    rtEpoch.fetch_add(1u, std::memory_order_seq_cst); // odd = RT in-flight
+
+    if (const Kernel* nextK = pendingKernelPtr.exchange(nullptr, std::memory_order_acq_rel))
     {
-        const juce::SpinLock::ScopedLockType sl(swapLock);
-        if (hasPending && pendingKernel)
+        const bool instant = pendingInstantFlag.load(std::memory_order_relaxed);
+        if (instant || activeKernel == nullptr)
         {
-            if (pendingInstant || !activeKernel)
-            {
-                retireOnAudioThreadLocked(std::move(activeKernel));
-                retireOnAudioThreadLocked(std::move(fadingKernel));
-                activeKernel = std::move(pendingKernel);
-                crossfading = false;
-                fadePos = 0;
-            }
-            else
-            {
-                retireOnAudioThreadLocked(std::move(fadingKernel));
-                fadingKernel = std::move(activeKernel);
-                activeKernel = std::move(pendingKernel);
-                outFading = outActive;
-                crossfading = true;
-                fadePos = 0;
-            }
-            hasPending = false;
+            activeKernel = nextK;
+            fadingKernel = nullptr;
+            crossfading = false;
+            fadePos = 0;
+        }
+        else
+        {
+            fadingKernel = activeKernel;
+            activeKernel = nextK;
+            outFading = outActive;
+            crossfading = true;
+            fadePos = 0;
         }
     }
 
-    if (!activeKernel)
+    if (activeKernel == nullptr)
+    {
+        rtUsingActive.store(nullptr, std::memory_order_release);
+        rtUsingFading.store(nullptr, std::memory_order_release);
+        rtEpoch.fetch_add(1u, std::memory_order_release);
         return;
+    }
 
     const int numCh = std::min(2, buffer.getNumChannels());
     const int numSamples = buffer.getNumSamples();
@@ -241,8 +256,7 @@ void FastPartitionedConvolver::process(juce::AudioBuffer<float>& buffer) noexcep
             if (++fadePos >= fadeLen)
             {
                 crossfading = false;
-                const juce::SpinLock::ScopedLockType sl(swapLock);
-                retireOnAudioThreadLocked(std::move(fadingKernel));
+                fadingKernel = nullptr;
             }
         }
 
@@ -275,7 +289,7 @@ void FastPartitionedConvolver::process(juce::AudioBuffer<float>& buffer) noexcep
                                  false);
 
                 computePartitionOutput(*activeKernel, ch, outActive[c]);
-                if (crossfading && fadingKernel)
+                if (crossfading && fadingKernel != nullptr)
                     computePartitionOutput(*fadingKernel, ch, outFading[c]);
 
                 prevIn[c] = curIn[c];
@@ -283,6 +297,10 @@ void FastPartitionedConvolver::process(juce::AudioBuffer<float>& buffer) noexcep
             accumPos = 0;
         }
     }
+
+    rtUsingActive.store(activeKernel, std::memory_order_release);
+    rtUsingFading.store(fadingKernel, std::memory_order_release);
+    rtEpoch.fetch_add(1u, std::memory_order_release); // even = RT complete
 }
 
 //==============================================================================
@@ -292,10 +310,11 @@ void PhaseEngine::WorkerThread::run()
 {
     while (!threadShouldExit())
     {
-        owner.wakeEvent.wait(40);
+        owner.wakeEvent.wait(20);
         if (threadShouldExit())
             break;
         owner.processPendingWork(false);
+        owner.convolver.collectGarbage();
     }
 }
 
@@ -416,6 +435,10 @@ void PhaseEngine::prepare(double sampleRate, int maxBlockSize)
     smoothMix.reset(sr, 0.015);
     smoothTrim.reset(sr, 0.015);
     smoothPower.reset(sr, 0.015);
+    smoothMsBlend.reset(sr, 0.015);
+    for (auto& sm : smoothMonGain)
+        sm.reset(sr, 0.012);
+    firstBlockAfterReset = true;
 
     const int q = atomQuality.load(std::memory_order_relaxed);
     const int firSize = params::firSizeForQuality(q);
@@ -435,6 +458,7 @@ void PhaseEngine::reset()
     convolver.reset();
     calState = CalState::Idle;
     atomIsCalib.store(false, std::memory_order_relaxed);
+    firstBlockAfterReset = true;
 }
 
 void PhaseEngine::triggerCalibration() noexcept
@@ -600,7 +624,6 @@ void PhaseEngine::processCalibrationBlock(juce::AudioBuffer<float>& buffer,
                     sweepHandOffLatency = calReportedLatency;
                     sweepHandOffMidSide = calIsMidSide;
                     sweepCaptureReady.store(true, std::memory_order_release);
-                    wakeEvent.signal();
                 }
 
                 for (int ch = 0; ch < 2; ++ch)
@@ -737,10 +760,7 @@ void PhaseEngine::processChunk(juce::AudioBuffer<float>& buffer,
     atomLockCurve.store(lockCurve, std::memory_order_relaxed);
 
     if (paramChanged)
-    {
         firRebuildDirty.store(true, std::memory_order_release);
-        wakeEvent.signal();
-    }
 
     const uint64_t curParamRev = chain.getParamRevision();
     const uint64_t curTopoRev  = chain.getTopologyRevision();
@@ -840,49 +860,92 @@ void PhaseEngine::processChunk(juce::AudioBuffer<float>& buffer,
     }
     fifoWritePos.store(wp, std::memory_order_release);
 
-    const uint32_t lastPos = lastLiveAnalyzedPos.load(std::memory_order_relaxed);
-    if ((wp - lastPos) >= 2048u)
-        wakeEvent.signal();
+    // 3) Run Deterministic Unity-Magnitude All-Pass FIR Convolution with click-free L/R <-> M/S orthogonal rotation
+    const float targetFix = phaseFixOn ? 1.0f : 0.0f;
+    const float targetMix = std::clamp(mixPct * 0.01f, 0.0f, 1.0f);
+    const float targetTrim = static_cast<float>(nbundle::dsp::dbToLin(trimDb));
+    const float targetPower = powerOn ? 1.0f : 0.0f;
+    const float targetMs = (channelMode == 2) ? 1.0f : 0.0f;
+    const int clampedMon = std::clamp(monMode, 0, 4);
 
-    // 3) Run Deterministic Unity-Magnitude All-Pass FIR Convolution
-    const bool useMs = (channelMode == 2);
-    for (int i = 0; i < numSamples; ++i)
+    if (firstBlockAfterReset)
     {
-        const float wL = wetScratch.getSample(0, i);
-        const float wR = wetScratch.getSample(1, i);
-        if (useMs)
-        {
-            fixedScratch.setSample(0, i, 0.70710678f * (wL + wR));
-            fixedScratch.setSample(1, i, 0.70710678f * (wL - wR));
-        }
-        else
-        {
-            fixedScratch.setSample(0, i, wL);
-            fixedScratch.setSample(1, i, wR);
-        }
+        firstBlockAfterReset = false;
+        smoothFix.setCurrentAndTargetValue(targetFix);
+        smoothMix.setCurrentAndTargetValue(targetMix);
+        smoothTrim.setCurrentAndTargetValue(targetTrim);
+        smoothPower.setCurrentAndTargetValue(targetPower);
+        smoothMsBlend.setCurrentAndTargetValue(targetMs);
+        for (int m = 0; m < 5; ++m)
+            smoothMonGain[static_cast<size_t>(m)].setCurrentAndTargetValue(m == clampedMon ? 1.0f : 0.0f);
+    }
+    else
+    {
+        smoothFix.setTargetValue(targetFix);
+        smoothMix.setTargetValue(targetMix);
+        smoothTrim.setTargetValue(targetTrim);
+        smoothPower.setTargetValue(targetPower);
+        smoothMsBlend.setTargetValue(targetMs);
+        for (int m = 0; m < 5; ++m)
+            smoothMonGain[static_cast<size_t>(m)].setTargetValue(m == clampedMon ? 1.0f : 0.0f);
     }
 
+    const float msStartVal = smoothMsBlend.getCurrentValue();
+    const bool msNeedsRotate = (msStartVal > 1.0e-4f) || (targetMs > 1.0e-4f);
+    if (!msNeedsRotate)
     {
+        smoothMsBlend.skip(numSamples);
+        for (int i = 0; i < numSamples; ++i)
+        {
+            fixedScratch.setSample(0, i, wetScratch.getSample(0, i));
+            fixedScratch.setSample(1, i, wetScratch.getSample(1, i));
+        }
         juce::AudioBuffer<float> convView(fixedScratch.getArrayOfWritePointers(), 2, numSamples);
         convolver.process(convView);
     }
-
-    if (useMs)
+    else
     {
+        // Snapshot per-sample rotation angle across chunk so inverse matches exact forward rotation
+        const float msStart = smoothMsBlend.getCurrentValue();
+        const bool isRamping = smoothMsBlend.isSmoothing();
         for (int i = 0; i < numSamples; ++i)
         {
-            const float m = fixedScratch.getSample(0, i);
-            const float s = fixedScratch.getSample(1, i);
-            fixedScratch.setSample(0, i, 0.70710678f * (m + s));
-            fixedScratch.setSample(1, i, 0.70710678f * (m - s));
+            const float blend = smoothMsBlend.getNextValue();
+            const float wL = wetScratch.getSample(0, i);
+            const float wR = wetScratch.getSample(1, i);
+            const float theta = blend * static_cast<float>(nbundle::dsp::kPi * 0.25);
+            const float c = std::cos(theta);
+            const float s = std::sin(theta);
+            fixedScratch.setSample(0, i,  c * wL + s * wR);
+            fixedScratch.setSample(1, i, -s * wL + c * wR);
+        }
+
+        {
+            juce::AudioBuffer<float> convView(fixedScratch.getArrayOfWritePointers(), 2, numSamples);
+            convolver.process(convView);
+        }
+
+        const float msEnd = smoothMsBlend.getCurrentValue();
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const float blend = isRamping
+                ? (msStart + (msEnd - msStart) * (static_cast<float>(i + 1) / static_cast<float>(numSamples)))
+                : msEnd;
+            const float u = fixedScratch.getSample(0, i);
+            const float v = fixedScratch.getSample(1, i);
+            const float theta = blend * static_cast<float>(nbundle::dsp::kPi * 0.25);
+            const float c = std::cos(theta);
+            const float s = std::sin(theta);
+            fixedScratch.setSample(0, i, c * u - s * v);
+            fixedScratch.setSample(1, i, s * u + c * v);
         }
     }
 
-    // 4) Combine Dry / Raw / Fixed
-    smoothFix.setTargetValue(phaseFixOn ? 1.0f : 0.0f);
-    smoothMix.setTargetValue(std::clamp(mixPct * 0.01f, 0.0f, 1.0f));
-    smoothTrim.setTargetValue(static_cast<float>(nbundle::dsp::dbToLin(trimDb)));
-    smoothPower.setTargetValue(powerOn ? 1.0f : 0.0f);
+    // 4) Combine Dry / Raw / Fixed with click-free monitor mode crossfades
+    bool monSmoothing = false;
+    for (const auto& sm : smoothMonGain)
+        if (sm.isSmoothing())
+            monSmoothing = true;
 
     float pkOutL = 0.0f, pkOutR = 0.0f;
     for (int i = 0; i < numSamples; ++i)
@@ -906,28 +969,49 @@ void PhaseEngine::processChunk(juce::AudioBuffer<float>& buffer,
 
         float outL = 0.0f;
         float outR = 0.0f;
-        switch (monMode)
+        if (!monSmoothing)
         {
-            case 1: // RAW CHAIN
-                outL = rL * trim;
-                outR = rR * trim;
-                break;
-            case 2: // DRY (PDC)
-                outL = dL;
-                outR = dR;
-                break;
-            case 3: // SUM (DRY + FIXED)
-                outL = 0.5f * (dL + procL * trim);
-                outR = 0.5f * (dR + procR * trim);
-                break;
-            case 4: // DELTA
-                outL = (xL - rL) * trim;
-                outR = (xR - rR) * trim;
-                break;
-            default: // FIXED
-                outL = (dL * (1.0f - mix) + procL * mix) * trim;
-                outR = (dR * (1.0f - mix) + procR * mix) * trim;
-                break;
+            switch (clampedMon)
+            {
+                case 1: // RAW CHAIN
+                    outL = rL * trim;
+                    outR = rR * trim;
+                    break;
+                case 2: // DRY (PDC)
+                    outL = dL;
+                    outR = dR;
+                    break;
+                case 3: // SUM (DRY + FIXED)
+                    outL = 0.5f * (dL + procL * trim);
+                    outR = 0.5f * (dR + procR * trim);
+                    break;
+                case 4: // DELTA
+                    outL = (xL - rL) * trim;
+                    outR = (xR - rR) * trim;
+                    break;
+                default: // FIXED
+                    outL = (dL * (1.0f - mix) + procL * mix) * trim;
+                    outR = (dR * (1.0f - mix) + procR * mix) * trim;
+                    break;
+            }
+        }
+        else
+        {
+            const float g0 = smoothMonGain[0].getNextValue();
+            const float g1 = smoothMonGain[1].getNextValue();
+            const float g2 = smoothMonGain[2].getNextValue();
+            const float g3 = smoothMonGain[3].getNextValue();
+            const float g4 = smoothMonGain[4].getNextValue();
+            outL = g0 * ((dL * (1.0f - mix) + procL * mix) * trim)
+                 + g1 * (rL * trim)
+                 + g2 * dL
+                 + g3 * (0.5f * (dL + procL * trim))
+                 + g4 * ((xL - rL) * trim);
+            outR = g0 * ((dR * (1.0f - mix) + procR * mix) * trim)
+                 + g1 * (rR * trim)
+                 + g2 * dR
+                 + g3 * (0.5f * (dR + procR * trim))
+                 + g4 * ((xR - rR) * trim);
         }
 
         outL = dL + pwr * (outL - dL);
@@ -1832,6 +1916,133 @@ DisplayCurves PhaseEngine::getDisplayCurves() const
 {
     const juce::SpinLock::ScopedLockType dl(displayLock);
     return displayCurves;
+}
+
+//==============================================================================
+// Calibration State Serialization (preserves calibrated & locked FIR across DAW reload)
+//==============================================================================
+std::unique_ptr<juce::XmlElement> PhaseEngine::saveCalibrationToXml() const
+{
+    std::lock_guard<std::mutex> lock(workerMutex);
+    if (!hasValidMeasurement)
+        return nullptr;
+
+    auto xml = std::make_unique<juce::XmlElement>("PHASE_CALIBRATION");
+    xml->setAttribute("version", 1);
+    xml->setAttribute("hasCalibrated", true);
+    xml->setAttribute("fromSweep", measurementFromSweep);
+    xml->setAttribute("extraLatency", measuredExtraLatency);
+    xml->setAttribute("polInv0", measuredPolInv[0]);
+    xml->setAttribute("polInv1", measuredPolInv[1]);
+    xml->setAttribute("sampleRate", sr);
+
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        const auto c = static_cast<size_t>(ch);
+        const juce::String suffix(ch);
+        std::vector<float> hInterleaved(static_cast<size_t>(kMeasBins * 2), 0.0f);
+        for (int k = 0; k < kMeasBins; ++k)
+        {
+            hInterleaved[static_cast<size_t>(k * 2)]     = measuredH[c][static_cast<size_t>(k)].real();
+            hInterleaved[static_cast<size_t>(k * 2 + 1)] = measuredH[c][static_cast<size_t>(k)].imag();
+        }
+        xml->setAttribute("hB64_" + suffix,
+                          juce::Base64::toBase64(hInterleaved.data(), hInterleaved.size() * sizeof(float)));
+        xml->setAttribute("cohB64_" + suffix,
+                          juce::Base64::toBase64(measuredCoh[c].data(), measuredCoh[c].size() * sizeof(float)));
+        xml->setAttribute("impB64_" + suffix,
+                          juce::Base64::toBase64(measuredImpulse[c].data(), measuredImpulse[c].size() * sizeof(float)));
+    }
+    return xml;
+}
+
+bool PhaseEngine::loadCalibrationFromXml(const juce::XmlElement& xml,
+                                         juce::AudioProcessorValueTreeState& apvts)
+{
+    if (!xml.getBoolAttribute("hasCalibrated", false))
+        return false;
+
+    std::array<std::vector<std::complex<float>>, 2> decH;
+    std::array<std::vector<float>, 2> decCoh;
+    std::array<std::vector<float>, 2> decImp;
+
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        const auto c = static_cast<size_t>(ch);
+        const juce::String suffix(ch);
+
+        juce::MemoryOutputStream mosH, mosCoh, mosImp;
+        const auto hB64   = xml.getStringAttribute("hB64_" + suffix);
+        const auto cohB64 = xml.getStringAttribute("cohB64_" + suffix);
+        const auto impB64 = xml.getStringAttribute("impB64_" + suffix);
+        if (hB64.isEmpty() || cohB64.isEmpty())
+            return false;
+
+        if (!juce::Base64::convertFromBase64(mosH, hB64)
+            || mosH.getDataSize() != static_cast<size_t>(kMeasBins * 2) * sizeof(float))
+            return false;
+        if (!juce::Base64::convertFromBase64(mosCoh, cohB64)
+            || mosCoh.getDataSize() != static_cast<size_t>(kMeasBins) * sizeof(float))
+            return false;
+
+        std::vector<float> hInterleaved(static_cast<size_t>(kMeasBins * 2));
+        std::memcpy(hInterleaved.data(), mosH.getData(), hInterleaved.size() * sizeof(float));
+        decH[c].resize(static_cast<size_t>(kMeasBins));
+        for (int k = 0; k < kMeasBins; ++k)
+        {
+            const float re = hInterleaved[static_cast<size_t>(k * 2)];
+            const float im = hInterleaved[static_cast<size_t>(k * 2 + 1)];
+            if (!std::isfinite(re) || !std::isfinite(im))
+                return false;
+            decH[c][static_cast<size_t>(k)] = { re, im };
+        }
+
+        decCoh[c].resize(static_cast<size_t>(kMeasBins));
+        std::memcpy(decCoh[c].data(), mosCoh.getData(), decCoh[c].size() * sizeof(float));
+        for (float v : decCoh[c])
+            if (!std::isfinite(v))
+                return false;
+
+        decImp[c].assign(static_cast<size_t>(kMeasFftSize), 0.0f);
+        if (impB64.isNotEmpty()
+            && juce::Base64::convertFromBase64(mosImp, impB64)
+            && mosImp.getDataSize() == decImp[c].size() * sizeof(float))
+        {
+            std::memcpy(decImp[c].data(), mosImp.getData(), decImp[c].size() * sizeof(float));
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(workerMutex);
+    measuredH = std::move(decH);
+    measuredCoh = std::move(decCoh);
+    measuredImpulse = std::move(decImp);
+    measuredPolInv[0] = xml.getBoolAttribute("polInv0", false);
+    measuredPolInv[1] = xml.getBoolAttribute("polInv1", false);
+    measuredExtraLatency = std::max(0, xml.getIntAttribute("extraLatency", 0));
+    measurementFromSweep = xml.getBoolAttribute("fromSweep", true);
+    hasValidMeasurement = true;
+
+    FirParamsSnapshot cfg;
+    cfg.amount       = std::clamp(nbundle::dsp::loadFloat(apvts, params::kAmount, 100.0f) * 0.01f, 0.0f, 1.0f);
+    cfg.transparency = std::clamp(nbundle::dsp::loadFloat(apvts, params::kTransparency, 60.0f) * 0.01f, 0.0f, 1.0f);
+    cfg.lowLimitHz   = std::clamp(nbundle::dsp::loadFloat(apvts, params::kLowLimitHz, 40.0f), 20.0f, 250.0f);
+    cfg.highLimitHz  = std::clamp(nbundle::dsp::loadFloat(apvts, params::kHighLimitHz, 20000.0f), 1000.0f, 20000.0f);
+    cfg.coherenceMin = std::clamp(nbundle::dsp::loadFloat(apvts, params::kCoherenceMin, 60.0f) * 0.01f, 0.2f, 0.95f);
+    cfg.quality      = std::clamp(nbundle::dsp::loadInt(apvts, params::kQuality, 1), 0, params::kQualityCount - 1);
+    cfg.channelMode  = std::clamp(nbundle::dsp::loadInt(apvts, params::kChannelMode, 0), 0, params::kChannelModeCount - 1);
+    cfg.autoPolarity = nbundle::dsp::loadBool(apvts, params::kAutoPolarity, true);
+    cfg.autoLearn    = nbundle::dsp::loadBool(apvts, params::kAutoLearn, true);
+    cfg.lockCurve    = nbundle::dsp::loadBool(apvts, params::kLockCurve, false);
+    cfg.sampleRate   = std::max(8000.0, atomSampleRate.load(std::memory_order_relaxed));
+
+    atomExtraLat.store(measuredExtraLatency, std::memory_order_relaxed);
+    atomPolInv.store(measuredPolInv[0] || measuredPolInv[1], std::memory_order_relaxed);
+    atomHasMeas.store(true, std::memory_order_relaxed);
+    atomUsedSweep.store(measurementFromSweep, std::memory_order_relaxed);
+    atomDrift.store(false, std::memory_order_relaxed);
+
+    rebuildCorrectionFirAndDisplay(cfg, measurementFromSweep, true);
+    return true;
 }
 
 } // namespace NPhase

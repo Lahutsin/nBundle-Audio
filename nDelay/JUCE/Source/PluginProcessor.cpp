@@ -14,16 +14,42 @@ NDelayAudioProcessor::NDelayAudioProcessor()
         setCurrentProgram(0);
 }
 
+NDelayAudioProcessor::~NDelayAudioProcessor()
+{
+    cancelPendingUpdate();
+}
+
+void NDelayAudioProcessor::handleAsyncUpdate()
+{
+    if (midiPitchPending.exchange(false, std::memory_order_acq_rel))
+    {
+        const float st = midiPitchSt.load(std::memory_order_relaxed);
+        nbundle::dsp::setParamPlain(apvts, NDelay::params::loopPitch, st);
+        dsp.clearMidiPitchOverride();
+    }
+
+    const int toggles = midiFreezeToggleCount.exchange(0, std::memory_order_acq_rel);
+    if ((toggles & 1) != 0)
+    {
+        const bool cur = nbundle::dsp::loadBool(apvts, NDelay::params::freeze, false);
+        nbundle::dsp::setParamPlain(apvts, NDelay::params::freeze, cur ? 0.0f : 1.0f);
+    }
+    if (toggles > 0)
+        dsp.clearMidiFreezeOverride();
+}
+
 void NDelayAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
-    activeSampleRate = sampleRate;
+    activeSampleRate = std::max(8000.0, sampleRate);
+    preparedBlockSize = std::max(64, samplesPerBlock);
     juce::dsp::ProcessSpec spec {
-        sampleRate,
-        static_cast<juce::uint32>(std::max(64, samplesPerBlock)),
+        activeSampleRate,
+        static_cast<juce::uint32>(preparedBlockSize),
         2
     };
     dsp.prepare(spec);
-    safetyGuard.prepare(sampleRate);
+    safetyGuard.prepare(activeSampleRate);
+    scScratch.setSize(2, preparedBlockSize, false, true, true);
     setLatencySamples(0);
 }
 
@@ -38,10 +64,10 @@ bool NDelayAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) co
     const auto mainIn  = layouts.getMainInputChannelSet();
     const auto mainOut = layouts.getMainOutputChannelSet();
 
-    if (mainIn != mainOut)
+    if (mainOut != juce::AudioChannelSet::mono() && mainOut != juce::AudioChannelSet::stereo())
         return false;
 
-    if (mainIn != juce::AudioChannelSet::mono() && mainIn != juce::AudioChannelSet::stereo())
+    if (mainIn != mainOut && mainIn != juce::AudioChannelSet::mono())
         return false;
 
     if (layouts.inputBuses.size() > 1)
@@ -60,9 +86,10 @@ void NDelayAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
 {
     juce::ScopedNoDenormals noDenormals;
 
-    // MIDI performance control:
+    // Lock-free MIDI performance control (zero APVTS writes on audio thread!):
     // - Notes C2..C4 (48..72): pitch loop/pad chromatically around C3 (60) and trigger pad
-    // - Sustain Pedal CC64: footswitch toggle for FREEZE
+    // - Sustain Pedal CC64 / Note 37: footswitch toggle for FREEZE
+    bool needAsyncSync = false;
     for (const auto metadata : midiMessages)
     {
         const auto msg = metadata.getMessage();
@@ -72,8 +99,11 @@ void NDelayAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
             if (note >= 48 && note <= 72)
             {
                 const float st = static_cast<float>(note - 60);
-                nbundle::dsp::setParamPlain(apvts, NDelay::params::loopPitch, st);
+                midiPitchSt.store(st, std::memory_order_relaxed);
+                midiPitchPending.store(true, std::memory_order_release);
+                dsp.setMidiPitchOverride(st);
                 dsp.triggerPad();
+                needAsyncSync = true;
             }
             else if (note == 36)
             {
@@ -81,8 +111,9 @@ void NDelayAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
             }
             else if (note == 37)
             {
-                const bool cur = nbundle::dsp::loadBool(apvts, NDelay::params::freeze, false);
-                nbundle::dsp::setParamPlain(apvts, NDelay::params::freeze, cur ? 0.0f : 1.0f);
+                midiFreezeToggleCount.fetch_add(1, std::memory_order_acq_rel);
+                dsp.toggleMidiFreezeOverride();
+                needAsyncSync = true;
             }
         }
         else if (msg.isController() && msg.getControllerNumber() == 64)
@@ -90,12 +121,15 @@ void NDelayAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
             const bool down = (msg.getControllerValue() >= 64);
             if (down && !lastFootswitchDown)
             {
-                const bool cur = nbundle::dsp::loadBool(apvts, NDelay::params::freeze, false);
-                nbundle::dsp::setParamPlain(apvts, NDelay::params::freeze, cur ? 0.0f : 1.0f);
+                midiFreezeToggleCount.fetch_add(1, std::memory_order_acq_rel);
+                dsp.toggleMidiFreezeOverride();
+                needAsyncSync = true;
             }
             lastFootswitchDown = down;
         }
     }
+    if (needAsyncSync && juce::MessageManager::getInstanceWithoutCreating() != nullptr)
+        triggerAsyncUpdate();
 
     NDelay::TransportInfo transport;
     if (auto* ph = getPlayHead())
@@ -110,21 +144,65 @@ void NDelayAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
         }
     }
 
-    auto mainBuf = getBusBuffer(buffer, true, 0);
-    const juce::AudioBuffer<float>* scPtr = nullptr;
-    juce::AudioBuffer<float> scBuf;
-    if (getBusCount(true) > 1)
-    {
-        if (const auto* scBus = getBus(true, 1); scBus != nullptr && scBus->isEnabled())
-        {
-            scBuf = getBusBuffer(buffer, true, 1);
-            if (scBuf.getNumChannels() > 0 && scBuf.getNumSamples() == mainBuf.getNumSamples())
-                scPtr = &scBuf;
-        }
-    }
+    const int numSamples = buffer.getNumSamples();
+    if (numSamples <= 0)
+        return;
 
-    dsp.process(mainBuf, apvts, transport.bpm, scPtr, &transport);
-    safetyGuard.process(mainBuf);
+    auto mainIn  = getBusBuffer(buffer, true, 0);
+    auto mainOut = getBusBuffer(buffer, false, 0);
+    const int outCh = mainOut.getNumChannels();
+    if (outCh <= 0)
+        return;
+
+    const bool hasExtSc = (getBusCount(true) > 1)
+                       && (getBus(true, 1) != nullptr)
+                       && getBus(true, 1)->isEnabled();
+    const juce::AudioBuffer<float> scBusBuf = hasExtSc
+        ? getBusBuffer(buffer, true, 1)
+        : juce::AudioBuffer<float>();
+    const bool validScBus = hasExtSc && scBusBuf.getNumChannels() > 0 && scBusBuf.getNumSamples() == numSamples;
+    const int scCh = validScBus ? scBusBuf.getNumChannels() : 0;
+
+    const bool monoToStereo = (mainIn.getNumChannels() == 1 && outCh >= 2);
+    const int maxChunk = std::max(64, std::min(preparedBlockSize, scScratch.getNumSamples()));
+
+    int offset = 0;
+    while (offset < numSamples)
+    {
+        const int chunk = std::min(maxChunk, numSamples - offset);
+
+        const juce::AudioBuffer<float>* scPtr = nullptr;
+        juce::AudioBuffer<float> scView;
+        if (validScBus)
+        {
+            scScratch.copyFrom(0, 0, scBusBuf, 0, offset, chunk);
+            scScratch.copyFrom(1, 0, scBusBuf, scCh > 1 ? 1 : 0, offset, chunk);
+            float* scPtrs[2] = { scScratch.getWritePointer(0), scScratch.getWritePointer(1) };
+            scView.setDataToReferTo(scPtrs, 2, chunk);
+            scPtr = &scView;
+        }
+
+        if (monoToStereo)
+        {
+            const float* src = mainIn.getReadPointer(0, offset);
+            float* dstL = mainOut.getWritePointer(0, offset);
+            float* dstR = mainOut.getWritePointer(1, offset);
+            if (dstL != src)
+                std::copy(src, src + chunk, dstL);
+            std::copy(src, src + chunk, dstR);
+        }
+
+        float* outPtrs[2] = {
+            mainOut.getWritePointer(0, offset),
+            outCh > 1 ? mainOut.getWritePointer(1, offset) : nullptr
+        };
+        juce::AudioBuffer<float> chunkView(outPtrs, std::min(outCh, 2), chunk);
+
+        dsp.process(chunkView, apvts, transport.bpm, scPtr, &transport);
+        safetyGuard.process(chunkView);
+
+        offset += chunk;
+    }
 }
 
 bool NDelayAudioProcessor::saveLoopToWav(const juce::File& file, bool trimmedOnly)

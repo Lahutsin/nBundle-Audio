@@ -8,6 +8,7 @@ NFilterAudioProcessor::NFilterAudioProcessor()
                          .withInput("Sidechain", juce::AudioChannelSet::stereo(), false)),
       apvts(*this, &undoManager, "PARAMETERS", NFilter::params::createParameterLayout())
 {
+    dsp.bindParameters(apvts);
     NFilter::presets::applyPreset(apvts, 0, false);
     slotAState = apvts.copyState();
     slotBState = apvts.copyState();
@@ -72,18 +73,27 @@ void NFilterAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce:
         }
     }
 
-    auto mainBuf = getBusBuffer(buffer, true, 0);
+    auto mainInBus  = getBusBuffer(buffer, true, 0);
+    auto mainOutBus = getBusBuffer(buffer, false, 0);
+    const int numSamples = mainOutBus.getNumSamples();
+    if (mainInBus.getNumChannels() == 1 && mainOutBus.getNumChannels() >= 2 && numSamples > 0)
+    {
+        if (mainOutBus.getWritePointer(0) != mainInBus.getReadPointer(0))
+            mainOutBus.copyFrom(0, 0, mainInBus, 0, 0, numSamples);
+        mainOutBus.copyFrom(1, 0, mainInBus, 0, 0, numSamples);
+    }
+
     juce::AudioBuffer<float> scBuf;
     const juce::AudioBuffer<float>* scPtr = nullptr;
     if (auto* scBus = getBus(true, 1); scBus != nullptr && scBus->isEnabled())
     {
         scBuf = getBusBuffer(buffer, true, 1);
-        if (scBuf.getNumChannels() > 0 && scBuf.getNumSamples() == mainBuf.getNumSamples())
+        if (scBuf.getNumChannels() > 0 && scBuf.getNumSamples() == numSamples)
             scPtr = &scBuf;
     }
 
-    dsp.process(mainBuf, scPtr, midiMessages, apvts, transport);
-    safetyGuard.process(mainBuf);
+    dsp.process(mainOutBus, scPtr, midiMessages, apvts, transport);
+    safetyGuard.process(mainOutBus);
     latencyReporter.report(dsp.getLatencySamples());
 }
 

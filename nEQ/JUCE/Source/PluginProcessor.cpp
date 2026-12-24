@@ -10,6 +10,7 @@ NEQAudioProcessor::NEQAudioProcessor()
 {
     slotAState = apvts.copyState();
     slotBState = apvts.copyState();
+    dsp.bindParameters(apvts);
     latencyReporter.reportImmediate(0);
 }
 
@@ -76,7 +77,7 @@ void NEQAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
         }
     }
 
-    dsp.process(mainBuffer, apvts, sidechainPtr);
+    dsp.process(mainBuffer, apvts, sidechainPtr, isNonRealtime());
     safetyGuard.process(mainBuffer);
 
     latencyReporter.report(dsp.getLatencySamples());
@@ -108,7 +109,7 @@ void NEQAudioProcessor::setCurrentProgram(int index)
 const juce::String NEQAudioProcessor::getProgramName(int index)
 {
     if (index >= 0 && index < getNumPrograms())
-        return NEQ::presets::kFactoryPresets[static_cast<size_t>(index)].name;
+        return juce::String::fromUTF8(NEQ::presets::kFactoryPresets[static_cast<size_t>(index)].name);
     return {};
 }
 
@@ -117,7 +118,7 @@ juce::String NEQAudioProcessor::getCurrentPresetName() const
     if (customPresetName.isNotEmpty())
         return customPresetName;
     if (currentPresetIndex >= 0 && currentPresetIndex < static_cast<int>(NEQ::presets::kFactoryPresets.size()))
-        return NEQ::presets::kFactoryPresets[static_cast<size_t>(currentPresetIndex)].name;
+        return juce::String::fromUTF8(NEQ::presets::kFactoryPresets[static_cast<size_t>(currentPresetIndex)].name);
     return "Init Mastering Clean";
 }
 

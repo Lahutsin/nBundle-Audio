@@ -16,8 +16,10 @@ public:
     enum class WaveImportState { idle, building, ready, failed };
 
     explicit SynthEngine (juce::AudioProcessorValueTreeState& state);
+    ~SynthEngine();
 
     void prepare (double sampleRate, int maxBlockSize, int requestedRenderWorkers = -1);
+    void reset() noexcept;
     int getRenderWorkerCount() const noexcept { return renderPool.getNumWorkers(); }
     void setAudioWorkgroup (const juce::AudioWorkgroup& workgroup) { renderPool.setWorkgroup (workgroup); }
     static constexpr int kControlGrid = 16;          // host samples: controller event resolution
@@ -116,6 +118,8 @@ public:
     };
 
 private:
+    void processChunk (juce::AudioBuffer<float>& mix, juce::AudioBuffer<float>* upperOut, juce::AudioBuffer<float>* lowerOut,
+                       const juce::MidiBuffer& midi, double hostBpm);
     void beginBlockState() noexcept;
     void renderSegmentsWithArp (int hostStart, int hostNum) noexcept;
     void renderSegmentsCombined (int hostStart, int hostNum) noexcept;
@@ -180,6 +184,8 @@ private:
     std::atomic<bool> midiStateRefresh { false };
 
     juce::AudioBuffer<float> upperBuffer, lowerBuffer;
+    juce::MidiBuffer chunkMidiScratch;
+    int preparedMaxBlockSize { 0 };
     OutputLimiter limiter;
     std::atomic<float> outputPeakL { 0.0f }, outputPeakR { 0.0f };
     std::atomic<bool> limiterEngaged { false };
@@ -194,9 +200,10 @@ private:
     static constexpr uint32_t kMidiParameterQueueSize = 512;
     std::array<MidiParameterChange, kMidiParameterQueueSize> midiParameterQueue {};
     std::atomic<uint32_t> midiParameterWrite { 0 }, midiParameterRead { 0 }, droppedMidiParameterChanges { 0 };
-    juce::ThreadPool waveImportPool { 1 };
     std::atomic<WaveImportState> waveImportState { WaveImportState::idle };
     mutable std::mutex waveImportMutex;
     juce::String waveImportError;
+    // Declared LAST so waveImportPool stops & joins before waveImportState/Mutex/Error are destroyed!
+    juce::ThreadPool waveImportPool { 1 };
 };
 } // namespace nsynth

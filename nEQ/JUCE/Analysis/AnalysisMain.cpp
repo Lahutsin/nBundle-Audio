@@ -77,7 +77,7 @@ double measureSineGainDb(NEQ::Processor& dsp, juce::AudioProcessorValueTreeState
                 inPow += static_cast<double>(s) * static_cast<double>(s);
         }
 
-        dsp.process(buf, state);
+        dsp.process(buf, state, nullptr, true);
 
         for (int i = 0; i < blockSize; ++i)
         {
@@ -126,7 +126,7 @@ ToneMetrics measureDcAndLevel(NEQ::Processor& dsp, juce::AudioProcessorValueTree
             buf.setSample(1, i, s);
             phase += inc;
         }
-        dsp.process(buf, state);
+        dsp.process(buf, state, nullptr, true);
         for (int i = 0; i < blockSize; ++i)
         {
             if (offset + i >= settleSamples)
@@ -545,6 +545,47 @@ int main(int argc, char* argv[])
         const bool ok = (std::abs(midSignalGain - 6.0) < 0.35) && (std::abs(sideSignalGain) < 0.25);
         std::cout << "[Per-Band M Placement] MidGain=" << midSignalGain << " dB, SideGain=" << sideSignalGain
                   << " dB -> " << (ok ? "PASS" : "FAIL") << "\n";
+        if (!ok) ++failures;
+    }
+
+    // 11. Async Real-Time Linear-Phase HIGH Non-Blocking Kernel Sweep Test
+    {
+        DummyAudioProcessor host;
+        NEQ::Processor dsp;
+        setParam(host.apvts, NEQ::params::phaseMode, static_cast<float>(NEQ::params::phaseLinear));
+        setParam(host.apvts, NEQ::params::linPhaseRes, static_cast<float>(NEQ::params::linResHigh));
+        setParam(host.apvts, "lmfGain", 6.0f);
+        setParam(host.apvts, "lmfFreq", 500.0f);
+
+        constexpr int blockSize = 256;
+        juce::dsp::ProcessSpec spec { 48000.0, blockSize, 2 };
+        dsp.prepare(spec);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        double maxBlockMs = 0.0;
+        bool allFinite = true;
+
+        for (int blk = 0; blk < 120; ++blk)
+        {
+            // Continuously tweak frequency every block to stress background worker
+            setParam(host.apvts, "lmfFreq", 400.0f + static_cast<float>(blk) * 8.0f);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float s = 0.25f * std::sin(0.08f * static_cast<float>(blk * blockSize + i));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            dsp.process(buf, host.apvts, nullptr, false); // real-time async mode!
+            const auto t1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            if (ms > maxBlockMs) maxBlockMs = ms;
+            for (int i = 0; i < blockSize; ++i)
+                if (!std::isfinite(buf.getSample(0, i)) || !std::isfinite(buf.getSample(1, i)))
+                    allFinite = false;
+        }
+        const bool ok = allFinite && (maxBlockMs < 3.0);
+        std::cout << "[Async LIN HIGH Sweep] MaxBlock=" << maxBlockMs << " ms, Finite="
+                  << (allFinite ? "YES" : "NO") << " -> " << (ok ? "PASS" : "FAIL") << "\n";
         if (!ok) ++failures;
     }
 

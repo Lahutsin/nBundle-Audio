@@ -37,134 +37,9 @@ float getParamPlain(juce::AudioProcessorValueTreeState& state, const char* id, f
 } // namespace
 
 // ============================================================================
-// Obsidian & Champagne Gold LookAndFeel
+// Obsidian & Champagne Gold LookAndFeel (Rebased onto shared nbundle::LookAndFeel)
 // ============================================================================
-NStripLookAndFeel::NStripLookAndFeel()
-{
-    setColour(juce::ResizableWindow::backgroundColourId, kBgObsidian);
-    setColour(juce::TextButton::buttonColourId, kCtrlBg);
-    setColour(juce::TextButton::buttonOnColourId, kGold);
-    setColour(juce::TextButton::textColourOffId, kTextMain);
-    setColour(juce::TextButton::textColourOnId, kBgObsidian);
-    setColour(juce::PopupMenu::backgroundColourId, juce::Colour(0xff141820));
-    setColour(juce::PopupMenu::textColourId, kTextMain);
-    setColour(juce::PopupMenu::highlightedBackgroundColourId, kGold.withAlpha(0.25f));
-    setColour(juce::PopupMenu::highlightedTextColourId, kGold);
-}
-
-void NStripLookAndFeel::drawRotarySlider(juce::Graphics& g, int x, int y, int width, int height,
-                                         float sliderPos, float rotaryStartAngle, float rotaryEndAngle,
-                                         juce::Slider& slider)
-{
-    const auto bounds = juce::Rectangle<float>(static_cast<float>(x), static_cast<float>(y),
-                                               static_cast<float>(width), static_cast<float>(height)).reduced(2.0f);
-    const float radius = std::min(bounds.getWidth(), bounds.getHeight()) * 0.5f;
-    const auto centre = bounds.getCentre();
-    const float arcRadius = radius - 2.0f;
-    const float angle = rotaryStartAngle + sliderPos * (rotaryEndAngle - rotaryStartAngle);
-
-    const auto accentHex = slider.getProperties().getWithDefault("accent", "eab354").toString();
-    const auto accent = juce::Colour::fromString("ff" + accentHex);
-    const bool bipolar = static_cast<bool>(slider.getProperties().getWithDefault("bipolar", false));
-
-    // Background track arc
-    juce::Path bgArc;
-    bgArc.addCentredArc(centre.x, centre.y, arcRadius, arcRadius, 0.0f, rotaryStartAngle, rotaryEndAngle, true);
-    g.setColour(juce::Colour(0xff232936));
-    g.strokePath(bgArc, juce::PathStrokeType(2.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-
-    // Active value arc
-    juce::Path valArc;
-    const float startA = bipolar ? (0.5f * (rotaryStartAngle + rotaryEndAngle)) : rotaryStartAngle;
-    if (std::abs(angle - startA) > 0.01f)
-    {
-        valArc.addCentredArc(centre.x, centre.y, arcRadius, arcRadius, 0.0f,
-                             std::min(startA, angle), std::max(startA, angle), true);
-        g.setColour(accent);
-        g.strokePath(valArc, juce::PathStrokeType(2.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-    }
-
-    // Metallic dark knob body
-    const float knobR = std::max(8.0f, radius - 6.0f);
-    juce::ColourGradient bodyGrad(juce::Colour(0xff2a303d), centre.x, centre.y - knobR,
-                                  juce::Colour(0xff13171f), centre.x, centre.y + knobR, false);
-    g.setGradientFill(bodyGrad);
-    g.fillEllipse(centre.x - knobR, centre.y - knobR, knobR * 2.0f, knobR * 2.0f);
-
-    g.setColour(juce::Colour(0xff3a4252).withAlpha(0.75f));
-    g.drawEllipse(centre.x - knobR, centre.y - knobR, knobR * 2.0f, knobR * 2.0f, 1.0f);
-
-    // Crisp pointer line
-    juce::Path pointer;
-    const float pLen = knobR * 0.62f;
-    pointer.startNewSubPath(0.0f, -knobR * 0.20f);
-    pointer.lineTo(0.0f, -knobR + 2.2f);
-    g.setColour(kTextMain);
-    g.strokePath(pointer, juce::PathStrokeType(2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded),
-                 juce::AffineTransform::rotation(angle).translated(centre.x, centre.y));
-    (void) pLen;
-}
-
-void NStripLookAndFeel::drawButtonBackground(juce::Graphics& g, juce::Button& button,
-                                             const juce::Colour&, bool isHighlighted, bool isDown)
-{
-    const auto bounds = button.getLocalBounds().toFloat().reduced(0.5f);
-    const bool isOn = button.getToggleState();
-
-    const auto accentHex = button.getProperties().getWithDefault("accent", "eab354").toString();
-    const auto accent = juce::Colour::fromString("ff" + accentHex);
-    const bool solidOn = static_cast<bool>(button.getProperties().getWithDefault("solidOn", false));
-
-    juce::Colour fill = kCtrlBg;
-    juce::Colour border = kCardBorder;
-
-    if (isOn)
-    {
-        fill = solidOn ? accent : accent.withAlpha(0.18f);
-        border = accent;
-    }
-    else if (isDown)
-    {
-        fill = juce::Colour(0xff252b38);
-    }
-    else if (isHighlighted)
-    {
-        fill = juce::Colour(0xff202633);
-        border = juce::Colour(0xff3b4456);
-    }
-
-    g.setColour(fill);
-    g.fillRoundedRectangle(bounds, 4.0f);
-    g.setColour(border);
-    g.drawRoundedRectangle(bounds, 4.0f, 1.0f);
-}
-
-void NStripLookAndFeel::drawToggleButton(juce::Graphics& g, juce::ToggleButton& button,
-                                         bool isHighlighted, bool isDown)
-{
-    drawButtonBackground(g, button, kCtrlBg, isHighlighted, isDown);
-
-    const bool isOn = button.getToggleState();
-    const auto accentHex = button.getProperties().getWithDefault("accent", "eab354").toString();
-    const auto accent = juce::Colour::fromString("ff" + accentHex);
-    const bool solidOn = static_cast<bool>(button.getProperties().getWithDefault("solidOn", false));
-
-    if (button.getProperties().contains("powerIcon"))
-    {
-        const auto c = button.getLocalBounds().toFloat().getCentre();
-        const float r = 6.5f;
-        juce::Path arc;
-        arc.addCentredArc(c.x, c.y, r, r, 0.0f, 0.55f, juce::MathConstants<float>::twoPi - 0.55f, true);
-        g.setColour(isOn ? kBgObsidian : kTextMuted);
-        g.strokePath(arc, juce::PathStrokeType(2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        g.drawLine(c.x, c.y - r - 1.5f, c.x, c.y - 1.0f, 2.0f);
-        return;
-    }
-
-    g.setFont(juce::FontOptions(10.5f, juce::Font::bold));
-    g.setColour(isOn ? (solidOn ? kBgObsidian : accent) : kTextMuted);
-    g.drawText(button.getButtonText(), button.getLocalBounds(), juce::Justification::centred, false);
-}
+NStripLookAndFeel::NStripLookAndFeel() = default;
 
 // ============================================================================
 // Interactive OLED Display (EQ+RTA / Preamp Transfer / Dynamics History)
@@ -544,12 +419,29 @@ void StripOledDisplay::mouseDown(const juce::MouseEvent& e)
     if (viewMode != viewEqRta) return;
     const auto plot = getPlotArea();
     draggedBand = hitTestBand(e.position, plot);
+    dragGestureActive = false;
+
     if (draggedBand >= 0 && e.mods.isRightButtonDown())
     {
         static constexpr std::array<const char*, 4> enIds { NStrip::params::lfEnable, NStrip::params::lmfEnable, NStrip::params::hmfEnable, NStrip::params::hfEnable };
-        const bool cur = getParamPlain(processor.getState(), enIds[draggedBand], 1.0f) > 0.5f;
-        setParamNormalized(processor.getState(), enIds[draggedBand], cur ? 0.0f : 1.0f);
+        if (auto* p = processor.getState().getParameter(enIds[draggedBand]))
+        {
+            const bool cur = p->getValue() > 0.5f;
+            p->beginChangeGesture();
+            p->setValueNotifyingHost(cur ? 0.0f : 1.0f);
+            p->endChangeGesture();
+        }
         draggedBand = -1;
+        return;
+    }
+
+    if (draggedBand >= 0)
+    {
+        static constexpr std::array<const char*, 4> fIds { NStrip::params::lfFreq, NStrip::params::lmfFreq, NStrip::params::hmfFreq, NStrip::params::hfFreq };
+        static constexpr std::array<const char*, 4> gIds { NStrip::params::lfGain, NStrip::params::lmfGain, NStrip::params::hmfGain, NStrip::params::hfGain };
+        if (auto* pf = processor.getState().getParameter(fIds[draggedBand])) pf->beginChangeGesture();
+        if (auto* pg = processor.getState().getParameter(gIds[draggedBand])) pg->beginChangeGesture();
+        dragGestureActive = true;
     }
 }
 
@@ -561,11 +453,26 @@ void StripOledDisplay::mouseDrag(const juce::MouseEvent& e)
     static constexpr std::array<const char*, 4> gIds { NStrip::params::lfGain, NStrip::params::lmfGain, NStrip::params::hmfGain, NStrip::params::hfGain };
 
     setParamNormalized(processor.getState(), fIds[draggedBand], xToFreq(e.position.x, plot));
-    setParamNormalized(processor.getState(), gIds[draggedBand], yToDb(e.position.y, plot));
+
+    // Account for EQ Scale so dragged handle tracks cursor accurately at any eqScale != 100%
+    const float eqScale = getParamPlain(processor.getState(), NStrip::params::eqScale, 100.0f) * 0.01f;
+    if (std::abs(eqScale) > 0.02f)
+    {
+        const float rawGain = std::clamp(yToDb(e.position.y, plot) / eqScale, -18.0f, 18.0f);
+        setParamNormalized(processor.getState(), gIds[draggedBand], rawGain);
+    }
 }
 
 void StripOledDisplay::mouseUp(const juce::MouseEvent&)
 {
+    if (dragGestureActive && draggedBand >= 0)
+    {
+        static constexpr std::array<const char*, 4> fIds { NStrip::params::lfFreq, NStrip::params::lmfFreq, NStrip::params::hmfFreq, NStrip::params::hfFreq };
+        static constexpr std::array<const char*, 4> gIds { NStrip::params::lfGain, NStrip::params::lmfGain, NStrip::params::hmfGain, NStrip::params::hfGain };
+        if (auto* pf = processor.getState().getParameter(fIds[draggedBand])) pf->endChangeGesture();
+        if (auto* pg = processor.getState().getParameter(gIds[draggedBand])) pg->endChangeGesture();
+    }
+    dragGestureActive = false;
     draggedBand = -1;
 }
 
@@ -576,7 +483,12 @@ void StripOledDisplay::mouseDoubleClick(const juce::MouseEvent& e)
     if (b >= 0)
     {
         static constexpr std::array<const char*, 4> gIds { NStrip::params::lfGain, NStrip::params::lmfGain, NStrip::params::hmfGain, NStrip::params::hfGain };
-        setParamNormalized(processor.getState(), gIds[b], 0.0f);
+        if (auto* pg = processor.getState().getParameter(gIds[b]))
+        {
+            pg->beginChangeGesture();
+            pg->setValueNotifyingHost(pg->convertTo0to1(0.0f));
+            pg->endChangeGesture();
+        }
     }
 }
 
@@ -587,8 +499,13 @@ void StripOledDisplay::mouseWheelMove(const juce::MouseEvent& e, const juce::Mou
     if (b == 1 || b == 2)
     {
         const char* qId = (b == 1) ? NStrip::params::lmfQ : NStrip::params::hmfQ;
-        const float cur = getParamPlain(processor.getState(), qId, 1.0f);
-        setParamNormalized(processor.getState(), qId, std::clamp(cur + wheel.deltaY * 1.2f, 0.4f, 4.0f));
+        if (auto* pq = processor.getState().getParameter(qId))
+        {
+            const float cur = getParamPlain(processor.getState(), qId, 1.0f);
+            pq->beginChangeGesture();
+            pq->setValueNotifyingHost(pq->convertTo0to1(std::clamp(cur + wheel.deltaY * 1.2f, 0.4f, 4.0f)));
+            pq->endChangeGesture();
+        }
     }
 }
 
@@ -1001,11 +918,12 @@ NStripAudioProcessorEditor::~NStripAudioProcessorEditor()
 
 void NStripAudioProcessorEditor::configureRotary(juce::Slider& s, const juce::String& accentHex, bool bipolar, double defaultVal)
 {
-    s.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
-    s.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-    s.setDoubleClickReturnValue(true, defaultVal);
-    s.getProperties().set("accent", accentHex);
-    s.getProperties().set("bipolar", bipolar);
+    nbundle::configureRotary(s, accentHex, bipolar, defaultVal);
+    s.onValueChange = [this, &s]
+    {
+        const auto r = s.getBounds();
+        repaint(r.getX() - 18, r.getY() - 16, r.getWidth() + 36, r.getHeight() + 34);
+    };
 }
 
 void NStripAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
@@ -1014,6 +932,7 @@ void NStripAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
     scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
     const float sc = kUiScales[static_cast<size_t>(scaleIndex)];
     setScaleFactor(sc);
+    setSize(kBaseWidth, kBaseHeight);
     if (persist)
         nbundle::saveUiScale("nStrip", sc);
 }
@@ -1031,20 +950,23 @@ void NStripAudioProcessorEditor::savePresetDialog()
     auto dir = getUserPresetDir();
     dir.createDirectory();
     fileChooser = std::make_unique<juce::FileChooser>("Save nStrip Preset", dir, "*.nstrippreset");
+    juce::Component::SafePointer<NStripAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-                             [this](const juce::FileChooser& fc)
+                             [safeThis](const juce::FileChooser& fc)
                              {
+                                 if (safeThis == nullptr)
+                                     return;
                                  auto f = fc.getResult();
                                  if (f != juce::File())
                                  {
                                      if (!f.hasFileExtension(".nstrippreset"))
                                          f = f.withFileExtension(".nstrippreset");
-                                     if (processor.savePresetToFile(f))
+                                     if (safeThis->processor.savePresetToFile(f))
                                      {
-                                         currentUserPresetPath = f.getFullPathName();
-                                         if (presetBrowser)
-                                             presetBrowser->refresh();
-                                         updatePresetDisplay();
+                                         safeThis->currentUserPresetPath = f.getFullPathName();
+                                         if (safeThis->presetBrowser)
+                                             safeThis->presetBrowser->refresh();
+                                         safeThis->updatePresetDisplay();
                                      }
                                  }
                              });
@@ -1129,7 +1051,28 @@ void NStripAudioProcessorEditor::timerCallback()
     oledDisplay->updateData(currentMeters);
     meterBridge.setMeters(currentMeters);
     refreshControlStates();
-    repaint();
+
+    // Repaint only dirty meter sub-regions instead of full-editor 30 Hz repaint
+    if (std::abs(currentMeters.preampSatPct - lastPaintedMeters.preampSatPct) > 0.25f)
+        repaint(preampCard.withTrimmedTop(preampCard.getHeight() - 42));
+
+    if (std::abs(currentMeters.gateGrDb - lastPaintedMeters.gateGrDb) > 0.05f)
+    {
+        const int colW = gateCard.getWidth() / 4;
+        repaint(gateCard.getX() + 3 * colW, gateCard.getY() + 105, colW, 75);
+    }
+
+    for (int b = 0; b < 4; ++b)
+    {
+        const size_t bi = static_cast<size_t>(b);
+        if (std::abs(currentMeters.eqDynGainDb[bi] - lastPaintedMeters.eqDynGainDb[bi]) > 0.05f)
+        {
+            const auto& card = eqBandCards[bi];
+            repaint(card.getX() + 8, card.getY() + 122, card.getWidth() - 16, 20);
+        }
+    }
+
+    lastPaintedMeters = currentMeters;
 }
 
 void NStripAudioProcessorEditor::resized()

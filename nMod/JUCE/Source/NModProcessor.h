@@ -52,6 +52,7 @@ public:
 
     void prepare(const juce::dsp::ProcessSpec& spec);
     void reset() noexcept;
+    void bindParameters(juce::AudioProcessorValueTreeState& state) noexcept;
 
     void process(juce::AudioBuffer<float>& buffer,
                  juce::AudioProcessorValueTreeState& state,
@@ -98,11 +99,11 @@ private:
             writeIdx = (writeIdx + 1) & mask;
         }
 
-        // 4-point cubic Hermite interpolation
+        // 4-point cubic Hermite interpolation (exact delaySamples after push())
         inline double read(double delaySamples) const noexcept
         {
-            const double d = std::clamp(delaySamples, 1.0, static_cast<double>(mask - 3));
-            const double readPos = static_cast<double>(writeIdx) - d;
+            const double d = std::clamp(delaySamples, 2.0, static_cast<double>(mask - 3));
+            const double readPos = static_cast<double>(writeIdx - 1) - d;
             const int i1 = static_cast<int>(std::floor(readPos));
             const double frac = readPos - static_cast<double>(i1);
 
@@ -147,6 +148,7 @@ private:
     std::array<std::array<Allpass1, 12>, 2> phaserStages;
     std::array<std::array<std::array<Allpass1, 12>, kBarberpoleVoices>, 2> barberStages;
     std::array<std::array<double, kBarberpoleVoices>, 2> barberFbState {{ { 0.0, 0.0, 0.0, 0.0 }, { 0.0, 0.0, 0.0, 0.0 } }};
+    std::array<std::array<double, kBarberpoleVoices>, 2> barberPrevU   {{ { -1.0, -1.0, -1.0, -1.0 }, { -1.0, -1.0, -1.0, -1.0 } }};
     std::array<double, 2> phaserFbState { 0.0, 0.0 };
     std::array<double, 2> delayFbState  { 0.0, 0.0 };
 
@@ -156,6 +158,7 @@ private:
     std::array<nbundle::dsp::Biquad64, 2> bbdPreEmph;
     std::array<nbundle::dsp::Biquad64, 2> bbdDeEmph;
     std::array<double, 2> bbdCompEnv { 0.0, 0.0 };
+    std::array<double, 2> bbdExpEnv  { 0.0, 0.0 };
     std::array<nbundle::dsp::AdaaTanh, 2> warmthSat;
     std::array<nbundle::dsp::AdaaTanh, 2> fbSat;
     std::array<nbundle::dsp::DcBlocker, 2> dcBlock;
@@ -182,6 +185,14 @@ private:
     juce::SmoothedValue<double, juce::ValueSmoothingTypes::Linear> smMix;
     juce::SmoothedValue<double, juce::ValueSmoothingTypes::Linear> smOutGain;
     juce::SmoothedValue<double, juce::ValueSmoothingTypes::Linear> smBypass;
+    juce::SmoothedValue<double, juce::ValueSmoothingTypes::Linear> smTzfPolarity;
+
+    // Cached APVTS atomic parameter pointers (zero string lookup on the audio thread)
+    const juce::AudioProcessorValueTreeState* boundState { nullptr };
+    nbundle::dsp::CachedParam pPower, pMode, pSync, pRate, pSyncDiv, pDepth, pFeedback;
+    nbundle::dsp::CachedParam pEnvMod, pEnvInvert, pExtSc, pTzf, pBarberpole, pVoices;
+    nbundle::dsp::CachedParam pLfoShape, pCenterFreq, pHarmonicTrem, pSpread, pWarmth;
+    nbundle::dsp::CachedParam pHpf, pWidth, pMix, pOutput;
 
     double lastCrossoverHz { -1.0 };
     double lastWarmth      { -1.0 };

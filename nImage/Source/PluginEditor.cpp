@@ -737,18 +737,21 @@ void NImageAudioProcessorEditor::savePresetDialog()
     auto dir = getUserPresetDir();
     dir.createDirectory();
     fileChooser = std::make_unique<juce::FileChooser>("Save nImage Preset", dir, "*.xml");
+    juce::Component::SafePointer<NImageAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-                             [this](const juce::FileChooser& fc)
+                             [safeThis](const juce::FileChooser& fc)
                              {
+                                 if (safeThis == nullptr)
+                                     return;
                                  auto f = fc.getResult();
                                  if (f != juce::File{})
                                  {
                                      auto target = f.hasFileExtension(".xml") ? f : f.withFileExtension(".xml");
-                                     if (processor.savePresetToFile(target))
+                                     if (safeThis->processor.savePresetToFile(target))
                                      {
-                                         currentUserPresetPath = target.getFullPathName();
-                                         updatePresetDisplay();
-                                         if (presetBrowser) presetBrowser->refresh();
+                                         safeThis->currentUserPresetPath = target.getFullPathName();
+                                         safeThis->updatePresetDisplay();
+                                         if (safeThis->presetBrowser) safeThis->presetBrowser->refresh();
                                      }
                                  }
                              });

@@ -50,6 +50,15 @@ private:
     std::array<float, NVerb::Processor::kHistorySize> tailHistory {};
     std::array<float, NVerb::Processor::kHistorySize> duckHistory {};
 
+    mutable NVerb::Processor::TailResponseModel cachedResponseModel;
+    mutable float cachedHpfHz { -1.0f };
+    mutable float cachedLpfHz { -1.0f };
+    mutable float cachedLowShelfDb { -999.0f };
+    mutable float cachedHighShelfDb { -999.0f };
+    mutable float cachedDampHz { -1.0f };
+    mutable float cachedSr { -1.0f };
+    void ensureResponseModelCurrent() const noexcept;
+
     EqHandle hoverHandle { kHandleNone };
     EqHandle activeHandle { kHandleNone };
     juce::RangedAudioParameter* activeParam { nullptr };
@@ -98,9 +107,11 @@ private:
 
     NVerbAudioProcessor& processor;
     nbundle::LookAndFeel lookAndFeel;
+    juce::TooltipWindow tooltipWindow { this, 500 };
     int scaleIndex { 1 }; // 0=75%, 1=100%, 2=125%, 3=150%
     NVerb::MeterSnapshot currentMeters {};
     std::unique_ptr<juce::FileChooser> fileChooser;
+    uint64_t lastReadoutHash { 0 };
 
     // Header Bar
     juce::ToggleButton powerBtn;

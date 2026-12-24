@@ -75,14 +75,15 @@ double Processor::evalTransferCurve(int modelIdx, double x, double drive01, doub
             const double norm = std::max(0.40, std::tanh(pre));
             return x * (1.0 - d) + (shaped / norm) * d;
         }
-        case 3: // PENTODE: aggressive steeper knee, odd-harmonic crunch
+        case 3: // PENTODE: aggressive pushed tube (tanh -> atan cascade matching processShaper)
         {
             const double pre = 1.0 + d * 8.5;
             const double biasOff = b * 0.35 * d;
             const double tb = std::tanh(biasOff);
-            const double u = x * pre;
-            const double y = (std::tanh(u + 0.22 * u * u * u / (1.0 + u * u) + biasOff) - tb) / std::max(0.5, std::tanh(pre));
-            return x * (1.0 - d) + y * d;
+            const double sat = (std::tanh(x * pre + biasOff) - tb) / std::max(0.50, std::tanh(pre));
+            constexpr double invHalfPi = 2.0 / nbundle::dsp::kPi;
+            const double bite = std::atan(sat * (1.0 + 1.2 * d)) * invHalfPi;
+            return x * (1.0 - d) + (0.60 * sat + 0.40 * bite) * d;
         }
         case 4: // XFMR: iron-core transformer dense saturation
         {
@@ -120,6 +121,9 @@ double Processor::processShaper(BandShaper& sh, int modelIdx, double x, double d
     sh.sagEnv  += ((absX > sh.sagEnv) ? sh.sagAtt : sh.sagRel) * (absX - sh.sagEnv);
     sh.fastEnv += sh.fastCoeff * (absX - sh.fastEnv);
     sh.slowEnv += sh.slowCoeff * (absX - sh.slowEnv);
+
+    const double xDry1 = sh.dryDelay.process(x);
+    const double xDry2 = sh.dryDelay2.process(xDry1);
 
     const double d = std::clamp(drive01, 0.0, 1.0);
     const double b = std::clamp(biasNorm, -1.0, 1.0);
@@ -171,11 +175,11 @@ double Processor::processShaper(BandShaper& sh, int modelIdx, double x, double d
             const double biasOff = effBias * 0.42 * effDrive;
             const double xEmph = sh.tapePreEmph.process(x);
 
-            // Unconditionally stable 64-bit magnetic flux & hysteresis remanence loop
+            // Unconditionally stable 64-bit magnetic flux & ADAA1 hysteresis remanence loop
             const double xClamped = std::clamp(x, -4.0, 4.0);
             sh.fluxState += sh.fluxCoeff * (xClamped - sh.fluxState);
             const double hystField = xEmph * pre + (0.24 * effDrive) * sh.hystState + (0.14 * effDrive * pre) * sh.fluxState;
-            const double hystTarget = std::tanh(std::clamp(hystField, -12.0, 12.0));
+            const double hystTarget = sh.hystShaper.process(std::clamp(hystField, -12.0, 12.0));
             sh.hystState += sh.hystCoeff * (hystTarget - sh.hystState);
 
             const double coreIn = xEmph * pre + (0.22 * effDrive) * sh.hystState + (0.12 * effDrive * pre) * sh.fluxState;
@@ -191,10 +195,10 @@ double Processor::processShaper(BandShaper& sh, int modelIdx, double x, double d
 
             const double eraseBlend = std::clamp(0.45 + 0.40 * effDrive * std::min(1.0, fluxMag + 0.35), 0.0, 0.88);
             const double tapeWet = sh.tapeHeadBump.process(eraseBlend * sh.hfEraseState + (1.0 - eraseBlend) * satDeEmph);
-            y = sh.dcBlock.process(x * (1.0 - effDrive) + (tapeWet * sagGain) * effDrive);
+            y = sh.dcBlock.process(xDry1 * (1.0 - effDrive) + (tapeWet * sagGain) * effDrive);
             break;
         }
-        case 1: // TAPE 30: CCIR/AES pre/de-emphasis + mastering magnetic hysteresis + gentle HF self-erasure + 72 Hz head bump
+        case 1: // TAPE 30: CCIR/AES pre/de-emphasis + ADAA1 mastering magnetic hysteresis + gentle HF self-erasure + 72 Hz head bump
         {
             sh.updateTapeFilters(1, safeSr);
             const double pre = 1.0 + effDrive * 3.0;
@@ -204,7 +208,7 @@ double Processor::processShaper(BandShaper& sh, int modelIdx, double x, double d
             const double xClamped = std::clamp(x, -4.0, 4.0);
             sh.fluxState += sh.fluxCoeff * (xClamped - sh.fluxState);
             const double hystField = xEmph * pre + (0.15 * effDrive) * sh.hystState + (0.08 * effDrive * pre) * sh.fluxState;
-            const double hystTarget = std::tanh(std::clamp(hystField, -12.0, 12.0));
+            const double hystTarget = sh.hystShaper.process(std::clamp(hystField, -12.0, 12.0));
             sh.hystState += sh.hystCoeff * (hystTarget - sh.hystState);
 
             const double coreIn = xEmph * pre + (0.14 * effDrive) * sh.hystState + (0.07 * effDrive * pre) * sh.fluxState;
@@ -219,37 +223,37 @@ double Processor::processShaper(BandShaper& sh, int modelIdx, double x, double d
 
             const double eraseBlend = std::clamp(0.25 + 0.40 * effDrive * std::min(1.0, fluxMag + 0.20), 0.0, 0.70);
             const double tapeWet = sh.tapeHeadBump.process(eraseBlend * sh.hfEraseState + (1.0 - eraseBlend) * satDeEmph);
-            y = sh.dcBlock.process(x * (1.0 - effDrive) + (tapeWet * sagGain) * effDrive);
+            y = sh.dcBlock.process(xDry1 * (1.0 - effDrive) + (tapeWet * sagGain) * effDrive);
             break;
         }
-        case 2: // TRIODE: smooth C-infinity asymmetric class-A tube warmth (no u=0 kink)
+        case 2: // TRIODE: ADAA1 smooth C-infinity asymmetric class-A tube warmth
         {
             const double pre = 1.0 + effDrive * 5.2;
             const double asym = (0.28 + effBias * 0.45) * effDrive;
             const double u = x * pre;
-            const double v = u + 0.11 * (std::sqrt(u * u + 0.25) - 0.5);
+            const double v = u + 0.11 * sh.triodeWarp.process(u);
             const double sat = sh.tanhShaper.process(v, asym) / std::max(0.40, std::tanh(pre));
-            y = sh.dcBlock.process(x * (1.0 - effDrive) + (sat * sagGain) * effDrive);
+            y = sh.dcBlock.process(xDry1 * (1.0 - effDrive) + (sat * sagGain) * effDrive);
             break;
         }
-        case 3: // PENTODE: aggressive pushed tube with strong odd harmonics
+        case 3: // PENTODE: aggressive pushed tube with strong odd harmonics (0.5-sample aligned cascade)
         {
             const double pre = 1.0 + effDrive * 8.5;
             const double biasOff = effBias * 0.35 * effDrive;
             const double sat = sh.tanhShaper.process(x * pre, biasOff) / std::max(0.50, std::tanh(pre));
-            // Add subtle extra 3rd-order bite via soft clip cascade
+            const double satAligned = sh.cascadeDelay.process(sat);
             const double bite = sh.atanShaper.process(sat * (1.0 + 1.2 * effDrive), 0.0);
-            y = sh.dcBlock.process(x * (1.0 - effDrive) + ((0.60 * sat + 0.40 * bite) * sagGain) * effDrive);
+            y = sh.dcBlock.process(xDry2 * (1.0 - effDrive) + ((0.60 * satAligned + 0.40 * bite) * sagGain) * effDrive);
             break;
         }
-        case 4: // XFMR: iron-core transformer with magnetic hysteresis + LF core flux + eddy-current HF self-erasure
+        case 4: // XFMR: iron-core transformer with ADAA1 magnetic hysteresis + LF core flux + eddy-current HF self-erasure
         {
             sh.updateTapeFilters(4, safeSr);
             const double xClamped = std::clamp(x, -4.0, 4.0);
             sh.fluxState += sh.fluxCoeff * (xClamped - sh.fluxState);
             const double pre = 1.0 + effDrive * 5.8;
             const double hystField = (x + 0.35 * effDrive * sh.fluxState) * pre + (0.28 * effDrive) * sh.hystState;
-            const double hystTarget = std::tanh(std::clamp(hystField, -12.0, 12.0));
+            const double hystTarget = sh.hystShaper.process(std::clamp(hystField, -12.0, 12.0));
             sh.hystState += sh.hystCoeff * (hystTarget - sh.hystState);
 
             const double fluxDriven = (x + 0.35 * effDrive * sh.fluxState) * pre + (0.26 * effDrive) * sh.hystState;
@@ -266,28 +270,71 @@ double Processor::processShaper(BandShaper& sh, int modelIdx, double x, double d
 
             const double eraseBlend = std::clamp(0.30 + 0.45 * effDrive * std::min(1.0, fluxMag + 0.20), 0.0, 0.80);
             const double xfmrWet = eraseBlend * sh.hfEraseState + (1.0 - eraseBlend) * sat;
-            y = sh.dcBlock.process(x * (1.0 - effDrive) + (xfmrWet * sagGain) * effDrive);
+            y = sh.dcBlock.process(xDry1 * (1.0 - effDrive) + (xfmrWet * sagGain) * effDrive);
             break;
         }
-        case 5: // SOFT CLIP: ADAA1 atan soft clipper
+        case 5: // SOFT CLIP: ADAA1 atan soft clipper with 0.5-sample Thiran dry alignment
         {
             const double pre = 1.0 + effDrive * 6.5;
             const double biasOff = effBias * 0.30 * effDrive;
             const double sat = sh.atanShaper.process(x * pre, biasOff);
-            y = sh.dcBlock.process(x * (1.0 - effDrive) + (sat * sagGain) * effDrive);
+            y = sh.dcBlock.process(xDry1 * (1.0 - effDrive) + (sat * sagGain) * effDrive);
             break;
         }
-        case 6: // HARD CLIP: ADAA1 anti-aliased hard clipper
+        case 6: // HARD CLIP: ADAA1 anti-aliased hard clipper with 0.5-sample Thiran dry alignment
         default:
         {
             const double pre = 1.0 + effDrive * 7.5;
             const double biasOff = effBias * 0.25 * effDrive;
             const double sat = sh.hardClipShaper.process(x * pre, biasOff);
-            y = sh.dcBlock.process(x * (1.0 - effDrive) + (sat * sagGain) * effDrive);
+            y = sh.dcBlock.process(xDry1 * (1.0 - effDrive) + (sat * sagGain) * effDrive);
             break;
         }
     }
     return y;
+}
+
+void Processor::bindParameters(juce::AudioProcessorValueTreeState& state) noexcept
+{
+    boundState = &state;
+    cachedParams.power.bind(state, params::power, 1.0f);
+    cachedParams.model.bind(state, params::model, 0.0f);
+    cachedParams.multiband.bind(state, params::multiband, 1.0f);
+    cachedParams.lowXover.bind(state, params::lowXover, 220.0f);
+    cachedParams.highXover.bind(state, params::highXover, 3200.0f);
+
+    cachedParams.lowDrive.bind(state, params::lowDrive, 32.0f);
+    cachedParams.lowLevel.bind(state, params::lowLevel, 0.0f);
+    cachedParams.lowSolo.bind(state, params::lowSolo, 0.0f);
+    cachedParams.lowBypass.bind(state, params::lowBypass, 0.0f);
+    cachedParams.lowModel.bind(state, params::lowModel, 0.0f);
+
+    cachedParams.midDrive.bind(state, params::midDrive, 38.0f);
+    cachedParams.midLevel.bind(state, params::midLevel, 0.0f);
+    cachedParams.midSolo.bind(state, params::midSolo, 0.0f);
+    cachedParams.midBypass.bind(state, params::midBypass, 0.0f);
+    cachedParams.midModel.bind(state, params::midModel, 0.0f);
+
+    cachedParams.highDrive.bind(state, params::highDrive, 25.0f);
+    cachedParams.highLevel.bind(state, params::highLevel, 0.0f);
+    cachedParams.highSolo.bind(state, params::highSolo, 0.0f);
+    cachedParams.highBypass.bind(state, params::highBypass, 0.0f);
+    cachedParams.highModel.bind(state, params::highModel, 0.0f);
+
+    cachedParams.bias.bind(state, params::bias, 12.0f);
+    cachedParams.sag.bind(state, params::sag, 0.0f);
+    cachedParams.envDrive.bind(state, params::envDrive, 0.0f);
+    cachedParams.wowFlutter.bind(state, params::wowFlutter, 8.0f);
+    cachedParams.tone.bind(state, params::tone, 0.0f);
+    cachedParams.msBalance.bind(state, params::msBalance, 0.0f);
+    cachedParams.preHpf.bind(state, params::preHpf, 20.0f);
+    cachedParams.postLpf.bind(state, params::postLpf, 20000.0f);
+
+    cachedParams.oversampling.bind(state, params::oversampling, 1.0f);
+    cachedParams.autoGain.bind(state, params::autoGain, 1.0f);
+    cachedParams.delta.bind(state, params::delta, 0.0f);
+    cachedParams.mix.bind(state, params::mix, 100.0f);
+    cachedParams.output.bind(state, params::output, 0.0f);
 }
 
 void Processor::prepare(const juce::dsp::ProcessSpec& spec)
@@ -295,20 +342,22 @@ void Processor::prepare(const juce::dsp::ProcessSpec& spec)
     baseSampleRate = std::max(8000.0, spec.sampleRate);
     maxBlockSize = std::max(64, static_cast<int>(spec.maximumBlockSize));
 
+    // 4 channels: ch 0,1 = wet L/R, ch 2,3 = dry phase-matched L/R
     os2x = std::make_unique<juce::dsp::Oversampling<float>>(
-        2, 1, juce::dsp::Oversampling<float>::filterHalfBandFIREquiripple, true, false);
+        4, 1, juce::dsp::Oversampling<float>::filterHalfBandFIREquiripple, true, false);
     os4x = std::make_unique<juce::dsp::Oversampling<float>>(
-        2, 2, juce::dsp::Oversampling<float>::filterHalfBandFIREquiripple, true, false);
+        4, 2, juce::dsp::Oversampling<float>::filterHalfBandFIREquiripple, true, false);
 
     os2x->initProcessing(static_cast<size_t>(maxBlockSize));
     os4x->initProcessing(static_cast<size_t>(maxBlockSize));
+    osWorkBuf.setSize(4, maxBlockSize, false, true, true);
 
     for (auto& buf : wowBuffer)
         buf.assign(kWowBufSize, 0.0);
     for (auto& buf : dryDelayBuf)
         buf.assign(kDryDelaySize, 0.0f);
 
-    dryAlignedBuffer.setSize(2, maxBlockSize);
+    dryAlignedBuffer.setSize(2, maxBlockSize, false, true, true);
 
     for (auto& kw : kWeightIn)  kw.prepare(baseSampleRate);
     for (auto& kw : kWeightWet) kw.prepare(baseSampleRate);
@@ -339,10 +388,14 @@ void Processor::updateOversampledState(int osIdx)
     for (int ch = 0; ch < 2; ++ch)
     {
         crossovers[static_cast<size_t>(ch)].reset();
+        msCrossovers[static_cast<size_t>(ch)].reset();
         dryApLow[static_cast<size_t>(ch)].reset();
         dryApHigh[static_cast<size_t>(ch)].reset();
         for (int b = 0; b < 3; ++b)
+        {
             shapers[static_cast<size_t>(ch)][static_cast<size_t>(b)].prepare(activeOsSampleRate);
+            msShapers[static_cast<size_t>(ch)][static_cast<size_t>(b)].prepare(activeOsSampleRate);
+        }
     }
 
     cachedLowXover = -1.0;
@@ -357,12 +410,16 @@ void Processor::reset()
     for (int ch = 0; ch < 2; ++ch)
     {
         crossovers[static_cast<size_t>(ch)].reset();
+        msCrossovers[static_cast<size_t>(ch)].reset();
         dryApLow[static_cast<size_t>(ch)].reset();
         dryApHigh[static_cast<size_t>(ch)].reset();
         preHpfFilter[static_cast<size_t>(ch)].reset();
         postLpfFilter[static_cast<size_t>(ch)].reset();
         for (int b = 0; b < 3; ++b)
+        {
             shapers[static_cast<size_t>(ch)][static_cast<size_t>(b)].reset();
+            msShapers[static_cast<size_t>(ch)][static_cast<size_t>(b)].reset();
+        }
         std::fill(wowBuffer[static_cast<size_t>(ch)].begin(), wowBuffer[static_cast<size_t>(ch)].end(), 0.0);
         std::fill(dryDelayBuf[static_cast<size_t>(ch)].begin(), dryDelayBuf[static_cast<size_t>(ch)].end(), 0.0f);
         toneLowShelf[static_cast<size_t>(ch)].reset();
@@ -379,6 +436,7 @@ void Processor::reset()
     cachedPostLpfHz = -1.0;
     smoothedSag = 0.0;
     smoothedEnvDrive = 0.0;
+    smoothedMsBal = 0.0;
     autoInEnergy = 1.0e-6;
     autoWetEnergy = 1.0e-6;
     smoothedAutoGain = 1.0;
@@ -402,66 +460,100 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
 {
     using namespace nbundle::dsp;
 
-    const int numSamples = buffer.getNumSamples();
+    const int totalSamples = buffer.getNumSamples();
     const int numChannels = std::min(2, buffer.getNumChannels());
-    if (numSamples <= 0 || numChannels <= 0)
+    if (totalSamples <= 0 || numChannels <= 0)
         return;
 
-    if (dryAlignedBuffer.getNumSamples() < numSamples)
-        dryAlignedBuffer.setSize(2, numSamples, false, false, true);
+    if (boundState != &state)
+        bindParameters(state);
 
-    const bool powerOn   = loadBool(state, params::power, true);
-    const int modelIdx   = std::clamp(loadInt(state, params::model, 0), 0, params::kModelCount - 1);
-    const bool mbOn      = loadBool(state, params::multiband, true);
-    const double lowXo   = static_cast<double>(loadFloat(state, params::lowXover, 220.0f));
-    const double highXo  = static_cast<double>(loadFloat(state, params::highXover, 3200.0f));
+    const bool powerOn   = cachedParams.power.loadBool();
+    const int modelIdx   = std::clamp(cachedParams.model.loadInt(), 0, params::kModelCount - 1);
+    const bool mbOn      = cachedParams.multiband.loadBool();
+    const double lowXo   = static_cast<double>(cachedParams.lowXover.load());
+    const double highXo  = static_cast<double>(cachedParams.highXover.load());
 
     const std::array<double, 3> targetDrive {
-        static_cast<double>(loadFloat(state, params::lowDrive, 32.0f)) * 0.01,
-        static_cast<double>(loadFloat(state, params::midDrive, 38.0f)) * 0.01,
-        static_cast<double>(loadFloat(state, params::highDrive, 25.0f)) * 0.01
+        static_cast<double>(cachedParams.lowDrive.load()) * 0.01,
+        static_cast<double>(cachedParams.midDrive.load()) * 0.01,
+        static_cast<double>(cachedParams.highDrive.load()) * 0.01
     };
     const std::array<double, 3> targetBandGain {
-        dbToLin(static_cast<double>(loadFloat(state, params::lowLevel, 0.0f))),
-        dbToLin(static_cast<double>(loadFloat(state, params::midLevel, 0.0f))),
-        dbToLin(static_cast<double>(loadFloat(state, params::highLevel, 0.0f)))
+        dbToLin(static_cast<double>(cachedParams.lowLevel.load())),
+        dbToLin(static_cast<double>(cachedParams.midLevel.load())),
+        dbToLin(static_cast<double>(cachedParams.highLevel.load()))
     };
     const std::array<bool, 3> bandSolo {
-        loadBool(state, params::lowSolo, false),
-        loadBool(state, params::midSolo, false),
-        loadBool(state, params::highSolo, false)
+        cachedParams.lowSolo.loadBool(),
+        cachedParams.midSolo.loadBool(),
+        cachedParams.highSolo.loadBool()
     };
     const std::array<bool, 3> bandBypass {
-        loadBool(state, params::lowBypass, false),
-        loadBool(state, params::midBypass, false),
-        loadBool(state, params::highBypass, false)
+        cachedParams.lowBypass.loadBool(),
+        cachedParams.midBypass.loadBool(),
+        cachedParams.highBypass.loadBool()
     };
     const std::array<int, 3> bandModelIdx {
-        resolveBandModel(loadInt(state, params::lowModel, 0), modelIdx),
-        resolveBandModel(loadInt(state, params::midModel, 0), modelIdx),
-        resolveBandModel(loadInt(state, params::highModel, 0), modelIdx)
+        resolveBandModel(cachedParams.lowModel.loadInt(), modelIdx),
+        resolveBandModel(cachedParams.midModel.loadInt(), modelIdx),
+        resolveBandModel(cachedParams.highModel.loadInt(), modelIdx)
     };
     const bool anySolo = mbOn && (bandSolo[0] || bandSolo[1] || bandSolo[2]);
 
-    const double targetBias     = static_cast<double>(loadFloat(state, params::bias, 12.0f)) * 0.01;
-    const double targetSag      = static_cast<double>(loadFloat(state, params::sag, 0.0f)) * 0.01;
-    const double targetEnvDrive = static_cast<double>(loadFloat(state, params::envDrive, 0.0f)) * 0.01;
-    const double wowPct     = static_cast<double>(loadFloat(state, params::wowFlutter, 8.0f)) * 0.01;
-    const double toneDb     = static_cast<double>(loadFloat(state, params::tone, 0.0f));
-    const double targetMs   = static_cast<double>(loadFloat(state, params::msBalance, 0.0f)) * 0.01;
-    const double preHpfHz   = static_cast<double>(loadFloat(state, params::preHpf, 20.0f));
-    const double postLpfHz  = static_cast<double>(loadFloat(state, params::postLpf, 20000.0f));
+    const double targetBias     = static_cast<double>(cachedParams.bias.load()) * 0.01;
+    const double targetSag      = static_cast<double>(cachedParams.sag.load()) * 0.01;
+    const double targetEnvDrive = static_cast<double>(cachedParams.envDrive.load()) * 0.01;
+    const double wowPct         = static_cast<double>(cachedParams.wowFlutter.load()) * 0.01;
+    const double toneDb         = static_cast<double>(cachedParams.tone.load());
+    const double targetMs       = static_cast<double>(cachedParams.msBalance.load()) * 0.01;
+    const double preHpfHz       = static_cast<double>(cachedParams.preHpf.load());
+    const double postLpfHz      = static_cast<double>(cachedParams.postLpf.load());
 
-    const int osIdx         = std::clamp(loadInt(state, params::oversampling, 1), 0, params::kOsCount - 1);
-    const bool autoGainOn   = loadBool(state, params::autoGain, true);
-    const bool deltaOn      = loadBool(state, params::delta, false);
-    const double targetMix  = static_cast<double>(loadFloat(state, params::mix, 100.0f)) * 0.01;
-    const double targetOut  = dbToLin(static_cast<double>(loadFloat(state, params::output, 0.0f)));
+    const int osIdx             = std::clamp(cachedParams.oversampling.loadInt(), 0, params::kOsCount - 1);
+    const bool autoGainOn       = cachedParams.autoGain.loadBool();
+    const bool deltaOn          = cachedParams.delta.loadBool();
+    const double targetMix      = static_cast<double>(cachedParams.mix.load()) * 0.01;
+    const double targetOut      = dbToLin(static_cast<double>(cachedParams.output.load()));
 
     updateOversampledState(osIdx);
+
+    const int chunkLimit = std::max(1, std::min({ maxBlockSize, dryAlignedBuffer.getNumSamples(), osWorkBuf.getNumSamples() }));
+    for (int offset = 0; offset < totalSamples; offset += chunkLimit)
+    {
+        const int chunkLen = std::min(chunkLimit, totalSamples - offset);
+        float* subPtrs[2] {
+            buffer.getWritePointer(0) + offset,
+            numChannels >= 2 ? (buffer.getWritePointer(1) + offset) : nullptr
+        };
+        juce::AudioBuffer<float> subBuffer(subPtrs, numChannels, chunkLen);
+        processChunk(subBuffer, powerOn, mbOn, lowXo, highXo,
+                     targetDrive, targetBandGain, bandSolo, bandBypass, bandModelIdx, anySolo,
+                     targetBias, targetSag, targetEnvDrive, wowPct, toneDb, targetMs,
+                     preHpfHz, postLpfHz, autoGainOn, deltaOn, targetMix, targetOut);
+    }
+}
+
+void Processor::processChunk(juce::AudioBuffer<float>& buffer,
+                             bool powerOn, bool mbOn, double lowXo, double highXo,
+                             const std::array<double, 3>& targetDrive,
+                             const std::array<double, 3>& targetBandGain,
+                             const std::array<bool, 3>& bandSolo,
+                             const std::array<bool, 3>& bandBypass,
+                             const std::array<int, 3>& bandModelIdx,
+                             bool anySolo,
+                             double targetBias, double targetSag, double targetEnvDrive,
+                             double wowPct, double toneDb, double targetMs,
+                             double preHpfHz, double postLpfHz,
+                             bool autoGainOn, bool deltaOn, double targetMix, double targetOut) noexcept
+{
+    using namespace nbundle::dsp;
+
+    const int numSamples = buffer.getNumSamples();
+    const int numChannels = std::min(2, buffer.getNumChannels());
     const int latSamples = currentLatencySamples.load(std::memory_order_relaxed);
 
-    // Measure input peaks and push into latency-aligned dry delay
+    // Measure input peaks, push into bypass dry delay, and stash raw dry into osWorkBuf ch 2,3
     float inPkL = 0.0f, inPkR = 0.0f;
     for (int i = 0; i < numSamples; ++i)
     {
@@ -469,6 +561,9 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         const float sR = (numChannels > 1) ? buffer.getSample(1, i) : sL;
         inPkL = std::max(inPkL, std::abs(sL));
         inPkR = std::max(inPkR, std::abs(sR));
+
+        osWorkBuf.setSample(2, i, sL);
+        osWorkBuf.setSample(3, i, sR);
 
         dryDelayBuf[0][static_cast<size_t>(dryDelayWritePos)] = sL;
         dryDelayBuf[1][static_cast<size_t>(dryDelayWritePos)] = sR;
@@ -482,7 +577,6 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
 
     if (!powerOn)
     {
-        // Latency-aligned transparent bypass
         for (int ch = 0; ch < numChannels; ++ch)
             buffer.copyFrom(ch, 0, dryAlignedBuffer, ch, 0, numSamples);
 
@@ -574,7 +668,16 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         wowWritePos = (wowWritePos + 1) & (kWowBufSize - 1);
     }
 
-    // Update crossovers & allpass-matched LR4 dry phase reference if frequencies changed
+    // Load wet signal into osWorkBuf ch 0,1 (ch 2,3 already hold raw dry)
+    for (int i = 0; i < numSamples; ++i)
+    {
+        const float wL = buffer.getSample(0, i);
+        const float wR = (numChannels > 1) ? buffer.getSample(1, i) : wL;
+        osWorkBuf.setSample(0, i, wL);
+        osWorkBuf.setSample(1, i, wR);
+    }
+
+    // Update crossovers & oversampled-rate TptSvf64 allpass dry reference if frequencies changed
     if (mbOn != cachedMbOn)
     {
         cachedMbOn = mbOn;
@@ -594,75 +697,60 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         for (int ch = 0; ch < 2; ++ch)
         {
             crossovers[static_cast<size_t>(ch)].setCrossovers(activeOsSampleRate, lowXo, highXo);
-            setAllpass2(dryApLow[static_cast<size_t>(ch)], baseSampleRate, f1);
-            setAllpass2(dryApHigh[static_cast<size_t>(ch)], baseSampleRate, f2);
+            msCrossovers[static_cast<size_t>(ch)].setCrossovers(activeOsSampleRate, lowXo, highXo);
+            dryApLow[static_cast<size_t>(ch)].setAllpass(activeOsSampleRate, f1, 0.70710678);
+            dryApHigh[static_cast<size_t>(ch)].setAllpass(activeOsSampleRate, f2, 0.70710678);
         }
     }
 
-    // 2. Oversampled Multiband Saturation Core (with true pre-shaper M/S matrix when active)
+    // 2. Oversampled Multiband Saturation Core + Oversampled Phase-Matched Dry Allpass
+    //    Smooth crossfade between dedicated L/R and M/S paths across msBalance == 0 (zero toggle click)
     std::array<double, 3> bandInSq { 0.0, 0.0, 0.0 };
     std::array<double, 3> bandDiffSq { 0.0, 0.0, 0.0 };
     int osSampleCount = 0;
-    const bool useMsMatrix = (numChannels > 1) && (std::abs(targetMs) > 1.0e-4 || std::abs(smoothedMsBal) > 1.0e-4);
 
-    auto processOversampledBlock = [&](juce::dsp::AudioBlock<float>& block)
+    auto processOversampledBlock = [&](juce::dsp::AudioBlock<float>& block) noexcept
     {
         const int osSamples = static_cast<int>(block.getNumSamples());
-        const int osChans = std::min(2, static_cast<int>(block.getNumChannels()));
         const double osSmooth = 1.0 - std::exp(-1.0 / (0.010 * activeOsSampleRate));
-        osSampleCount = osSamples * osChans;
+        osSampleCount = osSamples * numChannels;
+        double osMsBal = smoothedMsBal;
 
-        for (int i = 0; i < osSamples; ++i)
+        auto runPath = [&](std::array<nbundle::dsp::LinkwitzRiley3Band, 2>& xo,
+                           std::array<std::array<BandShaper, 3>, 2>& sh,
+                           const std::array<double, 2>& inPair,
+                           bool accumulateMeters) noexcept -> std::array<double, 2>
         {
-            smoothedBias     += osSmooth * (targetBias     - smoothedBias);
-            smoothedSag      += osSmooth * (targetSag      - smoothedSag);
-            smoothedEnvDrive += osSmooth * (targetEnvDrive - smoothedEnvDrive);
-            for (int b = 0; b < 3; ++b)
+            std::array<double, 2> outPair { 0.0, 0.0 };
+            for (int ch = 0; ch < numChannels; ++ch)
             {
-                smoothedDrive[static_cast<size_t>(b)]    += osSmooth * (targetDrive[static_cast<size_t>(b)] - smoothedDrive[static_cast<size_t>(b)]);
-                smoothedBandGain[static_cast<size_t>(b)] += osSmooth * (targetBandGain[static_cast<size_t>(b)] - smoothedBandGain[static_cast<size_t>(b)]);
-            }
-
-            std::array<double, 2> chIn {
-                static_cast<double>(block.getSample(0, i)),
-                (osChans > 1) ? static_cast<double>(block.getSample(1, i)) : 0.0
-            };
-
-            if (useMsMatrix && osChans > 1)
-            {
-                const double l = chIn[0];
-                const double r = chIn[1];
-                chIn[0] = 0.5 * (l + r); // Mid
-                chIn[1] = 0.5 * (l - r); // Side
-            }
-
-            std::array<double, 2> chOut { 0.0, 0.0 };
-
-            for (int ch = 0; ch < osChans; ++ch)
-            {
-                const double x = chIn[static_cast<size_t>(ch)];
+                const double x = inPair[static_cast<size_t>(ch)];
                 double outSmp = 0.0;
 
                 if (mbOn)
                 {
                     double lo = 0.0, mid = 0.0, hi = 0.0;
-                    crossovers[static_cast<size_t>(ch)].process(x, lo, mid, hi);
+                    xo[static_cast<size_t>(ch)].process(x, lo, mid, hi);
                     const std::array<double, 3> bands { lo, mid, hi };
 
                     for (int b = 0; b < 3; ++b)
                     {
                         const double bx = bands[static_cast<size_t>(b)];
-                        bandInSq[static_cast<size_t>(b)] += bx * bx;
+                        if (accumulateMeters)
+                            bandInSq[static_cast<size_t>(b)] += bx * bx;
 
                         double by = bx;
                         if (!bandBypass[static_cast<size_t>(b)])
                         {
-                            by = processShaper(shapers[static_cast<size_t>(ch)][static_cast<size_t>(b)],
+                            by = processShaper(sh[static_cast<size_t>(ch)][static_cast<size_t>(b)],
                                                bandModelIdx[static_cast<size_t>(b)], bx,
                                                smoothedDrive[static_cast<size_t>(b)],
                                                smoothedBias, smoothedSag, smoothedEnvDrive, activeOsSampleRate);
-                            const double diff = by - bx;
-                            bandDiffSq[static_cast<size_t>(b)] += diff * diff;
+                            if (accumulateMeters)
+                            {
+                                const double diff = by - bx;
+                                bandDiffSq[static_cast<size_t>(b)] += diff * diff;
+                            }
                             by *= smoothedBandGain[static_cast<size_t>(b)];
                         }
 
@@ -672,57 +760,100 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
                 }
                 else
                 {
-                    // Fullband mode uses Mid band Drive, Level, Model, and Bypass
-                    bandInSq[1] += x * x;
+                    if (accumulateMeters)
+                        bandInSq[1] += x * x;
                     double by = x;
                     if (!bandBypass[1])
                     {
-                        by = processShaper(shapers[static_cast<size_t>(ch)][1],
+                        by = processShaper(sh[static_cast<size_t>(ch)][1],
                                            bandModelIdx[1], x,
                                            smoothedDrive[1],
                                            smoothedBias, smoothedSag, smoothedEnvDrive, activeOsSampleRate);
-                        const double diff = by - x;
-                        bandDiffSq[1] += diff * diff;
+                        if (accumulateMeters)
+                        {
+                            const double diff = by - x;
+                            bandDiffSq[1] += diff * diff;
+                        }
                         by *= smoothedBandGain[1];
                     }
                     outSmp = by;
                 }
 
-                chOut[static_cast<size_t>(ch)] = outSmp;
+                outPair[static_cast<size_t>(ch)] = outSmp;
+            }
+            return outPair;
+        };
+
+        for (int i = 0; i < osSamples; ++i)
+        {
+            smoothedBias     += osSmooth * (targetBias     - smoothedBias);
+            smoothedSag      += osSmooth * (targetSag      - smoothedSag);
+            smoothedEnvDrive += osSmooth * (targetEnvDrive - smoothedEnvDrive);
+            osMsBal          += osSmooth * (targetMs       - osMsBal);
+            for (int b = 0; b < 3; ++b)
+            {
+                smoothedDrive[static_cast<size_t>(b)]    += osSmooth * (targetDrive[static_cast<size_t>(b)] - smoothedDrive[static_cast<size_t>(b)]);
+                smoothedBandGain[static_cast<size_t>(b)] += osSmooth * (targetBandGain[static_cast<size_t>(b)] - smoothedBandGain[static_cast<size_t>(b)]);
             }
 
-            if (useMsMatrix && osChans > 1)
+            const std::array<double, 2> lrIn {
+                static_cast<double>(block.getSample(0, i)),
+                static_cast<double>(block.getSample(1, i))
+            };
+
+            const double msBlend = (numChannels > 1) ? std::clamp(std::abs(osMsBal) * 20.0, 0.0, 1.0) : 0.0;
+            const bool needLr = (msBlend < 0.9999);
+            const bool needMs = (numChannels > 1) && (msBlend > 1.0e-5);
+
+            std::array<double, 2> lrOut { 0.0, 0.0 };
+            std::array<double, 2> msOut { 0.0, 0.0 };
+
+            if (needLr)
+                lrOut = runPath(crossovers, shapers, lrIn, !needMs || msBlend < 0.5);
+
+            if (needMs)
             {
-                block.setSample(0, i, static_cast<float>(chOut[0] + chOut[1]));
-                block.setSample(1, i, static_cast<float>(chOut[0] - chOut[1]));
+                const std::array<double, 2> msIn { 0.5 * (lrIn[0] + lrIn[1]), 0.5 * (lrIn[0] - lrIn[1]) };
+                const auto msProc = runPath(msCrossovers, msShapers, msIn, !needLr || msBlend >= 0.5);
+                msOut[0] = msProc[0] + msProc[1];
+                msOut[1] = msProc[0] - msProc[1];
             }
-            else
+
+            const double out0 = lrOut[0] + msBlend * (msOut[0] - lrOut[0]);
+            const double out1 = (numChannels > 1) ? (lrOut[1] + msBlend * (msOut[1] - lrOut[1])) : out0;
+
+            block.setSample(0, i, static_cast<float>(out0));
+            block.setSample(1, i, static_cast<float>(out1));
+
+            // Oversampled-rate phase-coherent LR4 allpass on dry reference channels (ch 2,3)
+            if (mbOn)
             {
-                block.setSample(0, i, static_cast<float>(chOut[0]));
-                if (osChans > 1)
-                    block.setSample(1, i, static_cast<float>(chOut[1]));
+                const double d0 = static_cast<double>(block.getSample(2, i));
+                const double d1 = static_cast<double>(block.getSample(3, i));
+                block.setSample(2, i, static_cast<float>(dryApHigh[0].process(dryApLow[0].process(d0))));
+                block.setSample(3, i, static_cast<float>(dryApHigh[1].process(dryApLow[1].process(d1))));
             }
         }
     };
 
+    juce::dsp::AudioBlock<float> osFullBlock(osWorkBuf);
+    auto osSubBlock = osFullBlock.getSubBlock(0, static_cast<size_t>(numSamples));
+
     if (activeOsIdx == 1 && os2x)
     {
-        juce::dsp::AudioBlock<float> baseBlock(buffer);
-        auto upBlock = os2x->processSamplesUp(baseBlock);
+        auto upBlock = os2x->processSamplesUp(osSubBlock);
         processOversampledBlock(upBlock);
-        os2x->processSamplesDown(baseBlock);
+        os2x->processSamplesDown(osSubBlock);
     }
     else if (activeOsIdx == 2 && os4x)
     {
-        juce::dsp::AudioBlock<float> baseBlock(buffer);
-        auto upBlock = os4x->processSamplesUp(baseBlock);
+        auto upBlock = os4x->processSamplesUp(osSubBlock);
         processOversampledBlock(upBlock);
-        os4x->processSamplesDown(baseBlock);
+        os4x->processSamplesDown(osSubBlock);
     }
     else
     {
-        juce::dsp::AudioBlock<float> baseBlock(buffer);
-        processOversampledBlock(baseBlock);
+        processOversampledBlock(osSubBlock);
     }
 
     // 3. Post-saturation Tilt Tone EQ & Post LPF Tone Guard (20 kHz = off)
@@ -770,20 +901,12 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         smoothedOutGain += smoothAlpha * (targetOut - smoothedOutGain);
         smoothedMsBal   += smoothAlpha * (targetMs  - smoothedMsBal);
 
-        const double dryRawL = static_cast<double>(dryAlignedBuffer.getSample(0, i));
-        const double dryRawR = static_cast<double>(dryAlignedBuffer.getSample(1, i));
+        // Oversampled-rate phase- & latency-matched dry reference from osWorkBuf ch 2,3
+        const double dryL = static_cast<double>(osWorkBuf.getSample(2, i));
+        const double dryR = (numChannels > 1) ? static_cast<double>(osWorkBuf.getSample(3, i)) : dryL;
 
-        // Phase-coherent LR4 allpass reference for Multiband dry mix & DELTA
-        double dryL = dryRawL;
-        double dryR = dryRawR;
-        if (mbOn)
-        {
-            dryL = dryApHigh[0].process(dryApLow[0].process(dryRawL));
-            dryR = dryApHigh[1].process(dryApLow[1].process(dryRawR));
-        }
-
-        double wetL = static_cast<double>(buffer.getSample(0, i));
-        double wetR = (numChannels > 1) ? static_cast<double>(buffer.getSample(1, i)) : wetL;
+        double wetL = static_cast<double>(osWorkBuf.getSample(0, i));
+        double wetR = (numChannels > 1) ? static_cast<double>(osWorkBuf.getSample(1, i)) : wetL;
 
         // Tilt Tone EQ + Post LPF Tone Guard on wet
         wetL = toneHighShelf[0].process(toneLowShelf[0].process(wetL));

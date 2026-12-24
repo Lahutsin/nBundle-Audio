@@ -29,6 +29,7 @@ int NAlignAudioProcessor::computeLatencySamples() const noexcept
 void NAlignAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
     activeSampleRate = std::max(8000.0, sampleRate);
+    scCopyBuffer.setSize(2, std::max(samplesPerBlock, 8192), false, true, true);
     dsp.prepare(activeSampleRate, samplesPerBlock);
     safetyGuard.prepare(activeSampleRate);
     latencyReporter.reportImmediate(computeLatencySamples());
@@ -64,21 +65,43 @@ void NAlignAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
 
     latencyReporter.report(computeLatencySamples());
 
-    auto mainBuf = getBusBuffer(buffer, true, 0);
+    const int numSamples = buffer.getNumSamples();
+    auto mainOutBuf = getBusBuffer(buffer, false, 0);
+    if (mainOutBuf.getNumChannels() <= 0 || numSamples <= 0)
+        return;
+
+    const int mainInCh = getMainBusNumInputChannels();
+    const int mainOutCh = mainOutBuf.getNumChannels();
+
     const juce::AudioBuffer<float>* scPtr = nullptr;
     juce::AudioBuffer<float> scBuf;
+    juce::AudioBuffer<float> scAliasView;
     if (getBusCount(true) > 1)
     {
         if (const auto* scBus = getBus(true, 1); scBus != nullptr && scBus->isEnabled())
         {
             scBuf = getBusBuffer(buffer, true, 1);
-            if (scBuf.getNumChannels() > 0 && scBuf.getNumSamples() == mainBuf.getNumSamples())
+            if (scBuf.getNumChannels() > 0 && scBuf.getNumSamples() == numSamples)
                 scPtr = &scBuf;
         }
     }
 
-    dsp.process(mainBuf, apvts, scPtr);
-    safetyGuard.process(mainBuf);
+    // Mono-in -> Stereo-out: copy sidechain first if it aliases output ch 1, then duplicate L -> R
+    if (mainInCh == 1 && mainOutCh >= 2)
+    {
+        if (scPtr != nullptr && numSamples <= scCopyBuffer.getNumSamples())
+        {
+            const int scCh = std::min(2, scPtr->getNumChannels());
+            for (int c = 0; c < scCh; ++c)
+                scCopyBuffer.copyFrom(c, 0, *scPtr, c, 0, numSamples);
+            scAliasView.setDataToReferTo(scCopyBuffer.getArrayOfWritePointers(), scCh, numSamples);
+            scPtr = &scAliasView;
+        }
+        mainOutBuf.copyFrom(1, 0, mainOutBuf, 0, 0, numSamples);
+    }
+
+    dsp.process(mainOutBuf, apvts, scPtr);
+    safetyGuard.process(mainOutBuf);
 
     float trackedMs = 0.0f;
     if (dsp.consumeAutoTrackParamUpdate(trackedMs))

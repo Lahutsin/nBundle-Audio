@@ -67,15 +67,7 @@ void ModOledDisplay::paint(juce::Graphics& g)
     const auto bounds = getLocalBounds().toFloat();
 
     // Recessed OLED well
-    g.setGradientFill(juce::ColourGradient(kSurfaceWell.darker(0.18f), bounds.getX(), bounds.getY(),
-                                           kSurfaceWell.brighter(0.05f), bounds.getX(), bounds.getBottom(), false));
-    g.fillRoundedRectangle(bounds, 8.0f);
-    g.setColour(kCardBorder);
-    g.drawRoundedRectangle(bounds.reduced(0.5f), 8.0f, 1.0f);
-
-    // Subtle top inner shadow
-    g.setColour(juce::Colours::black.withAlpha(0.5f));
-    g.drawHorizontalLine(juce::roundToInt(bounds.getY() + 1.5f), bounds.getX() + 6.0f, bounds.getRight() - 6.0f);
+    nbundle::theme::drawOledFrame(g, bounds, kGold, 8.0f);
 
     const int modeIdx       = juce::jlimit(0, NMod::params::kModeCount - 1, snap.mode);
     const int voicesIdx     = juce::jlimit(0, NMod::params::kVoicesCount - 1, snap.voicesIdx);
@@ -143,10 +135,11 @@ void ModOledDisplay::paint(juce::Graphics& g)
         g.setColour(kTextMuted);
         g.drawText("STEREO LFO MODULATION", waveBox.getX() + 10.0f, waveBox.getY() + 4.0f, 160.0f, 12.0f, juce::Justification::left);
 
+        const juce::String bullet = " " + juce::String::fromUTF8("\xE2\x80\xA2") + " ";
         juce::String voiceBadge;
         if (modeIdx == NMod::params::kModePhaser)
         {
-            voiceBadge = juce::String(NMod::params::kPhaserStages[static_cast<size_t>(voicesIdx)]) + " STG • "
+            voiceBadge = juce::String(NMod::params::kPhaserStages[static_cast<size_t>(voicesIdx)]) + " STG" + bullet
                        + (barberpoleIdx != NMod::params::kBarberpoleOff
                               ? juce::String(barberpoleIdx == NMod::params::kBarberpoleUp ? "BARBER UP" : "BARBER DN")
                               : juce::String(NMod::params::kLfoShapeNames[static_cast<size_t>(lfoShapeIdx)]));
@@ -155,10 +148,10 @@ void ModOledDisplay::paint(juce::Graphics& g)
         {
             static constexpr std::array<const char*, 4> kWaveNames { "OPTICAL SINE", "TUBE BIAS", "VINTAGE TRI", "CHOP TRAP" };
             voiceBadge = juce::String(kWaveNames[static_cast<size_t>(voicesIdx)])
-                       + (snap.harmonicTrem ? " • HARM" : "");
+                       + (snap.harmonicTrem ? (bullet + "HARM") : juce::String());
         }
         else
-            voiceBadge = juce::String(NMod::params::kVoiceCounts[static_cast<size_t>(voicesIdx)]) + " V • "
+            voiceBadge = juce::String(NMod::params::kVoiceCounts[static_cast<size_t>(voicesIdx)]) + " V" + bullet
                        + NMod::params::kLfoShapeNames[static_cast<size_t>(lfoShapeIdx)];
 
         g.setColour(kModAccent.withAlpha(0.92f));
@@ -371,7 +364,7 @@ void ModOledDisplay::paint(juce::Graphics& g)
         g.drawHorizontalLine(juce::roundToInt(fPlot.getY() + fPlot.getHeight() * 0.25f), fPlot.getX(), fPlot.getRight());
         g.drawHorizontalLine(juce::roundToInt(fPlot.getY() + fPlot.getHeight() * 0.65f), fPlot.getX(), fPlot.getRight());
 
-        constexpr double visSr = 48000.0;
+        const double visSr = std::max(8000.0, processor.getActiveSampleRate());
         const double w = std::clamp(static_cast<double>(snap.warmthPct) * 0.01, 0.0, 1.0);
         const double lpfHz = 19000.0 * std::pow(2900.0 / 19000.0, w);
 
@@ -782,20 +775,23 @@ void NModAudioProcessorEditor::savePresetDialog()
         getUserPresetDir().getChildFile("My Mod Preset.nmodpreset"),
         "*.nmodpreset");
 
+    juce::Component::SafePointer<NModAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-                             [this](const juce::FileChooser& fc)
+                             [safeThis](const juce::FileChooser& fc)
                              {
+                                 if (safeThis == nullptr)
+                                     return;
                                  auto target = fc.getResult();
                                  if (target == juce::File())
                                      return;
                                  if (!target.hasFileExtension(".nmodpreset"))
                                      target = target.withFileExtension(".nmodpreset");
-                                 if (processor.savePresetToFile(target))
+                                 if (safeThis->processor.savePresetToFile(target))
                                  {
-                                     currentUserPresetPath = target.getFullPathName();
-                                     if (presetBrowser)
-                                         presetBrowser->refresh();
-                                     updatePresetDisplay();
+                                     safeThis->currentUserPresetPath = target.getFullPathName();
+                                     if (safeThis->presetBrowser)
+                                         safeThis->presetBrowser->refresh();
+                                     safeThis->updatePresetDisplay();
                                  }
                              });
 }

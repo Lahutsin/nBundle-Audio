@@ -377,12 +377,27 @@ NTraShaperAudioProcessorEditor::NTraShaperAudioProcessorEditor(NTraShaperAudioPr
         addAndMakeVisible(btn);
     }
 
+    auto wireKnobRepaint = [this](juce::Slider& s)
+    {
+        s.onValueChange = [this, &s]
+        {
+            const auto r = s.getBounds();
+            repaint(r.getX() - 22, r.getY() - 16, r.getWidth() + 44, r.getHeight() + 34);
+        };
+    };
+
     nbundle::configureRotary(lowXoverSlider,     "eab354", false, 180.0);
     nbundle::configureRotary(highXoverSlider,    "eab354", false, 3200.0);
     nbundle::configureRotary(speedSlider,        "e87b4a", false, 55.0);
     nbundle::configureRotary(sustainSpeedSlider, "4ea8e8", false, 55.0);
     nbundle::configureRotary(scHpfSlider,        "42b8d4", false, 20.0);
     nbundle::configureRotary(scLpfSlider,        "42b8d4", false, 20000.0);
+    wireKnobRepaint(lowXoverSlider);
+    wireKnobRepaint(highXoverSlider);
+    wireKnobRepaint(speedSlider);
+    wireKnobRepaint(sustainSpeedSlider);
+    wireKnobRepaint(scHpfSlider);
+    wireKnobRepaint(scLpfSlider);
     addAndMakeVisible(lowXoverSlider);
     addAndMakeVisible(highXoverSlider);
     addAndMakeVisible(speedSlider);
@@ -405,6 +420,9 @@ NTraShaperAudioProcessorEditor::NTraShaperAudioProcessorEditor(NTraShaperAudioPr
         nbundle::configureRotary(bc.attackSlider,  bandAccents[ub], true, 0.0);
         nbundle::configureRotary(bc.sustainSlider, bandAccents[ub], true, 0.0);
         nbundle::configureRotary(bc.gainSlider,    "eab354",        true, 0.0);
+        wireKnobRepaint(bc.attackSlider);
+        wireKnobRepaint(bc.sustainSlider);
+        wireKnobRepaint(bc.gainSlider);
 
         bc.soloBtn.getProperties().set("accent", "eab354");
         bc.soloBtn.getProperties().set("solidOn", true);
@@ -451,6 +469,11 @@ NTraShaperAudioProcessorEditor::NTraShaperAudioProcessorEditor(NTraShaperAudioPr
     nbundle::configureRotary(mixSlider,         "eab354", false, 100.0);
     nbundle::configureRotary(clipCeilingSlider, "e87b4a", false, -0.3);
     nbundle::configureRotary(outputSlider,      "f0a038", true,  0.0);
+    wireKnobRepaint(attTiltSlider);
+    wireKnobRepaint(susTiltSlider);
+    wireKnobRepaint(mixSlider);
+    wireKnobRepaint(clipCeilingSlider);
+    wireKnobRepaint(outputSlider);
     attTiltSlider.setTooltip("Dynamic Attack Tone Tilt (1.2 kHz pivot): brighten or warm transients only");
     susTiltSlider.setTooltip("Dynamic Sustain Tone Tilt (1.2 kHz pivot): warm or brighten sustain/room tail only");
     addAndMakeVisible(attTiltSlider);
@@ -594,6 +617,7 @@ void NTraShaperAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persis
     const float sc = kUiScales[static_cast<size_t>(scaleIndex)];
     scaleBtn.setButtonText(juce::String(static_cast<int>(std::round(sc * 100.0f))) + "%");
     setScaleFactor(sc);
+    setSize(kBaseWidth, kBaseHeight);
     if (persist)
         nbundle::saveUiScale("nTraShaper", sc);
 }
@@ -602,20 +626,23 @@ void NTraShaperAudioProcessorEditor::savePresetDialog()
 {
     const auto dir = getUserPresetDir();
     fileChooser = std::make_unique<juce::FileChooser>("Save nTraShaper Preset", dir.getChildFile("My Preset.xml"), "*.xml");
+    juce::Component::SafePointer<NTraShaperAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-                             [this](const juce::FileChooser& fc)
+                             [safeThis](const juce::FileChooser& fc)
                              {
+                                 if (safeThis == nullptr)
+                                     return;
                                  auto f = fc.getResult();
                                  if (f == juce::File())
                                      return;
                                  if (!f.hasFileExtension(".xml"))
                                      f = f.withFileExtension(".xml");
-                                 if (processor.savePresetToFile(f))
+                                 if (safeThis->processor.savePresetToFile(f))
                                  {
-                                     currentUserPresetPath = f.getFullPathName();
-                                     if (presetBrowser)
-                                         presetBrowser->refresh();
-                                     updatePresetDisplay();
+                                     safeThis->currentUserPresetPath = f.getFullPathName();
+                                     if (safeThis->presetBrowser)
+                                         safeThis->presetBrowser->refresh();
+                                     safeThis->updatePresetDisplay();
                                  }
                              });
 }
@@ -681,6 +708,14 @@ void NTraShaperAudioProcessorEditor::refreshControlStates()
     slotBBtn.setToggleState(slotB, juce::dontSendNotification);
     undoBtn.setEnabled(processor.getUndoManager().canUndo());
     redoBtn.setEnabled(processor.getUndoManager().canRedo());
+
+    if (modeIdx != lastModeIdx || chModeIdx != lastChModeIdx || clipOn != lastClipOn)
+    {
+        lastModeIdx = modeIdx;
+        lastChModeIdx = chModeIdx;
+        lastClipOn = clipOn;
+        repaint();
+    }
 }
 
 void NTraShaperAudioProcessorEditor::timerCallback()
@@ -694,7 +729,14 @@ void NTraShaperAudioProcessorEditor::timerCallback()
                           std::abs(currentMeters.gainModDb), true);
 
     refreshControlStates();
-    repaint();
+
+    // Repaint only the bottom status pill of outputCardRect when its values change (no 30 Hz full repaint)
+    if (currentMeters.clipActive != lastPaintedMeters.clipActive
+        || std::abs(currentMeters.autoGainDb - lastPaintedMeters.autoGainDb) > 0.05f)
+    {
+        repaint(outputCardRect.withTrimmedTop(outputCardRect.getHeight() - 34));
+        lastPaintedMeters = currentMeters;
+    }
 }
 
 void NTraShaperAudioProcessorEditor::paint(juce::Graphics& g)

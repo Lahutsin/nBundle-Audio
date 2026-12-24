@@ -99,9 +99,12 @@ private:
     void initialiseABSlotsFromCurrentState();
     static bool readPresetStateFromFile(const juce::File& file, juce::ValueTree& outState, juce::String& errorMessage);
 
-    juce::AudioProcessorValueTreeState apvts;
     juce::UndoManager undoManager;
+    juce::AudioProcessorValueTreeState apvts;
     NComp::NCompProcessor dsp;
+    int cachedMainInChannels { 2 };
+    int cachedMainOutChannels { 2 };
+    bool cachedHasSidechain { false };
     std::atomic<float> meterL { 0.0f };
     std::atomic<float> meterR { 0.0f };
     std::atomic<float> transferInputDb { -60.0f };

@@ -45,10 +45,12 @@ public:
 
     void prepare(double sampleRate, int maxBlockSize);
     void reset() noexcept;
+    void bindParameters(juce::AudioProcessorValueTreeState& apvts) noexcept;
     void process(juce::AudioBuffer<float>& buffer,
                  juce::AudioProcessorValueTreeState& apvts,
                  double hostBpm = 120.0) noexcept;
 
+    int getLatencySamples() const noexcept { return totalLatencySamples; }
     MeterSnapshot getMeterSnapshot() const noexcept;
     std::array<std::pair<float, float>, kScopePoints> getScopeHistory() const noexcept;
 
@@ -118,7 +120,7 @@ private:
 
         inline double process(double x) noexcept
         {
-            const double delayed = dl.readCubic(static_cast<double>(length));
+            const double delayed = dl.readNearest(length);
             const double v = x + gain * delayed;
             dl.write(v);
             return delayed - gain * v;
@@ -144,6 +146,11 @@ private:
             baseDelay = 4.0 + static_cast<double>(maxSearchSamples);
             dl.allocate(static_cast<int>(windowSamples) + 2 * maxSearchSamples + 256);
             reset(initialPhase);
+        }
+
+        int getLatencySamples() const noexcept
+        {
+            return static_cast<int>(std::lround(baseDelay + 0.5 * windowSamples));
         }
 
         void reset(double initialPhase) noexcept
@@ -216,11 +223,10 @@ private:
             return static_cast<double>(bestDelta);
         }
 
-        inline double process(double x, double cents) noexcept
+        inline double process(double x, double ratio) noexcept
         {
             dl.write(x);
 
-            const double ratio = std::pow(2.0, std::clamp(cents, -1400.0, 1400.0) / 1200.0);
             const double phaseInc = (1.0 - ratio) / windowSamples;
 
             phase += phaseInc;
@@ -274,7 +280,11 @@ private:
         double totalSamples { 0.0 };
         double lastEpochSample { 0.0 };
         double synthCountdown { 0.0 };
+        float gciPolarity { 1.0f };
+        bool wasVoiced { false };
         nbundle::dsp::DcBlocker dcBlocker;
+
+        int getLatencySamples() const noexcept { return inLookback + outLookback; }
 
         void prepare(double sampleRate)
         {
@@ -297,7 +307,50 @@ private:
             totalSamples = 0.0;
             lastEpochSample = 0.0;
             synthCountdown = 0.0;
+            gciPolarity = 1.0f;
+            wasVoiced = false;
             dcBlocker.reset();
+        }
+
+        double refineGciOffset(double candidateCenter, double pIn, double maxShift) const noexcept
+        {
+            const int searchRad = std::max(1, static_cast<int>(std::floor(std::min(0.45 * pIn, maxShift))));
+            const int baseIdx = static_cast<int>(std::lround(candidateCenter));
+            const float invRad = 1.0f / static_cast<float>(searchRad);
+
+            int bestD = 0;
+            float bestScore = -1.0e9f;
+            float bestRaw = 0.0f;
+            for (int d = -searchRad; d <= searchRad; ++d)
+            {
+                const int idx = (baseIdx + d) & kRingMask;
+                const float v = inRing[static_cast<size_t>(idx)] * gciPolarity;
+                const float normD = static_cast<float>(d) * invRad;
+                const float score = v * (1.0f - 0.12f * normD * normD);
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestRaw = v;
+                    bestD = d;
+                }
+            }
+
+            if (bestRaw <= 1.0e-5f)
+                return 0.0;
+
+            double frac = 0.0;
+            if (bestD > -searchRad && bestD < searchRad)
+            {
+                const double y0 = static_cast<double>(inRing[static_cast<size_t>((baseIdx + bestD - 1) & kRingMask)] * gciPolarity);
+                const double y1 = static_cast<double>(inRing[static_cast<size_t>((baseIdx + bestD) & kRingMask)] * gciPolarity);
+                const double y2 = static_cast<double>(inRing[static_cast<size_t>((baseIdx + bestD + 1) & kRingMask)] * gciPolarity);
+                const double denom = 2.0 * (2.0 * y1 - y0 - y2);
+                if (denom > 1.0e-9)
+                    frac = std::clamp((y2 - y0) / denom, -0.5, 0.5);
+            }
+
+            const double offset = (static_cast<double>(baseIdx) - candidateCenter) + static_cast<double>(bestD) + frac;
+            return std::clamp(offset, -maxShift, maxShift);
         }
 
         inline float readCubic(double pos) const noexcept
@@ -334,13 +387,25 @@ private:
             synthCountdown = 0.0;
         }
 
-        inline double process(double x, double cents, double formantSemitones,
+        inline double process(double x, double ratio, double formantRatio,
                               double detectedHz, bool isVoiced, double sampleRate) noexcept
         {
             inRing[static_cast<size_t>(ringWritePos)] = static_cast<float>(x);
 
-            const double ratio = std::pow(2.0, std::clamp(cents, -1400.0, 1400.0) / 1200.0);
-            const double formantRatio = std::pow(2.0, std::clamp(formantSemitones, -6.0, 6.0) / 12.0);
+            if (isVoiced && !wasVoiced)
+            {
+                const int scanLen = std::clamp(static_cast<int>(std::round(sampleRate / std::max(65.0, detectedHz))), 16, std::max(16, inLookback / 2));
+                float maxPos = 0.0f, maxNeg = 0.0f;
+                for (int k = 0; k < scanLen; ++k)
+                {
+                    const float s = inRing[static_cast<size_t>((ringWritePos - inLookback + k) & kRingMask)];
+                    if (s > maxPos) maxPos = s;
+                    if (-s > maxNeg) maxNeg = -s;
+                }
+                gciPolarity = (maxNeg > maxPos * 1.15f) ? -1.0f : 1.0f;
+                lastEpochSample = std::max(0.0, totalSamples - static_cast<double>(inLookback));
+            }
+            wasVoiced = isVoiced;
 
             synthCountdown -= 1.0;
             while (synthCountdown <= 0.0)
@@ -349,24 +414,34 @@ private:
                     ? std::clamp(sampleRate / std::max(65.0, detectedHz), sampleRate / 1000.0, sampleRate / 65.0)
                     : (sampleRate / 150.0);
                 const double pOut = std::clamp(pIn / std::clamp(ratio, 0.45, 2.25), 16.0, static_cast<double>(outLookback - 16));
-                const double maxHalfWByIn = static_cast<double>(inLookback - 32) / std::max(1.0, formantRatio);
-                const double maxHalfW = std::min(static_cast<double>(outLookback - 16), maxHalfWByIn);
-                const double halfW = std::clamp(std::max(pIn / formantRatio, pOut), 32.0, std::max(32.0, maxHalfW));
-                const int halfWi = static_cast<int>(std::floor(halfW));
 
                 const double nominalSample = totalSamples - static_cast<double>(inLookback);
                 double analysisCenter = static_cast<double>(ringWritePos - inLookback);
+                double epochShift = 0.0;
                 if (isVoiced)
                 {
                     const double diff = nominalSample - lastEpochSample;
                     const double periods = std::round(diff / pIn);
-                    lastEpochSample += periods * pIn;
-                    analysisCenter += (lastEpochSample - nominalSample);
+                    const double candidateEpoch = lastEpochSample + periods * pIn;
+                    const double candidateCenter = static_cast<double>(ringWritePos - inLookback) + (candidateEpoch - nominalSample);
+                    const double maxEpochShift = std::min(0.95 * pIn, static_cast<double>(inLookback) * 0.45);
+                    const double gciDelta = refineGciOffset(candidateCenter, pIn, std::min(0.45 * pIn, maxEpochShift));
+
+                    epochShift = std::clamp((candidateEpoch + gciDelta) - nominalSample, -maxEpochShift, maxEpochShift);
+                    lastEpochSample = nominalSample + epochShift;
+                    analysisCenter = static_cast<double>(ringWritePos - inLookback) + epochShift;
                 }
                 else
                 {
                     lastEpochSample = nominalSample;
                 }
+
+                // Lock analysis grain half-width to pIn (never max(pIn, pOut)) so downward shifts never swallow
+                // two consecutive glottal pulses into one grain.
+                const double maxHalfWByIn = std::max(32.0, (static_cast<double>(inLookback) - std::abs(epochShift) - 8.0) / std::max(1.0, formantRatio));
+                const double maxHalfW = std::min(static_cast<double>(outLookback - 16), maxHalfWByIn);
+                const double halfW = std::clamp(pIn, 32.0, std::max(32.0, maxHalfW));
+                const int halfWi = static_cast<int>(std::floor(halfW));
 
                 const int outCenter = ringWritePos;
                 const double dTheta = nbundle::dsp::kPi / halfW;
@@ -374,9 +449,6 @@ private:
                 double cPrev2 = std::cos(static_cast<double>(-halfWi - 2) * dTheta);
                 double cPrev1 = std::cos(static_cast<double>(-halfWi - 1) * dTheta);
 
-                // True PSOLA grain-playback formant scaling:
-                // formantRatio = 1.0 preserves formants 1:1; >1 shifts formants up; <1 shifts formants down,
-                // completely independent of pitch synthesis spacing pOut.
                 for (int k = -halfWi; k <= halfWi; ++k)
                 {
                     const double cCurr = twoCosD * cPrev1 - cPrev2;
@@ -395,7 +467,7 @@ private:
             }
 
             const int readOutIdx = (ringWritePos - outLookback) & kRingMask;
-            const float wNorm = 1.0f / std::max(1.0e-4f, winRing[static_cast<size_t>(readOutIdx)]);
+            const float wNorm = 1.0f / std::max(0.25f, winRing[static_cast<size_t>(readOutIdx)]);
             const float wet = outRing[static_cast<size_t>(readOutIdx)] * wNorm;
             outRing[static_cast<size_t>(readOutIdx)] = 0.0f;
             winRing[static_cast<size_t>(readOutIdx)] = 0.0f;
@@ -411,38 +483,61 @@ private:
     {
         DelayLine microDelay;
         GranularPitchShifter shifter;
+        DelayLine granularAlignDelay;
         PsolaPitchShifter psola;
         std::array<AllpassStage, kAllpassStages> allpass;
         nbundle::dsp::Biquad64 formantLow;
         nbundle::dsp::Biquad64 formantHigh;
         double lfoPhase { 0.0 };
         double lfoRateHz { 0.25 };
+        double cachedLfo { 0.0 };
         double smoothedDelaySamples { 48.0 };
         double smoothedCents { 0.0 };
         double smoothedPan { 0.0 };
         double smoothedTrimLin { 1.0 };
         double smoothedFormantSt { 0.0 };
+        double cachedRatio { 1.0 };
+        double cachedFormantRatio { 1.0 };
+        double cachedPanCos { 0.70710678 };
+        double cachedPanSin { 0.70710678 };
         double psolaBlend { 0.0 };
         double env { 0.0 };
     };
 
     void runYinDetection() noexcept;
     static void computeDiatonicCents(int harmonyMode, int harmKey, int harmScale,
-                                     double detectedHz, double& outL, double& outR) noexcept;
+                                     double detectedHz, int& lastMidiRef, double& outL, double& outR) noexcept;
+
+    struct CachedParams
+    {
+        nbundle::dsp::CachedParam power, voices, harmonyMode, harmKey, harmScale;
+        nbundle::dsp::CachedParam detune, delaySpread, preDelay, preSync, preSyncDiv;
+        nbundle::dsp::CachedParam modulation, formantSpread, formantLock, width, lowMonoFreq;
+        nbundle::dsp::CachedParam hpf, lpf, duck, sibGuard, mix, killDry, output;
+        std::array<nbundle::dsp::CachedParam, kNumVoices> voicePan;
+        std::array<nbundle::dsp::CachedParam, kNumVoices> voiceTrim;
+    } cachedParams;
+    bool paramsBound { false };
 
     double sr { 48000.0 };
     DelayLine preDelayLineL, preDelayLineR;
+    DelayLine dryAlignL, dryAlignR;
+    int totalLatencySamples { 2304 };
+    int granularAlignSamples { 1124 };
+    int controlCounter { 0 };
     double smoothedPreDelaySamples { 0.0 };
     double duckEnv { 0.0 };
     double smoothedDuckNorm { 0.0 };
 
-    // Shared 2x-decimated YIN pitch tracker for VOCAL LOCK formant-preserving harmony
+    // Shared 2x-decimated YIN pitch tracker with 70 Hz HPF + anti-aliasing LPF
     static constexpr int kYinRingSize = 4096;
     static constexpr int kYinRingMask = kYinRingSize - 1;
     std::vector<float> yinInputBuf;
     std::vector<float> yinWorkBuf;
     std::vector<float> yinDiffBuf;
     std::vector<float> yinCmndfBuf;
+    nbundle::dsp::Biquad64 yinPreHpf;
+    nbundle::dsp::Biquad64 yinPreLpf;
     int yinWritePos { 0 };
     int yinHopSize { 256 };
     int yinHopCounter { 0 };
@@ -450,13 +545,15 @@ private:
     int yinMinTau { 20 };
     int yinMaxTau { 400 };
     double yinSr { 24000.0 };
-    float yinPrevMono { 0.0f };
     int yinDecimPhase { 0 };
     double detectedHz { 180.0 };
     bool isVoiced { false };
     double lastDiatonicCentsL { 400.0 };
     double lastDiatonicCentsR { 400.0 };
+    int lastDiatonicMidi { -1 };
     int lastHarmonyMode { 0 };
+    int lastHarmKey { 0 };
+    int lastHarmScale { 0 };
 
     // Wet Sibilance Guard (5-10 kHz HF + ZCR consonant detector)
     nbundle::dsp::Biquad64 sibBandpass;

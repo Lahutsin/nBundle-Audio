@@ -17,12 +17,14 @@ public:
     void drawComboBox (juce::Graphics&, int width, int height, bool isButtonDown, int buttonX, int buttonY, int buttonW, int buttonH,
                        juce::ComboBox&) override;
     void drawPopupMenuBackground (juce::Graphics&, int width, int height) override;
-    juce::Font getComboBoxFont (juce::ComboBox&) override { return juce::Font (juce::FontOptions (11.5f)); }
-    // Narrow boxes squeeze their text a little before they cut it off with "...".
+    juce::Font getComboBoxFont (juce::ComboBox&) override { return juce::Font (juce::FontOptions (11.2f)); }
+    // Tight custom text bounds (no 30 px default LookAndFeel_V4 arrow gutter) prevents "Sa..." / "Ladde..." clipping.
     void positionComboBoxText (juce::ComboBox& box, juce::Label& label) override
     {
-        juce::LookAndFeel_V4::positionComboBoxText (box, label);
-        label.setMinimumHorizontalScale (0.6f);
+        label.setBounds (3, 1, juce::jmax (1, box.getWidth() - 16), box.getHeight() - 2);
+        label.setBorderSize (juce::BorderSize<int> (0, 2, 0, 1));
+        label.setFont (getComboBoxFont (box));
+        label.setMinimumHorizontalScale (0.55f);
     }
     juce::Label* createSliderTextBox (juce::Slider& s) override;
 

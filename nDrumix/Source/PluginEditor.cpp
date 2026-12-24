@@ -39,13 +39,7 @@ void Tile::mouseDown(const MouseEvent& e) {
     if(!e.mods.isPopupMenu()) play();
 }
 Editor::Editor(Processor& p):AudioProcessorEditor(p),proc(p),browser(p) {
-    skin.setColour(TextButton::buttonColourId,kCtrlBg);
-    skin.setColour(TextButton::buttonOnColourId,kGold);
-    skin.setColour(TextButton::textColourOnId,kBgObsidian);
-    skin.setColour(ComboBox::backgroundColourId,kCtrlBg);
-    skin.setColour(ComboBox::outlineColourId,kBorderLight);
-
-    setLookAndFeel(&skin);
+    setLookAndFeel(&lookAndFeel);
     setSize(sidebar+1024,838);
     addAndMakeVisible(browser);
     browser.onLoad=[this](int pad,Sound sound,File file) {
@@ -62,12 +56,20 @@ Editor::Editor(Processor& p):AudioProcessorEditor(p),proc(p),browser(p) {
         addAndMakeVisible(c);
         c.setBounds(x+sidebar,y,w,h);
     };
-    put(open,493,18,94);put(save,594,18,94);put(factory,695,18,77);
-    put(separate,779,18,120);put(stop,906,18,94);
-    stop.setColour(TextButton::textColourOffId,kCoral);
+    put(open,456,18,78);put(save,540,18,78);put(factory,624,18,56);
+    put(separate,686,18,104);put(stop,796,18,62);put(scaleBtn,864,18,54);
+    put(outputMeter,924,18,76,30);
+    open.setTooltip("Open a portable .ndkit drum kit");
+    save.setTooltip("Save all 32 pads & samples as a portable .ndkit file");
+    factory.setTooltip("Restore factory kit or empty all pads");
+    separate.setTooltip("Toggle between Out 1 stereo sum and individual 1-32 stereo outputs");
+    stop.setTooltip("Silence all playing drum voices and preview audio");
+    stop.getProperties().set("accent","e87b4a");
+    scaleBtn.setTooltip("Cycle UI scale (75% / 85% / 100% / 115%)");
     open.onClick=[this]{kitDialog(false);};
     save.onClick=[this]{kitDialog(true);};
     stop.onClick=[this]{browser.silence();proc.panic=true;};
+    scaleBtn.onClick=[this]{applyUiScale((scaleIndex+1)%int(kScales.size()),true);};
     factory.onClick=[this]{
         PopupMenu m; m.addItem(1,"Restore 32 built-in drums");m.addItem(2,"Empty all pads");
         m.showMenuAsync(PopupMenu::Options().withTargetComponent(factory),[safe=SafePointer<Editor>(this)](int choice) {
@@ -96,6 +98,9 @@ Editor::Editor(Processor& p):AudioProcessorEditor(p),proc(p),browser(p) {
     }
     put(load,296,447,115);put(clear,419,447,66);
     put(mute,751,447,72);put(solo,830,447,72);put(reverse,909,447,91);
+    mute.getProperties().set("accent","e87b4a");
+    solo.getProperties().set("accent","42c288");
+    reverse.getProperties().set("accent","4ea8e8");
     load.onClick=[this]{browse(selected);};
     clear.onClick=[this]{if(!loading) {proc.replace(selected,{});message("Pad cleared");}};
     for(auto* button:{&mute,&solo,&reverse}) button->setClickingTogglesState(true);
@@ -105,6 +110,8 @@ Editor::Editor(Processor& p):AudioProcessorEditor(p),proc(p),browser(p) {
     for(int i=0;i<count;++i) output.addItem("Out "+number(i),i+1);
     put(amp,24,681,105,26);
     put(gate,137,681,105,26);
+    amp.getProperties().set("accent","eab354");
+    gate.getProperties().set("accent","42c288");
     amp.setClickingTogglesState(true);
     gate.setClickingTogglesState(true);
     gate.onClick=[this]{graph.enable();};
@@ -118,13 +125,16 @@ Editor::Editor(Processor& p):AudioProcessorEditor(p),proc(p),browser(p) {
             s.onDragStart=[this]{graph.enable();};
         }
         s.setName(names[i]);
-        s.setLookAndFeel(&dialSkin);
+        s.setLookAndFeel(&lookAndFeel);
         nbundle::configureRotary(s,i<2?"eab354":i<4?"75b5ed":i<6 || i==10?"65caaa":"eab354",i==1 || i==2);
         s.setRotaryParameters(1.22f*MathConstants<float>::pi,2.78f*MathConstants<float>::pi,true);
         s.setTextBoxStyle(Slider::TextBoxBelow,false,i<6?76:92,24);
         s.setColour(Slider::textBoxOutlineColourId,Colours::transparentBlack);
         s.setColour(Slider::textBoxTextColourId,kTextMain);
     }
+    const float savedScale=nbundle::loadSavedUiScale("nDrumix",1.0f,0.75f,1.15f);
+    scaleIndex=nbundle::nearestScaleIndex(savedScale,kScales);
+    applyUiScale(scaleIndex,false);
     select(0);
     message("Click to play    /    Drop one or more files on a pad    /    MIDI 36-67  /  C1-G3");
     timerCallback();
@@ -133,7 +143,16 @@ Editor::Editor(Processor& p):AudioProcessorEditor(p),proc(p),browser(p) {
 Editor::~Editor() {
     if(trim) trim->endChangeGesture();
     stopTimer();
+    pool.removeAllJobs(true,1000);
+    for(auto& s:knobs) s.setLookAndFeel(nullptr);
     setLookAndFeel(nullptr);
+}
+void Editor::applyUiScale(int newScaleIndex,bool persist) {
+    scaleIndex=jlimit(0,int(kScales.size())-1,newScaleIndex);
+    const float sc=kScales[size_t(scaleIndex)];
+    scaleBtn.setButtonText(kScaleLabels[size_t(scaleIndex)]);
+    setScaleFactor(sc);
+    if(persist) nbundle::saveUiScale("nDrumix",sc);
 }
 void Editor::select(int i) {
     selected=i;
@@ -189,7 +208,9 @@ void Editor::timerCallback() {
         previousEnd=p.end->get();
         repaint(sidebar+12,432,1000,235);
     }
-    if(active!=previousActive) {previousActive=active; repaint();}
+    outputMeter.setLevels(proc.outPeakDbL.load(std::memory_order_relaxed),
+                          proc.outPeakDbR.load(std::memory_order_relaxed));
+    if(active!=previousActive) {previousActive=active; repaint(sidebar+860,54,155,30);}
     revision=rev;
     separate.setButtonText(split?"All to Out 1":"Split 1-32");
 }
@@ -221,15 +242,13 @@ void Editor::paint(Graphics& g) {
     int active=0;
     for(int i=0;i<count;++i) active+=proc.enabled(i);
     text(g,String(active)+" / 32 outputs",883,58,124,24,15,kEmerald,true);
-    g.setColour(kCardBg);
-    g.fillRoundedRectangle(12.f,432.f,1000.f,235.f,10);
+    nbundle::drawCard(g,{12,432,1000,235},{},kGold);
     auto& pad=proc.pads[selected];
     auto& t=tiles[selected];
     auto colour=accent(selected);
     text(g,number(selected),24,445,39,34,22,colour,true);
     text(g,t.sound?t.sound->name:"Empty pad",65,445,222,34,20,kTextMain,true);
-    g.setColour(kSurfaceWell);
-    g.fillRoundedRectangle(24.f,490.f,461.f,96.f,6);
+    nbundle::theme::drawOledFrame(g,{24.f,490.f,461.f,96.f},colour,6.f);
     if(t.sound) {
         int a=roundToInt(pad.start->get()*4.5f),b=roundToInt(pad.end->get()*4.5f);
         for(int i=0;i<450;++i) {
@@ -248,8 +267,7 @@ void Editor::paint(Graphics& g) {
         g.setColour(kSurfaceWell);
         g.fillRoundedRectangle(504.f+166*pair,490.f,163.f,141.f,8.f);
     }
-    g.setColour(kCardBg);
-    g.fillRoundedRectangle(12.f,674.f,1000.f,163.f,9);
+    nbundle::drawCard(g,{12,674,1000,163},{},kGold);
     g.setColour(kSurfaceWell);
     g.fillRoundedRectangle(504.f,681.f,495.f,146.f,8);
     for(auto& knob:knobs) {

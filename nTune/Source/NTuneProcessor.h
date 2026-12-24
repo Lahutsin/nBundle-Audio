@@ -38,6 +38,7 @@ public:
 
     void prepare(double sampleRate, int maxBlockSize);
     void reset();
+    void bindParameters(juce::AudioProcessorValueTreeState& apvts) noexcept;
     void process(juce::AudioBuffer<float>& buffer, const juce::MidiBuffer& midi, juce::AudioProcessorValueTreeState& apvts);
     void process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorValueTreeState& apvts)
     {
@@ -111,6 +112,15 @@ private:
 
     double sr { 48000.0 };
 
+    // Cached atomic parameter pointers (zero string map lookups in processBlock)
+    struct CachedParams
+    {
+        nbundle::dsp::CachedParam power, key, scale, scaleMask, unvoicedBypass, liveMode, voiceRange, midiTarget;
+        nbundle::dsp::CachedParam refPitch, retuneSpeed, humanize, vibrato, amount, tolerance, noteTransition;
+        nbundle::dsp::CachedParam formant, detune, mix, output;
+    } cachedParams;
+    bool paramsBound { false };
+
     // YIN pitch detector state (2x decimated with anti-aliasing LPF + HPF pre-filter)
     static constexpr int kYinRingSize = 4096;
     static constexpr int kYinRingMask = kYinRingSize - 1;
@@ -133,9 +143,11 @@ private:
     double rangeMaxHz { 1250.0 };
     double refPitchHz { 440.0 };
     double yinSr { 24000.0 };
+    double yinFrameRate { 125.0 };
+    double yinHopSec { 0.008 };
     int yinDecimPhase { 0 };
 
-    // Pitch tracking, sustain-aware humanize & band-limited vibrato
+    // Pitch tracking, sustain-aware humanize, 30 ms voicing hangover, octave-jump guard & frame-rate vibrato
     double detectedHz { 0.0 };
     double detectedMidi { 69.0 };
     double slowMidi { 69.0 };
@@ -143,12 +155,26 @@ private:
     double correctedMidi { 69.0 };
     double lastQuantizedMidi { 69.0 };
     double slewedQuantizedMidi { 69.0 };
+    double lastNoteTarget { 69.0 };
     bool slewInitialized { false };
     double noteSustainSec { 0.0 };
     nbundle::dsp::Biquad64 vibratoBp;
+    double vibBandTarget { 0.0 };
+    double smoothedVibBand { 0.0 };
+    double vibSmoothAlpha { 0.003 };
     double pitchConfidence { 0.0 };
     bool isVoiced { false };
+    double voicingHangoverSec { 0.0 };
+    double prevYinTau { 0.0 };
+    double pendingJumpMidi { 69.0 };
+    int octaveJumpConfirmCount { 0 };
     double currentPitchRatio { 1.0 };
+    double cachedTargetRatio { 1.0 };
+    double cachedRetuneAlpha { 1.0 };
+    double lastEffRetuneMs { -1.0 };
+    double cachedFormantRatio { 1.0 };
+    double cachedFormantSt { 0.0 };
+    int controlCounter { 0 };
     double ratioSmoothAlpha { 0.017 };
     double totalSamples { 0.0 };
     double lastEpochSample { 0.0 };
@@ -163,20 +189,26 @@ private:
     double smoothedMidiPitchBend { 0.0 };
     double midiModWheelNorm { 0.0 };
     double smoothedMidiModWheel { 0.0 };
-    double midiVibPhase { 0.0 };
+    double midiVibCos { 1.0 };
+    double midiVibSin { 0.0 };
 
     // Pitch-class histogram for 1-click Auto Key Detect
     std::array<double, 12> pitchClassHist {};
     std::array<std::atomic<float>, 12> pitchClassHistAtomic {};
 
-    // TD-PSOLA ring buffers (stereo-linked) + STUDIO HPR breath residual buffers
+    // TD-PSOLA ring buffers (stereo-linked) + STUDIO HPR breath residual buffers + dry allpass alignment
     static constexpr int kRingSize = 16384;
     static constexpr int kRingMask = kRingSize - 1;
+    static constexpr int kHpHistSize = 2048;
+    static constexpr int kHpHistMask = kHpHistSize - 1;
     std::array<std::vector<float>, 2> inRing;
+    std::array<std::vector<float>, 2> dryApRing;
     std::array<std::vector<float>, 2> psolaRing;
     std::array<std::vector<float>, 2> resRing;
     std::array<std::vector<float>, 2> outRing;
     std::vector<float> winRing;
+    std::vector<float> hpHistRing;
+    int hpHistWritePos { 0 };
     std::array<nbundle::dsp::Biquad64, 2> hprLp1;
     std::array<nbundle::dsp::Biquad64, 2> hprLp2;
     std::array<nbundle::dsp::Biquad64, 2> hprHp1;
@@ -186,11 +218,17 @@ private:
     double hprSmoothAlpha { 0.002 };
     double hprLfEnergySum { 0.0 };
     double hprHfEnergySum { 0.0 };
+    double hprHfAutoSum { 0.0 };
     int ringWritePos { 0 };
     int inLookback { 2048 };
     int outLookback { 1024 };
     int totalLatencySamples { 3072 };
     bool liveModeActive { false };
+    bool latencyModeInitialized { false };
+    std::array<std::vector<float>, 2> modeFadeBuf;
+    int modeFadeLen { 480 };
+    int modeFadeActiveLen { 0 };
+    int modeFadePos { 0 };
     double synthCountdown { 0.0 };
 
     // Bypass crossfade & DC blockers

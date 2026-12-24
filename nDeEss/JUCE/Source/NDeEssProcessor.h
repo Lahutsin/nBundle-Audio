@@ -23,6 +23,8 @@ inline constexpr int kSpecFftSize       = 1 << kSpecFftOrder;     // 1024
 inline constexpr int kSpecFftMask       = kSpecFftSize - 1;
 inline constexpr int kSpecHopSize       = kSpecFftSize / 4;       // 256 (75% overlap)
 inline constexpr int kSpecBins          = (kSpecFftSize / 2) + 1; // 513
+inline constexpr int kSpecIrFlatLen     = 160;                    // Flat center preserves surgical narrowband depth
+inline constexpr int kSpecIrHalfLen     = 256;                    // 512-tap Tukey impulse window prevents circular wrap-around
 
 struct MeterSnapshot
 {
@@ -60,6 +62,7 @@ class Processor
 public:
     Processor();
 
+    void bindParameters(juce::AudioProcessorValueTreeState& state) noexcept;
     void prepare(const juce::dsp::ProcessSpec& spec, double initialLookaheadMs = 1.5, int initialMode = 0);
     void reset();
     void process(juce::AudioBuffer<float>& buffer,
@@ -106,6 +109,20 @@ private:
                                 std::array<double, kResonanceBands>& effGr,
                                 double maxRangeDb) const noexcept;
     static double computeSoftKneeGr(double overDb, double kneeDb, double ratio, double maxRangeDb) noexcept;
+
+    struct CachedParams
+    {
+        nbundle::dsp::CachedParam bypass, mode, channelMode, freq, width, threshold, range, sharpness;
+        nbundle::dsp::CachedParam attack, release, lookahead, relative, delta, scListen, extSc;
+        nbundle::dsp::CachedParam mix, output, sensLow, sensMid, sensHigh;
+    };
+
+    CachedParams cachedParams;
+    const juce::AudioProcessorValueTreeState* boundState { nullptr };
+
+    void clearSpectralState() noexcept;
+    void windowSpectralGainMask(const std::array<double, kSpecBins>& grDbArr,
+                                std::array<float, kSpecBins>& outLinGain) noexcept;
 
     double sampleRate { 48000.0 };
     int maxBlockSize { 512 };
@@ -160,6 +177,7 @@ private:
     // High-Resolution 513-bin STFT 1024-pt 75% Overlap-Add Spectral Suppressor (zero-allocation)
     juce::dsp::FFT specFft { kSpecFftOrder };
     std::array<float, kSpecFftSize> specHann {};
+    std::array<float, kSpecIrHalfLen + 1> specIrWindow {};
     std::array<std::array<float, kSpecFftSize>, 2> specInRing {};
     std::array<std::array<float, kSpecFftSize>, 2> specDetRing {};
     std::array<std::array<float, kSpecFftSize>, 2> specOutRing {};
@@ -167,6 +185,8 @@ private:
     std::array<float, kSpecFftSize * 2> specFftR {};
     std::array<float, kSpecFftSize * 2> specDetFftL {};
     std::array<float, kSpecFftSize * 2> specDetFftR {};
+    std::array<float, kSpecFftSize * 2> specGainWork {};
+    std::array<std::array<float, kSpecBins>, 2> specGainLin {};
     std::array<double, kSpecBins> specBinDb {};
     std::array<double, kSpecBins + 1> specPrefixDb {};
     std::array<double, kSpecBins> specTargetGr {};
@@ -177,6 +197,8 @@ private:
     int    specHopCounter { 0 };
     double specLastMaxGrDb { 0.0 };
     double specLastDetDb { -72.0 };
+    bool   wasSpectralMode { false };
+    double specModeFade { 1.0 };
 
     // DC blockers at output
     nbundle::dsp::DcBlocker dcL, dcR;

@@ -13,11 +13,19 @@ inline float peakToDb(float pk) noexcept
 } // namespace
 
 //==============================================================================
-// SpectralFirConvolver (512-tap Unity-Magnitude FIR, Exact Latency = 256 samples)
+// SpectralFirConvolver (1024-tap Unity-Magnitude FIR, Exact Latency = 640 samples)
 //==============================================================================
 SpectralFirConvolver::SpectralFirConvolver()
 {
     loadIdentity();
+}
+
+SpectralFirConvolver::~SpectralFirConvolver()
+{
+    publishedKernel.store(nullptr, std::memory_order_seq_cst);
+    std::lock_guard<std::mutex> lock(ownerMutex);
+    retiredKernels.clear();
+    ownedKernel.reset();
 }
 
 void SpectralFirConvolver::reset()
@@ -41,16 +49,28 @@ void SpectralFirConvolver::loadIdentity()
     loadIr(id);
 }
 
+void SpectralFirConvolver::reclaimRetiredLocked()
+{
+    const uint64_t curEpoch = rtEpoch.load(std::memory_order_acquire);
+    retiredKernels.erase(
+        std::remove_if(retiredKernels.begin(), retiredKernels.end(),
+                       [curEpoch](const RetiredEntry& e) { return curEpoch >= e.safeEpoch; }),
+        retiredKernels.end());
+}
+
 void SpectralFirConvolver::loadIr(const std::array<float, kSpectralIrSize>& ir)
 {
+    std::lock_guard<std::mutex> lock(ownerMutex);
+
     auto k = std::make_shared<Kernel>();
     std::array<std::complex<float>, kFftSize> timeIn {};
 
-    // Shift IR left by kBlockSize (128) so buffering(128) + irCenter(256 - 128) == exact 256 samples!
+    // Full 1024-tap partitioned FIR: partition p covers taps [p*128 .. p*128 + 127].
+    // Exact latency = kBlockSize (128) + kSpectralIrHalf (512) = 640 samples.
     for (int p = 0; p < kNumParts; ++p)
     {
         timeIn.fill({ 0.0f, 0.0f });
-        const int srcBase = p * kBlockSize + kBlockSize;
+        const int srcBase = p * kBlockSize;
         for (int i = 0; i < kBlockSize; ++i)
         {
             const int idx = srcBase + i;
@@ -60,35 +80,27 @@ void SpectralFirConvolver::loadIr(const std::array<float, kSpectralIrSize>& ir)
         buildFft.perform(timeIn.data(), k->parts[static_cast<size_t>(p)].data(), false);
     }
 
-    const juce::SpinLock::ScopedLockType sl(swapLock);
-    for (auto& slot : retiredRing)
-        if (slot && slot.use_count() <= 1)
-            slot.reset();
-
-    if (!activeKernel)
-        activeKernel = std::move(k);
-    else
+    // Publish raw pointer atomically; retire previous kernel off the audio thread
+    publishedKernel.store(k.get(), std::memory_order_seq_cst);
+    const uint64_t snapEpoch = rtEpoch.load(std::memory_order_seq_cst);
+    if (ownedKernel)
     {
-        pendingKernel = std::move(k);
-        hasPending = true;
+        const uint64_t safeEp = ((snapEpoch & 1u) != 0u) ? (snapEpoch + 1u) : snapEpoch;
+        retiredKernels.push_back({ std::move(ownedKernel), safeEp });
     }
+    ownedKernel = std::move(k);
+    reclaimRetiredLocked();
 }
 
 void SpectralFirConvolver::process(juce::AudioBuffer<float>& buf) noexcept
 {
+    rtEpoch.fetch_add(1u, std::memory_order_seq_cst); // odd = RT in-flight
+    const Kernel* kernel = publishedKernel.load(std::memory_order_acquire);
+    if (kernel == nullptr)
     {
-        const juce::SpinLock::ScopedLockType sl(swapLock);
-        if (hasPending && pendingKernel)
-        {
-            retiredRing[retiredIdx] = std::move(activeKernel);
-            retiredIdx = (retiredIdx + 1) % retiredRing.size();
-            activeKernel = std::move(pendingKernel);
-            hasPending = false;
-        }
-    }
-
-    if (!activeKernel)
+        rtEpoch.fetch_add(1u, std::memory_order_release);
         return;
+    }
 
     const int numCh = std::min(2, buf.getNumChannels());
     const int numSamples = buf.getNumSamples();
@@ -122,7 +134,7 @@ void SpectralFirConvolver::process(juce::AudioBuffer<float>& buf) noexcept
                 {
                     const int fIdx = (fdlWriteIdx - p + kNumParts) % kNumParts;
                     const auto& xS = fdl[c][static_cast<size_t>(fIdx)];
-                    const auto& hS = activeKernel->parts[static_cast<size_t>(p)];
+                    const auto& hS = kernel->parts[static_cast<size_t>(p)];
                     for (int b = 0; b < kFftSize; ++b)
                         workSpec[static_cast<size_t>(b)] += xS[static_cast<size_t>(b)] * hS[static_cast<size_t>(b)];
                 }
@@ -136,6 +148,8 @@ void SpectralFirConvolver::process(juce::AudioBuffer<float>& buf) noexcept
             accumPos = 0;
         }
     }
+
+    rtEpoch.fetch_add(1u, std::memory_order_release); // even = RT complete
 }
 
 //==============================================================================
@@ -166,6 +180,7 @@ void DspProcessor::prepare(double sampleRate, int maxBlockSize)
     paramSmoothCoeff = 1.0 - std::exp(-1.0 / (0.010 * sr));
     lastPhaseDeg = -1.0;
     lastPhaseFreq = -1.0;
+    firstBlockAfterReset = true;
 }
 
 void DspProcessor::reset()
@@ -178,18 +193,37 @@ void DspProcessor::reset()
             allPass[static_cast<size_t>(ch)][static_cast<size_t>(s)].reset();
     }
     spectralConv.reset();
+    firstBlockAfterReset = true;
 }
 
 void DspProcessor::loadSpectralIr(const std::array<float, kSpectralIrSize>& ir)
 {
+    {
+        std::lock_guard<std::mutex> lock(savedSpectralIrMutex);
+        savedSpectralIr = ir;
+    }
     spectralConv.loadIr(ir);
-    hasCustomSpectralIr.store(true, std::memory_order_relaxed);
+    hasCustomSpectralIr.store(true, std::memory_order_release);
 }
 
 void DspProcessor::clearSpectralIr()
 {
+    {
+        std::lock_guard<std::mutex> lock(savedSpectralIrMutex);
+        savedSpectralIr.fill(0.0f);
+        savedSpectralIr[static_cast<size_t>(kSpectralIrHalf)] = 1.0f;
+    }
     spectralConv.loadIdentity();
-    hasCustomSpectralIr.store(false, std::memory_order_relaxed);
+    hasCustomSpectralIr.store(false, std::memory_order_release);
+}
+
+bool DspProcessor::getSavedSpectralIr(std::array<float, kSpectralIrSize>& outIr) const
+{
+    if (!hasCustomSpectralIr.load(std::memory_order_acquire))
+        return false;
+    std::lock_guard<std::mutex> lock(savedSpectralIrMutex);
+    outIr = savedSpectralIr;
+    return true;
 }
 
 int DspProcessor::computePdcSamples(juce::AudioProcessorValueTreeState& apvts) const noexcept
@@ -198,30 +232,26 @@ int DspProcessor::computePdcSamples(juce::AudioProcessorValueTreeState& apvts) c
     const int alignMode = nbundle::dsp::loadInt(apvts, params::kAlignMode, 1);
     if (pdcOn)
         return static_cast<int>(std::round(0.025 * sr)); // Fixed 25 ms PDC for entire group!
-    return (alignMode == 2) ? kSpectralIrHalf : 0;       // Zero-lat (256 smp only if Spectral FIR selected)
+    return (alignMode == 2) ? SpectralFirConvolver::kLatencySamples : 0; // Zero-lat (640 smp only if Spectral FIR selected)
 }
 
 void DspProcessor::updateAllPassCoeffs(double phaseDeg, double phaseFreqHz)
 {
-    if (std::abs(phaseDeg - lastPhaseDeg) < 0.05 && std::abs(phaseFreqHz - lastPhaseFreq) < 0.1)
+    if (std::abs(phaseDeg - lastPhaseDeg) < 1.0e-3 && std::abs(phaseFreqHz - lastPhaseFreq) < 0.05)
         return;
 
     lastPhaseDeg = phaseDeg;
     lastPhaseFreq = phaseFreqHz;
 
     const double wrapped = std::fmod(std::max(0.0, phaseDeg), 360.0);
-    if (wrapped < 0.5 || wrapped > 359.5)
+    double omegaC = 250.0;
+    if (wrapped > 0.02 && wrapped < 359.98)
     {
-        for (int ch = 0; ch < 2; ++ch)
-            for (int s = 0; s < 2; ++s)
-                allPass[static_cast<size_t>(ch)][static_cast<size_t>(s)].setUnity();
-        return;
+        const double phiHalfRad = (wrapped * 0.5) * (nbundle::dsp::kPi / 180.0);
+        const double tanHalf = std::tan(std::clamp(phiHalfRad * 0.5, 1.0e-5, nbundle::dsp::kPi * 0.499));
+        const double gRef = std::tan(nbundle::dsp::kPi * std::clamp(phaseFreqHz, 30.0, sr * 0.42) / sr);
+        omegaC = std::clamp(gRef / tanHalf, 1.0e-5, 250.0);
     }
-
-    const double phiHalfRad = (wrapped * 0.5) * (nbundle::dsp::kPi / 180.0);
-    const double tanHalf = std::tan(std::clamp(phiHalfRad * 0.5, 1.0e-4, nbundle::dsp::kPi * 0.499));
-    const double gRef = std::tan(nbundle::dsp::kPi * std::clamp(phaseFreqHz, 30.0, sr * 0.42) / sr);
-    const double omegaC = std::clamp(gRef / tanHalf, 1.0e-5, 1.0e3);
 
     for (int ch = 0; ch < 2; ++ch)
         for (int s = 0; s < 2; ++s)
@@ -291,20 +321,33 @@ void DspProcessor::process(juce::AudioBuffer<float>& buffer,
     atomPdcSamples.store(pdcSamples, std::memory_order_relaxed);
 
     // Total target fractional delay inside wetDelay:
-    // If SPECTRAL is active, spectralConv adds exactly kSpectralIrHalf (256) samples,
-    // so subtract 256 from wetDelay to keep total latency IDENTICAL across all align modes!
+    // baseDelay equals pdcSamples (25ms in PDC mode, 640 in ZERO LAT + SPECTRAL, 0 in ZERO LAT non-spectral).
+    // If SPECTRAL is active, spectralConv adds exactly kLatencySamples (640), so subtracting firComp keeps
+    // total latency == pdcSamples + requestedSamples in EVERY mode without crushing positive delays < 512!
     const double requestedSamples = static_cast<double>(delayMs) * (sr * 0.001) + static_cast<double>(fineSamples);
-    const double baseDelay = pdcOn ? static_cast<double>(pdcSamples) : 0.0;
-    const double firComp   = useSpectral ? static_cast<double>(kSpectralIrHalf) : 0.0;
+    const double baseDelay = static_cast<double>(pdcSamples);
+    const double firComp   = useSpectral ? static_cast<double>(SpectralFirConvolver::kLatencySamples) : 0.0;
     const double targetWetDelay = std::clamp(baseDelay + requestedSamples - firComp, 0.0, 0.055 * sr);
 
     const double targetPol   = invert ? -1.0 : 1.0;
     const double targetMix   = std::clamp(static_cast<double>(mixPct) * 0.01, 0.0, 1.0);
     const double targetTrim  = nbundle::dsp::dbToLin(static_cast<double>(trimDb));
     const double targetPower = powerOn ? 1.0 : 0.0;
-    const double targetApWet = (useAllPass && phaseDeg > 0.5f && phaseDeg < 359.5f) ? 1.0 : 0.0;
+    const double targetPhaseDeg = useAllPass ? static_cast<double>(phaseDeg) : 0.0;
+    const double targetPhaseFreq = static_cast<double>(phaseFreq);
 
-    updateAllPassCoeffs(static_cast<double>(phaseDeg), static_cast<double>(phaseFreq));
+    if (firstBlockAfterReset)
+    {
+        firstBlockAfterReset = false;
+        smoothedDelaySamples = targetWetDelay;
+        smoothedPolarity     = targetPol;
+        smoothedMix          = targetMix;
+        smoothedTrim         = targetTrim;
+        smoothedPower        = targetPower;
+        smoothedPhaseDeg     = targetPhaseDeg;
+        smoothedPhaseFreq    = targetPhaseFreq;
+        updateAllPassCoeffs(smoothedPhaseDeg, smoothedPhaseFreq);
+    }
 
     // Process in chunks <= scratch capacity
     const int maxChunk = dryScratch.getNumSamples();
@@ -314,12 +357,16 @@ void DspProcessor::process(juce::AudioBuffer<float>& buffer,
     {
         const int chunk = std::min(maxChunk, numSamples - offset);
 
-        // Pass 1: Fractional delay + Dry PDC alignment + 2nd-order All-Pass + Polarity
+        // Pass 1: Fractional delay + Dry PDC alignment + 2nd-order TPT All-Pass + Polarity
         for (int i = 0; i < chunk; ++i)
         {
             smoothedDelaySamples += delaySmoothCoeff * (targetWetDelay - smoothedDelaySamples);
             smoothedPolarity     += paramSmoothCoeff * (targetPol      - smoothedPolarity);
-            smoothedApWet        += paramSmoothCoeff * (targetApWet    - smoothedApWet);
+            smoothedPhaseDeg     += paramSmoothCoeff * (targetPhaseDeg - smoothedPhaseDeg);
+            smoothedPhaseFreq    += paramSmoothCoeff * (targetPhaseFreq - smoothedPhaseFreq);
+
+            if (std::abs(smoothedPhaseDeg - lastPhaseDeg) > 1.0e-3 || std::abs(smoothedPhaseFreq - lastPhaseFreq) > 0.05)
+                updateAllPassCoeffs(smoothedPhaseDeg, smoothedPhaseFreq);
 
             const double inL = static_cast<double>(buffer.getSample(0, offset + i));
             const double inR = static_cast<double>(buffer.getSample(numCh > 1 ? 1 : 0, offset + i));
@@ -335,18 +382,13 @@ void DspProcessor::process(juce::AudioBuffer<float>& buffer,
             double wL = wetDelay[0].readFractional(smoothedDelaySamples) * smoothedPolarity;
             double wR = wetDelay[1].readFractional(smoothedDelaySamples) * smoothedPolarity;
 
-            if (smoothedApWet > 1.0e-4)
+            // Pure all-pass output (zero dry/wet comb-filter notch); keep filter state warm when at 0 deg
+            const double apL = allPass[0][1].process(allPass[0][0].process(wL));
+            const double apR = allPass[1][1].process(allPass[1][0].process(wR));
+            if (targetPhaseDeg > 0.02 || smoothedPhaseDeg > 0.02)
             {
-                const double apL = allPass[0][1].process(allPass[0][0].process(wL));
-                const double apR = allPass[1][1].process(allPass[1][0].process(wR));
-                wL += smoothedApWet * (apL - wL);
-                wR += smoothedApWet * (apR - wR);
-            }
-            else
-            {
-                // Keep all-pass state warm
-                (void) allPass[0][1].process(allPass[0][0].process(wL));
-                (void) allPass[1][1].process(allPass[1][0].process(wR));
+                wL = apL;
+                wR = apR;
             }
 
             wetScratch.setSample(0, i, static_cast<float>(wL));

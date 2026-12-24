@@ -32,6 +32,16 @@ private:
     float smoothWetL   { 0.0f };
     float smoothWetR   { 0.0f };
     int   dragHandle   { 0 }; // 0=none, 1=trimStart, 2=trimEnd
+    juce::RangedAudioParameter* activeTrimParam { nullptr };
+
+    // Cached OLED feedback filter biquads (avoid per-frame redesign)
+    mutable nbundle::dsp::Biquad64 cachedHpBq, cachedLpBq, cachedModeBq, cachedMultBq;
+    mutable float cachedHpfHz { -1.0f };
+    mutable float cachedLpfHz { -1.0f };
+    mutable float cachedFilterQ { -1.0f };
+    mutable int   cachedMode { -1 };
+    mutable int   cachedMultIdx { -1 };
+    void ensureFilterCurveCurrent() const noexcept;
 };
 
 class NDelayAudioProcessorEditor : public juce::AudioProcessorEditor,
@@ -64,9 +74,11 @@ private:
 
     NDelayAudioProcessor& processor;
     nbundle::LookAndFeel lookAndFeel;
+    juce::TooltipWindow tooltipWindow { this, 500 };
     int scaleIndex { 1 }; // 0=75%, 1=100%, 2=125%, 3=150%
     NDelay::MeterSnapshot currentMeters {};
     std::unique_ptr<juce::FileChooser> fileChooser;
+    uint64_t lastReadoutHash { 0 };
 
     // Hover Help & Hover Audition state
     juce::String helpStripText { "Hover any control for details  |  Cmd+Opt Hover: Audition Neutral" };

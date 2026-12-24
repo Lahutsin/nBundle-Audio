@@ -9,6 +9,7 @@ NSubAudioProcessor::NSubAudioProcessor()
 {
     slotAState = apvts.copyState();
     slotBState = apvts.copyState();
+    dsp.bindParameters(apvts);
     if (!NSub::presets::kFactoryPresets.empty())
         setCurrentProgram(0);
 }

@@ -137,9 +137,11 @@ private:
 
     NPhaseAudioProcessor& processor;
     nbundle::LookAndFeel lookAndFeel;
+    juce::TooltipWindow tooltipWindow { this, 500 };
     int scaleIndex { 1 }; // 0=75%, 1=100%, 2=125%, 3=150%
     NPhase::PhaseTelemetry currentTelemetry {};
     uint64_t lastCatalogRevision { 0 };
+    int cachedCatalogCount { 0 };
     std::unique_ptr<juce::FileChooser> fileChooser;
 
     // Header Bar

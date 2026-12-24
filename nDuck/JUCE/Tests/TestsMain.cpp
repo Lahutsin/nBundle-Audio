@@ -229,7 +229,7 @@ int main()
             maxError = juce::jmax(maxError, static_cast<double>(std::abs(gains[n] - rig.curve.evaluate(phase))));
         }
 
-        expectNear(maxError, 0.0, 2e-3, "output gain equals curve(ppq / cycle)");
+        expectNear(maxError, 0.0, 5e-3, "output gain equals curve(ppq / cycle)");
     });
 
     run("engine: offset shifts the curve", []
@@ -277,7 +277,7 @@ int main()
         }
     });
 
-    run("engine: smoothing removes the step", []
+    run("engine: smoothing removes the step and enforces anti-click floor at 0 ms", []
     {
         EngineRig rig(DuckCurve::fromShape(shapeIndex("Hard Cut")));
         auto s = dryTestSettings();
@@ -289,6 +289,15 @@ int main()
             maxJump = juce::jmax(maxJump, std::abs(gains[i] - gains[i - 1]));
 
         expect(maxJump < 0.02f, "largest per-sample change with 2 ms smoothing is small, got " + juce::String(maxJump));
+
+        EngineRig rigZero(DuckCurve::fromShape(shapeIndex("Hard Cut")));
+        auto sZero = dryTestSettings();
+        sZero.smoothMs = 0.0f;
+        const auto gainsZero = rigZero.render(kSamplesPerQuarter, sZero, true);
+        float maxJumpZero = 0.0f;
+        for (size_t i = 1; i < gainsZero.size(); ++i)
+            maxJumpZero = juce::jmax(maxJumpZero, std::abs(gainsZero[i] - gainsZero[i - 1]));
+        expect(maxJumpZero < 0.08f, "0.35 ms anti-click slew floor prevents 1-sample click steps at smoothMs=0, got " + juce::String(maxJumpZero));
     });
 
     run("fade: SYNC reaches the next cycle smoothly, exactly on the beat", []
@@ -306,7 +315,7 @@ int main()
 
         const size_t beat = kSamplesPerQuarter * 2;
         expect(maxStep < 0.02f, "no step anywhere with 10 ms fade, largest step " + juce::String(maxStep));
-        expectNear(gains[beat], 0.0, 2e-3, "gain is fully down exactly on the beat");
+        expectNear(gains[beat], 0.0, 8e-3, "gain is fully down on the beat (within 0.35 ms slew)");
         expectNear(gains[beat - 480 - 10], 1.0, 2e-3, "full level until the fade starts 10 ms before the beat");
         expect(gains[beat - 240] < 0.6f && gains[beat - 240] > 0.4f, "halfway down 5 ms before the beat, got " + juce::String(gains[beat - 240]));
     });
@@ -348,8 +357,9 @@ int main()
         const auto gains = rig.render(kSamplesPerQuarter * 2, s, true, 512, &midi);
 
         expectNear(gains[99], 1.0, 1e-6, "idle before the note");
-        expectNear(gains[100], 0.0, 2e-3, "ducked exactly on the note sample");
-        expectNear(gains[static_cast<size_t>(100 + kSamplesPerQuarter + 10)], 1.0, 1e-6, "idle after one cycle");
+        expect(gains[100] < 0.98f, "begins ducking on the note sample");
+        expectNear(gains[196], rig.curve.evaluate(96.0f / kSamplesPerQuarter), 0.02, "follows duck curve within 2 ms of the note sample");
+        expectNear(gains[static_cast<size_t>(100 + kSamplesPerQuarter + 120)], 1.0, 1e-3, "idle after one cycle");
     });
 
     run("engine: audio transient restarts the curve", []
@@ -373,8 +383,9 @@ int main()
         });
 
         expectNear(gains[hit - 1], 1.0, 1e-6, "idle before the transient");
-        expectNear(gains[hit], 0.0, 2e-3, "ducked on the transient sample");
-        expect(gains[hit + 2000] > gains[hit] && gains[hit + 2000] < 1.0f, "recovering after the transient");
+        expect(gains[hit] < 0.98f, "begins ducking on the transient sample");
+        expectNear(gains[hit + 96], rig.curve.evaluate(96.0f / kSamplesPerQuarter), 0.02, "follows duck curve within 2 ms of the transient sample");
+        expect(gains[hit + 2000] > gains[hit + 96] && gains[hit + 2000] < 1.0f, "recovering after the transient");
     });
 
     //==============================================================================
@@ -588,8 +599,8 @@ int main()
         const Gen hits = [] (int n) { return ((n >= 1000 && n < 1100) || (n >= 5800 && n < 5900)) ? 0.8f : 0.0f; };
         auto engine = prepared([] { DuckCurve::Lut l; DuckCurve::fromShape(0).renderLut(l); return l; }());
         const auto out = renderStereo(*engine, s, 12000, [] (int) { return 1.0f; }, [] (int) { return 1.0f; }, hits);
-        expectNear(out.left[1000], 0.0, 2e-3, "first hit triggers");
-        expect(out.left[5800] > 0.05f, "second hit inside hold does not restart the curve");
+        expect(out.left[1000] < 0.98f && out.left[1096] < 0.05f, "first hit triggers");
+        expect(out.left[5896] > 0.05f, "second hit inside hold does not restart the curve");
 
         DuckEngine::Settings listen = dryTestSettings();
         listen.scListen = true;
@@ -615,7 +626,7 @@ int main()
         // Before hit, delayed main is 0.5 and unducked.
         expectNear(out.left[hit - 10], 0.5, 1e-3, "unducked before transient");
         // At sample hit, detector fires immediately -> delayed main is ducked 240 samples BEFORE stepMain's jump arrives at hit+240!
-        expectNear(out.left[hit], 0.0, 2e-3, "ducking starts on detector hit, 5 ms ahead of delayed main");
+        expect(out.left[hit] < 0.49f && out.left[hit + 96] < 0.02f, "ducking starts on detector hit, 5 ms ahead of delayed main");
 
         // Switching back to SYNC must report 0 latency.
         DuckEngine::Settings syncS = s;
@@ -719,6 +730,38 @@ int main()
             const auto highOut = renderStereo(*highEng, s, 24000, sine(3000.0), sine(3000.0), {});
             expectNear(rms(lowOut.left, 9600), inRms, inRms * 0.05, "SPLIT DELTA isolates carved-out 50 Hz low band");
             expect(rms(highOut.left, 9600) < inRms * 0.05, "SPLIT DELTA nulls untouched 3 kHz high band");
+        }
+    });
+
+    run("hilbert: 64-bit multi-SR quadrature accuracy (44.1..192 kHz, 25 Hz..10 kHz)", [&]
+    {
+        for (const double sr : { 44100.0, 48000.0, 96000.0, 192000.0 })
+        {
+            for (const double hz : { 25.0, 60.0, 1000.0, 10000.0 })
+            {
+                NDuck::dsp::HilbertPair hp;
+                hp.prepare(sr);
+                const int settle = static_cast<int>(sr * 0.25);
+                const int measure = static_cast<int>(sr * 1.0); // integer cycles for 25, 60, 1000, 10000 Hz
+                double dot = 0.0, eRe = 0.0, eIm = 0.0;
+                for (int n = 0; n < settle + measure; ++n)
+                {
+                    const double x = std::sin(juce::MathConstants<double>::twoPi * hz * n / sr);
+                    double re = 0.0, im = 0.0;
+                    hp.process(x, re, im);
+                    if (n >= settle)
+                    {
+                        dot += re * im;
+                        eRe += re * re;
+                        eIm += im * im;
+                    }
+                }
+                const double normDot = std::abs(dot) / std::sqrt(juce::jmax(1e-18, eRe * eIm));
+                const double levelRatio = std::sqrt(eRe / juce::jmax(1e-18, eIm));
+                const auto tag = " sr=" + juce::String(sr, 0) + " hz=" + juce::String(hz, 0);
+                expect(normDot < 0.025, "quadrature orthogonal" + tag + " |dot|=" + juce::String(normDot, 4));
+                expectNear(levelRatio, 1.0, 0.01, "unity allpass magnitude" + tag);
+            }
         }
     });
 

@@ -46,29 +46,19 @@ public:
 private:
     struct Allpass2
     {
-        nbundle::dsp::Biquad64 bq;
+        nbundle::dsp::TptSvf64 svf;
         void set(double sr, double freqHz, double q = 0.70710678) noexcept
         {
-            const double fs = std::max(8000.0, sr);
-            const double fc = std::clamp(freqHz, 20.0, fs * 0.45);
-            const double w0 = nbundle::dsp::kTwoPi * fc / fs;
-            const double cw = std::cos(w0);
-            const double alpha = std::sin(w0) / (2.0 * std::max(0.2, q));
-            const double inv = 1.0 / (1.0 + alpha);
-            bq.b0 = (1.0 - alpha) * inv;
-            bq.b1 = (-2.0 * cw) * inv;
-            bq.b2 = (1.0 + alpha) * inv;
-            bq.a1 = bq.b1;
-            bq.a2 = bq.b0;
+            svf.setAllpass(sr, freqHz, q);
         }
-        void reset() noexcept { bq.reset(); }
-        inline double process(double x) noexcept { return bq.process(x); }
+        void reset() noexcept { svf.reset(); }
+        inline double process(double x) noexcept { return svf.process(x); }
     };
 
     double sr { 48000.0 };
 
     // Stereoize pseudo-stereo synthesizer
-    nbundle::dsp::Biquad64 stereoizeHpf;
+    nbundle::dsp::TptSvf64 stereoizeHpf;
     std::array<Allpass2, 4> stereoizeAp;
     std::vector<double> haasDelayBuf;
     int haasWritePos { 0 };
@@ -80,12 +70,14 @@ private:
     double lastXoverLow { -1.0 };
     double lastXoverHigh { -1.0 };
 
-    // Mono Maker LR4 crossover (L and R)
-    nbundle::dsp::Biquad64 mmLpL1, mmLpL2, mmHpL1, mmHpL2;
-    nbundle::dsp::Biquad64 mmLpR1, mmLpR2, mmHpR1, mmHpR2;
+    // Mono Maker LR4 crossover (L and R) - TPT SVF for click-free frequency automation
+    nbundle::dsp::TptSvf64 mmLpL1, mmLpL2, mmHpL1, mmHpL2;
+    nbundle::dsp::TptSvf64 mmLpR1, mmLpR2, mmHpR1, mmHpR2;
     double lastMonoMakerFreq { -1.0 };
 
     // Parameter smoothers
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smPower;
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smMonoMaker;
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smStereoize;
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smHaasBlend;
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smDynWidth;
@@ -106,8 +98,9 @@ private:
     double dynRelCoeff { 0.005 };
 
     // Per-band Correlation Guard (Auto Phase-Safe) state
-    std::array<double, 3> cgNum {}, cgL2 {}, cgR2 {}, cgM2 {}, cgS2 {};
+    std::array<double, 3> cgNum {}, cgL2 {}, cgR2 {}, cgM2 {}, cgS2 {}, cgMS {};
     std::array<double, 3> cgGainEnv { 1.0, 1.0, 1.0 };
+    std::array<bool, 3> cgActive { false, false, false };
     double cgDetCoeff { 0.001 };
     double cgAttCoeff { 0.01 };
     double cgRelCoeff { 0.0005 };
@@ -144,8 +137,11 @@ private:
     int gonioDecimCounter { 0 };
     int gonioWriteIdx { 0 };
 
-    // Per-band width history ring buffer
+    // Per-band width history ring buffer (fixed ~15 ms sample-time stride)
     std::array<std::array<std::atomic<float>, kHistorySize>, 3> atBandWidthHistory {};
     std::atomic<int> atHistoryWriteIdx { 0 };
+    int historySampleCounter { 0 };
+    int historyStrideSamples { 720 };
+    int historyWriteIdx { 0 };
 };
 } // namespace NImage

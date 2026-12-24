@@ -71,7 +71,17 @@ void FilterOledDisplay::handleStepDrag(juce::Point<float> pos)
     const auto box = getStepSeqBox();
     const int idx = std::clamp(static_cast<int>((pos.x - box.getX()) / std::max(1.0f, box.getWidth()) * 8.0f), 0, 7);
     const float val = std::clamp((box.getBottom() - pos.y) / std::max(1.0f, box.getHeight()), 0.0f, 1.0f);
-    nbundle::dsp::setParamPlain(processor.getState(), NFilter::params::kStepIds[static_cast<size_t>(idx)], val);
+    auto& st = processor.getState();
+    if (activeStepDragIdx != idx)
+    {
+        if (activeStepDragIdx >= 0 && activeStepDragIdx < 8)
+            if (auto* prev = st.getParameter(NFilter::params::kStepIds[static_cast<size_t>(activeStepDragIdx)]))
+                prev->endChangeGesture();
+        activeStepDragIdx = idx;
+        if (auto* cur = st.getParameter(NFilter::params::kStepIds[static_cast<size_t>(activeStepDragIdx)]))
+            cur->beginChangeGesture();
+    }
+    nbundle::dsp::setParamPlain(st, NFilter::params::kStepIds[static_cast<size_t>(idx)], val);
     repaint();
 }
 
@@ -104,11 +114,17 @@ void FilterOledDisplay::mouseDrag(const juce::MouseEvent& e)
 
 void FilterOledDisplay::mouseUp(const juce::MouseEvent&)
 {
+    auto& st = processor.getState();
     if (dragMode == 1)
     {
-        auto& st = processor.getState();
         if (auto* p = st.getParameter(NFilter::params::kCutoff))    p->endChangeGesture();
         if (auto* p = st.getParameter(NFilter::params::kResonance)) p->endChangeGesture();
+    }
+    else if (dragMode == 2 && activeStepDragIdx >= 0 && activeStepDragIdx < 8)
+    {
+        if (auto* p = st.getParameter(NFilter::params::kStepIds[static_cast<size_t>(activeStepDragIdx)]))
+            p->endChangeGesture();
+        activeStepDragIdx = -1;
     }
     dragMode = 0;
     repaint();
@@ -141,10 +157,7 @@ void FilterOledDisplay::paint(juce::Graphics& g)
     const auto bounds = getLocalBounds().toFloat();
 
     // Recessed OLED well
-    g.setColour(kSurfaceWell);
-    g.fillRoundedRectangle(bounds, 7.0f);
-    g.setColour(kCardBorder);
-    g.drawRoundedRectangle(bounds.reduced(0.5f), 7.0f, 1.0f);
+    nbundle::theme::drawOledFrame(g, bounds, kGold, 7.0f);
 
     auto& apvts = processor.getState();
     const int mode        = std::clamp(nbundle::dsp::loadInt(apvts, NFilter::params::kFilterMode, 0), 0, NFilter::params::kFilterModeCount - 1);
@@ -468,6 +481,7 @@ NFilterAudioProcessorEditor::NFilterAudioProcessorEditor(NFilterAudioProcessor& 
     auto initKnob = [this](juce::Slider& s, const juce::String& accent, double defVal, bool bipolar = false)
     {
         nbundle::configureRotary(s, accent, bipolar, defVal);
+        s.onValueChange = [this] { repaint(12, 266, 1116, 322); };
         addAndMakeVisible(s);
     };
 
@@ -732,19 +746,22 @@ void NFilterAudioProcessorEditor::savePresetDialog()
 {
     fileChooser = std::make_unique<juce::FileChooser>(
         "Save nFilter Preset", getUserPresetDir(), "*.xml");
+    juce::Component::SafePointer<NFilterAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-        [this](const juce::FileChooser& fc)
+        [safeThis](const juce::FileChooser& fc)
         {
+            if (safeThis == nullptr)
+                return;
             auto file = fc.getResult();
             if (file != juce::File())
             {
                 if (!file.hasFileExtension(".xml"))
                     file = file.withFileExtension(".xml");
-                if (processor.savePresetToFile(file))
+                if (safeThis->processor.savePresetToFile(file))
                 {
-                    currentUserPresetPath = file.getFullPathName();
-                    updatePresetDisplay();
-                    if (presetBrowser) presetBrowser->refresh();
+                    safeThis->currentUserPresetPath = file.getFullPathName();
+                    safeThis->updatePresetDisplay();
+                    if (safeThis->presetBrowser) safeThis->presetBrowser->refresh();
                 }
             }
         });
@@ -810,7 +827,20 @@ void NFilterAudioProcessorEditor::timerCallback()
                           currentMeters.outLDb, currentMeters.outRDb,
                           0.0f, false);
     refreshControlStates();
-    repaint();
+
+    const double bpmNow = std::round(processor.getLastHostBpm());
+    const float fcNow = std::round(currentMeters.modCutoffL);
+    if (bpmNow != lastShownBpm || fcNow != lastShownFc)
+    {
+        lastShownBpm = bpmNow;
+        lastShownFc = fcNow;
+        repaint(860, 11, 206, 26);
+    }
+    if (currentMeters.trigActive != lastShownTrig)
+    {
+        lastShownTrig = currentMeters.trigActive;
+        repaint(800, 327, 16, 16);
+    }
 }
 
 void NFilterAudioProcessorEditor::resized()

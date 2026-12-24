@@ -14,7 +14,9 @@ if(NDRUMIX_FETCH_JUCE)
 else()
   find_package(JUCE 8 CONFIG REQUIRED)
 endif()
-add_subdirectory(../Common/clap-juce-extensions clap EXCLUDE_FROM_ALL)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../Common/clap-juce-extensions/CMakeLists.txt")
+  add_subdirectory(../Common/clap-juce-extensions clap EXCLUDE_FROM_ALL)
+endif()
 set(formats VST3)
 if(APPLE)
   list(APPEND formats AU)
@@ -31,8 +33,10 @@ target_sources(nDrumix PRIVATE Source/PluginProcessor.cpp Source/PluginEditor.cp
 target_include_directories(nDrumix PUBLIC Source ../Common)
 target_compile_definitions(nDrumix PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
 target_link_libraries(nDrumix PRIVATE juce::juce_audio_processors juce::juce_audio_formats)
-clap_juce_extensions_plugin(TARGET nDrumix CLAP_ID "com.nbundleaudio.ndrumix"
-  CLAP_FEATURES instrument sampler drum stereo)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../Common/clap-juce-extensions/CMakeLists.txt")
+  clap_juce_extensions_plugin(TARGET nDrumix CLAP_ID "com.nbundleaudio.ndrumix"
+    CLAP_FEATURES instrument sampler drum stereo)
+endif()
 if(NDRUMIX_BUILD_ANALYSIS)
   add_executable(nDrumixAnalysis)
   set_target_properties(nDrumixAnalysis PROPERTIES
@@ -47,8 +51,10 @@ endif()
 # Ad-hoc signatures for local macOS builds, after the wrappers finish packaging.
 if(APPLE AND NOT CMAKE_GENERATOR STREQUAL "Xcode")
   foreach(wrapper nDrumix_AU nDrumix_CLAP)
-    add_custom_command(TARGET ${wrapper} POST_BUILD
-      COMMAND /usr/bin/codesign --force --sign - "$<TARGET_BUNDLE_DIR:${wrapper}>"
-      VERBATIM)
+    if(TARGET ${wrapper})
+      add_custom_command(TARGET ${wrapper} POST_BUILD
+        COMMAND /usr/bin/codesign --force --sign - "$<TARGET_BUNDLE_DIR:${wrapper}>"
+        VERBATIM)
+    endif()
   endforeach()
 endif()

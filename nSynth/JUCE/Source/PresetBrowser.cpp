@@ -446,22 +446,25 @@ void PresetBrowser::importFile()
     const auto dir = synth.getPresetLibrary().getUserDirectory (kind);
     chooser = std::make_unique<juce::FileChooser> ("Import " + kindName (kind, false), dir,
                                                    kind == PresetKind::patch ? "*.nsynthpatch" : "*.nsynthperf");
+    juce::Component::SafePointer<PresetBrowser> safeThis (this);
     chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                          [this, dir] (const juce::FileChooser& fc)
+                          [safeThis, dir] (const juce::FileChooser& fc)
     {
+        if (safeThis == nullptr)
+            return;
         const auto file = fc.getResult();
         if (file == juce::File())
             return;
         juce::String error;
-        const auto load = [this, &error] (const juce::File& f)
+        const auto load = [safeThis, &error] (const juce::File& f)
         {
-            return kind == PresetKind::patch ? synth.loadPatch (targetLayer, f, &error)
-                                             : synth.loadPerformance (f, &error);
+            return safeThis->kind == PresetKind::patch ? safeThis->synth.loadPatch (safeThis->targetLayer, f, &error)
+                                                       : safeThis->synth.loadPerformance (f, &error);
         };
         // Loading validates the file: nothing is copied unless it loads.
         if (! load (file))
         {
-            status.setText ("Import failed: " + error, juce::dontSendNotification);
+            safeThis->status.setText ("Import failed: " + error, juce::dontSendNotification);
             return;
         }
 
@@ -484,8 +487,8 @@ void PresetBrowser::importFile()
             if (copy != juce::File())
                 load (copy);
         }
-        refresh();
-        status.setText (result, juce::dontSendNotification);
+        safeThis->refresh();
+        safeThis->status.setText (result, juce::dontSendNotification);
     });
 }
 

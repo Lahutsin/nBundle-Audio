@@ -349,7 +349,8 @@ int main(int argc, char* argv[])
             }
             activeGrOut = proc.getDsp().getMeterSnapshot().duckGrDb;
 
-            for (int b = 0; b < 48; ++b)
+            const int pdcBlocks = (proc.getLatencySamples() + 511) / 512;
+            for (int b = 0; b < 48 + pdcBlocks; ++b)
             {
                 buf.clear();
                 proc.processBlock(buf, midi);
@@ -839,6 +840,51 @@ int main(int argc, char* argv[])
         gate("LR4 Low Mono Crossover", ok,
              "90Hz_SM(off/on)=" + std::to_string(lowOff) + "/" + std::to_string(lowOn)
              + " 1200Hz_SM(off/on)=" + std::to_string(highOff) + "/" + std::to_string(highOn));
+    }
+
+    // Gate 16: PDC Reporting + WSOLA/PSOLA Latency Alignment + +/-35c Diatonic Hysteresis
+    {
+        NDoubleAudioProcessor proc;
+        proc.prepareToPlay(48000.0, 512);
+        const int pdc = proc.getLatencySamples();
+        const bool pdcOk = (pdc == proc.getDsp().getLatencySamples()) && (pdc >= 2000 && pdc <= 2600);
+
+        // Diatonic +/-35c hysteresis: sing C4 (261.63 Hz), then drift +65c sharp (past +50c midpoint,
+        // inside +85c hysteresis) -> must hold +400c (C4->E4) without flipping to C#4!
+        auto& st = proc.getState();
+        setParam(st, NDouble::params::kPower, 1.0f);
+        setParam(st, NDouble::params::kVoices, 0.0f);
+        setParam(st, NDouble::params::kHarmonyMode, 5.0f); // 3RD UP
+        setParam(st, NDouble::params::kHarmKey, 0.0f);     // C
+        setParam(st, NDouble::params::kHarmScale, 0.0f);   // Major
+        setParam(st, NDouble::params::kDetune, 0.0f);
+        setParam(st, NDouble::params::kModulation, 0.0f);
+        setParam(st, NDouble::params::kFormantLock, 1.0f);
+        setParam(st, NDouble::params::kKillDry, 1.0f);
+        setParam(st, NDouble::params::kMix, 100.0f);
+
+        juce::AudioBuffer<float> buf(2, 512);
+        juce::MidiBuffer midi;
+        double ph = 0.0;
+        const double c4Hz = 261.6256;
+        const double boundarySharpHz = c4Hz * std::pow(2.0, 65.0 / 1200.0); // +65c sharp of C4
+        for (int b = 0; b < 40; ++b)
+        {
+            const double f = (b < 20) ? c4Hz : boundarySharpHz;
+            for (int i = 0; i < 512; ++i)
+            {
+                ph += 2.0 * juce::MathConstants<double>::pi * f / 48000.0;
+                const float s = static_cast<float>(0.35 * std::sin(ph) + 0.14 * std::sin(2.0 * ph));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            proc.processBlock(buf, midi);
+        }
+        const float heldCents = proc.getDsp().getMeterSnapshot().voices[0].cents;
+        const bool hystOk = std::abs(heldCents - 400.0f) < 15.0f;
+
+        gate("PDC + Diatonic +/-35c Hysteresis", pdcOk && hystOk,
+             "pdc=" + std::to_string(pdc) + " heldCents(+65c)=" + std::to_string(heldCents));
     }
 
     return failures == 0 ? 0 : 1;

@@ -9,6 +9,7 @@ NSatAudioProcessor::NSatAudioProcessor()
 {
     slotAState = apvts.copyState();
     slotBState = apvts.copyState();
+    dsp.bindParameters(apvts);
     if (!NSat::presets::kFactoryPresets.empty())
         setCurrentProgram(0);
 }
@@ -29,6 +30,7 @@ void NSatAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 void NSatAudioProcessor::releaseResources()
 {
     dsp.reset();
+    safetyGuard.reset();
 }
 
 bool NSatAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const

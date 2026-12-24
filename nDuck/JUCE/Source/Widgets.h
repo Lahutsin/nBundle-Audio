@@ -3,23 +3,15 @@
 #include <functional>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
+#include "NBundleLookAndFeel.h"
 
-/** nComp-style look: dark panels, amber accent. */
-class NDuckLookAndFeel : public juce::LookAndFeel_V4
+/** nBundle flagship look & feel specialization for nDuck. */
+class NDuckLookAndFeel : public nbundle::LookAndFeel
 {
 public:
     NDuckLookAndFeel();
-    void drawRotarySlider(juce::Graphics&, int x, int y, int width, int height, float sliderPos,
-                          float rotaryStartAngle, float rotaryEndAngle, juce::Slider&) override;
-    void drawLinearSlider(juce::Graphics&, int x, int y, int width, int height, float sliderPos, float minSliderPos,
-                          float maxSliderPos, juce::Slider::SliderStyle, juce::Slider&) override;
-    void drawButtonBackground(juce::Graphics&, juce::Button&, const juce::Colour&, bool highlighted, bool down) override;
-    void drawButtonText(juce::Graphics&, juce::TextButton&, bool highlighted, bool down) override;
     juce::Font getTextButtonFont(juce::TextButton&, int buttonHeight) override;
-    void drawComboBox(juce::Graphics&, int width, int height, bool isButtonDown, int buttonX, int buttonY,
-                      int buttonW, int buttonH, juce::ComboBox&) override;
     juce::Font getComboBoxFont(juce::ComboBox&) override;
-    void positionComboBoxText(juce::ComboBox&, juce::Label&) override;
     juce::Font getPopupMenuFont() override;
 };
 

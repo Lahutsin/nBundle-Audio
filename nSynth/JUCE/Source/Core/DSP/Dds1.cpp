@@ -102,7 +102,9 @@ double Dds1::warpPhase (double phase, Dds1WarpMode mode, float warp, float& wind
                 const double scaled = phase * (1.0 + w * 2.5);
                 const double cycle = std::floor (scaled);
                 const double frac = scaled - cycle;
-                return (((int) cycle) & 1) != 0 ? (1.0 - frac) : frac;
+                // Smooth C1 turnaround at fold boundaries reduces sharp corner aliasing
+                const double smoothFrac = 0.85 * frac + 0.15 * (0.5 - 0.5 * std::cos (juce::MathConstants<double>::pi * frac));
+                return (((int) cycle) & 1) != 0 ? (1.0 - smoothFrac) : smoothFrac;
             }
             double p = phase + w * 0.35 * std::sin (juce::MathConstants<double>::twoPi * phase);
             return p - std::floor (p);
@@ -112,7 +114,10 @@ double Dds1::warpPhase (double phase, Dds1WarpMode mode, float warp, float& wind
             const double ratio = 1.0 + std::abs (w) * 4.0;
             double sp = phase * ratio;
             sp -= std::floor (sp);
-            if (phase > 0.96)
+            // Symmetric C1 raised-cosine window at both ends of the master period eliminates hard reset click/aliasing
+            if (phase < 0.03)
+                windowGain = (float) (0.5 - 0.5 * std::cos (juce::MathConstants<double>::pi * (phase / 0.03)));
+            else if (phase > 0.96)
                 windowGain = (float) (0.5 + 0.5 * std::cos (juce::MathConstants<double>::pi * (phase - 0.96) / 0.04));
             return w < 0.0 ? (1.0 - sp) : sp;
         }
@@ -132,8 +137,8 @@ double Dds1::warpSlopeScale (Dds1WarpMode mode, float warp) noexcept
             const double a = absW * 0.85;
             return juce::jmin (4.0, (1.0 + a) / (1.0 - a));
         }
-        case Dds1WarpMode::fold: return 1.0 + absW * 2.5;
-        case Dds1WarpMode::sync: return 1.0 + absW * 4.0;
+        case Dds1WarpMode::fold: return 1.0 + absW * 3.2;
+        case Dds1WarpMode::sync: return 1.0 + absW * 4.5;
     }
     return 1.0;
 }

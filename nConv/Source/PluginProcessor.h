@@ -61,10 +61,14 @@ public:
     bool isSlotBActive() const noexcept { return slotBActive; }
 
 private:
-    juce::AudioProcessorValueTreeState apvts;
+    juce::ValueTree captureFullSlotState();
+    void restoreFullSlotState(const juce::ValueTree& state);
+
     juce::UndoManager undoManager;
+    juce::AudioProcessorValueTreeState apvts;
     NConv::Processor dsp;
     double activeSampleRate { 48000.0 };
+    int preparedBlockSize { 512 };
 
     int currentPresetIndex { 0 };
     juce::String customPresetName;
@@ -73,6 +77,8 @@ private:
     juce::ValueTree slotAState;
     juce::ValueTree slotBState;
     nbundle::dsp::OutputSafetyGuard safetyGuard;
+    nbundle::dsp::AsyncLatencyReporter latencyReporter { *this };
+    juce::AudioBuffer<float> scScratch;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NConvAudioProcessor)
 };

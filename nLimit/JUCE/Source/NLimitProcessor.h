@@ -47,9 +47,10 @@ public:
 
     Processor() = default;
 
+    void bindParameters(juce::AudioProcessorValueTreeState& state) noexcept;
     void prepare(const juce::dsp::ProcessSpec& spec);
     void reset();
-    void resetMeters();
+    void resetMeters() noexcept;
     void process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorValueTreeState& state);
 
     int getLatencySamples() const noexcept { return currentLatencySamples.load(std::memory_order_relaxed); }
@@ -117,10 +118,23 @@ private:
     };
 
     void setupKWeightingFilters(double sr);
+    void setupNoiseShapingCoeffs(double sr) noexcept;
     void resetLimiterState();
+    void performResetMeters() noexcept;
+    void processChunk(juce::AudioBuffer<float>& buffer, int startSample, int numSamples, int numCh);
     void pushLufsFrame(float energySum) noexcept;
     float nextTpdf(int ch, float lsb) noexcept;
     float applyDitherSample(int ch, float x, float lsb, float invLsb, int shapeMode, float gate) noexcept;
+
+    struct ParamCache
+    {
+        nbundle::dsp::CachedParam limitIn, algorithm, inputGain, ceiling, lookahead;
+        nbundle::dsp::CachedParam attack, release, autoRelease, channelLink, transientLink;
+        nbundle::dsp::CachedParam punch, truePeak, dither, ditherShape, unity, delta, oversampling;
+    };
+
+    ParamCache pCache;
+    const juce::AudioProcessorValueTreeState* boundState { nullptr };
 
     double sampleRate { 48000.0 };
     int maxBlockSize { 512 };
@@ -148,6 +162,10 @@ private:
     // Envelope state in oversampled domain
     std::array<float, 2> envDb { 0.0f, 0.0f };
     std::array<float, 2> slowEnvDb { 0.0f, 0.0f };
+    std::array<int, 2> holdCounter { 0, 0 };
+    size_t prevLookaheadOs { 0 };
+    int lookaheadFadeRem { 0 };
+    int lookaheadFadeTotal { 1 };
 
     // Dry latency-aligned delay buffer at base sample rate (for DELTA and UNITY)
     std::array<std::vector<float>, 2> dryDelayBuf;
@@ -159,6 +177,8 @@ private:
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Multiplicative> inputGainSmooth;
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Multiplicative> ceilingSmooth;
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> unityGainSmooth;
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> bypassSmooth;
+    bool smoothersInit { false };
 
     // Post-downsample smooth micro-gain ISP safety catch & ITU-R BS.1770-4 True Peak meter
     std::array<nbundle::dsp::TruePeak4xFir, 2> ispCatchFir;
@@ -180,18 +200,22 @@ private:
     double lufsSubFrameAccum { 0.0 };
     int lufsHopCounter { 0 };
 
-    // Integrated LUFS histogram (-70.0 to +6.0 LUFS in 0.1 dB bins = 761 bins)
+    // Integrated LUFS histogram (-70.0 to +6.0 LUFS in 0.1 dB bins = 761 bins, storing linear power sum)
     static constexpr int kIntBins = 761;
     std::array<uint32_t, kIntBins> intHistogram {};
+    std::array<double, kIntBins> intBinPower {};
     uint64_t intTotalBlocks { 0 };
+    std::atomic<bool> resetMetersRequested { false };
 
     // Unity loudness trackers
     double dryLoudnessSq { 1.0e-8 };
     double wetLoudnessSq { 1.0e-8 };
 
-    // TPDF PRNG, F-weighted noise shaping error history & auto-blanking state
+    // TPDF PRNG, SR-adaptive F-weighted noise shaping error history & auto-blanking state
     std::array<uint32_t, 2> rngState { 0x12345678u, 0x9abcdef1u };
     std::array<std::array<float, 3>, 2> ditherErr {};
+    std::array<float, 2> mildShapeCoeffs { 1.0f, -0.5f };
+    std::array<float, 3> aggrShapeCoeffs { 1.623f, -0.982f, 0.109f };
     int ditherSilenceSamples { 0 };
     int ditherSilenceThreshold { 24000 };
     float ditherGate { 1.0f };

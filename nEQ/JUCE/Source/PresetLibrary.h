@@ -3090,7 +3090,7 @@ inline constexpr std::array<FactoryPreset, 40> kFactoryPresets {{
   <PARAM id="hfDynRangeB" value="-2.5000"/>
 </neq_params>
 )NEQXML" },
-    { "07 Dynamic & M-S", "Console Color — Class-A Flat",
+    { "07 Dynamic & M-S", "Console Color \xE2\x80\x94 Class-A Flat",
       R"NEQXML(<?xml version="1.0" encoding="UTF-8"?>
 <neq_params>
   <PARAM id="eqIn" value="1"/>
@@ -3171,7 +3171,7 @@ inline constexpr std::array<FactoryPreset, 40> kFactoryPresets {{
   <PARAM id="hfDynRangeB" value="0.0000"/>
 </neq_params>
 )NEQXML" },
-    { "07 Dynamic & M-S", "Console Color — USA Punch Flat",
+    { "07 Dynamic & M-S", "Console Color \xE2\x80\x94 USA Punch Flat",
       R"NEQXML(<?xml version="1.0" encoding="UTF-8"?>
 <neq_params>
   <PARAM id="eqIn" value="1"/>

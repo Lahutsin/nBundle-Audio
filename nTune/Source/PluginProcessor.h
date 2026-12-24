@@ -55,8 +55,8 @@ public:
     bool isSlotBActive() const noexcept { return slotBActive; }
 
 private:
-    juce::AudioProcessorValueTreeState apvts;
     juce::UndoManager undoManager;
+    juce::AudioProcessorValueTreeState apvts;
     NTune::Processor dsp;
     double activeSampleRate { 48000.0 };
 

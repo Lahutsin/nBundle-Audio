@@ -49,7 +49,18 @@ private:
 
     int activeHandle { 0 }; // 0=none, 1=HPF, 2=LPF, 3=IR Start, 4=IR End Trim, 5=EQ Low, 6=EQ Mid, 7=EQ High
     int hoverHandle  { 0 };
+    juce::RangedAudioParameter* activeParam { nullptr };
     bool isFileDragOver { false };
+
+    mutable NConv::Processor::TailEqModel cachedEqModel;
+    mutable float cachedHpfHz { -1.0f };
+    mutable float cachedLpfHz { -1.0f };
+    mutable float cachedEqLow { -999.0f };
+    mutable float cachedEqMid { -999.0f };
+    mutable float cachedEqHigh { -999.0f };
+    mutable double cachedSr { -1.0 };
+    void ensureEqModelCurrent() const noexcept;
+    static const char* paramIdForHandle(int handle) noexcept;
 
     NConvAudioProcessor& processor;
     NConv::MeterSnapshot latestMeters {};
@@ -82,9 +93,11 @@ private:
 
     NConvAudioProcessor& processor;
     nbundle::LookAndFeel lookAndFeel;
+    juce::TooltipWindow tooltipWindow { this, 500 };
     int scaleIndex { 1 }; // 0=75%, 1=100%, 2=125%, 3=150%
     NConv::MeterSnapshot currentMeters {};
     std::unique_ptr<juce::FileChooser> fileChooser;
+    uint64_t lastReadoutHash { 0 };
 
     // Header Bar
     juce::ToggleButton powerBtn;

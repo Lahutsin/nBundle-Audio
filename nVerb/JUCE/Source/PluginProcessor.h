@@ -55,10 +55,11 @@ public:
     bool isSlotBActive() const noexcept { return slotBActive; }
 
 private:
-    juce::AudioProcessorValueTreeState apvts;
     juce::UndoManager undoManager;
+    juce::AudioProcessorValueTreeState apvts;
     NVerb::Processor dsp;
     double activeSampleRate { 48000.0 };
+    int preparedBlockSize { 512 };
     std::atomic<double> lastHostBpm { 120.0 };
 
     int currentPresetIndex { 0 };

@@ -30,7 +30,9 @@ else()
   find_package(juce 7 CONFIG REQUIRED)
 endif()
 
-add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions" "${CMAKE_CURRENT_BINARY_DIR}/clap-juce-extensions" EXCLUDE_FROM_ALL)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions/CMakeLists.txt")
+  add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions" "${CMAKE_CURRENT_BINARY_DIR}/clap-juce-extensions" EXCLUDE_FROM_ALL)
+endif()
 
 juce_add_plugin(nVerDel
   VERSION ${PROJECT_VERSION}
@@ -82,10 +84,12 @@ target_link_libraries(nVerDel
     juce::juce_dsp
 )
 
-clap_juce_extensions_plugin(TARGET nVerDel
-  CLAP_ID "com.nbundleaudio.nverdel"
-  CLAP_FEATURES audio-effect reverb delay stereo
-)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../Common/clap-juce-extensions/CMakeLists.txt")
+  clap_juce_extensions_plugin(TARGET nVerDel
+    CLAP_ID "com.nbundleaudio.nverdel"
+    CLAP_FEATURES audio-effect reverb delay stereo
+  )
+endif()
 
 if(NVERDEL_BUILD_ANALYSIS)
   juce_add_console_app(nVerDelAnalysis

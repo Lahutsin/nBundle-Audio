@@ -1193,12 +1193,15 @@ void NMeterAudioProcessorEditor::mouseDown(const juce::MouseEvent& e)
             menu.addItem(2, "Set Loop B Here");
             menu.addSeparator();
             menu.addItem(3, "Clear Loop A/B", latestMeters.refLoopRegionActive);
+            juce::Component::SafePointer<NMeterAudioProcessorEditor> safeThis(this);
             menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this),
-                               [this, norm](int result)
+                               [safeThis, norm](int result)
                                {
-                                   if (result == 1)      processor.getDspMutable().setRefLoopA(norm);
-                                   else if (result == 2) processor.getDspMutable().setRefLoopB(norm);
-                                   else if (result == 3) processor.getDspMutable().clearRefLoopRegion();
+                                   if (safeThis == nullptr)
+                                       return;
+                                   if (result == 1)      safeThis->processor.getDspMutable().setRefLoopA(norm);
+                                   else if (result == 2) safeThis->processor.getDspMutable().setRefLoopB(norm);
+                                   else if (result == 3) safeThis->processor.getDspMutable().clearRefLoopRegion();
                                });
             return;
         }
@@ -1240,16 +1243,19 @@ void NMeterAudioProcessorEditor::promptSaveUserPreset()
 {
     fileChooser = std::make_unique<juce::FileChooser>(
         "Save nMeter Preset", getUserPresetsDir(), "*.xml");
+    juce::Component::SafePointer<NMeterAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-                             [this](const juce::FileChooser& fc)
+                             [safeThis](const juce::FileChooser& fc)
                              {
+                                 if (safeThis == nullptr)
+                                     return;
                                  auto f = fc.getResult();
                                  if (f != juce::File())
                                  {
                                      if (!f.hasFileExtension(".xml"))
                                          f = f.withFileExtension(".xml");
-                                     if (processor.savePresetToFile(f))
-                                         syncPresetUi();
+                                     if (safeThis->processor.savePresetToFile(f))
+                                         safeThis->syncPresetUi();
                                  }
                              });
 }
@@ -1260,16 +1266,15 @@ void NMeterAudioProcessorEditor::promptLoadReferenceFile()
         "Load Reference Audio Track",
         juce::File::getSpecialLocation(juce::File::userMusicDirectory),
         "*.wav;*.aif;*.aiff;*.flac;*.mp3");
+    juce::Component::SafePointer<NMeterAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                             [this](const juce::FileChooser& fc)
+                             [safeThis](const juce::FileChooser& fc)
                              {
+                                 if (safeThis == nullptr)
+                                     return;
                                  auto f = fc.getResult();
                                  if (f.existsAsFile())
-                                 {
-                                     juce::String err;
-                                     processor.getDspMutable().loadReferenceFile(f, err);
-                                     refreshVisualsNow();
-                                 }
+                                     safeThis->processor.getDspMutable().loadReferenceFileAsync(f);
                              });
 }
 

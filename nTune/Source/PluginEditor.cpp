@@ -423,23 +423,15 @@ NTuneAudioProcessorEditor::NTuneAudioProcessorEditor(NTuneAudioProcessor& p)
 
     prevPresetBtn.onClick = [this]
     {
-        const int n = processor.getNumPrograms();
-        const int next = (processor.getCurrentProgram() - 1 + n) % n;
-        processor.setCurrentProgram(next);
-        currentUserPresetPath.clear();
-        updatePresetDisplay();
-        refreshControlStates();
+        if (presetBrowser)
+            presetBrowser->step(-1);
     };
     addAndMakeVisible(prevPresetBtn);
 
     nextPresetBtn.onClick = [this]
     {
-        const int n = processor.getNumPrograms();
-        const int next = (processor.getCurrentProgram() + 1) % n;
-        processor.setCurrentProgram(next);
-        currentUserPresetPath.clear();
-        updatePresetDisplay();
-        refreshControlStates();
+        if (presetBrowser)
+            presetBrowser->step(1);
     };
     addAndMakeVisible(nextPresetBtn);
 
@@ -574,6 +566,12 @@ NTuneAudioProcessorEditor::NTuneAudioProcessorEditor(NTuneAudioProcessor& p)
     auto initKnob = [this](juce::Slider& s, const juce::String& accent, double defVal, bool bipolar = false)
     {
         nbundle::configureRotary(s, accent, bipolar, defVal);
+        s.onValueChange = [this, &s]
+        {
+            repaint(s.getBounds().expanded(22, 18));
+            if (&s == &retuneSpeedSlider)
+                repaint(juce::Rectangle<int>(24, 532, 596, 42));
+        };
         addAndMakeVisible(s);
     };
 
@@ -717,19 +715,22 @@ void NTuneAudioProcessorEditor::savePresetDialog()
 {
     fileChooser = std::make_unique<juce::FileChooser>(
         "Save nTune Preset", getUserPresetDir(), "*.xml");
+    juce::Component::SafePointer<NTuneAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-        [this](const juce::FileChooser& fc)
+        [safeThis](const juce::FileChooser& fc)
         {
+            if (safeThis == nullptr)
+                return;
             auto file = fc.getResult();
             if (file != juce::File())
             {
                 if (!file.hasFileExtension(".xml"))
                     file = file.withFileExtension(".xml");
-                if (processor.savePresetToFile(file))
+                if (safeThis->processor.savePresetToFile(file))
                 {
-                    currentUserPresetPath = file.getFullPathName();
-                    updatePresetDisplay();
-                    if (presetBrowser) presetBrowser->refresh();
+                    safeThis->currentUserPresetPath = file.getFullPathName();
+                    safeThis->updatePresetDisplay();
+                    if (safeThis->presetBrowser) safeThis->presetBrowser->refresh();
                 }
             }
         });
@@ -796,14 +797,26 @@ void NTuneAudioProcessorEditor::refreshControlStates()
     slotBBtn.setToggleState(processor.isSlotBActive(), juce::dontSendNotification);
     undoBtn.setEnabled(processor.getUndoManager().canUndo());
     redoBtn.setEnabled(processor.getUndoManager().canRedo());
+
+    if (key != lastPaintedKey || scale != lastPaintedScale || customMask != lastPaintedMask)
+    {
+        lastPaintedKey = key;
+        lastPaintedScale = scale;
+        lastPaintedMask = customMask;
+        repaint(juce::Rectangle<int>(24, 532, 596, 42));
+    }
 }
 
 void NTuneAudioProcessorEditor::timerCallback()
 {
+    bool repaintCard1Info = false;
     if (detectKeyFeedbackTicks > 0)
     {
         if (--detectKeyFeedbackTicks == 0)
+        {
             detectKeyFeedback.clear();
+            repaintCard1Info = true;
+        }
     }
 
     currentMeters = processor.getDsp().getMeterSnapshot();
@@ -813,7 +826,19 @@ void NTuneAudioProcessorEditor::timerCallback()
                           currentMeters.outLDb, currentMeters.outRDb,
                           0.0f, false);
     refreshControlStates();
-    repaint();
+
+    if (repaintCard1Info)
+        repaint(juce::Rectangle<int>(24, 532, 596, 42));
+
+    const bool meterTextChanged = (currentMeters.voiced != lastPaintedMeters.voiced)
+        || (currentMeters.voiced && (std::abs(currentMeters.detectedHz - lastPaintedMeters.detectedHz) > 0.05f
+                                     || std::abs(currentMeters.targetMidi - lastPaintedMeters.targetMidi) > 0.05f
+                                     || std::abs(currentMeters.corrCents - lastPaintedMeters.corrCents) > 0.4f));
+    if (meterTextChanged)
+    {
+        lastPaintedMeters = currentMeters;
+        repaint(juce::Rectangle<int>(656, 532, 460, 42));
+    }
 }
 
 void NTuneAudioProcessorEditor::resized()

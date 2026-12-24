@@ -6,29 +6,22 @@
 #include <juce_dsp/juce_dsp.h>
 #include <juce_gui_extra/juce_gui_extra.h>
 #include "PluginProcessor.h"
+#include "NBundleLookAndFeel.h"
 #include "NBundlePresetDisplay.h"
 #include "NBundlePresetBrowser.h"
 
-class NEQLookAndFeel : public juce::LookAndFeel_V4
+class NEQLookAndFeel : public nbundle::LookAndFeel
 {
 public:
-    NEQLookAndFeel();
-
-    void drawRotarySlider(juce::Graphics&, int x, int y, int width, int height,
-                          float sliderPos, float rotaryStartAngle, float rotaryEndAngle,
-                          juce::Slider&) override;
-
-    void drawButtonBackground(juce::Graphics&, juce::Button&, const juce::Colour& backgroundColour,
-                              bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override;
-
-    void drawToggleButton(juce::Graphics&, juce::ToggleButton&,
-                          bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override;
+    NEQLookAndFeel() = default;
 };
 
-class EqOledDisplay : public juce::Component
+class EqOledDisplay : public juce::Component,
+                      public juce::SettableTooltipClient
 {
 public:
     EqOledDisplay(NEQAudioProcessor& proc, std::function<int()> getEditPathFn);
+    ~EqOledDisplay() override;
 
     void updateData(const NEQ::MeterSnapshot& meters);
     void setShowRta(bool show) { showRta = show; repaint(); }
@@ -59,6 +52,8 @@ private:
     bool showRta { true };
     int draggedBand { -1 };
     int hoveredBand { -1 };
+    juce::RangedAudioParameter* draggedFreqParam { nullptr };
+    juce::RangedAudioParameter* draggedGainParam { nullptr };
 
     juce::dsp::FFT rtaFft { NEQ::Processor::kRtaFftOrder };
     juce::dsp::WindowingFunction<float> rtaWindow { NEQ::Processor::kRtaFftSize, juce::dsp::WindowingFunction<float>::hann };
@@ -131,6 +126,7 @@ private:
 
     NEQAudioProcessor& processor;
     NEQLookAndFeel lookAndFeel;
+    juce::TooltipWindow tooltipWindow { this, 500 };
     int activeEditPath { 0 }; // 0 = L/M, 1 = R/S
     int scaleIndex { 1 };     // 0=75%, 1=100%, 2=125%, 3=150%
     NEQ::MeterSnapshot currentMeters {};

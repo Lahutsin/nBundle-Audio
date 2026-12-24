@@ -75,8 +75,30 @@ public:
     double getColorEqMagnitude(double freqHz, float hpfHz, float lpfHz,
                                float eqLowDb = 0.0f, float eqMidDb = 0.0f, float eqHighDb = 0.0f) const noexcept;
     double getSampleRate() const noexcept { return sr; }
+    int getLatencySamples() const noexcept { return reportedLatencySamples.load(std::memory_order_relaxed); }
+
+    struct TailEqModel
+    {
+        nbundle::dsp::Biquad64 hp, low, mid, high, lp;
+        double sampleRate { 48000.0 };
+        void configure(double srIn, float hpfHz, float lpfHz, float eqLowDb, float eqMidDb, float eqHighDb) noexcept;
+        double magnitudeAt(double freqHz) const noexcept;
+    };
 
 private:
+    struct CachedParams
+    {
+        const juce::AudioProcessorValueTreeState* boundApvts { nullptr };
+        nbundle::dsp::CachedParam power, irBank, irBankB, irBlend, irAutoNorm;
+        nbundle::dsp::CachedParam preDelay, preDelaySync, preDelayDiv;
+        nbundle::dsp::CachedParam irStart, irTrim, irAttack, irStretch, decay, reverse;
+        nbundle::dsp::CachedParam hpf, eqLowGain, eqMidGain, eqHighGain, lpf;
+        nbundle::dsp::CachedParam width, tailMod, duck, extSc, mix, killDry, output;
+
+        void ensureBound(juce::AudioProcessorValueTreeState& apvts) noexcept;
+    };
+    CachedParams cachedParams;
+
     class IrWorkerThread : public juce::Thread
     {
     public:
@@ -97,16 +119,18 @@ private:
         int folderIndex { -1 };
     };
 
-    void rebuildAndLoadIr(int irBank, int irBankB, float irBlendPct,
+    void stopWorkerSafely();
+    void rebuildAndLoadIr(int irBank, int irBankB, float irBlendPct, bool irAutoNorm,
                           float startPct, float trimPct, float attackMs,
                           float stretchFactor, float decayPct, bool reverseIr,
                           double targetSr);
-    static juce::AudioBuffer<float> generateBuiltInIr(int irBank, double sampleRate);
-    static juce::AudioBuffer<float> resampleBufferHermite(const juce::AudioBuffer<float>& src,
-                                                          double srcSr, double dstSr);
+    juce::AudioBuffer<float> generateBuiltInIr(int irBank, double sampleRate) const;
+    juce::AudioBuffer<float> resampleBufferAntiAliased(const juce::AudioBuffer<float>& src,
+                                                       double srcSr, double dstSr) const;
 
     double sr { 48000.0 };
     int maxBlock { 512 };
+    std::atomic<int> reportedLatencySamples { 0 };
 
     // Dual stereo convolution engines:
     // - Stereo (1/2-ch IR): convL processes (L, R) -> (wetL, wetR)
@@ -121,26 +145,33 @@ private:
     int preDelayWritePos { 0 };
     int preDelayMaxSamples { 52480 };
 
-    // Tail modulation delay line (stereo chorus / pitch-drift)
+    // Tail modulation delay line (coherent series stereo pitch-drift, zero comb-filtering)
     std::vector<float> modBufL;
     std::vector<float> modBufR;
     int modWritePos { 0 };
     int modMaxSamples { 4096 };
     double modPhaseL { 0.0 };
     double modPhaseR { 0.25 };
+    double modPhase2L { 0.13 };
+    double modPhase2R { 0.67 };
 
     // Ducking envelope follower
     double duckEnv { 0.0 };
     double duckAttCoeff { 0.0 };
     double duckRelCoeff { 0.0 };
 
-    // Wet tone filters (stereo: HPF, 3-band Tail EQ, LPF, DC blocker)
+    // Wet tone filters (stereo: HPF, 3-band Tail EQ, LPF, DC blocker) + cached coeffs
     std::array<nbundle::dsp::Biquad64, 2> hpfFilter;
     std::array<nbundle::dsp::Biquad64, 2> eqLowFilter;
     std::array<nbundle::dsp::Biquad64, 2> eqMidFilter;
     std::array<nbundle::dsp::Biquad64, 2> eqHighFilter;
     std::array<nbundle::dsp::Biquad64, 2> lpfFilter;
     std::array<nbundle::dsp::DcBlocker, 2> dcBlocker;
+    float lastToneHpf { -1.0f };
+    float lastToneLpf { -1.0f };
+    float lastToneLow { -999.0f };
+    float lastToneMid { -999.0f };
+    float lastToneHigh { -999.0f };
 
     // Audio-thread scratch buffers (pre-allocated in prepare())
     juce::AudioBuffer<float> dryBuffer;
@@ -162,6 +193,7 @@ private:
     std::atomic<int>    reqIrBank { 1 };
     std::atomic<int>    reqIrBankB { 2 };
     std::atomic<float>  reqIrBlend { 0.0f };
+    std::atomic<bool>   reqIrAutoNorm { false };
     std::atomic<float>  reqIrStart { 0.0f };
     std::atomic<float>  reqIrTrim { 100.0f };
     std::atomic<float>  reqIrAttack { 0.0f };
@@ -177,6 +209,7 @@ private:
     int      lastIrBank { -1 };
     int      lastIrBankB { -1 };
     float    lastIrBlend { -1.0f };
+    bool     lastIrAutoNorm { false };
     float    lastIrStart { -1.0f };
     float    lastIrTrim { -1.0f };
     float    lastIrAttack { -1.0f };
@@ -195,10 +228,11 @@ private:
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothPreDelaySamp { 0.0f };
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothTailMod { 0.0f };
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothDuck { 0.0f };
-    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothAutoNormGain { 1.0f };
-    std::atomic<float> irAutoNormGain { 1.0f };
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothPower { 1.0f };
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothKillDry { 0.0f };
+    bool firstBlockAfterPrepare { true };
 
-    // Metering & OLED waveform
+    // Metering & lock-free OLED waveform
     std::atomic<float> meterInL  { -60.0f };
     std::atomic<float> meterInR  { -60.0f };
     std::atomic<float> meterOutL { -60.0f };
@@ -209,7 +243,6 @@ private:
     std::atomic<float> activeIrLengthMs { 1200.0f };
     std::atomic<float> activePreDelayMs { 12.0f };
 
-    mutable juce::SpinLock waveformLock;
-    std::array<float, kWaveformPoints> irWaveform {};
+    std::array<std::atomic<float>, kWaveformPoints> irWaveform {};
 };
 } // namespace NConv

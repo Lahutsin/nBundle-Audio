@@ -296,6 +296,7 @@ NDuckAudioProcessorEditor::NDuckAudioProcessorEditor(NDuckAudioProcessor& p)
 
 NDuckAudioProcessorEditor::~NDuckAudioProcessorEditor()
 {
+    stopTimer();
     duckProcessor.removeChangeListener(this);
     setLookAndFeel(nullptr);
 }
@@ -605,19 +606,23 @@ void NDuckAudioProcessorEditor::savePreset()
 
     duckProcessor.getUserPresetDirectory().createDirectory();
     fileChooser = std::make_unique<juce::FileChooser>("Save nDuck preset", initial, "*.nduckpreset");
+    juce::Component::SafePointer<NDuckAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting,
-                             [this] (const juce::FileChooser& chooser)
+                             [safeThis] (const juce::FileChooser& chooser)
     {
+        if (safeThis == nullptr)
+            return;
+
         const auto file = chooser.getResult();
         if (file == juce::File())
             return;
 
         juce::String error;
-        if (!duckProcessor.savePresetToFile(file, &error))
+        if (!safeThis->duckProcessor.savePresetToFile(file, &error))
             juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "nDuck", error);
 
-        if (presetBrowser)
-            presetBrowser->refresh();
-        refreshPresetDisplay();
+        if (safeThis->presetBrowser)
+            safeThis->presetBrowser->refresh();
+        safeThis->refreshPresetDisplay();
     });
 }

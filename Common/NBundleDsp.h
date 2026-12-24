@@ -38,6 +38,27 @@ inline void setParamPlain(juce::AudioProcessorValueTreeState& state, const char*
         p->setValueNotifyingHost(p->convertTo0to1(plainVal));
 }
 
+// Fast cached atomic parameter reader (zero string lookup on the audio thread).
+struct CachedParam
+{
+    std::atomic<float>* ptr { nullptr };
+    float fallback { 0.0f };
+
+    void bind(juce::AudioProcessorValueTreeState& state, const char* id, float defVal = 0.0f) noexcept
+    {
+        ptr = state.getRawParameterValue(id);
+        fallback = defVal;
+    }
+
+    inline float load() const noexcept
+    {
+        return ptr != nullptr ? ptr->load(std::memory_order_relaxed) : fallback;
+    }
+
+    inline bool loadBool() const noexcept { return load() >= 0.5f; }
+    inline int loadInt() const noexcept { return static_cast<int>(std::lround(load())); }
+};
+
 // 64-bit Transposed Direct Form II Biquad
 struct Biquad64
 {
@@ -101,9 +122,24 @@ struct Biquad64
         a2 = (1.0 - alpha) * inv;
     }
 
+    void setAllpass(double sr, double freqHz, double q = 0.70710678) noexcept
+    {
+        const double fs = std::max(8000.0, sr);
+        const double fc = std::clamp(freqHz, 10.0, fs * 0.47);
+        const double w0 = kTwoPi * fc / fs;
+        const double cw = std::cos(w0);
+        const double alpha = std::sin(w0) / (2.0 * std::max(0.2, q));
+        const double inv = 1.0 / (1.0 + alpha);
+        b0 = (1.0 - alpha) * inv;
+        b1 = (-2.0 * cw) * inv;
+        b2 = (1.0 + alpha) * inv;
+        a1 = b1;
+        a2 = b0;
+    }
+
+    // Continuous across 0 dB (no state discontinuity from early-return setUnity)
     void setPeak(double sr, double freqHz, double q, double gainDb) noexcept
     {
-        if (std::abs(gainDb) < 1.0e-4) { setUnity(); return; }
         const double fs = std::max(8000.0, sr);
         const double fc = std::clamp(freqHz, 20.0, fs * 0.47);
         const double A = std::pow(10.0, gainDb * 0.025);
@@ -118,9 +154,9 @@ struct Biquad64
         a2 = (1.0 - alpha / A) * inv;
     }
 
+    // Continuous across 0 dB (no state discontinuity from early-return setUnity)
     void setShelf(double sr, double freqHz, double q, double gainDb, bool isHigh) noexcept
     {
-        if (std::abs(gainDb) < 1.0e-4) { setUnity(); return; }
         const double fs = std::max(8000.0, sr);
         const double fc = std::clamp(freqHz, 20.0, fs * 0.47);
         const double A = std::pow(10.0, gainDb * 0.025);
@@ -162,12 +198,149 @@ struct Biquad64
     }
 };
 
-// 4th-order Linkwitz-Riley 3-band phase-coherent crossover (LR4: Low + Mid + High sums flat)
+// 1st-order Thiran all-pass fractional delay (unity magnitude at all frequencies, ideal for 0.5-sample ADAA1 alignment).
+struct ThiranHalfSampleDelay
+{
+    static constexpr double kA = (1.0 - 0.5) / (1.0 + 0.5); // 1/3 for exact 0.5-sample DC group delay
+    double x1 { 0.0 }, y1 { 0.0 };
+
+    void reset() noexcept { x1 = 0.0; y1 = 0.0; }
+
+    inline double process(double x) noexcept
+    {
+        const double y = kA * x + x1 - kA * y1;
+        x1 = x;
+        y1 = y;
+        return y;
+    }
+};
+
+// 64-bit Zero-Delay Feedback (TPT) State Variable Filter for artifact-free audio-rate modulation.
+struct TptSvf64
+{
+    double ic1eq { 0.0 }, ic2eq { 0.0 };
+    double g { 0.0 }, k { 1.41421356 }, a1 { 0.0 }, a2 { 0.0 }, a3 { 0.0 };
+    double m0 { 1.0 }, m1 { 0.0 }, m2 { 0.0 };
+
+    void reset() noexcept { ic1eq = 0.0; ic2eq = 0.0; }
+
+    void setUnity() noexcept
+    {
+        m0 = 1.0; m1 = 0.0; m2 = 0.0;
+    }
+
+    // Continuous across 0 dB (state stays hot and click-free)
+    void setPeak(double sr, double freqHz, double q, double gainDb) noexcept
+    {
+        const double fs = std::max(8000.0, sr);
+        const double fc = std::clamp(freqHz, 15.0, fs * 0.47);
+        const double A = std::pow(10.0, gainDb * 0.025);
+        g = std::tan(kPi * fc / fs);
+        k = 1.0 / (std::clamp(q, 0.25, 16.0) * A);
+        a1 = 1.0 / (1.0 + g * (g + k));
+        a2 = g * a1;
+        a3 = g * a2;
+        m0 = 1.0;
+        m1 = k * (A * A - 1.0);
+        m2 = 0.0;
+    }
+
+    // Continuous across 0 dB
+    void setShelf(double sr, double freqHz, double q, double gainDb, bool isHigh) noexcept
+    {
+        const double fs = std::max(8000.0, sr);
+        const double fc = std::clamp(freqHz, 15.0, fs * 0.47);
+        const double A = std::pow(10.0, gainDb * 0.025);
+        const double gBase = std::tan(kPi * fc / fs);
+        k = 1.0 / std::clamp(q, 0.3, 12.0);
+        if (!isHigh)
+        {
+            g = gBase / std::sqrt(A);
+            a1 = 1.0 / (1.0 + g * (g + k));
+            a2 = g * a1;
+            a3 = g * a2;
+            m0 = 1.0;
+            m1 = k * (A - 1.0);
+            m2 = A * A - 1.0;
+        }
+        else
+        {
+            g = gBase * std::sqrt(A);
+            a1 = 1.0 / (1.0 + g * (g + k));
+            a2 = g * a1;
+            a3 = g * a2;
+            m0 = A * A;
+            m1 = k * (1.0 - A) * A;
+            m2 = 1.0 - A * A;
+        }
+    }
+
+    void setLowpass(double sr, double freqHz, double q = 0.70710678) noexcept
+    {
+        const double fs = std::max(8000.0, sr);
+        const double fc = std::clamp(freqHz, 10.0, fs * 0.47);
+        g = std::tan(kPi * fc / fs);
+        k = 1.0 / std::max(0.2, q);
+        a1 = 1.0 / (1.0 + g * (g + k));
+        a2 = g * a1;
+        a3 = g * a2;
+        m0 = 0.0; m1 = 0.0; m2 = 1.0;
+    }
+
+    void setHighpass(double sr, double freqHz, double q = 0.70710678) noexcept
+    {
+        const double fs = std::max(8000.0, sr);
+        const double fc = std::clamp(freqHz, 10.0, fs * 0.47);
+        g = std::tan(kPi * fc / fs);
+        k = 1.0 / std::max(0.2, q);
+        a1 = 1.0 / (1.0 + g * (g + k));
+        a2 = g * a1;
+        a3 = g * a2;
+        m0 = 1.0; m1 = -k; m2 = -1.0;
+    }
+
+    void setBandpass(double sr, double freqHz, double q = 1.0) noexcept
+    {
+        const double fs = std::max(8000.0, sr);
+        const double fc = std::clamp(freqHz, 10.0, fs * 0.47);
+        g = std::tan(kPi * fc / fs);
+        k = 1.0 / std::clamp(q, 0.25, 16.0);
+        a1 = 1.0 / (1.0 + g * (g + k));
+        a2 = g * a1;
+        a3 = g * a2;
+        m0 = 0.0; m1 = k; m2 = 0.0;
+    }
+
+    void setAllpass(double sr, double freqHz, double q = 0.70710678) noexcept
+    {
+        const double fs = std::max(8000.0, sr);
+        const double fc = std::clamp(freqHz, 10.0, fs * 0.47);
+        g = std::tan(kPi * fc / fs);
+        k = 1.0 / std::max(0.2, q);
+        a1 = 1.0 / (1.0 + g * (g + k));
+        a2 = g * a1;
+        a3 = g * a2;
+        m0 = 1.0; m1 = -2.0 * k; m2 = 0.0;
+    }
+
+    inline double process(double v0) noexcept
+    {
+        const double v3 = v0 - ic2eq;
+        const double v1 = a1 * ic1eq + a2 * v3;
+        const double v2 = ic2eq + a2 * ic1eq + a3 * v3;
+        ic1eq = 2.0 * v1 - ic1eq;
+        ic2eq = 2.0 * v2 - ic2eq;
+        return m0 * v0 + m1 * v1 + m2 * v2;
+    }
+};
+
+// 4th-order Linkwitz-Riley 3-band phase-coherent crossover (TPT SVF-based: click-free during live automation).
+// Sums Low + Mid + High flat with unity magnitude and exact LR4 phase alignment.
 struct LinkwitzRiley3Band
 {
-    Biquad64 lp1a, lp1b, hp1a, hp1b;
-    Biquad64 lp2a, lp2b, hp2a, hp2b;
-    Biquad64 apLowA; // Allpass phase-match for Low band at fHigh
+    TptSvf64 lp1a, lp1b, hp1a, hp1b;
+    TptSvf64 lp2a, lp2b, hp2a, hp2b;
+    TptSvf64 apLowA; // 2nd-order SVF allpass phase-match for Low band at fHigh
 
     void reset() noexcept
     {
@@ -190,16 +363,7 @@ struct LinkwitzRiley3Band
         hp2a.setHighpass(sr, f2, 0.70710678);
         hp2b.setHighpass(sr, f2, 0.70710678);
 
-        // Second-order allpass at f2 so Low matches Mid+High phase
-        const double w0 = kTwoPi * f2 / std::max(8000.0, sr);
-        const double cw = std::cos(w0);
-        const double alpha = std::sin(w0) / (2.0 * 0.70710678);
-        const double inv = 1.0 / (1.0 + alpha);
-        apLowA.b0 = (1.0 - alpha) * inv;
-        apLowA.b1 = (-2.0 * cw) * inv;
-        apLowA.b2 = (1.0 + alpha) * inv;
-        apLowA.a1 = apLowA.b1;
-        apLowA.a2 = apLowA.b0;
+        apLowA.setAllpass(sr, f2, 0.70710678);
     }
 
     inline void process(double x, double& low, double& mid, double& high) noexcept
@@ -270,7 +434,8 @@ struct DcBlocker
     }
 };
 
-// Exact ITU-R BS.1770-4 K-Weighting filter for LUFS & perceptual 1:1 Auto-Gain
+// Exact ITU-R BS.1770-4 K-Weighting filter (bilinear pre-warped from analog prototype;
+// matches ITU-R BS.1770-4 Table 1 & Table 2 at 48 kHz to 12+ digits and scales accurately to 44.1-192 kHz).
 struct KWeightFilter
 {
     Biquad64 highShelf;
@@ -278,8 +443,39 @@ struct KWeightFilter
 
     void prepare(double sr) noexcept
     {
-        highShelf.setShelf(sr, 1681.974450955533, 0.7071067811865476, 4.0, true);
-        highPass.setHighpass(sr, 38.13547087602444, 0.5003270373238773);
+        const double fs = std::max(8000.0, sr);
+
+        // Stage 1: Acoustic head-effect high shelf (+3.99984385 dB)
+        {
+            constexpr double db = 3.999843853973347;
+            constexpr double f0 = 1681.974450955533;
+            constexpr double Q  = 0.7071752369554196;
+            const double K  = std::tan(kPi * std::min(f0, fs * 0.45) / fs);
+            const double Vh = std::pow(10.0, db / 20.0);
+            const double Vb = std::pow(Vh, 0.4996667741545416);
+            const double a0 = 1.0 + K / Q + K * K;
+            const double inv = 1.0 / a0;
+            highShelf.b0 = (Vh + Vb * K / Q + K * K) * inv;
+            highShelf.b1 = 2.0 * (K * K - Vh) * inv;
+            highShelf.b2 = (Vh - Vb * K / Q + K * K) * inv;
+            highShelf.a1 = 2.0 * (K * K - 1.0) * inv;
+            highShelf.a2 = (1.0 - K / Q + K * K) * inv;
+        }
+
+        // Stage 2: RLB revised low-frequency B-curve high-pass
+        {
+            constexpr double f0 = 38.13547087602444;
+            constexpr double Q  = 0.5003270373238773;
+            const double K  = std::tan(kPi * std::min(f0, fs * 0.45) / fs);
+            const double a0 = 1.0 + K / Q + K * K;
+            const double inv = 1.0 / a0;
+            highPass.b0 = 1.0;
+            highPass.b1 = -2.0;
+            highPass.b2 = 1.0;
+            highPass.a1 = 2.0 * (K * K - 1.0) * inv;
+            highPass.a2 = (1.0 - K / Q + K * K) * inv;
+        }
+
         reset();
     }
     void reset() noexcept { highShelf.reset(); highPass.reset(); }
@@ -400,8 +596,8 @@ private:
     std::atomic<uint64_t> trippedCount { 0 };
 };
 
-// Lock-free async latency reporter: call report(samples) from processBlock() safely.
-// Dispatches setLatencySamples() on the JUCE message thread only when latency changes.
+// Lock-free async latency reporter: steady-state report() is a single relaxed atomic load.
+// Only triggers a message-thread update on actual latency change (and safely skips in headless tests).
 class AsyncLatencyReporter : private juce::AsyncUpdater
 {
 public:
@@ -413,8 +609,10 @@ public:
     void report(int samples) noexcept
     {
         const int clamped = std::max(0, samples);
+        if (pendingLatency.load(std::memory_order_relaxed) == clamped)
+            return;
         const int prev = pendingLatency.exchange(clamped, std::memory_order_acq_rel);
-        if (prev != clamped)
+        if (prev != clamped && juce::MessageManager::getInstanceWithoutCreating() != nullptr)
             triggerAsyncUpdate();
     }
 
@@ -442,119 +640,29 @@ private:
     int reportedLatency { -1 };
 };
 
-// 64-bit Zero-Delay Feedback (TPT) State Variable Filter for artifact-free audio-rate modulation.
-struct TptSvf64
-{
-    double ic1eq { 0.0 }, ic2eq { 0.0 };
-    double g { 0.0 }, k { 1.41421356 }, a1 { 0.0 }, a2 { 0.0 }, a3 { 0.0 };
-    double m0 { 1.0 }, m1 { 0.0 }, m2 { 0.0 };
-
-    void reset() noexcept { ic1eq = 0.0; ic2eq = 0.0; }
-
-    void setUnity() noexcept
-    {
-        m0 = 1.0; m1 = 0.0; m2 = 0.0;
-    }
-
-    void setPeak(double sr, double freqHz, double q, double gainDb) noexcept
-    {
-        if (std::abs(gainDb) < 1.0e-4) { setUnity(); return; }
-        const double fs = std::max(8000.0, sr);
-        const double fc = std::clamp(freqHz, 15.0, fs * 0.47);
-        const double A = std::pow(10.0, gainDb * 0.025);
-        g = std::tan(kPi * fc / fs);
-        k = 1.0 / (std::clamp(q, 0.25, 16.0) * A);
-        a1 = 1.0 / (1.0 + g * (g + k));
-        a2 = g * a1;
-        a3 = g * a2;
-        m0 = 1.0;
-        m1 = k * (A * A - 1.0);
-        m2 = 0.0;
-    }
-
-    void setShelf(double sr, double freqHz, double q, double gainDb, bool isHigh) noexcept
-    {
-        if (std::abs(gainDb) < 1.0e-4) { setUnity(); return; }
-        const double fs = std::max(8000.0, sr);
-        const double fc = std::clamp(freqHz, 15.0, fs * 0.47);
-        const double A = std::pow(10.0, gainDb * 0.025);
-        const double gBase = std::tan(kPi * fc / fs);
-        k = 1.0 / std::clamp(q, 0.3, 12.0);
-        if (!isHigh)
-        {
-            g = gBase / std::sqrt(A);
-            a1 = 1.0 / (1.0 + g * (g + k));
-            a2 = g * a1;
-            a3 = g * a2;
-            m0 = 1.0;
-            m1 = k * (A - 1.0);
-            m2 = A * A - 1.0;
-        }
-        else
-        {
-            g = gBase * std::sqrt(A);
-            a1 = 1.0 / (1.0 + g * (g + k));
-            a2 = g * a1;
-            a3 = g * a2;
-            m0 = A * A;
-            m1 = k * (1.0 - A) * A;
-            m2 = 1.0 - A * A;
-        }
-    }
-
-    void setLowpass(double sr, double freqHz, double q = 0.70710678) noexcept
-    {
-        const double fs = std::max(8000.0, sr);
-        const double fc = std::clamp(freqHz, 10.0, fs * 0.47);
-        g = std::tan(kPi * fc / fs);
-        k = 1.0 / std::max(0.2, q);
-        a1 = 1.0 / (1.0 + g * (g + k));
-        a2 = g * a1;
-        a3 = g * a2;
-        m0 = 0.0; m1 = 0.0; m2 = 1.0;
-    }
-
-    void setHighpass(double sr, double freqHz, double q = 0.70710678) noexcept
-    {
-        const double fs = std::max(8000.0, sr);
-        const double fc = std::clamp(freqHz, 10.0, fs * 0.47);
-        g = std::tan(kPi * fc / fs);
-        k = 1.0 / std::max(0.2, q);
-        a1 = 1.0 / (1.0 + g * (g + k));
-        a2 = g * a1;
-        a3 = g * a2;
-        m0 = 1.0; m1 = -k; m2 = -1.0;
-    }
-
-    inline double process(double v0) noexcept
-    {
-        const double v3 = v0 - ic2eq;
-        const double v1 = a1 * ic1eq + a2 * v3;
-        const double v2 = ic2eq + a2 * ic1eq + a3 * v3;
-        ic1eq = 2.0 * v1 - ic1eq;
-        ic2eq = 2.0 * v2 - ic2eq;
-        return m0 * v0 + m1 * v1 + m2 * v2;
-    }
-};
-
-// ITU-R BS.1770-4 compliant 48-tap 4x polyphase Kaiser-sinc True Peak detector.
+// Exact symmetric 48-tap 4x polyphase Kaiser-sinc True Peak detector (ITU-R BS.1770-4 Annex 2 style).
+// Phase 1 (0.50) is strictly symmetric; Phase 2 (0.75) is the exact time-reversal of Phase 0 (0.25).
+// Group delay is 5.5 samples; aligned integer sample is hist[(writeIdx - 5) mod 12] (5-sample delay).
 struct TruePeak4xFir
 {
     static constexpr int kTapsPerPhase = 12;
+    static constexpr int kAlignedDelaySamples = 5;
     std::array<double, kTapsPerPhase> hist {};
     int writeIdx { 0 };
 
-    // 3 fractional polyphase branches (0.25, 0.50, 0.75 sample), exact unity DC gain per branch
     static constexpr double kCoeffs[3][kTapsPerPhase] = {
-        { -0.001080650588,  0.006400370919, -0.021625123437,  0.057746434066,
-          -0.150654100012,  0.889746490163,  0.289680368340, -0.100073661456,
-           0.041548952948, -0.015340150743,  0.004188653754, -0.000537583953 },
-        { -0.000794791870,  0.006252555020, -0.023243140904,  0.064633062316,
-          -0.165108162372,  0.614486416969,  0.629126895832, -0.177542231286,
-           0.073497005473, -0.028397223270,  0.008548374179, -0.001458760087 },
-        { -0.000232527645,  0.002935167345, -0.012277150314,  0.035964198590,
-          -0.091863200555,  0.279612455567,  0.900341722485, -0.159973344094,
-           0.064695017638, -0.025892573436,  0.008450661158, -0.001760426738 }
+        // Phase 0 (0.25 sample)
+        { -0.004879555212,  0.014719555272, -0.034300831941,  0.072401956694,
+          -0.163447095534,  0.897775454155,  0.290083686916, -0.106084276349,
+           0.050049278465, -0.022932813639,  0.008885805853, -0.002271164680 },
+        // Phase 1 (0.50 sample - strictly symmetric)
+        { -0.004843869890,  0.016329486996, -0.039836273402,  0.085150469561,
+          -0.184445325535,  0.627645512271,  0.627645512271, -0.184445325535,
+           0.085150469561, -0.039836273402,  0.016329486996, -0.004843869890 },
+        // Phase 2 (0.75 sample - exact time reversal of Phase 0)
+        { -0.002271164680,  0.008885805853, -0.022932813639,  0.050049278465,
+          -0.106084276349,  0.290083686916,  0.897775454155, -0.163447095534,
+           0.072401956694, -0.034300831941,  0.014719555272, -0.004879555212 }
     };
 
     void reset() noexcept
@@ -563,10 +671,14 @@ struct TruePeak4xFir
         writeIdx = 0;
     }
 
-    inline double processSample(double x) noexcept
+    // Returns time-aligned true peak around sample x[n-5], and writes x[n-5] to alignedSampleOut.
+    inline double processSampleAligned(double x, double& alignedSampleOut) noexcept
     {
         hist[static_cast<size_t>(writeIdx)] = x;
-        double maxAbs = std::abs(x);
+        int alignedIdx = writeIdx - kAlignedDelaySamples;
+        if (alignedIdx < 0) alignedIdx += kTapsPerPhase;
+        alignedSampleOut = hist[static_cast<size_t>(alignedIdx)];
+        double maxAbs = std::abs(alignedSampleOut);
 
         for (int p = 0; p < 3; ++p)
         {
@@ -583,6 +695,13 @@ struct TruePeak4xFir
 
         if (++writeIdx >= kTapsPerPhase) writeIdx = 0;
         return maxAbs;
+    }
+
+    // Metering convenience: evaluates aligned integer sample + 3 fractional inter-sample phases.
+    inline double processSample(double x) noexcept
+    {
+        double aligned = 0.0;
+        return processSampleAligned(x, aligned);
     }
 };
 } // namespace nbundle::dsp

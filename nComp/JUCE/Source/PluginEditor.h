@@ -3,6 +3,7 @@
 #include <array>
 #include <juce_gui_extra/juce_gui_extra.h>
 #include "PluginProcessor.h"
+#include "NBundleLookAndFeel.h"
 #include "NBundlePresetDisplay.h"
 #include "NBundlePresetBrowser.h"
 
@@ -55,7 +56,7 @@ private:
     int historyWritePos { 0 };
 };
 
-class NCompLookAndFeel : public juce::LookAndFeel_V4
+class NCompLookAndFeel : public nbundle::LookAndFeel
 {
 public:
     NCompLookAndFeel();
@@ -141,8 +142,24 @@ private:
     void endKnobCaptionEdit(bool applyValue);
     void applyKnobCaptionText(juce::Slider& slider, const juce::String& text);
 
+    class PresetScanThread : public juce::Thread
+    {
+    public:
+        explicit PresetScanThread(NCompAudioProcessorEditor& ownerIn)
+            : juce::Thread("nCompPresetScan"), owner(ownerIn) {}
+        void requestScan(juce::File dir, uint64_t gen);
+        void run() override;
+
+    private:
+        NCompAudioProcessorEditor& owner;
+        juce::CriticalSection lock;
+        juce::File targetDir;
+        uint64_t targetGen { 0 };
+    };
+
     NCompAudioProcessor& processor;
     NCompLookAndFeel lnf;
+    juce::TooltipWindow tooltipWindow { this, 500 };
     juce::Image cachedBackground;
 
     MeterNeedleComponent meterLeft;
@@ -201,6 +218,7 @@ private:
     float currentUiScale { 1.0f };
     std::vector<juce::File> userPresetFiles;
     std::atomic<uint64_t> presetScanGeneration { 0 };
+    PresetScanThread presetScanThread { *this };
     bool syncingPresetBox { false };
     std::unique_ptr<juce::FileChooser> activeFileChooser;
 

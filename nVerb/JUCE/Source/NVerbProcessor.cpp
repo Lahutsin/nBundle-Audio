@@ -10,25 +10,30 @@ constexpr float kTwoPi    = juce::MathConstants<float>::twoPi;
 constexpr float kPi       = juce::MathConstants<float>::pi;
 constexpr float kInvSqrt8 = 0.35355339059327376f;
 
-// Mutually prime FDN base delay times (ms) tuned per reverb topology
+// Mutually prime / coprime FDN base delay times (ms) tuned per reverb topology for metallic-free Valhalla-grade density
 constexpr std::array<std::array<float, Processor::kNumLines>, params::kModeCount> kModeBaseDelaysMs {{
-    // PLATE: dense, fast onset, metallic silk
-    { 19.3f, 23.7f, 29.1f, 34.9f, 41.3f, 47.9f, 53.1f, 61.7f },
+    // PLATE: dense, fast onset, silky shimmer
+    { 19.31f, 23.77f, 29.09f, 35.17f, 41.53f, 48.13f, 54.41f, 62.29f },
     // HALL: lush, spacious concert geometry
-    { 29.7f, 37.1f, 43.9f, 53.3f, 61.9f, 71.3f, 83.1f, 97.7f },
+    { 29.71f, 37.19f, 44.23f, 53.47f, 62.17f, 71.87f, 83.53f, 97.91f },
     // ROOM: tight, intimate studio reflections
-    { 11.3f, 14.9f, 19.1f, 23.3f, 28.7f, 34.1f, 40.9f, 47.3f },
+    { 11.29f, 14.87f, 19.07f, 23.41f, 28.79f, 34.33f, 40.99f, 47.59f },
     // CHAMBER: warm, mid-sized resonant stone/wood
-    { 17.9f, 22.7f, 28.3f, 35.9f, 43.1f, 52.3f, 61.1f, 73.3f },
+    { 17.89f, 22.73f, 28.43f, 35.93f, 43.27f, 52.37f, 61.31f, 73.51f },
     // SHIMMER: expansive ambient cavern for octave-up bloom
-    { 31.3f, 41.9f, 53.7f, 67.1f, 79.3f, 94.7f, 109.1f, 127.7f },
+    { 31.37f, 41.77f, 53.81f, 67.19f, 79.49f, 94.79f, 109.37f, 127.81f },
     // NONLIN: classic 80s gated/non-linear dense drum room
-    { 8.3f, 11.9f, 15.7f, 21.1f, 26.3f, 33.7f, 41.9f, 51.1f },
+    { 8.29f, 11.87f, 15.71f, 21.13f, 26.47f, 33.73f, 41.89f, 51.19f },
     // SPRING: dispersive helical spring tank geometry
-    { 24.1f, 27.3f, 31.7f, 35.9f, 39.1f, 43.3f, 47.9f, 52.3f },
+    { 24.11f, 27.41f, 31.69f, 35.83f, 39.29f, 43.49f, 47.99f, 52.61f },
     // BLACKHOLE: cavernous deep modulated pitch-drift ambient space
-    { 38.7f, 51.3f, 67.9f, 83.1f, 101.3f, 119.7f, 137.9f, 157.3f }
+    { 38.77f, 51.47f, 67.93f, 83.29f, 101.41f, 119.71f, 138.07f, 157.49f }
 }};
+
+// In-loop allpass diffuser base times (ms) - mutually prime across all 8 FDN lines
+constexpr std::array<float, Processor::kNumLines> kInLoopDiffMs {
+    3.13f, 3.89f, 4.49f, 5.23f, 5.99f, 6.61f, 7.33f, 7.97f
+};
 
 // Early reflections stereo tap times (ms) & gains for spatial depth and acoustic realism
 constexpr std::array<float, Processor::kNumErTaps> kErTapMsL { 5.3f, 11.7f, 17.9f, 24.1f, 31.7f, 41.3f };
@@ -39,10 +44,26 @@ constexpr std::array<float, Processor::kNumErTaps> kErTapGain { 0.30f, -0.25f, 0
 constexpr std::array<float, Processor::kNumDiff> kDiffBaseMsL { 3.7f, 6.1f, 9.7f, 14.3f };
 constexpr std::array<float, Processor::kNumDiff> kDiffBaseMsR { 4.1f, 6.7f, 10.3f, 15.1f };
 
-// Subtle per-line LFO rate multipliers so lines never phase-lock
+// Dual non-periodic LFO rate multipliers (incommensurate ratios prevent cyclic chorus periodicity)
 constexpr std::array<float, Processor::kNumLines> kLfoRateRatio {
     0.83f, 0.91f, 0.97f, 1.03f, 1.09f, 1.13f, 1.21f, 1.29f
 };
+constexpr std::array<float, Processor::kNumLines> kLfoRateRatio2 {
+    0.531f, 0.618f, 0.707f, 0.785f, 0.866f, 0.941f, 1.057f, 1.173f
+};
+
+constexpr float kLn1000 = 6.907755278982137f; // -ln(10^-3) for exact RT60 exponential decay
+
+inline float softLimitFeedback(float x) noexcept
+{
+    constexpr float kThresh   = 1.6f;
+    constexpr float kHeadroom = 2.4f; // asymptotic ceiling at 4.0
+    const float ax = std::abs(x);
+    if (ax <= kThresh)
+        return x;
+    const float sign = (x >= 0.0f) ? 1.0f : -1.0f;
+    return sign * (kThresh + kHeadroom * std::tanh((ax - kThresh) / kHeadroom));
+}
 
 inline float toDb(float lin) noexcept
 {
@@ -223,6 +244,38 @@ void Processor::hadamard8(std::array<float, kNumLines>& v) noexcept
     }
 }
 
+void Processor::CachedParams::ensureBound(juce::AudioProcessorValueTreeState& apvts) noexcept
+{
+    if (boundApvts == &apvts)
+        return;
+    boundApvts = &apvts;
+    power.bind(apvts, params::power, 1.0f);
+    mode.bind(apvts, params::mode, static_cast<float>(params::kHall));
+    decay.bind(apvts, params::decay, 2.4f);
+    preDelay.bind(apvts, params::preDelay, 22.0f);
+    preDelaySync.bind(apvts, params::preDelaySync, 0.0f);
+    size.bind(apvts, params::size, 100.0f);
+    diffusion.bind(apvts, params::diffusion, 78.0f);
+    dampFreq.bind(apvts, params::dampFreq, 6800.0f);
+    modRate.bind(apvts, params::modRate, 0.75f);
+    modDepth.bind(apvts, params::modDepth, 32.0f);
+    hpfFreq.bind(apvts, params::hpfFreq, 85.0f);
+    lpfFreq.bind(apvts, params::lpfFreq, 12500.0f);
+    lowShelfDb.bind(apvts, params::lowShelfDb, 0.0f);
+    highShelfDb.bind(apvts, params::highShelfDb, 0.0f);
+    duckAmount.bind(apvts, params::duckAmount, 0.0f);
+    duckRelease.bind(apvts, params::duckRelease, 180.0f);
+    width.bind(apvts, params::width, 100.0f);
+    mix.bind(apvts, params::mix, 32.0f);
+    freeze.bind(apvts, params::freeze, 0.0f);
+    killDry.bind(apvts, params::killDry, 0.0f);
+    extSc.bind(apvts, params::extSc, 0.0f);
+    outputGain.bind(apvts, params::outputGain, 0.0f);
+    erLevel.bind(apvts, params::erLevel, 50.0f);
+    bassMult.bind(apvts, params::bassMult, 1.0f);
+    highMult.bind(apvts, params::highMult, 1.0f);
+}
+
 // ============================================================================
 // Processor Lifecycle
 // ============================================================================
@@ -254,12 +307,18 @@ void Processor::prepare(const juce::dsp::ProcessSpec& spec)
         for (auto& stage : ch)
             stage.allocate(maxDiffSamp);
 
-    // FDN lines up to 300 ms (covers 157.3 ms * 1.5 size + deep Blackhole modulation headroom)
+    // In-loop FDN modulated allpass diffusers up to 18 ms
+    const int maxInLoopDiffSamp = static_cast<int>(std::ceil(sampleRate * 0.018));
+    for (auto& stage : fdnInLoopDiff)
+        stage.allocate(maxInLoopDiffSamp);
+
+    // FDN lines up to 300 ms (covers 157.49 ms * 1.5 size + deep Blackhole modulation headroom)
     const int maxFdnSamp = static_cast<int>(std::ceil(sampleRate * 0.30));
     for (int i = 0; i < kNumLines; ++i)
     {
         fdnLines[static_cast<size_t>(i)].allocate(maxFdnSamp);
-        lfoPhase[static_cast<size_t>(i)] = static_cast<float>(i) * (kTwoPi / static_cast<float>(kNumLines));
+        lfoPhase[static_cast<size_t>(i)]  = static_cast<float>(i) * (kTwoPi / static_cast<float>(kNumLines));
+        lfoPhase2[static_cast<size_t>(i)] = static_cast<float>(i) * (kTwoPi * 0.6180339f);
         currentDelaySamples[static_cast<size_t>(i)] =
             kModeBaseDelaysMs[params::kHall][static_cast<size_t>(i)] * 0.001f * static_cast<float>(sampleRate);
     }
@@ -288,6 +347,8 @@ void Processor::reset()
     for (auto& ch : diffusers)
         for (auto& stage : ch)
             stage.clear();
+    for (auto& stage : fdnInLoopDiff)
+        stage.clear();
     for (auto& line : fdnLines)
         line.clear();
 
@@ -295,6 +356,9 @@ void Processor::reset()
     dampHpState.fill(0.0f);
     bassLpState.fill(0.0f);
     highLpState.fill(0.0f);
+    cachedDecayMid.fill(0.8f);
+    cachedDecayLow.fill(0.8f);
+    cachedDecayHigh.fill(0.8f);
     shimmerL.clear();
     shimmerR.clear();
     for (auto& ch : springDisp)
@@ -309,8 +373,14 @@ void Processor::reset()
         tailHighShelf[static_cast<size_t>(c)].reset();
     }
 
+    activeMode = -1;
+    pendingMode = -1;
+    modeFadeGain = 1.0f;
+    modeFadingOut = false;
+
     nonlinHoldCounter = 0;
     nonlinGateGain = 1.0f;
+    nonlinAdaptivePeak = 0.0f;
 
     duckEnv = 0.0f;
     duckGainSmooth = 1.0f;
@@ -349,34 +419,54 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     const float sr = static_cast<float>(sampleRate);
     const bool isMono = (numCh == 1);
 
-    // Read parameters using shared nbundle::dsp helpers
-    const float pPower       = nbundle::dsp::loadBool(apvts, params::power, true) ? 1.0f : 0.0f;
-    const int   pMode        = juce::jlimit(0, params::kModeCount - 1,
-                                            nbundle::dsp::loadInt(apvts, params::mode, params::kHall));
-    const float pDecaySec    = juce::jlimit(0.2f, 20.0f, nbundle::dsp::loadFloat(apvts, params::decay, 2.4f));
-    const float pPreDelayRaw = nbundle::dsp::loadFloat(apvts, params::preDelay, 22.0f);
-    const bool  pPreSync     = nbundle::dsp::loadBool(apvts, params::preDelaySync, false);
-    const float pSize        = juce::jlimit(0.20f, 1.50f, nbundle::dsp::loadFloat(apvts, params::size, 100.0f) * 0.01f);
-    const float pDiff        = juce::jlimit(0.0f, 1.0f, nbundle::dsp::loadFloat(apvts, params::diffusion, 78.0f) * 0.01f);
-    const float pDampHz      = juce::jlimit(1000.0f, 20000.0f, nbundle::dsp::loadFloat(apvts, params::dampFreq, 6800.0f));
-    const float pModRateHz   = juce::jlimit(0.1f, 5.0f, nbundle::dsp::loadFloat(apvts, params::modRate, 0.75f));
-    const float pModDepth    = juce::jlimit(0.0f, 1.0f, nbundle::dsp::loadFloat(apvts, params::modDepth, 32.0f) * 0.01f);
-    const float pHpfHz       = juce::jlimit(20.0f, 800.0f, nbundle::dsp::loadFloat(apvts, params::hpfFreq, 85.0f));
-    const float pLpfHz       = juce::jlimit(1000.0f, 20000.0f, nbundle::dsp::loadFloat(apvts, params::lpfFreq, 12500.0f));
-    const float pLowShelfDb  = juce::jlimit(-12.0f, 12.0f, nbundle::dsp::loadFloat(apvts, params::lowShelfDb, 0.0f));
-    const float pHighShelfDb = juce::jlimit(-12.0f, 12.0f, nbundle::dsp::loadFloat(apvts, params::highShelfDb, 0.0f));
-    const float pDuckAmt     = juce::jlimit(0.0f, 1.0f, nbundle::dsp::loadFloat(apvts, params::duckAmount, 0.0f) * 0.01f);
-    const float pDuckRelMs   = juce::jlimit(20.0f, 500.0f, nbundle::dsp::loadFloat(apvts, params::duckRelease, 180.0f));
-    const float pWidth       = juce::jlimit(0.0f, 2.0f, nbundle::dsp::loadFloat(apvts, params::width, 100.0f) * 0.01f);
-    const float pMix         = juce::jlimit(0.0f, 1.0f, nbundle::dsp::loadFloat(apvts, params::mix, 32.0f) * 0.01f);
-    const float pFreeze      = nbundle::dsp::loadBool(apvts, params::freeze, false) ? 1.0f : 0.0f;
-    const float pKillDry     = nbundle::dsp::loadBool(apvts, params::killDry, false) ? 1.0f : 0.0f;
-    const bool  pExtSc       = nbundle::dsp::loadBool(apvts, params::extSc, false);
-    const float pOutputDb    = juce::jlimit(-12.0f, 12.0f, nbundle::dsp::loadFloat(apvts, params::outputGain, 0.0f));
+    // Read parameters via cached lock-free atomic pointers (zero string lookups on RT thread)
+    cachedParams.ensureBound(apvts);
+    const float pPower       = cachedParams.power.loadBool() ? 1.0f : 0.0f;
+    const int   requestedMode = juce::jlimit(0, params::kModeCount - 1, cachedParams.mode.loadInt());
+    const float pDecaySec    = juce::jlimit(0.2f, 20.0f, cachedParams.decay.load());
+    const float pPreDelayRaw = cachedParams.preDelay.load();
+    const bool  pPreSync     = cachedParams.preDelaySync.loadBool();
+    const float pSize        = juce::jlimit(0.20f, 1.50f, cachedParams.size.load() * 0.01f);
+    const float pDiff        = juce::jlimit(0.0f, 1.0f, cachedParams.diffusion.load() * 0.01f);
+    const float pDampHz      = juce::jlimit(1000.0f, 20000.0f, cachedParams.dampFreq.load());
+    const float pModRateHz   = juce::jlimit(0.1f, 5.0f, cachedParams.modRate.load());
+    const float pModDepth    = juce::jlimit(0.0f, 1.0f, cachedParams.modDepth.load() * 0.01f);
+    const float pHpfHz       = juce::jlimit(20.0f, 800.0f, cachedParams.hpfFreq.load());
+    const float pLpfHz       = juce::jlimit(1000.0f, 20000.0f, cachedParams.lpfFreq.load());
+    const float pLowShelfDb  = juce::jlimit(-12.0f, 12.0f, cachedParams.lowShelfDb.load());
+    const float pHighShelfDb = juce::jlimit(-12.0f, 12.0f, cachedParams.highShelfDb.load());
+    const float pDuckAmt     = juce::jlimit(0.0f, 1.0f, cachedParams.duckAmount.load() * 0.01f);
+    const float pDuckRelMs   = juce::jlimit(20.0f, 500.0f, cachedParams.duckRelease.load());
+    const float pWidth       = juce::jlimit(0.0f, 2.0f, cachedParams.width.load() * 0.01f);
+    const float pMix         = juce::jlimit(0.0f, 1.0f, cachedParams.mix.load() * 0.01f);
+    const float pFreeze      = cachedParams.freeze.loadBool() ? 1.0f : 0.0f;
+    const float pKillDry     = cachedParams.killDry.loadBool() ? 1.0f : 0.0f;
+    const bool  pExtSc       = cachedParams.extSc.loadBool();
+    const float pOutputDb    = juce::jlimit(-12.0f, 12.0f, cachedParams.outputGain.load());
     const float pOutputGain  = std::pow(10.0f, pOutputDb * 0.05f);
-    const float pErLevel     = juce::jlimit(0.0f, 1.0f, nbundle::dsp::loadFloat(apvts, params::erLevel, 50.0f) * 0.01f);
-    const float pBassMult    = juce::jlimit(0.5f, 2.0f, nbundle::dsp::loadFloat(apvts, params::bassMult, 1.0f));
-    const float pHighMult    = juce::jlimit(0.25f, 1.5f, nbundle::dsp::loadFloat(apvts, params::highMult, 1.0f));
+    const float pErLevel     = juce::jlimit(0.0f, 1.0f, cachedParams.erLevel.load() * 0.01f);
+    const float pBassMult    = juce::jlimit(0.5f, 2.0f, cachedParams.bassMult.load());
+    const float pHighMult    = juce::jlimit(0.25f, 1.5f, cachedParams.highMult.load());
+
+    // Snap initial mode cleanly after prepare/reset; otherwise initiate smooth ~12 ms fade-out/swap/fade-in
+    if (activeMode < 0)
+    {
+        activeMode = requestedMode;
+        pendingMode = requestedMode;
+        modeFadeGain = 1.0f;
+        modeFadingOut = false;
+        const auto& initMs = kModeBaseDelaysMs[static_cast<size_t>(activeMode)];
+        for (int i = 0; i < kNumLines; ++i)
+            currentDelaySamples[static_cast<size_t>(i)] = initMs[static_cast<size_t>(i)] * 0.001f * sr * pSize;
+    }
+    else if (requestedMode != activeMode)
+    {
+        pendingMode = requestedMode;
+        modeFadingOut = true;
+    }
+
+    const int pMode = activeMode;
+    const float modeFadeStep = 1.0f / std::max(1.0f, 0.012f * sr); // 12 ms click-free mode transition
 
     const bool useExtSc = pExtSc && (sidechain != nullptr)
                        && (sidechain->getNumChannels() > 0)
@@ -457,6 +547,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     const int   nonlinHoldSamples = std::max(1, static_cast<int>(nonlinHoldSec * sr));
     const float nonlinAtkCoeff    = 1.0f - std::exp(-1.0f / (0.002f * sr));
     const float nonlinRelCoeff    = 1.0f - std::exp(-1.0f / (0.025f * sr));
+    const float nonlinPeakDecay   = std::exp(-1.0f / (0.85f * sr));
 
     // Ducking envelope coefficients
     const float duckAtkCoeff    = 1.0f - std::exp(-1.0f / (0.0025f * sr));
@@ -466,12 +557,16 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     // Modulation excursion (max ~1.6 ms peak, chorus-free lush movement)
     const float modExcursionSamp = pModDepth * modeModScale * 0.0016f * sr;
     const float lfoIncBase = kTwoPi * pModRateHz / sr;
+    const float invSr = 1.0f / sr;
 
     // Target FDN delay lengths in samples
     std::array<float, kNumLines> targetLineSamp {};
-    const auto& baseMs = kModeBaseDelaysMs[static_cast<size_t>(pMode)];
-    for (int i = 0; i < kNumLines; ++i)
-        targetLineSamp[static_cast<size_t>(i)] = baseMs[static_cast<size_t>(i)] * 0.001f * sr;
+    auto loadModeTargets = [&](int modeIdx) {
+        const auto& baseMs = kModeBaseDelaysMs[static_cast<size_t>(modeIdx)];
+        for (int i = 0; i < kNumLines; ++i)
+            targetLineSamp[static_cast<size_t>(i)] = baseMs[static_cast<size_t>(i)] * 0.001f * sr;
+    };
+    loadModeTargets(pMode);
 
     float* chL = buffer.getWritePointer(0);
     float* chR = isMono ? nullptr : buffer.getWritePointer(1);
@@ -484,6 +579,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     float blockTailSqSum = 0.0f;
 
     std::array<float, kNumLines> fdnRead {};
+    int controlCountdown = 0;
+    float lastEffMidDecaySec = -1.0f;
 
     for (int n = 0; n < numSamples; ++n)
     {
@@ -492,6 +589,35 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
 
         blockInPeakL = std::max(blockInPeakL, std::abs(dryL));
         blockInPeakR = std::max(blockInPeakR, std::abs(dryR));
+
+        // Smooth click-free mode transition fade (~12 ms down -> swap -> ~12 ms up)
+        if (modeFadingOut)
+        {
+            modeFadeGain -= modeFadeStep;
+            if (modeFadeGain <= 0.0f)
+            {
+                modeFadeGain = 0.0f;
+                modeFadingOut = false;
+                activeMode = pendingMode;
+                loadModeTargets(activeMode);
+                for (int i = 0; i < kNumLines; ++i)
+                {
+                    const size_t idx = static_cast<size_t>(i);
+                    currentDelaySamples[idx] = targetLineSamp[idx] * smoothSize;
+                    fdnInLoopDiff[idx].clear();
+                }
+                for (auto& ch : springDisp)
+                    for (auto& ap : ch)
+                        ap.clear();
+                nonlinHoldCounter = 0;
+                nonlinAdaptivePeak = 0.0f;
+                controlCountdown = 0;
+            }
+        }
+        else if (modeFadeGain < 1.0f)
+        {
+            modeFadeGain = std::min(1.0f, modeFadeGain + modeFadeStep);
+        }
 
         // Smooth scalar controls
         smoothPreDelaySamp += delayAlpha * (targetPreDelaySamp - smoothPreDelaySamp);
@@ -522,17 +648,28 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             const float shaped = std::min(1.0f, normOver);
             duckGrDb = shaped * pDuckAmt * 20.0f; // up to 20 dB ducking
         }
-        const float targetDuckGain = std::pow(10.0f, -duckGrDb / 20.0f);
+        const float targetDuckGain = (duckGrDb > 1.0e-4f) ? std::exp(-0.11512925465f * duckGrDb) : 1.0f;
         duckGainSmooth += duckSmoothCoeff * (targetDuckGain - duckGainSmooth);
         blockDuckGrMax = std::max(blockDuckGrMax, duckGrDb);
 
-        // 2. Stereo Pre-Delay
+        // 2. Stereo Pre-Delay (Hermite/cubic interpolation; smooth crossfade below 2 samples)
         preDelayLines[0].write(dryL);
         preDelayLines[1].write(dryR);
-        float pdL = (smoothPreDelaySamp > 1.5f) ? preDelayLines[0].readLinear(smoothPreDelaySamp) : dryL;
-        float pdR = (smoothPreDelaySamp > 1.5f) ? preDelayLines[1].readLinear(smoothPreDelaySamp) : dryR;
+        float pdL = dryL;
+        float pdR = dryR;
+        if (smoothPreDelaySamp >= 2.0f)
+        {
+            pdL = preDelayLines[0].readCubic(smoothPreDelaySamp);
+            pdR = preDelayLines[1].readCubic(smoothPreDelaySamp);
+        }
+        else if (smoothPreDelaySamp > 0.05f)
+        {
+            const float blend = smoothPreDelaySamp * 0.5f;
+            pdL = dryL + blend * (preDelayLines[0].readCubic(2.0f) - dryL);
+            pdR = dryR + blend * (preDelayLines[1].readCubic(2.0f) - dryR);
+        }
 
-        // 2b. Stereo Early Reflections Tap Network (muted cleanly in Freeze)
+        // 2b. Stereo Early Reflections Tap Network (Hermite/cubic taps, muted cleanly in Freeze)
         const float erInGain = 1.0f - smoothFreeze;
         erLines[0].write(pdL * erInGain);
         erLines[1].write(pdR * erInGain);
@@ -542,8 +679,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         for (int t = 0; t < kNumErTaps; ++t)
         {
             const size_t ti = static_cast<size_t>(t);
-            const float tapL = erLines[0].readLinear(kErTapMsL[ti] * erScale);
-            const float tapR = erLines[1].readLinear(kErTapMsR[ti] * erScale);
+            const float tapL = erLines[0].readCubic(kErTapMsL[ti] * erScale);
+            const float tapR = erLines[1].readCubic(kErTapMsR[ti] * erScale);
             const float g = kErTapGain[ti];
             // Alternating cross-reflection stereo imaging
             if ((t & 1) == 0)
@@ -584,13 +721,16 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             }
         }
 
-        // 3c. Non-Linear / Gated Reverb Trigger & Envelope
+        // 3c. Non-Linear / Gated Reverb Adaptive Trigger & Envelope
         float effNonlinGate = 1.0f;
         float effMidDecaySec = pDecaySec;
         if (isNonlin)
         {
             const float dryPeak = std::max(std::abs(dryL), std::abs(dryR));
-            if (dryPeak > 0.004f)
+            nonlinAdaptivePeak = std::max(dryPeak, nonlinAdaptivePeak * nonlinPeakDecay);
+            // Adaptive threshold: tracks quiet material down to -60 dBFS (0.001) while rejecting bleed on loud hits
+            const float adaptiveThresh = juce::jlimit(0.001f, 0.025f, nonlinAdaptivePeak * 0.12f);
+            if (dryPeak > adaptiveThresh)
                 nonlinHoldCounter = nonlinHoldSamples;
 
             if (nonlinHoldCounter > 0)
@@ -611,14 +751,37 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         const float effBassDecaySec = effMidDecaySec * pBassMult;
         const float effHighDecaySec = effMidDecaySec * pHighMult;
 
+        // Control-rate (32-sample) update of 3-band RT60 feedback gains (eliminates 24x std::pow() per sample)
+        if (controlCountdown <= 0 || std::abs(effMidDecaySec - lastEffMidDecaySec) > 0.01f)
+        {
+            controlCountdown = 32;
+            lastEffMidDecaySec = effMidDecaySec;
+            const float invMid  = -kLn1000 / std::max(0.05f, effMidDecaySec);
+            const float invLow  = -kLn1000 / std::max(0.05f, effBassDecaySec);
+            const float invHigh = -kLn1000 / std::max(0.05f, effHighDecaySec);
+            for (int i = 0; i < kNumLines; ++i)
+            {
+                const size_t idx = static_cast<size_t>(i);
+                const float delaySec = currentDelaySamples[idx] * invSr;
+                cachedDecayMid[idx] = std::exp(invMid * delaySec);
+                if (hasBassMult)
+                    cachedDecayLow[idx] = std::exp(invLow * delaySec);
+                if (hasHighMult)
+                    cachedDecayHigh[idx] = std::exp(invHigh * delaySec);
+            }
+        }
+        --controlCountdown;
+
         // Mute new input into the FDN when FREEZE is engaged
         const float inputInject = (1.0f - smoothFreeze) * 0.35f;
         const float inL = pdL * inputInject;
         const float inR = pdR * inputInject;
 
-        // 4. Read 8 modulated FDN delay lines + compute exact 3-band RT60 feedback gain
+        // 4. Read 8 dual-LFO modulated FDN delay lines + subtle unitary in-loop diffusion + exact 3-band RT60 gain
         const float hfAlpha = hfAlphaBase + smoothFreeze * (1.0f - hfAlphaBase); // bypass HF damping when frozen
         const float lfMix   = 1.0f - smoothFreeze;                                // bypass LF damping when frozen
+        const float inLoopDiffG = juce::jlimit(0.0f, 0.36f, smoothDiff * 0.32f * (isSpring ? 0.35f : 1.0f));
+        const float inLoopModAmp = modExcursionSamp * 0.18f;
 
         float lineEnergySq = 0.0f;
         for (int i = 0; i < kNumLines; ++i)
@@ -627,13 +790,27 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             const float desiredDelay = targetLineSamp[idx] * smoothSize;
             currentDelaySamples[idx] += delayAlpha * (desiredDelay - currentDelaySamples[idx]);
 
+            // Dual non-periodic incommensurate LFOs for lush, chorus-free tail modulation
             lfoPhase[idx] += lfoIncBase * kLfoRateRatio[idx];
             if (lfoPhase[idx] >= kTwoPi)
                 lfoPhase[idx] -= kTwoPi;
 
-            const float modOffset = std::sin(lfoPhase[idx]) * modExcursionSamp;
+            lfoPhase2[idx] += lfoIncBase * kLfoRateRatio2[idx];
+            if (lfoPhase2[idx] >= kTwoPi)
+                lfoPhase2[idx] -= kTwoPi;
+
+            const float s1 = std::sin(lfoPhase[idx]);
+            const float s2 = std::sin(lfoPhase2[idx]);
+            const float modOffset = (0.68f * s1 + 0.32f * s2) * modExcursionSamp;
             const float readDelay = std::max(4.0f, currentDelaySamples[idx] + modOffset);
             float y = fdnLines[idx].readCubic(readDelay);
+
+            // Subtle unitary in-loop modulated allpass diffusion (smooths modal ringing without altering RT60)
+            if (inLoopDiffG > 0.005f)
+            {
+                const float apDelay = std::max(4.0f, kInLoopDiffMs[idx] * 0.001f * sr * diffSizeScale + s2 * inLoopModAmp);
+                y = fdnInLoopDiff[idx].process(y, inLoopDiffG, apDelay);
+            }
 
             // Per-line HF low-pass damping
             dampLpState[idx] += hfAlpha * (y - dampLpState[idx]);
@@ -643,11 +820,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             dampHpState[idx] += lfAlphaBase * (y - dampHpState[idx]);
             y = y - lfMix * 0.32f * dampHpState[idx];
 
-            // Exact 3-Band RT60 decay gain: Low (<280 Hz via bassMult), Mid (pDecaySec), High (>3000 Hz via highMult)
-            // Blended cleanly to 1.0 in FREEZE; when bassMult == 1.0 and highMult == 1.0, exact legacy Mid gain!
-            const float delaySec = currentDelaySamples[idx] / sr;
-            const float decayGainMid = std::pow(10.0f, -3.0f * delaySec / effMidDecaySec);
-            const float gMid = decayGainMid + smoothFreeze * (1.0f - decayGainMid);
+            // Exact 3-Band RT60 decay gain using control-rate cached gains
+            const float gMid = cachedDecayMid[idx] + smoothFreeze * (1.0f - cachedDecayMid[idx]);
 
             bassLpState[idx] += bassShelfAlpha * (y - bassLpState[idx]);
             highLpState[idx] += highShelfAlpha * (y - highLpState[idx]);
@@ -655,29 +829,27 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             float lineOut = y * gMid;
             if (hasBassMult)
             {
-                const float decayGainLow = std::pow(10.0f, -3.0f * delaySec / effBassDecaySec);
-                const float gLow = decayGainLow + smoothFreeze * (1.0f - decayGainLow);
+                const float gLow = cachedDecayLow[idx] + smoothFreeze * (1.0f - cachedDecayLow[idx]);
                 lineOut += bassLpState[idx] * (gLow - gMid);
             }
             if (hasHighMult)
             {
-                const float decayGainHigh = std::pow(10.0f, -3.0f * delaySec / effHighDecaySec);
-                const float gHigh = decayGainHigh + smoothFreeze * (1.0f - decayGainHigh);
+                const float gHigh = cachedDecayHigh[idx] + smoothFreeze * (1.0f - cachedDecayHigh[idx]);
                 lineOut += (y - highLpState[idx]) * (gHigh - gMid);
             }
             fdnRead[idx] = lineOut;
             lineEnergySq += fdnRead[idx] * fdnRead[idx];
         }
 
-        // Gentle energy stabilizer when FREEZE is active so frozen pads neither drift nor clip
+        // Clamped energy stabilizer when FREEZE is active so frozen pads neither drift nor clip
         if (smoothFreeze > 0.01f)
         {
             const float instRms = std::sqrt(lineEnergySq * 0.125f);
             if (freezeEnergyEst < 1.0e-5f)
-                freezeEnergyEst = instRms;
+                freezeEnergyEst = std::min(instRms, 0.45f);
             if (instRms > 0.45f)
             {
-                const float trim = 1.0f - 0.002f * smoothFreeze * (instRms - 0.45f);
+                const float trim = juce::jlimit(0.96f, 1.0f, 1.0f - 0.002f * smoothFreeze * (instRms - 0.45f));
                 for (auto& x : fdnRead)
                     x *= trim;
             }
@@ -710,7 +882,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             shimR = shimmerR.processSample(bhInR, blackholeLpAlpha, 1.010f) * blackholeMix * (1.0f - smoothFreeze);
         }
 
-        // 6. Orthonormal 8x8 Hadamard Feedback Matrix + Input/Shimmer Injection
+        // 6. Orthonormal 8x8 Hadamard Feedback Matrix + Input/Shimmer Injection + Smooth Soft-Limiting
         hadamard8(fdnRead);
 
         for (int i = 0; i < kNumLines; ++i)
@@ -718,9 +890,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             const size_t idx = static_cast<size_t>(i);
             const float sign = (i & 2) ? -1.0f : 1.0f;
             const float inj = ((i & 1) == 0) ? (inL + shimL) : (inR + shimR);
-            float fb = fdnRead[idx] + sign * inj;
-            if (fb > 4.0f)       fb = 4.0f;
-            else if (fb < -4.0f) fb = -4.0f;
+            const float fb = softLimitFeedback(fdnRead[idx] + sign * inj);
             fdnLines[idx].write(fb);
         }
 
@@ -739,6 +909,10 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             wetL = static_cast<float>(springTankEq[0].process(static_cast<double>(wetL)));
             wetR = static_cast<float>(springTankEq[1].process(static_cast<double>(wetR)));
         }
+
+        // Apply click-free mode transition fade to wet bus
+        wetL *= modeFadeGain;
+        wetR *= modeFadeGain;
 
         // 7. 64-bit Tail EQ (HPF + LPF + Low Shelf + High Shelf)
         double eqL = static_cast<double>(wetL);
@@ -844,6 +1018,36 @@ void Processor::copyHistory(std::array<float, kHistorySize>& tailDbOut,
     }
 }
 
+void Processor::TailResponseModel::configure(float hpfHz,
+                                             float lpfHz,
+                                             float lowShelfDb,
+                                             float highShelfDb,
+                                             float dampFreqHz,
+                                             float sampleRateIn) noexcept
+{
+    sr = std::max(8000.0, static_cast<double>(sampleRateIn));
+    dampHz = dampFreqHz;
+    hp.setHighpass(sr, static_cast<double>(hpfHz), 0.70710678);
+    lp.setLowpass(sr, static_cast<double>(lpfHz), 0.70710678);
+    ls.setShelf(sr, kLowShelfHz, 0.70710678, static_cast<double>(lowShelfDb), false);
+    hs.setShelf(sr, kHighShelfHz, 0.70710678, static_cast<double>(highShelfDb), true);
+}
+
+float Processor::TailResponseModel::evaluateDb(float freqHz) const noexcept
+{
+    const double f = static_cast<double>(freqHz);
+    double mag = hp.magnitudeAt(f, sr)
+               * lp.magnitudeAt(f, sr)
+               * ls.magnitudeAt(f, sr)
+               * hs.magnitudeAt(f, sr);
+
+    const double rDamp = f / std::max(500.0, static_cast<double>(dampHz));
+    const double magDamp = 1.0 / std::sqrt(1.0 + 0.55 * rDamp * rDamp);
+    mag *= magDamp;
+
+    return juce::jlimit(-36.0f, 14.0f, static_cast<float>(20.0 * std::log10(std::max(1.0e-8, mag))));
+}
+
 float Processor::computeTailResponseDb(float freqHz,
                                        float hpfHz,
                                        float lpfHz,
@@ -852,25 +1056,8 @@ float Processor::computeTailResponseDb(float freqHz,
                                        float dampHz,
                                        float sr) noexcept
 {
-    const double safeSr = std::max(8000.0, static_cast<double>(sr));
-    const double f = static_cast<double>(freqHz);
-
-    nbundle::dsp::Biquad64 hp, lp, ls, hs;
-    hp.setHighpass(safeSr, static_cast<double>(hpfHz), 0.70710678);
-    lp.setLowpass(safeSr, static_cast<double>(lpfHz), 0.70710678);
-    ls.setShelf(safeSr, kLowShelfHz, 0.70710678, static_cast<double>(lowShelfDb), false);
-    hs.setShelf(safeSr, kHighShelfHz, 0.70710678, static_cast<double>(highShelfDb), true);
-
-    double mag = hp.magnitudeAt(f, safeSr)
-               * lp.magnitudeAt(f, safeSr)
-               * ls.magnitudeAt(f, safeSr)
-               * hs.magnitudeAt(f, safeSr);
-
-    // Effective late-tail damping contour (gentle 1st-order tilt above dampHz)
-    const double rDamp = f / std::max(500.0, static_cast<double>(dampHz));
-    const double magDamp = 1.0 / std::sqrt(1.0 + 0.55 * rDamp * rDamp);
-    mag *= magDamp;
-
-    return juce::jlimit(-36.0f, 14.0f, static_cast<float>(20.0 * std::log10(std::max(1.0e-8, mag))));
+    TailResponseModel model;
+    model.configure(hpfHz, lpfHz, lowShelfDb, highShelfDb, dampHz, sr);
+    return model.evaluateDb(freqHz);
 }
 } // namespace NVerb

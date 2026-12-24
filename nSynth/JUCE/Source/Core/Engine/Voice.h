@@ -207,6 +207,8 @@ private:
     float levelAnalog { 0.0f }, levelGain { 1.0f };      // ANALOG level offset, recomputed when ANALOG moves
 
     SmoothedValue sLpf, sHpf, sRes, sMix, sVcaEnv, sMorph, sDetune, sCross, sTune, sF2Cutoff, sWarp;
+    SmoothedValue sMidiBend, sMidiTimbre, sChanPressure, sAftertouch, sMasterBend, sModLever;
+    SmoothedValue sF2Res, sF2Drive, sF2Mix;
     std::array<float, ModMatrixData::sourceCount> lastModSources {};
     std::array<float, kLayerParamCount> modOffsets {};
     std::array<double, kMaxMsegs> msegPhase {};

@@ -96,7 +96,52 @@ private:
     void setPresetInfo(int factoryIndex, const juce::File& userFile, bool dirty);
     NDuck::DuckEngine::Settings readSettings() const noexcept;
 
+    juce::UndoManager undoManager;
     juce::AudioProcessorValueTreeState apvts;
+
+    struct CachedParams
+    {
+        nbundle::dsp::CachedParam power, mode, rate, depth, offset, smooth, fade, mix, output;
+        nbundle::dsp::CachedParam threshold, hold, lookahead, scGain, scFilter, scFreq, scQ, scListen;
+        nbundle::dsp::CachedParam splitMode, splitFreq, highDepth, channelMode, delta;
+        nbundle::dsp::CachedParam rotateOn, rotateAngle, bassMono, bassMonoFreq, matchFreq;
+
+        void bind(juce::AudioProcessorValueTreeState& state) noexcept
+        {
+            using namespace NDuck::params;
+            power.bind(state, NDuck::params::power, 1.0f);
+            mode.bind(state, NDuck::params::mode, 0.0f);
+            rate.bind(state, NDuck::params::rate, static_cast<float>(kDefaultRateIndex));
+            depth.bind(state, NDuck::params::depth, 100.0f);
+            offset.bind(state, NDuck::params::offset, 0.0f);
+            smooth.bind(state, NDuck::params::smooth, 1.0f);
+            fade.bind(state, NDuck::params::fade, 10.0f);
+            mix.bind(state, NDuck::params::mix, 100.0f);
+            output.bind(state, NDuck::params::output, 0.0f);
+
+            threshold.bind(state, NDuck::params::threshold, -18.0f);
+            hold.bind(state, NDuck::params::hold, 60.0f);
+            lookahead.bind(state, NDuck::params::lookahead, 0.0f);
+            scGain.bind(state, NDuck::params::scGain, 0.0f);
+            scFilter.bind(state, NDuck::params::scFilter, 0.0f);
+            scFreq.bind(state, NDuck::params::scFreq, 150.0f);
+            scQ.bind(state, NDuck::params::scQ, 0.71f);
+            scListen.bind(state, NDuck::params::scListen, 0.0f);
+
+            splitMode.bind(state, NDuck::params::splitMode, 0.0f);
+            splitFreq.bind(state, NDuck::params::splitFreq, 180.0f);
+            highDepth.bind(state, NDuck::params::highDepth, 0.0f);
+            channelMode.bind(state, NDuck::params::channelMode, 0.0f);
+            delta.bind(state, NDuck::params::delta, 0.0f);
+
+            rotateOn.bind(state, NDuck::params::rotateOn, 0.0f);
+            rotateAngle.bind(state, NDuck::params::rotateAngle, 0.0f);
+            bassMono.bind(state, NDuck::params::bassMono, 0.0f);
+            bassMonoFreq.bind(state, NDuck::params::bassMonoFreq, 120.0f);
+            matchFreq.bind(state, NDuck::params::matchFreq, 120.0f);
+        }
+    } cachedParams;
+
     NDuck::DuckEngine engine;
     NDuck::DuckCurve curve;
 

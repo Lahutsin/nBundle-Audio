@@ -149,6 +149,14 @@ void NSynthAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock
     safetyGuardLower.prepare (sampleRate);
 }
 
+void NSynthAudioProcessor::releaseResources()
+{
+    engine.reset();
+    safetyGuard.reset();
+    safetyGuardUpper.reset();
+    safetyGuardLower.reset();
+}
+
 void NSynthAudioProcessor::audioWorkgroupContextChanged (const juce::AudioWorkgroup& workgroup)
 {
     engine.setAudioWorkgroup (workgroup);

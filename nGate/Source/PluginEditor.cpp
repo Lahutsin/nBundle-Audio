@@ -16,6 +16,16 @@ GateOledDisplay::GateOledDisplay(NGateAudioProcessor& proc)
     : processor(proc)
 {
     setMouseCursor(juce::MouseCursor::UpDownResizeCursor);
+    setTooltip("Drag vertically to adjust Threshold. Hold Shift or drag the lower line to adjust Hysteresis.");
+}
+
+GateOledDisplay::~GateOledDisplay()
+{
+    if (activeDragParam != nullptr)
+    {
+        activeDragParam->endChangeGesture();
+        activeDragParam = nullptr;
+    }
 }
 
 void GateOledDisplay::updateData(const NGate::MeterSnapshot& meters)
@@ -85,37 +95,57 @@ void GateOledDisplay::mouseMove(const juce::MouseEvent& e)
 
 void GateOledDisplay::mouseDown(const juce::MouseEvent& e)
 {
+    if (activeDragParam != nullptr)
+    {
+        activeDragParam->endChangeGesture();
+        activeDragParam = nullptr;
+    }
+
     dragTarget = hitTestTarget(e);
+    auto& apvts = processor.getState();
     if (dragTarget == DragTarget::Threshold)
     {
-        nbundle::dsp::setParamPlain(processor.getState(), NGate::params::kThreshold,
-                                    yToDb(e.position.y, getPlotArea()));
+        if (auto* p = apvts.getParameter(NGate::params::kThreshold))
+        {
+            p->beginChangeGesture();
+            activeDragParam = p;
+            p->setValueNotifyingHost(p->convertTo0to1(yToDb(e.position.y, getPlotArea())));
+        }
     }
     else if (dragTarget == DragTarget::Hysteresis)
     {
         dragStartY = e.position.y;
-        dragStartHystDb = nbundle::dsp::loadFloat(processor.getState(), NGate::params::kHysteresis, 4.0f);
+        dragStartHystDb = nbundle::dsp::loadFloat(apvts, NGate::params::kHysteresis, 4.0f);
+        if (auto* p = apvts.getParameter(NGate::params::kHysteresis))
+        {
+            p->beginChangeGesture();
+            activeDragParam = p;
+        }
     }
 }
 
 void GateOledDisplay::mouseDrag(const juce::MouseEvent& e)
 {
     const auto plot = getPlotArea();
-    if (dragTarget == DragTarget::Threshold)
+    if (dragTarget == DragTarget::Threshold && activeDragParam != nullptr)
     {
-        nbundle::dsp::setParamPlain(processor.getState(), NGate::params::kThreshold,
-                                    yToDb(e.position.y, plot));
+        activeDragParam->setValueNotifyingHost(activeDragParam->convertTo0to1(yToDb(e.position.y, plot)));
     }
-    else if (dragTarget == DragTarget::Hysteresis)
+    else if (dragTarget == DragTarget::Hysteresis && activeDragParam != nullptr)
     {
         const float deltaDb = (e.position.y - dragStartY) * (80.0f / std::max(1.0f, plot.getHeight()));
         const float newHyst = std::clamp(dragStartHystDb + deltaDb, 0.0f, 18.0f);
-        nbundle::dsp::setParamPlain(processor.getState(), NGate::params::kHysteresis, newHyst);
+        activeDragParam->setValueNotifyingHost(activeDragParam->convertTo0to1(newHyst));
     }
 }
 
 void GateOledDisplay::mouseUp(const juce::MouseEvent& e)
 {
+    if (activeDragParam != nullptr)
+    {
+        activeDragParam->endChangeGesture();
+        activeDragParam = nullptr;
+    }
     dragTarget = DragTarget::None;
     hoverTarget = hitTestTarget(e);
     repaint();
@@ -135,12 +165,8 @@ void GateOledDisplay::paint(juce::Graphics& g)
     using namespace nbundle::theme;
     const auto b = getLocalBounds().toFloat();
 
-    // Recessed OLED well
-    g.setGradientFill(juce::ColourGradient(kSurfaceWell.darker(0.15f), b.getX(), b.getY(),
-                                           kSurfaceWell.brighter(0.05f), b.getX(), b.getBottom(), false));
-    g.fillRoundedRectangle(b, 7.0f);
-    g.setColour(kCardBorder);
-    g.drawRoundedRectangle(b.reduced(0.5f), 7.0f, 1.0f);
+    // Recessed OLED well (v2 tactile OLED frame)
+    drawOledFrame(g, b, kGold, 7.0f);
 
     auto& apvts = processor.getState();
     const int mode = nbundle::dsp::loadInt(apvts, NGate::params::kMode, 0);
@@ -292,7 +318,7 @@ void GateOledDisplay::paint(juce::Graphics& g)
                                  + "   |   GAIN " + nbundle::fmtDb(latestMeters.signedGainDb, true)
                                  + "   |   THRESH " + nbundle::fmtDb(threshDb, false)
                                  + "   |   HYST " + nbundle::fmtDb(hystDb, false);
-    g.setFont(juce::Font(juce::FontOptions(10.0f)));
+    g.setFont(makeMonoFont(10.0f));
     g.setColour(kTextMuted);
     g.drawText(telemetry, static_cast<int>(badgeRight + 16), 7, getWidth() - static_cast<int>(badgeRight) - 28, 18,
                juce::Justification::centredRight);
@@ -375,9 +401,8 @@ void GateOledDisplay::paint(juce::Graphics& g)
     g.setColour(modeColour.withAlpha(0.85f));
     g.strokePath(outPath, juce::PathStrokeType(1.4f));
 
-    // Gate envelope curve
-    g.setColour(kCyan.withAlpha(0.90f));
-    g.strokePath(envPath, juce::PathStrokeType(1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    // Gate envelope curve with tactile OLED glow
+    drawGlowingPath(g, envPath, kCyan, 1.8f);
 
     // Threshold line (dashed)
     const float dashLengths[2] { 5.0f, 4.0f };
@@ -608,6 +633,8 @@ NGateAudioProcessorEditor::NGateAudioProcessorEditor(NGateAudioProcessor& p)
 
     // Preset Browser
     nbundle::PresetBrowser::Adapter adapter;
+    adapter.pluginName = "nGate";
+    adapter.filePatterns = "*.xml";
     adapter.listPresets = []() -> std::vector<nbundle::PresetEntry>
     {
         std::vector<nbundle::PresetEntry> entries;
@@ -671,6 +698,29 @@ NGateAudioProcessorEditor::NGateAudioProcessorEditor(NGateAudioProcessor& p)
         updatePresetDisplay();
         if (presetBrowser) presetBrowser->refresh();
     };
+    adapter.importPreset = [this](const juce::File& file, juce::String& statusOut) -> bool
+    {
+        if (!processor.loadPresetFromFile(file))
+        {
+            statusOut = "Invalid preset file.";
+            return false;
+        }
+        auto target = file;
+        const auto userDir = getUserPresetDir();
+        if (!file.isAChildOf(userDir))
+        {
+            auto dest = userDir.getChildFile(file.getFileName());
+            if (!dest.hasFileExtension(".xml"))
+                dest = dest.withFileExtension(".xml");
+            if (file.copyFileTo(dest))
+                target = dest;
+        }
+        currentUserPresetPath = target.getFullPathName();
+        statusOut = "Imported " + target.getFileNameWithoutExtension();
+        updatePresetDisplay();
+        refreshControlStates();
+        return true;
+    };
     adapter.getUserDirectory = [] { return getUserPresetDir(); };
     adapter.onPresetChanged = [this]
     {
@@ -711,6 +761,7 @@ void NGateAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
     scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
     const float s = kScales[static_cast<size_t>(scaleIndex)];
     setScaleFactor(s);
+    setSize(kBaseW, kBaseH);
     if (persist)
         nbundle::saveUiScale("nGate", s);
 }
@@ -719,19 +770,22 @@ void NGateAudioProcessorEditor::savePresetDialog()
 {
     fileChooser = std::make_unique<juce::FileChooser>(
         "Save nGate Preset", getUserPresetDir(), "*.xml");
+    juce::Component::SafePointer<NGateAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-        [this](const juce::FileChooser& fc)
+        [safeThis](const juce::FileChooser& fc)
         {
+            if (safeThis == nullptr)
+                return;
             auto file = fc.getResult();
             if (file != juce::File())
             {
                 if (!file.hasFileExtension(".xml"))
                     file = file.withFileExtension(".xml");
-                if (processor.savePresetToFile(file))
+                if (safeThis->processor.savePresetToFile(file))
                 {
-                    currentUserPresetPath = file.getFullPathName();
-                    updatePresetDisplay();
-                    if (presetBrowser) presetBrowser->refresh();
+                    safeThis->currentUserPresetPath = file.getFullPathName();
+                    safeThis->updatePresetDisplay();
+                    if (safeThis->presetBrowser) safeThis->presetBrowser->refresh();
                 }
             }
         });
@@ -789,7 +843,31 @@ void NGateAudioProcessorEditor::timerCallback()
                           currentMeters.outLDb, currentMeters.outRDb,
                           currentMeters.grDb, true);
     refreshControlStates();
-    repaint();
+
+    const std::array<double, 16> curUiState {
+        thresholdSlider.getValue(),
+        hysteresisSlider.getValue(),
+        rangeSlider.getValue(),
+        ratioSlider.getValue(),
+        kneeSlider.getValue(),
+        lookaheadSlider.getValue(),
+        attackSlider.getValue(),
+        holdSlider.getValue(),
+        releaseSlider.getValue(),
+        mixSlider.getValue(),
+        scHpfSlider.getValue(),
+        scLpfSlider.getValue(),
+        splitFreqSlider.getValue(),
+        dynCloseSlider.getValue(),
+        outputSlider.getValue(),
+        static_cast<double>(nbundle::dsp::loadInt(processor.getState(), NGate::params::kMode, 0))
+    };
+    if (!uiStateInitialized || curUiState != lastUiState)
+    {
+        lastUiState = curUiState;
+        uiStateInitialized = true;
+        repaint(0, 276, kBaseW, kBaseH - 276);
+    }
 }
 
 void NGateAudioProcessorEditor::paint(juce::Graphics& g)

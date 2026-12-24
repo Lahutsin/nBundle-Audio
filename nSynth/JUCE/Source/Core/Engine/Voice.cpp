@@ -253,6 +253,8 @@ void Voice::begin (const StartInfo& info, const LayerSnapshot& p, bool fromSilen
         lastDds1 = 0.0f;
         prevCrossMod = 0.0f;
         ap1X = ap1Y = ap2X = ap2Y = 0.0f;
+        sMidiBend = sMidiTimbre = sChanPressure = sAftertouch = sMasterBend = sModLever = {};
+        sF2Res = sF2Drive = sF2Mix = {};
     }
     const bool keepPhases = ! fromSilence && isAudible();
     note = info.note;
@@ -475,6 +477,7 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
         applyEnvelopeSettings (p); // live edits of times/sustain while the note is held
 
     const float smooth = (float) (1.0 - std::exp (-1.0 / (0.004 * sampleRate)));
+    const float exprSmooth = (float) (1.0 - std::exp (-1.0 / (0.003 * sampleRate)));
 
     // ---- block-rate values -------------------------------------------------
     const bool lfo1Hf = toInt (p.lfo1Wave) >= toInt (Lfo1Wave::hf);
@@ -493,15 +496,29 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
                                               LfoShape::square, LfoShape::saw, LfoShape::noise };
     const LfoShape lfo2Shape = lfo2Shapes[toInt (p.lfo2Wave)];
 
-    // LFO2 trigger logic
-    const float at = juce::jmax (aftertouch, channelPressure, ctx.channelPressure);
-    float lfo2Depth = ctx.modLever, lfo2Push = ctx.modLever, bendTotal = midiPitchBend;
-    switch (p.lfo2Trigger)
+    // Per-sample smoothed expression state (updated inside the sample loop to eliminate 16-sample MPE zipper noise)
+    float curMidiBend = sMidiBend.initialised ? sMidiBend.current : midiPitchBend;
+    float curMidiTimbre = sMidiTimbre.initialised ? sMidiTimbre.current : midiTimbre;
+    float curChanPressure = sChanPressure.initialised ? sChanPressure.current : channelPressure;
+    float curAftertouch = sAftertouch.initialised ? sAftertouch.current : aftertouch;
+    float curMasterBend = sMasterBend.initialised ? sMasterBend.current : masterBend;
+    float curModLever = sModLever.initialised ? sModLever.current : ctx.modLever;
+    float curAt = juce::jmax (curAftertouch, curChanPressure, ctx.channelPressure);
+    float curLfo2Depth = curModLever, curLfo2Push = curModLever, curBendTotal = curMidiBend;
+    auto updateLfo2TriggerVars = [&] () noexcept
     {
-        case Lfo2Trigger::trig:       break;
-        case Lfo2Trigger::atPlusTrig: lfo2Depth = lfo2Push = juce::jmax (ctx.modLever, at); break;
-        case Lfo2Trigger::on:         lfo2Depth = 1.0f; lfo2Push = ctx.modLever; bendTotal = juce::jlimit (-1.0f, 1.0f, midiPitchBend + at); break;
-    }
+        curAt = juce::jmax (curAftertouch, curChanPressure, ctx.channelPressure);
+        curLfo2Depth = curModLever;
+        curLfo2Push = curModLever;
+        curBendTotal = curMidiBend;
+        switch (p.lfo2Trigger)
+        {
+            case Lfo2Trigger::trig:       break;
+            case Lfo2Trigger::atPlusTrig: curLfo2Depth = curLfo2Push = juce::jmax (curModLever, curAt); break;
+            case Lfo2Trigger::on:         curLfo2Depth = 1.0f; curLfo2Push = curModLever; curBendTotal = juce::jlimit (-1.0f, 1.0f, curMidiBend + curAt); break;
+        }
+    };
+    updateLfo2TriggerVars();
     const bool toDds1 = p.modDest != OscTarget::dds2, toDds2 = p.modDest != OscTarget::dds1;
     const bool perfToDds1 = p.perfDest != OscTarget::dds2, perfToDds2 = p.perfDest != OscTarget::dds1;
     const bool ribbonMapped = matrix.sourceUsed[(size_t) ModSource::ribbon];
@@ -587,7 +604,7 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
 
     const double baseGlideRate = p.portamento > 0.0f
                                ? 12.0 / ((double) portamentoSecondsPerOctave (p.portamento) * sampleRate) : 1.0e9;
-    const double baseLfo2Hz = rates::lowFrequencyHz (p.lfo2Rate) * std::exp2 (3.0 * p.lfo2RateMod * lfo2Push);
+    const double baseLfo2RateHz = rates::lowFrequencyHz (p.lfo2Rate);
     std::array<double, kMaxMsegs> msegIncrement {};
     for (size_t m = 0; m < msegCount; ++m)
         msegIncrement[m] = 1.0 / (msegSeconds (p, (int) m, ctx.bpm) * sampleRate);
@@ -618,17 +635,17 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
             juce::jlimit (0.0f, 1.0f, 0.5f + 0.5f * lastLfo2),
             juce::jlimit (0.0f, 1.0f, lastE1),
             juce::jlimit (0.0f, 1.0f, velocity),
-            juce::jlimit (0.0f, 1.0f, at),
+            juce::jlimit (0.0f, 1.0f, curAt),
             juce::jlimit (0.0f, 1.0f, ctx.expression),
             juce::jlimit (0.0f, 1.0f, 0.5f + ctx.ribbonSemitones / 24.0f),
             juce::jlimit (0.0f, 1.0f, (float) note / 127.0f),
-            isMpeMember ? juce::jlimit (0.0f, 1.0f, 0.5f + 0.5f * midiPitchBend) : 0.5f,
-            isMpeMember ? juce::jlimit (0.0f, 1.0f, midiTimbre) : 0.0f,
+            isMpeMember ? juce::jlimit (0.0f, 1.0f, 0.5f + 0.5f * curMidiBend) : 0.5f,
+            isMpeMember ? juce::jlimit (0.0f, 1.0f, curMidiTimbre) : 0.0f,
             juce::jlimit (0.0f, 1.0f, lastE2),
             juce::jlimit (0.0f, 1.0f, lfo1Unipolar ? lastLfo1 : 0.5f + 0.5f * lastLfo1),
             lastMseg[0],
             lastMseg[1],
-            juce::jlimit (0.0f, 1.0f, ctx.modLever),
+            juce::jlimit (0.0f, 1.0f, curModLever),
             randomValue,
             p.macros[0], p.macros[1], p.macros[2], p.macros[3], p.macros[4], p.macros[5], p.macros[6], p.macros[7],
             lastMseg[2], lastMseg[3], lastMseg[4], lastMseg[5], lastMseg[6], lastMseg[7], lastMseg[8],
@@ -645,6 +662,15 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
 
     for (int i = startSample; i < endSample; ++i)
     {
+        // Per-sample 3 ms smoothing of MPE & live expression controllers (eliminates 16-sample zipper noise)
+        curMidiBend     = sMidiBend.next (midiPitchBend, exprSmooth);
+        curMidiTimbre   = sMidiTimbre.next (midiTimbre, exprSmooth);
+        curChanPressure = sChanPressure.next (channelPressure, exprSmooth);
+        curAftertouch   = sAftertouch.next (aftertouch, exprSmooth);
+        curMasterBend   = sMasterBend.next (masterBend, exprSmooth);
+        curModLever     = sModLever.next (ctx.modLever, exprSmooth);
+        updateLfo2TriggerVars();
+
         // ---- modulators ----------------------------------------------------
         float e1raw = 0.0f, e2 = 0.0f, ampLevel = 0.0f;
         const bool envDelayed = ! stealPending && envDelayCountdown > 0;
@@ -697,10 +723,9 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
         const double glideRate = glideModulated
                                ? (e.portamento > 0.0f ? 12.0 / ((double) portamentoSecondsPerOctave (e.portamento) * sampleRate) : 1.0e9)
                                : baseGlideRate;
-        const double lfo2Hz = lfo2RateModulated
-                            ? rates::lowFrequencyHz (e.lfo2Rate) * fastmath::exp2 (3.0 * e.lfo2RateMod * lfo2Push)
-                            : baseLfo2Hz;
-        const float l2 = lfo2.process (lfo2Hz, lfo2Shape, rng) * lfo2Ramp.process (e.lfo2Delay) * lfo2Depth;
+        const double lfo2Hz = (lfo2RateModulated ? rates::lowFrequencyHz (e.lfo2Rate) : baseLfo2RateHz)
+                            * fastmath::exp2 (3.0 * e.lfo2RateMod * curLfo2Push);
+        const float l2 = lfo2.process (lfo2Hz, lfo2Shape, rng) * lfo2Ramp.process (e.lfo2Delay) * curLfo2Depth;
         lastLfo2 = l2;
         const float lfo1Fader = juce::jlimit (0.0f, 1.0f, e.lfo1Rate);
         if (lfo1Fader != lastLfo1Fader || lfo1Wave == Lfo1Wave::hfTrack)
@@ -729,9 +754,9 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
         // MPE: a member channel's bend is the note's exact pitch (bend x its sensitivity in
         // semitones); BEND DDS scales the conventional bend and the zone master channel's bend.
         const float perfPitch = isMpeMember
-            ? midiPitchBend * midiBendSensitivity
-                  + ((bendTotal - midiPitchBend) + masterBend * (masterBendSensitivity / 2.0f)) * e.bendDds
-            : bendTotal * e.bendDds * (midiBendSensitivity / 2.0f);
+            ? curMidiBend * midiBendSensitivity
+                  + ((curBendTotal - curMidiBend) + curMasterBend * (masterBendSensitivity / 2.0f)) * e.bendDds
+            : curBendTotal * e.bendDds * (midiBendSensitivity / 2.0f);
         const float oscMod = l1Mod * lfo1PitchSt + e1 * env1PitchSt;
         const float perfMod = perfPitch + l2 * lfo2PitchSt;
         const double base = currentPitch + (double) ctx.layerPitchOffset + (double) ribbon + (double) channelTuning
@@ -875,7 +900,7 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
                             + e.vcfLfo1 * 4.0f * l1Mod
                             + e.vcfDds2 * 4.0f * d2
                             + e.lfo2Vcf * 4.0f * l2
-                            + e.bendVcf * 10.0f * bendTotal
+                            + e.bendVcf * 10.0f * curBendTotal
                             + keyTrack * ((float) currentPitch - 60.0f) / 12.0f
                             + velOct + driftCut + analog * kCutoffSpreadOctaves * tolerance.cutoff + analogCutSag;
 
@@ -895,7 +920,9 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
                                  + analog * kCutoffSpreadOctaves * tolerance.cutoff;
             cutoff2 = sF2Cutoff.next (e.f2Cutoff, smooth) * fastExp2 (octaves2);
         }
-        const float filter2Mix = juce::jlimit (0.0f, 1.0f, e.f2Mix);
+        const float filter2Res   = sF2Res.next (e.f2Res, smooth);
+        const float filter2Drive = sF2Drive.next (e.f2Drive, smooth);
+        const float filter2Mix   = sF2Mix.next (juce::jlimit (0.0f, 1.0f, e.f2Mix), smooth);
 
         // Both filters (and FILTER 2's parallel mix) run at twice the rate, between one up- and one
         // down-sampler. The tiny offset keeps the all-pass states out of the denormal range when the
@@ -907,7 +934,7 @@ void Voice::render (float* outL, float* outR, int startSample, int numSamples, c
             float y = filter.process (x);
             if (filter2On)
             {
-                float y2 = filter2.process (filter2Serial ? y : x, p.f2Type, cutoff2, e.f2Res, e.f2Drive);
+                float y2 = filter2.process (filter2Serial ? y : x, p.f2Type, cutoff2, filter2Res, filter2Drive);
                 if (! std::isfinite (y2))
                 {
                     filter2.reset();

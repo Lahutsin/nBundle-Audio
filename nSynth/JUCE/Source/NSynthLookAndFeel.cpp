@@ -162,8 +162,8 @@ void NSynthLookAndFeel::drawComboBox (juce::Graphics& g, int width, int height, 
     g.setColour (hot ? accent.withAlpha (0.75f) : kOutline);
     g.drawRoundedRectangle (bounds, 4.0f, 1.0f);
 
-    // Clean minimal chevron
-    const auto arrowZone = bounds.withTrimmedLeft (bounds.getWidth() - 18.0f).withSizeKeepingCentre (7.5f, 4.2f);
+    // Clean minimal chevron tucked to right edge so narrow ComboBoxes never clip text
+    const auto arrowZone = bounds.withTrimmedLeft (bounds.getWidth() - 14.0f).withSizeKeepingCentre (6.5f, 3.8f);
     juce::Path chevron;
     chevron.startNewSubPath (arrowZone.getTopLeft());
     chevron.lineTo (arrowZone.getCentreX(), arrowZone.getBottom());

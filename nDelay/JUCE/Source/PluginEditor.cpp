@@ -107,29 +107,37 @@ void DelayOledDisplay::mouseDown(const juce::MouseEvent& e)
     const float dE = std::abs(e.position.x - endX);
 
     if (dS <= 14.0f || dE <= 14.0f)
+    {
         dragHandle = (dS <= dE) ? 1 : 2;
+        const char* paramId = (dragHandle == 1) ? NDelay::params::loopTrimStart : NDelay::params::loopTrimEnd;
+        activeTrimParam = processor.getState().getParameter(paramId);
+        if (activeTrimParam != nullptr)
+            activeTrimParam->beginChangeGesture();
+    }
     else
+    {
         dragHandle = 0;
+        activeTrimParam = nullptr;
+    }
 }
 
 void DelayOledDisplay::mouseDrag(const juce::MouseEvent& e)
 {
-    if (dragHandle == 0)
+    if (dragHandle == 0 || activeTrimParam == nullptr)
         return;
 
     const auto plot = getMainPlotRect();
     const float norm = juce::jlimit(0.0f, 1.0f, (e.position.x - plot.getX()) / std::max(1.0f, plot.getWidth()));
-    auto& st = processor.getState();
 
     if (dragHandle == 1)
     {
         const float maxS = std::min(0.95f, snap.loopTrimEnd - 0.03f);
-        nbundle::dsp::setParamPlain(st, NDelay::params::loopTrimStart, juce::jlimit(0.0f, maxS, norm));
+        activeTrimParam->setValueNotifyingHost(activeTrimParam->convertTo0to1(juce::jlimit(0.0f, maxS, norm)));
     }
     else if (dragHandle == 2)
     {
         const float minE = std::max(0.05f, snap.loopTrimStart + 0.03f);
-        nbundle::dsp::setParamPlain(st, NDelay::params::loopTrimEnd, juce::jlimit(minE, 1.0f, norm));
+        activeTrimParam->setValueNotifyingHost(activeTrimParam->convertTo0to1(juce::jlimit(minE, 1.0f, norm)));
     }
     repaint();
 }
@@ -140,22 +148,64 @@ void DelayOledDisplay::mouseUp(const juce::MouseEvent&)
         return;
 
     auto& st = processor.getState();
-    if (dragHandle == 1)
+    if (dragHandle == 1 && activeTrimParam != nullptr)
     {
         const float cur = nbundle::dsp::loadFloat(st, NDelay::params::loopTrimStart, 0.0f);
         const float snapped = processor.getDsp().snapTrimToZeroCrossing(cur);
-        nbundle::dsp::setParamPlain(st, NDelay::params::loopTrimStart,
-                                    juce::jlimit(0.0f, std::min(0.95f, snap.loopTrimEnd - 0.03f), snapped));
+        const float clamped = juce::jlimit(0.0f, std::min(0.95f, snap.loopTrimEnd - 0.03f), snapped);
+        activeTrimParam->setValueNotifyingHost(activeTrimParam->convertTo0to1(clamped));
     }
-    else if (dragHandle == 2)
+    else if (dragHandle == 2 && activeTrimParam != nullptr)
     {
         const float cur = nbundle::dsp::loadFloat(st, NDelay::params::loopTrimEnd, 1.0f);
         const float snapped = processor.getDsp().snapTrimToZeroCrossing(cur);
-        nbundle::dsp::setParamPlain(st, NDelay::params::loopTrimEnd,
-                                    juce::jlimit(std::max(0.05f, snap.loopTrimStart + 0.03f), 1.0f, snapped));
+        const float clamped = juce::jlimit(std::max(0.05f, snap.loopTrimStart + 0.03f), 1.0f, snapped);
+        activeTrimParam->setValueNotifyingHost(activeTrimParam->convertTo0to1(clamped));
+    }
+    if (activeTrimParam != nullptr)
+    {
+        activeTrimParam->endChangeGesture();
+        activeTrimParam = nullptr;
     }
     dragHandle = 0;
     repaint();
+}
+
+void DelayOledDisplay::ensureFilterCurveCurrent() const noexcept
+{
+    const int multIdx = juce::jlimit(0, NDelay::params::kMultCount - 1, snap.multiplyIdx);
+    if (std::abs(snap.hpfHz - cachedHpfHz) < 0.25f
+        && std::abs(snap.lpfHz - cachedLpfHz) < 0.5f
+        && std::abs(snap.filterQ - cachedFilterQ) < 0.01f
+        && snap.mode == cachedMode
+        && multIdx == cachedMultIdx)
+    {
+        return;
+    }
+
+    constexpr double visSr = 48000.0;
+    const double visQ = juce::jlimit(0.5, 4.5, static_cast<double>(snap.filterQ));
+
+    if (snap.hpfHz > 20.5f) cachedHpBq.setHighpass(visSr, snap.hpfHz, visQ);
+    else                    cachedHpBq.setUnity();
+
+    if (snap.lpfHz < 19950.0f) cachedLpBq.setLowpass(visSr, snap.lpfHz, visQ);
+    else                       cachedLpBq.setUnity();
+
+    if (snap.mode == NDelay::params::kModeTape)      cachedModeBq.setLowpass(visSr, 10200.0, 0.82);
+    else if (snap.mode == NDelay::params::kModeBbd)  cachedModeBq.setLowpass(visSr, 4800.0, 0.95);
+    else                                             cachedModeBq.setUnity();
+
+    if (multIdx > 0)
+        cachedMultBq.setLowpass(visSr, NDelay::params::kMultiplyBandwidthHz[static_cast<size_t>(multIdx)], 0.78);
+    else
+        cachedMultBq.setUnity();
+
+    cachedHpfHz = snap.hpfHz;
+    cachedLpfHz = snap.lpfHz;
+    cachedFilterQ = snap.filterQ;
+    cachedMode = snap.mode;
+    cachedMultIdx = multIdx;
 }
 
 void DelayOledDisplay::paint(juce::Graphics& g)
@@ -164,15 +214,7 @@ void DelayOledDisplay::paint(juce::Graphics& g)
     const auto bounds = getLocalBounds().toFloat();
 
     // Recessed OLED well
-    g.setGradientFill(juce::ColourGradient(kSurfaceWell.darker(0.18f), bounds.getX(), bounds.getY(),
-                                           kSurfaceWell.brighter(0.05f), bounds.getX(), bounds.getBottom(), false));
-    g.fillRoundedRectangle(bounds, 8.0f);
-    g.setColour(kCardBorder);
-    g.drawRoundedRectangle(bounds.reduced(0.5f), 8.0f, 1.0f);
-
-    // Inner subtle top shadow
-    g.setColour(juce::Colours::black.withAlpha(0.5f));
-    g.drawHorizontalLine(juce::roundToInt(bounds.getY() + 1.5f), bounds.getX() + 6.0f, bounds.getRight() - 6.0f);
+    drawOledFrame(g, bounds, snap.freezeActive ? kCyan : kGold, 8.0f);
 
     // Header strip inside OLED
     const auto headerArea = bounds.reduced(14.0f, 8.0f).removeFromTop(18.0f);
@@ -217,7 +259,7 @@ void DelayOledDisplay::paint(juce::Graphics& g)
     if (snap.freezeActive)
         statusText += sep + (snap.loopMuted ? "LOOP MUTE/OVD" : "FROZEN LOOP");
 
-    g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
+    g.setFont(makeMonoFont(9.5f, true));
     g.setColour(snap.freezeActive ? kCyan : kGold);
     g.drawFittedText(statusText, headerArea.withTrimmedRight(235.0f).toNearestInt(),
                      juce::Justification::centredLeft, 1, 0.82f);
@@ -245,15 +287,8 @@ void DelayOledDisplay::paint(juce::Graphics& g)
         g.drawHorizontalLine(juce::roundToInt(fPlot.getY() + fPlot.getHeight() * 0.25f), fPlot.getX(), fPlot.getRight());
         g.drawHorizontalLine(juce::roundToInt(fPlot.getY() + fPlot.getHeight() * 0.65f), fPlot.getX(), fPlot.getRight());
 
-        nbundle::dsp::Biquad64 hpBq, lpBq, modeBq, multBq;
+        ensureFilterCurveCurrent();
         constexpr double visSr = 48000.0;
-        const double visQ = juce::jlimit(0.5, 4.5, static_cast<double>(snap.filterQ));
-        if (snap.hpfHz > 20.5f) hpBq.setHighpass(visSr, snap.hpfHz, visQ);
-        if (snap.lpfHz < 19950.0f) lpBq.setLowpass(visSr, snap.lpfHz, visQ);
-        if (snap.mode == NDelay::params::kModeTape)      modeBq.setLowpass(visSr, 10200.0, 0.82);
-        else if (snap.mode == NDelay::params::kModeBbd)  modeBq.setLowpass(visSr, 4800.0, 0.95);
-        if (multIdx > 0)
-            multBq.setLowpass(visSr, NDelay::params::kMultiplyBandwidthHz[static_cast<size_t>(multIdx)], 0.78);
 
         juce::Path respPath, fillPath;
         constexpr int pts = 64;
@@ -264,10 +299,10 @@ void DelayOledDisplay::paint(juce::Graphics& g)
         {
             const double norm = static_cast<double>(i) / static_cast<double>(pts);
             const double freq = std::pow(10.0, logMin + norm * (logMax - logMin));
-            const double mag  = hpBq.magnitudeAt(freq, visSr)
-                              * lpBq.magnitudeAt(freq, visSr)
-                              * modeBq.magnitudeAt(freq, visSr)
-                              * multBq.magnitudeAt(freq, visSr);
+            const double mag  = cachedHpBq.magnitudeAt(freq, visSr)
+                              * cachedLpBq.magnitudeAt(freq, visSr)
+                              * cachedModeBq.magnitudeAt(freq, visSr)
+                              * cachedMultBq.magnitudeAt(freq, visSr);
             const double db   = juce::jlimit(-24.0, 4.0, 20.0 * std::log10(std::max(1.0e-5, mag)));
             const float x     = fPlot.getX() + static_cast<float>(norm) * fPlot.getWidth();
             const float yNorm = static_cast<float>((4.0 - db) / 28.0);
@@ -290,8 +325,7 @@ void DelayOledDisplay::paint(juce::Graphics& g)
 
         g.setColour(kGold.withAlpha(0.16f));
         g.fillPath(fillPath);
-        g.setColour(kGold.withAlpha(0.92f));
-        g.strokePath(respPath, juce::PathStrokeType(1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        drawGlowingPath(g, respPath, kGold.withAlpha(0.94f), 1.6f, 0.22f);
 
         g.setFont(juce::Font(juce::FontOptions(7.5f)));
         g.setColour(kTextDim);
@@ -1070,6 +1104,7 @@ void NDelayAudioProcessorEditor::applyUiScale(int newScaleIndex, bool persist)
     scaleBtn.setButtonText(kScaleLabels[static_cast<size_t>(scaleIndex)]);
     const float sc = kScales[static_cast<size_t>(scaleIndex)];
     setScaleFactor(sc);
+    setSize(kBaseWidth, kBaseHeight);
     if (persist)
         nbundle::saveUiScale("nDelay", sc);
 }
@@ -1095,20 +1130,23 @@ void NDelayAudioProcessorEditor::savePresetDialog()
     auto dir = getUserPresetDir();
     dir.createDirectory();
     fileChooser = std::make_unique<juce::FileChooser>("Save nDelay Preset", dir, "*.ndelaypreset");
+    juce::Component::SafePointer<NDelayAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-                             [this](const juce::FileChooser& fc)
+                             [safeThis](const juce::FileChooser& fc)
                              {
+                                 if (safeThis == nullptr)
+                                     return;
                                  auto f = fc.getResult();
                                  if (f != juce::File())
                                  {
                                      if (!f.hasFileExtension(".ndelaypreset"))
                                          f = f.withFileExtension(".ndelaypreset");
-                                     if (processor.savePresetToFile(f))
+                                     if (safeThis->processor.savePresetToFile(f))
                                      {
-                                         currentUserPresetPath = f.getFullPathName();
-                                         if (presetBrowser)
-                                             presetBrowser->refresh();
-                                         updatePresetDisplay();
+                                         safeThis->currentUserPresetPath = f.getFullPathName();
+                                         if (safeThis->presetBrowser)
+                                             safeThis->presetBrowser->refresh();
+                                         safeThis->updatePresetDisplay();
                                      }
                                  }
                              });
@@ -1119,19 +1157,23 @@ void NDelayAudioProcessorEditor::saveLoopWavDialog()
     auto dir = getUserLoopDir();
     dir.createDirectory();
     fileChooser = std::make_unique<juce::FileChooser>("Save Captured Loop WAV", dir.getChildFile("nDelay_Loop.wav"), "*.wav");
+    juce::Component::SafePointer<NDelayAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-                             [this](const juce::FileChooser& fc)
+                             [safeThis](const juce::FileChooser& fc)
                              {
+                                 if (safeThis == nullptr)
+                                     return;
                                  auto f = fc.getResult();
                                  if (f != juce::File())
                                  {
                                      if (!f.hasFileExtension(".wav"))
                                          f = f.withFileExtension(".wav");
                                      const bool trimmed = juce::ModifierKeys::currentModifiers.isShiftDown();
-                                     if (processor.saveLoopToWav(f, trimmed))
-                                         helpStripText = "Saved loop WAV: " + f.getFileName();
+                                     if (safeThis->processor.saveLoopToWav(f, trimmed))
+                                         safeThis->helpStripText = "Saved loop WAV: " + f.getFileName();
                                      else
-                                         helpStripText = "No captured loop audio to save. Engage FREEZE first.";
+                                         safeThis->helpStripText = "No captured loop audio to save. Engage FREEZE first.";
+                                     safeThis->repaint(safeThis->helpStripRect);
                                  }
                              });
 }
@@ -1141,16 +1183,20 @@ void NDelayAudioProcessorEditor::loadLoopWavDialog()
     auto dir = getUserLoopDir();
     dir.createDirectory();
     fileChooser = std::make_unique<juce::FileChooser>("Load Loop WAV into TRIG Pad", dir, "*.wav;*.aif;*.aiff");
+    juce::Component::SafePointer<NDelayAudioProcessorEditor> safeThis(this);
     fileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                             [this](const juce::FileChooser& fc)
+                             [safeThis](const juce::FileChooser& fc)
                              {
+                                 if (safeThis == nullptr)
+                                     return;
                                  auto f = fc.getResult();
                                  if (f.existsAsFile())
                                  {
-                                     if (processor.loadLoopFromWav(f))
-                                         helpStripText = "Loaded loop WAV into TRIG Pad: " + f.getFileName();
+                                     if (safeThis->processor.loadLoopFromWav(f))
+                                         safeThis->helpStripText = "Loaded loop WAV into TRIG Pad: " + f.getFileName();
                                      else
-                                         helpStripText = "Failed to load WAV file.";
+                                         safeThis->helpStripText = "Failed to load WAV file.";
+                                     safeThis->repaint(safeThis->helpStripRect);
                                  }
                              });
 }
@@ -1413,7 +1459,63 @@ void NDelayAudioProcessorEditor::timerCallback()
                           currentMeters.duckGrDb, true);
     refreshControlStates();
     updateHoverAndAudition();
-    repaint();
+
+    // Only repaint readout cards & help strip when a displayed value, mode, or help string changes
+    uint64_t hash = 14695981039346656037ULL;
+    auto mixVal = [&](double v) {
+        const auto bits = static_cast<uint64_t>(std::llround(v * 1000.0));
+        hash ^= bits;
+        hash *= 1099511628211ULL;
+    };
+    mixVal(currentMeters.mode);
+    mixVal(currentMeters.bpm);
+    mixVal(currentMeters.loopLengthMs);
+    mixVal(currentMeters.loopPitchSt);
+    mixVal(currentMeters.freezeActive ? 1.0 : 0.0);
+    mixVal(currentMeters.killDryActive ? 1.0 : 0.0);
+    mixVal(currentMeters.syncActive ? 1.0 : 0.0);
+    mixVal(currentMeters.msModeActive ? 1.0 : 0.0);
+    mixVal(currentMeters.modSyncActive ? 1.0 : 0.0);
+    mixVal(loopPitchSlider.getValue());
+    mixVal(loopTuneSlider.getValue());
+    mixVal(trigGainSlider.getValue());
+    mixVal(loopTrimStartSlider.getValue());
+    mixVal(loopTrimEndSlider.getValue());
+    mixVal(tapWarpSlider.getValue());
+    mixVal(filterQSlider.getValue());
+    mixVal(envToLpfSlider.getValue());
+    mixVal(timeLSlider.getValue());
+    mixVal(timeRSlider.getValue());
+    mixVal(divLSlider.getValue());
+    mixVal(divRSlider.getValue());
+    mixVal(offsetSlider.getValue());
+    mixVal(delayAdjustSlider.getValue());
+    mixVal(feedbackSlider.getValue());
+    mixVal(fbRSlider.getValue());
+    mixVal(crossFbSlider.getValue());
+    mixVal(driveSlider.getValue());
+    mixVal(hpfSlider.getValue());
+    mixVal(lpfSlider.getValue());
+    mixVal(diffusionSlider.getValue());
+    mixVal(modRateSlider.getValue());
+    mixVal(modDivSlider.getValue());
+    mixVal(modDepthSlider.getValue());
+    mixVal(duckSlider.getValue());
+    mixVal(duckThrSlider.getValue());
+    mixVal(duckRelSlider.getValue());
+    mixVal(panLSlider.getValue());
+    mixVal(panRSlider.getValue());
+    mixVal(widthSlider.getValue());
+    mixVal(mixSlider.getValue());
+    mixVal(outputSlider.getValue());
+    mixVal(auditionActive ? 1.0 : 0.0);
+    mixVal(static_cast<double>(helpStripText.hashCode64()));
+
+    if (hash != lastReadoutHash)
+    {
+        lastReadoutHash = hash;
+        repaint(0, looperCardRect.getY(), kBaseWidth, kBaseHeight - looperCardRect.getY());
+    }
 }
 
 void NDelayAudioProcessorEditor::resized()

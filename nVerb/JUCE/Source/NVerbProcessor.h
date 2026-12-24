@@ -55,6 +55,17 @@ public:
                                        float dampHz,
                                        float sampleRate) noexcept;
 
+    // Cached biquad set for zero-redesign OLED curve drawing
+    struct TailResponseModel
+    {
+        nbundle::dsp::Biquad64 hp, lp, ls, hs;
+        double sr { 48000.0 };
+        float dampHz { 6800.0f };
+
+        void configure(float hpfHz, float lpfHz, float lowShelfDb, float highShelfDb, float dampFreqHz, float sampleRate) noexcept;
+        float evaluateDb(float freqHz) const noexcept;
+    };
+
 private:
     struct DelayLine
     {
@@ -124,14 +135,37 @@ private:
     // Input allpass diffusers (2 channels x 4 stages)
     std::array<std::array<AllpassStage, kNumDiff>, 2> diffusers;
 
+    struct CachedParams
+    {
+        const juce::AudioProcessorValueTreeState* boundApvts { nullptr };
+        nbundle::dsp::CachedParam power, mode, decay, preDelay, preDelaySync, size, diffusion;
+        nbundle::dsp::CachedParam dampFreq, modRate, modDepth, hpfFreq, lpfFreq, lowShelfDb, highShelfDb;
+        nbundle::dsp::CachedParam duckAmount, duckRelease, width, mix, freeze, killDry, extSc;
+        nbundle::dsp::CachedParam outputGain, erLevel, bassMult, highMult;
+
+        void ensureBound(juce::AudioProcessorValueTreeState& apvts) noexcept;
+    };
+    CachedParams cachedParams;
+
     // 8-channel FDN
     std::array<DelayLine, kNumLines> fdnLines;
+    std::array<AllpassStage, kNumLines> fdnInLoopDiff;
     std::array<float, kNumLines> dampLpState {};
     std::array<float, kNumLines> dampHpState {};
     std::array<float, kNumLines> bassLpState {};
     std::array<float, kNumLines> highLpState {};
     std::array<float, kNumLines> lfoPhase {};
+    std::array<float, kNumLines> lfoPhase2 {};
     std::array<float, kNumLines> currentDelaySamples {};
+    std::array<float, kNumLines> cachedDecayMid {};
+    std::array<float, kNumLines> cachedDecayLow {};
+    std::array<float, kNumLines> cachedDecayHigh {};
+
+    // Smooth mode switching state
+    int   activeMode     { -1 };
+    int   pendingMode    { -1 };
+    float modeFadeGain   { 1.0f };
+    bool  modeFadingOut  { false };
 
     // Shimmer (+12 st) / Blackhole (detuned drift) pitch shifters (stereo)
     ShimmerShifter shimmerL;
@@ -142,8 +176,9 @@ private:
     std::array<nbundle::dsp::Biquad64, 2> springTankEq;
 
     // Non-Linear / Gated reverb envelope state
-    int   nonlinHoldCounter { 0 };
-    float nonlinGateGain    { 1.0f };
+    int   nonlinHoldCounter  { 0 };
+    float nonlinGateGain     { 1.0f };
+    float nonlinAdaptivePeak { 0.0f };
 
     // 64-bit Tail EQ (HPF, LPF, Low Shelf, High Shelf)
     std::array<nbundle::dsp::Biquad64, 2> tailHpf;

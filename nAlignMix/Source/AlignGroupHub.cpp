@@ -217,7 +217,7 @@ void AlignGroupHub::cancelGroupAlign(int groupIndex)
     ctrl.solvePending.store(false, std::memory_order_release);
     ctrl.state.store(static_cast<int>(GroupAlignState::Idle), std::memory_order_relaxed);
     const juce::SpinLock::ScopedLockType sl(ctrl.msgLock);
-    ctrl.statusMsg = "READY — CLICK ALIGN GROUP";
+    ctrl.statusMsg = juce::String::fromUTF8("READY \xe2\x80\x94 CLICK ALIGN GROUP");
 }
 
 void AlignGroupHub::resetGroup(int groupIndex)
@@ -514,7 +514,8 @@ void AlignGroupHub::buildSpectralPhaseFir(const std::vector<float>& refWin,
         unwrapped[static_cast<size_t>(k)] = unwrapped[static_cast<size_t>(k - 1)] + wrapPi(phiMeas[static_cast<size_t>(k)] - phiMeas[static_cast<size_t>(k - 1)]);
 
     const double dOmega = nbundle::dsp::kTwoPi * sr / static_cast<double>(synthN);
-    const double maxGdSec = 0.0075;
+    // Clamp group delay relative to FIR half-length so 96/192 kHz never truncates phase impulse
+    const double maxGdSec = std::min(0.0075, 0.40 * static_cast<double>(kSpectralIrHalf) / sr);
     auto weightAt = [&](int k) -> double
     {
         const double freq = static_cast<double>(k) * sr / static_cast<double>(synthN);
@@ -633,7 +634,7 @@ bool AlignGroupHub::runGroupSolveInternal(int groupIndex, const SolveConfig& cfg
         {
             ctrl.state.store(static_cast<int>(GroupAlignState::ArmedWaitingForAudio), std::memory_order_relaxed);
             const juce::SpinLock::ScopedLockType sl(ctrl.msgLock);
-            ctrl.statusMsg = "ARMED — PRESS PLAY IN DAW TO AUTO-ALIGN GROUP";
+            ctrl.statusMsg = juce::String::fromUTF8("ARMED \xe2\x80\x94 PRESS PLAY IN DAW TO AUTO-ALIGN GROUP");
         }
         return false;
     }
@@ -690,6 +691,9 @@ bool AlignGroupHub::runGroupSolveInternal(int groupIndex, const SolveConfig& cfg
 
     for (auto& m : members)
     {
+        if (allowArming && solverThread.threadShouldExit())
+            return false;
+
         RawSolveItem item;
         item.track = m;
         item.isRef = (m->id == refTrack->id);
@@ -924,21 +928,28 @@ bool AlignGroupHub::runGroupSolveInternal(int groupIndex, const SolveConfig& cfg
                     item.corrAfter = computePearsonCorr(refFilt, testBuf, 2048, kWinSamples - 4096);
                 }
             }
-            else if (cfg.alignMode == 2) // SPECTRAL mode: 512-tap Unity-Magnitude All-Pass FIR
+            else if (cfg.alignMode == 2) // SPECTRAL mode: 1024-tap Unity-Magnitude All-Pass FIR
             {
                 buildSpectralPhaseFir(refRaw, tgtAlignedRaw, sr, cfg.focusHpf, cfg.focusLpf, cfg.spectralAmt, item.spectralIr);
                 item.hasSpectralIr = true;
 
-                // Evaluate post-spectral correlation
+                // Fast O(N log N) FFT linear convolution to evaluate post-spectral correlation
+                std::fill(fftInT.begin(), fftInT.end(), std::complex<float>(0.0f, 0.0f));
+                std::fill(fftProd.begin(), fftProd.end(), std::complex<float>(0.0f, 0.0f));
+                for (int i = 0; i < kWinSamples; ++i)
+                    fftInT[static_cast<size_t>(i)] = { tgtAlignedFilt[static_cast<size_t>(i)], 0.0f };
+                for (int k = 0; k < kSpectralIrSize; ++k)
+                    fftProd[static_cast<size_t>(k)] = { item.spectralIr[static_cast<size_t>(k)], 0.0f };
+
+                corrFft.perform(fftInT.data(), fftOutT.data(), false);
+                corrFft.perform(fftProd.data(), fftCorr.data(), false);
+                for (int k = 0; k < kFftSize; ++k)
+                    fftProd[static_cast<size_t>(k)] = fftOutT[static_cast<size_t>(k)] * fftCorr[static_cast<size_t>(k)];
+                corrFft.perform(fftProd.data(), fftCorr.data(), true);
+
                 std::vector<float> specOut(kWinSamples, 0.0f);
                 for (int i = kSpectralIrHalf; i < kWinSamples - kSpectralIrHalf; ++i)
-                {
-                    double acc = 0.0;
-                    for (int k = 0; k < kSpectralIrSize; ++k)
-                        acc += static_cast<double>(tgtAlignedFilt[static_cast<size_t>(i + kSpectralIrHalf - k)])
-                             * static_cast<double>(item.spectralIr[static_cast<size_t>(k)]);
-                    specOut[static_cast<size_t>(i)] = static_cast<float>(acc);
-                }
+                    specOut[static_cast<size_t>(i)] = fftCorr[static_cast<size_t>(i + kSpectralIrHalf)].real();
                 item.corrAfter = computePearsonCorr(refFilt, specOut, 2048, kWinSamples - 4096);
             }
 

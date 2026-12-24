@@ -221,6 +221,69 @@ void Processor::designVicanekPeak(Biquad64& bq, double sr, double freqHz, double
     bq.a2 = a2;
 }
 
+void Processor::designVicanekHighShelf(Biquad64& bq, double sr, double freqHz, double slopeQ, double gainDb) noexcept
+{
+    if (std::abs(gainDb) < 0.005)
+    {
+        bq.setUnity();
+        return;
+    }
+
+    const double fs = std::max(8000.0, sr);
+    const double fc = std::clamp(freqHz, 15.0, fs * 0.47);
+    const double w0 = 2.0 * juce::MathConstants<double>::pi * fc / fs;
+    const double G  = dbToLin(gainDb);
+    const double A  = std::sqrt(G);
+    const double qSafe = std::clamp(slopeQ, 0.35, 2.5);
+
+    // Analog high-shelf squared magnitude at Nyquist (eliminates bilinear Nyquist cramping at 1x OS)
+    const double fNyqRatio = (fs * 0.5) / fc;
+    const double u = fNyqRatio * fNyqRatio;
+    const double numNyq = (A * u - 1.0 / A) * (A * u - 1.0 / A) + (u / (qSafe * qSafe));
+    const double denNyq = (u / A - A) * (u / A - A) + (u / (qSafe * qSafe));
+    const double gNyq2  = G * (numNyq / std::max(1.0e-12, denNyq));
+
+    // Matched-z stable poles
+    const double wp = std::min(w0 * (G >= 1.0 ? A : (1.0 / A)), juce::MathConstants<double>::pi * 0.94);
+    const double rp = std::exp(-wp / (2.0 * qSafe));
+    double a1 = 0.0;
+    const double a2 = rp * rp;
+    const double inv4Q2 = 1.0 / (4.0 * qSafe * qSafe);
+    if (inv4Q2 < 1.0)
+        a1 = -2.0 * rp * std::cos(wp * std::sqrt(1.0 - inv4Q2));
+    else
+        a1 = -2.0 * rp * std::cosh(wp * std::sqrt(inv4Q2 - 1.0));
+
+    const double A0 = (1.0 + a1 + a2) * (1.0 + a1 + a2);
+    const double A1 = (1.0 - a1 + a2) * (1.0 - a1 + a2);
+    const double A2 = -4.0 * a2;
+
+    const double sHalf = std::sin(0.5 * w0);
+    const double phi1  = sHalf * sHalf;
+    const double phi0  = 1.0 - phi1;
+    const double phi2  = 4.0 * phi0 * phi1;
+
+    // Match DC = 1.0, Nyquist = gNyq2, and corner w0 = G (half-dB gain)
+    const double B0 = A0;
+    const double B1 = A1 * gNyq2;
+    const double R1 = (A0 * phi0 + A1 * phi1 + A2 * phi2) * G;
+    const double B2 = (R1 - B0 * phi0 - B1 * phi1) / std::max(1.0e-12, phi2);
+
+    const double sB0  = std::sqrt(std::max(0.0, B0));
+    const double sB1  = std::sqrt(std::max(0.0, B1));
+    const double W    = 0.5 * (sB0 + sB1);
+    const double disc = std::max(0.0, W * W + B2);
+    const double b0   = 0.5 * (W + std::sqrt(disc));
+    const double b1   = 0.5 * (sB0 - sB1);
+    const double b2   = W - b0;
+
+    bq.b0 = b0;
+    bq.b1 = b1;
+    bq.b2 = b2;
+    bq.a1 = a1;
+    bq.a2 = a2;
+}
+
 void Processor::designAnalogShelf(Biquad64& bq, double sr, double freqHz, double slopeQ, double gainDb, bool isHighShelf) noexcept
 {
     if (std::abs(gainDb) < 0.005)
@@ -311,15 +374,9 @@ void Processor::designEqBandForChannel(int ch, int bandIdx, double osRate, int v
     auto& fc = filterCh[static_cast<size_t>(ch)];
     const double fTol = (analogTol && ch == 1) ? 1.014 : 1.0;
     const double gTol = (analogTol && ch == 1) ? 0.985 : 1.0;
+    const double effGain = enabled ? (totalGainDb * gTol) : 0.0;
 
-    if (!enabled || std::abs(totalGainDb) <= 0.005)
-    {
-        fc.eqBands[static_cast<size_t>(bandIdx)].setUnity();
-        if (bandIdx == 0) fc.lfShoulderDip.setUnity();
-        if (bandIdx == 3) fc.hfShoulderDip.setUnity();
-        return;
-    }
-
+    // TPT SVF stays continuous across 0 dB (zero state clicks during audio-rate Dynamic EQ modulation)
     if (bandIdx == 0)
     {
         if (bell)
@@ -328,8 +385,8 @@ void Processor::designEqBandForChannel(int ch, int bandIdx, double osRate, int v
             if (voicing == params::eqVint76)      qEff = 0.85;
             else if (voicing == params::eqWide90) qEff = 0.75;
             else if (voicing == params::eqClassA) qEff = 0.65;
-            else if (voicing == params::eqUsaPq)  qEff = 0.70 + 0.065 * std::abs(totalGainDb);
-            designVicanekPeak(fc.eqBands[0], osRate, freqHz * fTol, qEff, totalGainDb * gTol);
+            else if (voicing == params::eqUsaPq)  qEff = 0.70 + 0.065 * std::abs(effGain);
+            fc.eqBands[0].setPeak(osRate, freqHz * fTol, qEff, effGain);
             fc.lfShoulderDip.setUnity();
         }
         else
@@ -339,9 +396,9 @@ void Processor::designEqBandForChannel(int ch, int bandIdx, double osRate, int v
             else if (voicing == params::eqWide90) shelfQ = 0.65;
             else if (voicing == params::eqClassA) shelfQ = 0.58;
             else if (voicing == params::eqUsaPq)  shelfQ = 0.85;
-            designAnalogShelf(fc.eqBands[0], osRate, freqHz * fTol, shelfQ, totalGainDb * gTol, false);
-            if (voicing == params::eqVint76)
-                designVicanekPeak(fc.lfShoulderDip, osRate, std::min(freqHz * 2.15 * fTol, osRate * 0.42), 1.35, -totalGainDb * 0.14 * gTol);
+            fc.eqBands[0].setShelf(osRate, freqHz * fTol, shelfQ, effGain, false);
+            if (voicing == params::eqVint76 && std::abs(effGain) > 0.005)
+                fc.lfShoulderDip.setPeak(osRate, std::min(freqHz * 2.15 * fTol, osRate * 0.42), 1.35, -effGain * 0.14);
             else
                 fc.lfShoulderDip.setUnity();
         }
@@ -349,11 +406,11 @@ void Processor::designEqBandForChannel(int ch, int bandIdx, double osRate, int v
     else if (bandIdx == 1 || bandIdx == 2)
     {
         double qEff = q;
-        if (voicing == params::eqVint76)      qEff = q * ((bandIdx == 1 ? 0.78 : 0.80) + 0.032 * std::abs(totalGainDb));
+        if (voicing == params::eqVint76)      qEff = q * ((bandIdx == 1 ? 0.78 : 0.80) + 0.032 * std::abs(effGain));
         else if (voicing == params::eqWide90) qEff = q * 0.92;
         else if (voicing == params::eqClassA) qEff = q * 0.72;
-        else if (voicing == params::eqUsaPq)  qEff = q * (0.65 + 0.095 * std::abs(totalGainDb));
-        designVicanekPeak(fc.eqBands[static_cast<size_t>(bandIdx)], osRate, freqHz * fTol, qEff, totalGainDb * gTol);
+        else if (voicing == params::eqUsaPq)  qEff = q * (0.65 + 0.095 * std::abs(effGain));
+        fc.eqBands[static_cast<size_t>(bandIdx)].setPeak(osRate, freqHz * fTol, qEff, effGain);
     }
     else // bandIdx == 3 (HF)
     {
@@ -363,8 +420,8 @@ void Processor::designEqBandForChannel(int ch, int bandIdx, double osRate, int v
             if (voicing == params::eqVint76)      qEff = 0.85;
             else if (voicing == params::eqWide90) qEff = 0.75;
             else if (voicing == params::eqClassA) qEff = 0.65;
-            else if (voicing == params::eqUsaPq)  qEff = 0.70 + 0.065 * std::abs(totalGainDb);
-            designVicanekPeak(fc.eqBands[3], osRate, freqHz * fTol, qEff, totalGainDb * gTol);
+            else if (voicing == params::eqUsaPq)  qEff = 0.70 + 0.065 * std::abs(effGain);
+            fc.eqBands[3].setPeak(osRate, freqHz * fTol, qEff, effGain);
             fc.hfShoulderDip.setUnity();
         }
         else
@@ -374,9 +431,9 @@ void Processor::designEqBandForChannel(int ch, int bandIdx, double osRate, int v
             else if (voicing == params::eqWide90) shelfQ = 0.64;
             else if (voicing == params::eqClassA) shelfQ = 0.56;
             else if (voicing == params::eqUsaPq)  shelfQ = 0.85;
-            designAnalogShelf(fc.eqBands[3], osRate, freqHz * fTol, shelfQ, totalGainDb * gTol, true);
-            if (voicing == params::eqVint76)
-                designVicanekPeak(fc.hfShoulderDip, osRate, std::max(400.0, freqHz * 0.46 * fTol), 1.35, -totalGainDb * 0.13 * gTol);
+            fc.eqBands[3].setShelf(osRate, freqHz * fTol, shelfQ, effGain, true);
+            if (voicing == params::eqVint76 && std::abs(effGain) > 0.005)
+                fc.hfShoulderDip.setPeak(osRate, std::max(400.0, freqHz * 0.46 * fTol), 1.35, -effGain * 0.13);
             else
                 fc.hfShoulderDip.setUnity();
         }
@@ -419,6 +476,111 @@ Processor::Processor()
                 2, i, juce::dsp::Oversampling<float>::filterHalfBandFIREquiripple, true);
         }
     }
+}
+
+void Processor::bindParameters(juce::AudioProcessorValueTreeState& state) noexcept
+{
+    pCache.stripIn.bind(state, params::stripIn, 1.0f);
+    pCache.oversampling.bind(state, params::oversampling, 1.0f);
+    pCache.autoGain.bind(state, params::autoGain, 0.0f);
+    pCache.delta.bind(state, params::delta, 0.0f);
+    pCache.scListen.bind(state, params::scListen, 0.0f);
+    pCache.globalMix.bind(state, params::globalMix, 100.0f);
+    pCache.outputGain.bind(state, params::outputGain, 0.0f);
+    pCache.outDrive.bind(state, params::outDrive, 12.0f);
+    pCache.softClip.bind(state, params::softClip, 0.0f);
+
+    pCache.extSc.bind(state, params::extSc, 0.0f);
+    pCache.eqPreDyn.bind(state, params::eqPreDyn, 0.0f);
+    pCache.filtToSc.bind(state, params::filtToSc, 0.0f);
+    pCache.eqToSc.bind(state, params::eqToSc, 0.0f);
+    pCache.msMode.bind(state, params::msMode, 0.0f);
+    pCache.analogMode.bind(state, params::analogMode, 0.0f);
+    pCache.stereoWidth.bind(state, params::stereoWidth, 100.0f);
+
+    pCache.preIn.bind(state, params::preIn, 1.0f);
+    pCache.preMicLine.bind(state, params::preMicLine, 0.0f);
+    pCache.preModel.bind(state, params::preModel, 0.0f);
+    pCache.preGain.bind(state, params::preGain, 12.0f);
+    pCache.preDrive.bind(state, params::preDrive, 25.0f);
+    pCache.preHarmMorph.bind(state, params::preHarmMorph, 0.0f);
+    pCache.preImpedance.bind(state, params::preImpedance, 1.0f);
+    pCache.preAutoTrim.bind(state, params::preAutoTrim, 1.0f);
+    pCache.prePad.bind(state, params::prePad, 0.0f);
+    pCache.prePhase.bind(state, params::prePhase, 0.0f);
+
+    pCache.hpfEnable.bind(state, params::hpfEnable, 0.0f);
+    pCache.hpfFreq.bind(state, params::hpfFreq, 30.0f);
+    pCache.hpfSlope.bind(state, params::hpfSlope, 2.0f);
+    pCache.lpfEnable.bind(state, params::lpfEnable, 0.0f);
+    pCache.lpfFreq.bind(state, params::lpfFreq, 20000.0f);
+    pCache.lpfSlope.bind(state, params::lpfSlope, 1.0f);
+
+    pCache.compIn.bind(state, params::compIn, 0.0f);
+    pCache.compMode.bind(state, params::compMode, 0.0f);
+    pCache.compDetRms.bind(state, params::compDetRms, 0.0f);
+    pCache.compThresh.bind(state, params::compThresh, -14.0f);
+    pCache.compRatio.bind(state, params::compRatio, 4.0f);
+    pCache.compAttack.bind(state, params::compAttack, 10.0f);
+    pCache.compFastAtk.bind(state, params::compFastAtk, 0.0f);
+    pCache.compRelease.bind(state, params::compRelease, 200.0f);
+    pCache.compAutoRel.bind(state, params::compAutoRel, 0.0f);
+    pCache.compKnee.bind(state, params::compKnee, 3.0f);
+    pCache.compMakeup.bind(state, params::compMakeup, 0.0f);
+    pCache.compScHpf.bind(state, params::compScHpf, 20.0f);
+    pCache.compScTilt.bind(state, params::compScTilt, 0.0f);
+    pCache.compMix.bind(state, params::compMix, 100.0f);
+
+    pCache.gateIn.bind(state, params::gateIn, 0.0f);
+    pCache.gateExpMode.bind(state, params::gateExpMode, 1.0f);
+    pCache.gateExpRatio.bind(state, params::gateExpRatio, 0.0f);
+    pCache.gateInvert.bind(state, params::gateInvert, 0.0f);
+    pCache.gateThresh.bind(state, params::gateThresh, -42.0f);
+    pCache.gateRange.bind(state, params::gateRange, 20.0f);
+    pCache.gateAttack.bind(state, params::gateAttack, 0.5f);
+    pCache.gateLookahead.bind(state, params::gateLookahead, 0.0f);
+    pCache.gateHold.bind(state, params::gateHold, 40.0f);
+    pCache.gateRelease.bind(state, params::gateRelease, 250.0f);
+    pCache.gateHysteresis.bind(state, params::gateHysteresis, 3.0f);
+
+    pCache.eqIn.bind(state, params::eqIn, 1.0f);
+    pCache.eqVoicing.bind(state, params::eqVoicing, 0.0f);
+    pCache.eqScale.bind(state, params::eqScale, 100.0f);
+    pCache.eqAir.bind(state, params::eqAir, 0.0f);
+
+    pCache.lfEnable.bind(state, params::lfEnable, 1.0f);
+    pCache.lfBell.bind(state, params::lfBell, 0.0f);
+    pCache.lfPlacement.bind(state, params::lfPlacement, 0.0f);
+    pCache.lfGain.bind(state, params::lfGain, 0.0f);
+    pCache.lfFreq.bind(state, params::lfFreq, 80.0f);
+    pCache.lfDynThresh.bind(state, params::lfDynThresh, -18.0f);
+    pCache.lfDynRange.bind(state, params::lfDynRange, 0.0f);
+
+    pCache.lmfEnable.bind(state, params::lmfEnable, 1.0f);
+    pCache.lmfPlacement.bind(state, params::lmfPlacement, 0.0f);
+    pCache.lmfGain.bind(state, params::lmfGain, 0.0f);
+    pCache.lmfFreq.bind(state, params::lmfFreq, 500.0f);
+    pCache.lmfQ.bind(state, params::lmfQ, 1.0f);
+    pCache.lmfDynThresh.bind(state, params::lmfDynThresh, -18.0f);
+    pCache.lmfDynRange.bind(state, params::lmfDynRange, 0.0f);
+
+    pCache.hmfEnable.bind(state, params::hmfEnable, 1.0f);
+    pCache.hmfPlacement.bind(state, params::hmfPlacement, 0.0f);
+    pCache.hmfGain.bind(state, params::hmfGain, 0.0f);
+    pCache.hmfFreq.bind(state, params::hmfFreq, 2500.0f);
+    pCache.hmfQ.bind(state, params::hmfQ, 1.0f);
+    pCache.hmfDynThresh.bind(state, params::hmfDynThresh, -18.0f);
+    pCache.hmfDynRange.bind(state, params::hmfDynRange, 0.0f);
+
+    pCache.hfEnable.bind(state, params::hfEnable, 1.0f);
+    pCache.hfBell.bind(state, params::hfBell, 0.0f);
+    pCache.hfPlacement.bind(state, params::hfPlacement, 0.0f);
+    pCache.hfGain.bind(state, params::hfGain, 0.0f);
+    pCache.hfFreq.bind(state, params::hfFreq, 8000.0f);
+    pCache.hfDynThresh.bind(state, params::hfDynThresh, -18.0f);
+    pCache.hfDynRange.bind(state, params::hfDynRange, 0.0f);
+
+    boundState = &state;
 }
 
 void Processor::prepare(const juce::dsp::ProcessSpec& spec)
@@ -469,6 +631,11 @@ void Processor::reset()
     dryDelayWritePos = 0;
     gateDelayBuf.clear();
     gateDelayWritePos = 0;
+    wasGateLookaheadActive = false;
+    prevGateLookaheadOs = 0;
+    lastPreVoicing.valid = false;
+    lastFilterEq.valid = false;
+    moduleSmoothersInit = false;
 
     for (int ch = 0; ch < 2; ++ch)
     {
@@ -517,6 +684,18 @@ void Processor::reset()
 // ============================================================================
 void Processor::updatePreampVoicing(double osRate, int model, bool isLine, int impIdx, bool analogTol) noexcept
 {
+    if (lastPreVoicing.valid
+        && std::abs(lastPreVoicing.osRate - osRate) < 1.0e-3
+        && lastPreVoicing.model == model
+        && lastPreVoicing.isLine == isLine
+        && lastPreVoicing.impIdx == impIdx
+        && lastPreVoicing.analogTol == analogTol)
+    {
+        return;
+    }
+
+    lastPreVoicing = { true, osRate, model, isLine, impIdx, analogTol };
+
     for (int ch = 0; ch < 2; ++ch)
     {
         auto& p = preampCh[ch];
@@ -727,46 +906,61 @@ double Processor::evaluatePreampTransfer(double inputSample,
 // ============================================================================
 // Filters & 4-Band Console EQ Design
 // ============================================================================
-void Processor::updateFiltersAndEq(double osRate, juce::AudioProcessorValueTreeState& state, bool analogTol, int numChannels) noexcept
+void Processor::updateFiltersAndEq(double osRate, bool analogTol, int numChannels) noexcept
 {
-    const bool hpfOn   = loadBool(state, params::hpfEnable, false);
-    const double hpfF  = loadFloat(state, params::hpfFreq, 30.0f);
-    const int hpfSl    = loadInt(state, params::hpfSlope, 2);
+    const bool hpfOn   = pCache.hpfEnable.loadBool();
+    const double hpfF  = pCache.hpfFreq.load();
+    const int hpfSl    = pCache.hpfSlope.loadInt();
 
-    const bool lpfOn   = loadBool(state, params::lpfEnable, false);
-    const double lpfF  = loadFloat(state, params::lpfFreq, 20000.0f);
-    const int lpfSl    = loadInt(state, params::lpfSlope, 1);
+    const bool lpfOn   = pCache.lpfEnable.loadBool();
+    const double lpfF  = pCache.lpfFreq.load();
+    const int lpfSl    = pCache.lpfSlope.loadInt();
 
-    const double scHpfF = loadFloat(state, params::compScHpf, 20.0f);
-    const int scTiltIdx = loadInt(state, params::compScTilt, 0);
+    const double scHpfF = pCache.compScHpf.load();
+    const int scTiltIdx = pCache.compScTilt.loadInt();
 
-    const int voicing  = loadInt(state, params::eqVoicing, 0);
-    const double scale = loadFloat(state, params::eqScale, 100.0f) * 0.01;
-    const double airDb = loadFloat(state, params::eqAir, 0.0f) * scale;
+    const int voicing  = pCache.eqVoicing.loadInt();
+    const double scale = pCache.eqScale.load() * 0.01;
+    const double airDb = pCache.eqAir.load() * scale;
 
-    const bool lfOn    = loadBool(state, params::lfEnable, true);
-    const bool lfBel   = loadBool(state, params::lfBell, false);
-    const int lfPl     = std::clamp(loadInt(state, params::lfPlacement, 0), 0, 2);
-    const double lfG   = loadFloat(state, params::lfGain, 0.0f) * scale;
-    const double lfF   = loadFloat(state, params::lfFreq, 80.0f);
+    const std::array<bool, 4> bandEn {
+        pCache.lfEnable.loadBool(),
+        pCache.lmfEnable.loadBool(),
+        pCache.hmfEnable.loadBool(),
+        pCache.hfEnable.loadBool()
+    };
+    const std::array<bool, 4> bandBell {
+        pCache.lfBell.loadBool(), true, true, pCache.hfBell.loadBool()
+    };
+    const std::array<int, 4> bandPlace {
+        std::clamp(pCache.lfPlacement.loadInt(), 0, 2),
+        std::clamp(pCache.lmfPlacement.loadInt(), 0, 2),
+        std::clamp(pCache.hmfPlacement.loadInt(), 0, 2),
+        std::clamp(pCache.hfPlacement.loadInt(), 0, 2)
+    };
+    const std::array<double, 4> bandFreq {
+        pCache.lfFreq.load(), pCache.lmfFreq.load(), pCache.hmfFreq.load(), pCache.hfFreq.load()
+    };
+    const std::array<double, 4> bandQ {
+        1.0, pCache.lmfQ.load(), pCache.hmfQ.load(), 1.0
+    };
+    const std::array<double, 4> bandTotalG {
+        pCache.lfGain.load()  * scale + eqDynGainSmooth[0],
+        pCache.lmfGain.load() * scale + eqDynGainSmooth[1],
+        pCache.hmfGain.load() * scale + eqDynGainSmooth[2],
+        pCache.hfGain.load()  * scale + eqDynGainSmooth[3]
+    };
 
-    const bool lmfOn   = loadBool(state, params::lmfEnable, true);
-    const int lmfPl    = std::clamp(loadInt(state, params::lmfPlacement, 0), 0, 2);
-    const double lmfG  = loadFloat(state, params::lmfGain, 0.0f) * scale;
-    const double lmfF  = loadFloat(state, params::lmfFreq, 500.0f);
-    const double lmfQ  = loadFloat(state, params::lmfQ, 1.0f);
+    const bool sameBase = lastFilterEq.valid
+        && std::abs(lastFilterEq.osRate - osRate) < 1.0e-3
+        && lastFilterEq.analogTol == analogTol
+        && lastFilterEq.numChannels == numChannels;
 
-    const bool hmfOn   = loadBool(state, params::hmfEnable, true);
-    const int hmfPl    = std::clamp(loadInt(state, params::hmfPlacement, 0), 0, 2);
-    const double hmfG  = loadFloat(state, params::hmfGain, 0.0f) * scale;
-    const double hmfF  = loadFloat(state, params::hmfFreq, 2500.0f);
-    const double hmfQ  = loadFloat(state, params::hmfQ, 1.0f);
-
-    const bool hfOn    = loadBool(state, params::hfEnable, true);
-    const bool hfBel   = loadBool(state, params::hfBell, false);
-    const int hfPl     = std::clamp(loadInt(state, params::hfPlacement, 0), 0, 2);
-    const double hfG   = loadFloat(state, params::hfGain, 0.0f) * scale;
-    const double hfF   = loadFloat(state, params::hfFreq, 8000.0f);
+    const bool hpfChanged = !sameBase || lastFilterEq.hpfOn != hpfOn || std::abs(lastFilterEq.hpfF - hpfF) > 1.0e-4 || lastFilterEq.hpfSl != hpfSl;
+    const bool lpfChanged = !sameBase || lastFilterEq.lpfOn != lpfOn || std::abs(lastFilterEq.lpfF - lpfF) > 1.0e-4 || lastFilterEq.lpfSl != lpfSl;
+    const bool scChanged  = !sameBase || std::abs(lastFilterEq.scHpfF - scHpfF) > 1.0e-4 || lastFilterEq.scTiltIdx != scTiltIdx;
+    const bool airChanged = !sameBase || std::abs(lastFilterEq.airDb - airDb) > 1.0e-4;
+    const bool voicChg    = !sameBase || lastFilterEq.voicing != voicing;
 
     for (int ch = 0; ch < 2; ++ch)
     {
@@ -774,54 +968,112 @@ void Processor::updateFiltersAndEq(double osRate, juce::AudioProcessorValueTreeS
         const double fTol = (analogTol && ch == 1) ? 1.014 : 1.0;
         const double gTol = (analogTol && ch == 1) ? 0.985 : 1.0;
 
-        if (hpfOn)
-            designButterworthHpf(fc.hpfStages, osRate, hpfF * fTol, hpfSl);
-        else
+        if (hpfChanged)
         {
-            fc.hpfStages[0].setUnity();
-            fc.hpfStages[1].setUnity();
+            if (hpfOn)
+                designButterworthHpf(fc.hpfStages, osRate, hpfF * fTol, hpfSl);
+            else
+            {
+                fc.hpfStages[0].setUnity();
+                fc.hpfStages[1].setUnity();
+            }
         }
 
-        if (lpfOn)
-            designButterworthLpf(fc.lpfStages, osRate, lpfF * fTol, lpfSl);
-        else
+        if (lpfChanged)
         {
-            fc.lpfStages[0].setUnity();
-            fc.lpfStages[1].setUnity();
+            if (lpfOn)
+                designButterworthLpf(fc.lpfStages, osRate, lpfF * fTol, lpfSl);
+            else
+            {
+                fc.lpfStages[0].setUnity();
+                fc.lpfStages[1].setUnity();
+            }
         }
 
-        if (scHpfF > 21.0)
-            designFirstOrderHpf(fc.scHpf, osRate, scHpfF);
-        else
-            fc.scHpf.setUnity();
+        if (scChanged)
+        {
+            if (scHpfF > 21.0)
+                designFirstOrderHpf(fc.scHpf, osRate, scHpfF);
+            else
+                fc.scHpf.setUnity();
 
-        // LF-weighted sidechain tilt (protects low-end punch from excessive pumping)
-        if (scTiltIdx == 1) // MED (-4.5 dB low shelf below 220 Hz)
-            designAnalogShelf(fc.scTilt, osRate, 220.0, 0.55, -4.5, false);
-        else if (scTiltIdx == 2) // LOW (-9.0 dB low shelf below 260 Hz)
-            designAnalogShelf(fc.scTilt, osRate, 260.0, 0.55, -9.0, false);
-        else
-            fc.scTilt.setUnity();
+            // LF-weighted sidechain tilt (protects low-end punch from excessive pumping)
+            if (scTiltIdx == 1) // MED (-4.5 dB low shelf below 220 Hz)
+                designAnalogShelf(fc.scTilt, osRate, 220.0, 0.55, -4.5, false);
+            else if (scTiltIdx == 2) // LOW (-9.0 dB low shelf below 260 Hz)
+                designAnalogShelf(fc.scTilt, osRate, 260.0, 0.55, -9.0, false);
+            else
+                fc.scTilt.setUnity();
+        }
 
-        // Passive 18 kHz Air Shelf (silky top-end sheen)
-        if (airDb > 0.01)
-            designAnalogShelf(fc.airShelf, osRate, 18000.0 * fTol, 0.55, airDb * gTol, true);
-        else
-            fc.airShelf.setUnity();
+        // Vicanek analog-matched 18 kHz Air Shelf (zero Nyquist cramping even at 1x OS!)
+        if (airChanged)
+        {
+            if (airDb > 0.01)
+                designVicanekHighShelf(fc.airShelf, osRate, 18000.0 * fTol, 0.55, airDb * gTol);
+            else
+                fc.airShelf.setUnity();
+        }
 
-        // Per-band Dynamic EQ detector filters + initial EQ band coefficients (including smoothed dynamic offset)
-        if (!lfBel) designSecondOrderLpf(fc.eqDynDet[0], osRate, lfF, 0.7071);
-        else        designDetectorBandpass(fc.eqDynDet[0], osRate, lfF, 1.0);
-        designDetectorBandpass(fc.eqDynDet[1], osRate, lmfF, std::clamp(lmfQ, 0.6, 4.0));
-        designDetectorBandpass(fc.eqDynDet[2], osRate, hmfF, std::clamp(hmfQ, 0.6, 4.0));
-        if (!hfBel) designSecondOrderHpf(fc.eqDynDet[3], osRate, hfF, 0.7071);
-        else        designDetectorBandpass(fc.eqDynDet[3], osRate, hfF, 1.0);
+        // Only recompute changed EQ bands & their Dynamic EQ detector filters
+        for (int b = 0; b < 4; ++b)
+        {
+            const size_t bi = static_cast<size_t>(b);
+            const bool detChanged = !sameBase
+                || lastFilterEq.bandBell[bi] != bandBell[bi]
+                || std::abs(lastFilterEq.bandFreq[bi] - bandFreq[bi]) > 1.0e-4
+                || std::abs(lastFilterEq.bandQ[bi] - bandQ[bi]) > 1.0e-4;
+            if (detChanged)
+            {
+                if (b == 0)
+                {
+                    if (!bandBell[0]) designSecondOrderLpf(fc.eqDynDet[0], osRate, bandFreq[0], 0.7071);
+                    else              designDetectorBandpass(fc.eqDynDet[0], osRate, bandFreq[0], 1.0);
+                }
+                else if (b == 1 || b == 2)
+                {
+                    designDetectorBandpass(fc.eqDynDet[bi], osRate, bandFreq[bi], std::clamp(bandQ[bi], 0.6, 4.0));
+                }
+                else
+                {
+                    if (!bandBell[3]) designSecondOrderHpf(fc.eqDynDet[3], osRate, bandFreq[3], 0.7071);
+                    else              designDetectorBandpass(fc.eqDynDet[3], osRate, bandFreq[3], 1.0);
+                }
+            }
 
-        designEqBandForChannel(ch, 0, osRate, voicing, analogTol, lfOn  && bandAppliesToChannel(lfPl,  ch, numChannels), lfBel, lfF,  1.0,  lfG  + eqDynGainSmooth[0]);
-        designEqBandForChannel(ch, 1, osRate, voicing, analogTol, lmfOn && bandAppliesToChannel(lmfPl, ch, numChannels), true,  lmfF, lmfQ, lmfG + eqDynGainSmooth[1]);
-        designEqBandForChannel(ch, 2, osRate, voicing, analogTol, hmfOn && bandAppliesToChannel(hmfPl, ch, numChannels), true,  hmfF, hmfQ, hmfG + eqDynGainSmooth[2]);
-        designEqBandForChannel(ch, 3, osRate, voicing, analogTol, hfOn  && bandAppliesToChannel(hfPl,  ch, numChannels), hfBel, hfF,  1.0,  hfG  + eqDynGainSmooth[3]);
+            const bool bandChanged = voicChg || detChanged
+                || lastFilterEq.bandEn[bi] != bandEn[bi]
+                || lastFilterEq.bandPlace[bi] != bandPlace[bi]
+                || std::abs(lastFilterEq.bandTotalG[bi] - bandTotalG[bi]) > 1.0e-4;
+            if (bandChanged)
+            {
+                designEqBandForChannel(ch, b, osRate, voicing, analogTol,
+                                       bandEn[bi] && bandAppliesToChannel(bandPlace[bi], ch, numChannels),
+                                       bandBell[bi], bandFreq[bi], bandQ[bi], bandTotalG[bi]);
+            }
+        }
     }
+
+    lastFilterEq.valid       = true;
+    lastFilterEq.osRate      = osRate;
+    lastFilterEq.analogTol   = analogTol;
+    lastFilterEq.numChannels = numChannels;
+    lastFilterEq.hpfOn       = hpfOn;
+    lastFilterEq.lpfOn       = lpfOn;
+    lastFilterEq.hpfF        = hpfF;
+    lastFilterEq.lpfF        = lpfF;
+    lastFilterEq.hpfSl       = hpfSl;
+    lastFilterEq.lpfSl       = lpfSl;
+    lastFilterEq.scHpfF      = scHpfF;
+    lastFilterEq.scTiltIdx   = scTiltIdx;
+    lastFilterEq.voicing     = voicing;
+    lastFilterEq.airDb       = airDb;
+    lastFilterEq.bandEn      = bandEn;
+    lastFilterEq.bandBell    = bandBell;
+    lastFilterEq.bandPlace   = bandPlace;
+    lastFilterEq.bandFreq    = bandFreq;
+    lastFilterEq.bandQ       = bandQ;
+    lastFilterEq.bandTotalG  = bandTotalG;
 }
 
 double Processor::evaluateEqAndFilterMagnitudeDb(double freqHz,
@@ -861,7 +1113,7 @@ double Processor::evaluateEqAndFilterMagnitudeDb(double freqHz,
 
         if (airDb > 0.01)
         {
-            designAnalogShelf(bq, sr, 18000.0, 0.55, airDb, true);
+            designVicanekHighShelf(bq, sr, 18000.0, 0.55, airDb);
             mag *= bq.magnitudeAt(freqHz, sr);
         }
 
@@ -987,6 +1239,9 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     if (numChannels <= 0 || totalSamples <= 0)
         return;
 
+    if (boundState != &state)
+        bindParameters(state);
+
     const int maxChunk = std::max(1, std::min(maxBlockSize, scratchCapacity));
     for (int offset = 0; offset < totalSamples; offset += maxChunk)
     {
@@ -1002,7 +1257,7 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
                              int numChannels,
                              juce::AudioProcessorValueTreeState& state)
 {
-    const int osIdx = std::clamp(loadInt(state, params::oversampling, 1), 0, 3);
+    const int osIdx = std::clamp(pCache.oversampling.loadInt(), 0, 3);
     if (osIdx != currentOsIndex)
     {
         currentOsIndex = osIdx;
@@ -1013,20 +1268,34 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
         }
         gateDelayBuf.clear();
         gateDelayWritePos = 0;
+        wasGateLookaheadActive = false;
+        prevGateLookaheadOs = 0;
+        lastPreVoicing.valid = false;
+        lastFilterEq.valid = false;
     }
 
     const int osLatency = (osIdx > 0 && oversamplers[osIdx])
                               ? static_cast<int>(std::lround(oversamplers[osIdx]->getLatencyInSamples()))
                               : 0;
-    const bool gateInNow = loadBool(state, params::gateIn, false);
+    const bool gateInNow = pCache.gateIn.loadBool();
     const double gateLookMs = gateInNow
-                                  ? std::clamp(static_cast<double>(loadFloat(state, params::gateLookahead, 0.0f)), 0.0, 5.0)
+                                  ? std::clamp(static_cast<double>(pCache.gateLookahead.load()), 0.0, 5.0)
                                   : 0.0;
     const int gateLookBase = (gateLookMs > 0.01)
                                  ? static_cast<int>(std::lround(gateLookMs * 0.001 * sampleRate))
                                  : 0;
     const int osFactor = 1 << osIdx;
     const int gateLookOs = std::min(gateLookBase * osFactor, std::max(0, gateDelayCapacity - 1));
+
+    // Flush Gate Lookahead delay line on enable / delay-length change so stale audio never bursts
+    const bool gateLookActiveNow = (gateInNow && gateLookOs > 0);
+    if ((gateLookActiveNow && !wasGateLookaheadActive) || (gateLookActiveNow && gateLookOs != prevGateLookaheadOs))
+    {
+        gateDelayBuf.clear();
+        gateDelayWritePos = 0;
+    }
+    wasGateLookaheadActive = gateLookActiveNow;
+    prevGateLookaheadOs = gateLookOs;
     const int latency = std::min(osLatency + gateLookBase, std::max(0, dryDelayCapacity - 1));
     reportedLatencySamples.store(latency, std::memory_order_relaxed);
 
@@ -1056,7 +1325,7 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
     }
 
     // Prepare external sidechain scratch if used (pre-allocated in prepare(), zero audio-thread alloc)
-    const bool useExtSc = loadBool(state, params::extSc, false)
+    const bool useExtSc = pCache.extSc.loadBool()
                           && externalSidechain != nullptr
                           && externalSidechain->getNumChannels() > 0
                           && externalSidechain->getNumSamples() >= (startSample + numSamples);
@@ -1112,12 +1381,12 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
     }
 
     // Base-rate post-processing: ITU-R BS.1770-4 1:1 Auto-Gain, Output Trim, Global Mix, Bypass, Delta, SC Listen
-    const bool active       = loadBool(state, params::stripIn, true);
-    const bool autoG        = loadBool(state, params::autoGain, false);
-    const bool deltaOn      = loadBool(state, params::delta, false);
-    const bool scListenOn   = loadBool(state, params::scListen, false);
-    const double mixTgt     = loadFloat(state, params::globalMix, 100.0f) * 0.01;
-    const double outFaderTg = dbToLin(loadFloat(state, params::outputGain, 0.0f));
+    const bool active       = pCache.stripIn.loadBool();
+    const bool autoG        = pCache.autoGain.loadBool();
+    const bool deltaOn      = pCache.delta.loadBool();
+    const bool scListenOn   = pCache.scListen.loadBool();
+    const double mixTgt     = pCache.globalMix.load() * 0.01;
+    const double outFaderTg = dbToLin(pCache.outputGain.load());
     const double bypTgt     = active ? 1.0 : 0.0;
     const double autoBlendT = autoG ? 1.0 : 0.0;
 
@@ -1231,59 +1500,70 @@ void Processor::processOversampledBlock(float* const* data,
                                         int gateLookaheadOsSamples,
                                         juce::AudioProcessorValueTreeState& state)
 {
-    // Load parameters once per block
-    const bool isPreIn      = loadBool(state, params::preIn, true);
-    const bool isLine       = loadBool(state, params::preMicLine, false);
-    const int pModel        = loadInt(state, params::preModel, 0);
-    const double pGainDb    = loadFloat(state, params::preGain, 12.0f);
-    const double pDrivePct  = loadFloat(state, params::preDrive, 25.0f);
-    const double pHarmNorm  = std::clamp(static_cast<double>(loadFloat(state, params::preHarmMorph, 0.0f)), -100.0, 100.0) * 0.01;
-    const int pImp          = loadInt(state, params::preImpedance, 1);
-    const bool pAutoTrim    = loadBool(state, params::preAutoTrim, true);
-    const bool pPad         = loadBool(state, params::prePad, false);
-    const bool pPhase       = loadBool(state, params::prePhase, false);
+    // Load parameters once per block via zero-lookup cached atomic pointers
+    juce::ignoreUnused(state);
+    const bool isPreIn      = pCache.preIn.loadBool();
+    const bool isLine       = pCache.preMicLine.loadBool();
+    const int pModel        = pCache.preModel.loadInt();
+    const double pGainDb    = pCache.preGain.load();
+    const double pDrivePct  = pCache.preDrive.load();
+    const double pHarmNorm  = std::clamp(static_cast<double>(pCache.preHarmMorph.load()), -100.0, 100.0) * 0.01;
+    const int pImp          = pCache.preImpedance.loadInt();
+    const bool pAutoTrim    = pCache.preAutoTrim.loadBool();
+    const bool pPad         = pCache.prePad.loadBool();
+    const bool pPhase       = pCache.prePhase.loadBool();
 
-    const bool isEqPreDyn   = loadBool(state, params::eqPreDyn, false);
-    const bool isFiltToSc   = loadBool(state, params::filtToSc, false);
-    const bool isEqToSc     = loadBool(state, params::eqToSc, false);
-    const bool isScListen   = loadBool(state, params::scListen, false);
-    const bool isEqIn       = loadBool(state, params::eqIn, true);
-    const bool isMsMode     = loadBool(state, params::msMode, false);
-    const bool isAnalog     = loadBool(state, params::analogMode, false);
-    const double widthTgt   = loadFloat(state, params::stereoWidth, 100.0f) * 0.01;
+    const bool isEqPreDyn   = pCache.eqPreDyn.loadBool();
+    const bool isFiltToSc   = pCache.filtToSc.loadBool();
+    const bool isEqToSc     = pCache.eqToSc.loadBool();
+    const bool isScListen   = pCache.scListen.loadBool();
+    const bool isEqIn       = pCache.eqIn.loadBool();
+    const bool isMsMode     = pCache.msMode.loadBool();
+    const bool isAnalog     = pCache.analogMode.loadBool();
+    const double widthTgt   = pCache.stereoWidth.load() * 0.01;
 
-    const bool isCompIn     = loadBool(state, params::compIn, false);
-    const int cMode         = loadInt(state, params::compMode, 0);
-    const bool cDetRms      = loadBool(state, params::compDetRms, false);
-    const double cThresh    = loadFloat(state, params::compThresh, -14.0f);
-    const double cRatio     = loadFloat(state, params::compRatio, 4.0f);
-    const double cAtkMs     = loadBool(state, params::compFastAtk, false)
+    const bool isCompIn     = pCache.compIn.loadBool();
+    const int cMode         = pCache.compMode.loadInt();
+    const bool cDetRms      = pCache.compDetRms.loadBool();
+    const double cThresh    = pCache.compThresh.load();
+    const double cRatio     = pCache.compRatio.load();
+    const double cAtkMs     = pCache.compFastAtk.loadBool()
                                   ? 0.35
-                                  : static_cast<double>(loadFloat(state, params::compAttack, 10.0f));
-    const double cRelMs     = loadFloat(state, params::compRelease, 200.0f);
-    const bool cAutoRel     = loadBool(state, params::compAutoRel, false);
-    const double cKnee      = loadFloat(state, params::compKnee, 3.0f);
-    const double cMakeupLin = dbToLin(loadFloat(state, params::compMakeup, 0.0f));
-    const double cMixTgt    = loadFloat(state, params::compMix, 100.0f) * 0.01;
+                                  : static_cast<double>(pCache.compAttack.load());
+    const double cRelMs     = pCache.compRelease.load();
+    const bool cAutoRel     = pCache.compAutoRel.loadBool();
+    const double cKnee      = pCache.compKnee.load();
+    const double cMakeupLin = dbToLin(pCache.compMakeup.load());
+    const double cMixTgt    = pCache.compMix.load() * 0.01;
 
-    const bool isGateIn     = loadBool(state, params::gateIn, false);
-    const bool isExpander   = loadBool(state, params::gateExpMode, true);
-    const int gExpRatioIdx  = std::clamp(loadInt(state, params::gateExpRatio, 0), 0, 1);
+    const bool isGateIn     = pCache.gateIn.loadBool();
+    const bool isExpander   = pCache.gateExpMode.loadBool();
+    const int gExpRatioIdx  = std::clamp(pCache.gateExpRatio.loadInt(), 0, 1);
     const double gExpSlope  = (gExpRatioIdx == 1) ? 3.0 : 1.0; // 4:1 -> 3 dB/dB, 2:1 -> 1 dB/dB
-    const bool isGateInv    = loadBool(state, params::gateInvert, false);
-    const double gThresh    = loadFloat(state, params::gateThresh, -42.0f);
-    const double gRange     = loadFloat(state, params::gateRange, 20.0f);
-    const double gAtkMs     = loadFloat(state, params::gateAttack, 0.5f);
-    const double gHoldMs    = loadFloat(state, params::gateHold, 40.0f);
-    const double gRelMs     = loadFloat(state, params::gateRelease, 250.0f);
-    const double gHystDb    = std::clamp(static_cast<double>(loadFloat(state, params::gateHysteresis, 3.0f)), 0.0, 12.0);
+    const bool isGateInv    = pCache.gateInvert.loadBool();
+    const double gThresh    = pCache.gateThresh.load();
+    const double gRange     = pCache.gateRange.load();
+    const double gAtkMs     = pCache.gateAttack.load();
+    const double gHoldMs    = pCache.gateHold.load();
+    const double gRelMs     = pCache.gateRelease.load();
+    const double gHystDb    = std::clamp(static_cast<double>(pCache.gateHysteresis.load()), 0.0, 12.0);
 
-    const double outDrvNorm = loadFloat(state, params::outDrive, 12.0f) * 0.01;
-    const bool isSoftClip   = loadBool(state, params::softClip, false);
+    const double outDrvNorm = pCache.outDrive.load() * 0.01;
+    const bool isSoftClip   = pCache.softClip.loadBool();
 
-    // Update filter & preamp voicing coefficients
+    if (!moduleSmoothersInit)
+    {
+        smoothPreIn  = isPreIn ? 1.0 : 0.0;
+        smoothEqIn   = isEqIn ? 1.0 : 0.0;
+        smoothCompIn = isCompIn ? 1.0 : 0.0;
+        smoothGateIn = isGateIn ? 1.0 : 0.0;
+        smoothClipIn = isSoftClip ? 1.0 : 0.0;
+        moduleSmoothersInit = true;
+    }
+
+    // Update filter & preamp voicing coefficients (cached: skips trig recompute when unchanged)
     updatePreampVoicing(osRate, pModel, isLine, pImp, isAnalog);
-    updateFiltersAndEq(osRate, state, isAnalog, numChannels);
+    updateFiltersAndEq(osRate, isAnalog, numChannels);
     outDcBlocker[0].prepare(osRate, 5.0);
     outDcBlocker[1].prepare(osRate, 5.0);
 
@@ -1351,55 +1631,55 @@ void Processor::processOversampledBlock(float* const* data,
     };
 
     // Per-band Dynamic EQ parameters & frequency-tailored ballistics (matching nEQ)
-    const int eqVoicingVal   = loadInt(state, params::eqVoicing, 0);
-    const double eqScaleVal  = loadFloat(state, params::eqScale, 100.0f) * 0.01;
+    const int eqVoicingVal   = pCache.eqVoicing.loadInt();
+    const double eqScaleVal  = pCache.eqScale.load() * 0.01;
     const std::array<bool, 4> bandEn {
-        loadBool(state, params::lfEnable, true),
-        loadBool(state, params::lmfEnable, true),
-        loadBool(state, params::hmfEnable, true),
-        loadBool(state, params::hfEnable, true)
+        pCache.lfEnable.loadBool(),
+        pCache.lmfEnable.loadBool(),
+        pCache.hmfEnable.loadBool(),
+        pCache.hfEnable.loadBool()
     };
     const std::array<bool, 4> bandBell {
-        loadBool(state, params::lfBell, false),
+        pCache.lfBell.loadBool(),
         true,
         true,
-        loadBool(state, params::hfBell, false)
+        pCache.hfBell.loadBool()
     };
     const std::array<double, 4> bandStaticG {
-        loadFloat(state, params::lfGain, 0.0f) * eqScaleVal,
-        loadFloat(state, params::lmfGain, 0.0f) * eqScaleVal,
-        loadFloat(state, params::hmfGain, 0.0f) * eqScaleVal,
-        loadFloat(state, params::hfGain, 0.0f) * eqScaleVal
+        pCache.lfGain.load() * eqScaleVal,
+        pCache.lmfGain.load() * eqScaleVal,
+        pCache.hmfGain.load() * eqScaleVal,
+        pCache.hfGain.load() * eqScaleVal
     };
     const std::array<double, 4> bandFreq {
-        loadFloat(state, params::lfFreq, 80.0f),
-        loadFloat(state, params::lmfFreq, 500.0f),
-        loadFloat(state, params::hmfFreq, 2500.0f),
-        loadFloat(state, params::hfFreq, 8000.0f)
+        pCache.lfFreq.load(),
+        pCache.lmfFreq.load(),
+        pCache.hmfFreq.load(),
+        pCache.hfFreq.load()
     };
     const std::array<double, 4> bandQ {
         1.0,
-        loadFloat(state, params::lmfQ, 1.0f),
-        loadFloat(state, params::hmfQ, 1.0f),
+        pCache.lmfQ.load(),
+        pCache.hmfQ.load(),
         1.0
     };
     const std::array<double, 4> bandDynThr {
-        loadFloat(state, params::lfDynThresh, -18.0f),
-        loadFloat(state, params::lmfDynThresh, -18.0f),
-        loadFloat(state, params::hmfDynThresh, -18.0f),
-        loadFloat(state, params::hfDynThresh, -18.0f)
+        pCache.lfDynThresh.load(),
+        pCache.lmfDynThresh.load(),
+        pCache.hmfDynThresh.load(),
+        pCache.hfDynThresh.load()
     };
     const std::array<double, 4> bandDynRng {
-        loadFloat(state, params::lfDynRange, 0.0f),
-        loadFloat(state, params::lmfDynRange, 0.0f),
-        loadFloat(state, params::hmfDynRange, 0.0f),
-        loadFloat(state, params::hfDynRange, 0.0f)
+        pCache.lfDynRange.load(),
+        pCache.lmfDynRange.load(),
+        pCache.hmfDynRange.load(),
+        pCache.hfDynRange.load()
     };
     const std::array<int, 4> bandPlace {
-        std::clamp(loadInt(state, params::lfPlacement, 0), 0, 2),
-        std::clamp(loadInt(state, params::lmfPlacement, 0), 0, 2),
-        std::clamp(loadInt(state, params::hmfPlacement, 0), 0, 2),
-        std::clamp(loadInt(state, params::hfPlacement, 0), 0, 2)
+        std::clamp(pCache.lfPlacement.loadInt(), 0, 2),
+        std::clamp(pCache.lmfPlacement.loadInt(), 0, 2),
+        std::clamp(pCache.hmfPlacement.loadInt(), 0, 2),
+        std::clamp(pCache.hfPlacement.loadInt(), 0, 2)
     };
     const bool anyBandMsPlacement = (numChannels > 1)
         && (bandPlace[0] != params::eqPlaceStereo
@@ -1425,8 +1705,17 @@ void Processor::processOversampledBlock(float* const* data,
     const double dynGainIdleDecay   = std::exp(-1.0 / (osRate * 0.005));        // 5 ms
     const int eqUpdateMask          = (16 << std::clamp(osIdx, 0, 3)) - 1;      // ~0.33 ms cadence
 
+    const double modFadeCoeff = 1.0 - std::exp(-1.0 / (osRate * 0.008)); // 8 ms click-free module crossfade
+    const double preInTgt  = isPreIn ? 1.0 : 0.0;
+    const double eqInTgt   = isEqIn ? 1.0 : 0.0;
+    const double compInTgt = isCompIn ? 1.0 : 0.0;
+    const double gateInTgt = isGateIn ? 1.0 : 0.0;
+    const double clipInTgt = isSoftClip ? 1.0 : 0.0;
+
     auto applyEq = [&](double& sL, double& sR, int sampleIdx) {
-        if (!isEqIn) return;
+        if (!isEqIn && smoothEqIn <= 1.0e-4) return;
+        const double eqDryL = sL;
+        const double eqDryR = sR;
 
         // If any band uses M or S placement while global M/S is off, encode to M/S for EQ stage
         const bool localMsWrap = (!isMsMode && anyBandMsPlacement && numChannels > 1);
@@ -1531,6 +1820,12 @@ void Processor::processOversampledBlock(float* const* data,
             sL = 0.7071067811865475 * (m + s);
             sR = 0.7071067811865475 * (m - s);
         }
+
+        if (smoothEqIn < 0.9999)
+        {
+            sL = eqDryL + (sL - eqDryL) * smoothEqIn;
+            sR = eqDryR + (sR - eqDryR) * smoothEqIn;
+        }
     };
 
     double blockMaxCompGr = 0.0;
@@ -1553,6 +1848,11 @@ void Processor::processOversampledBlock(float* const* data,
         smoothOutDrive += paramSmooth * (outDrvNorm - smoothOutDrive);
         smoothCompMix  += paramSmooth * (cMixTgt - smoothCompMix);
         smoothWidth    += paramSmooth * (widthTgt - smoothWidth);
+        smoothPreIn    += modFadeCoeff * (preInTgt - smoothPreIn);
+        smoothEqIn     += modFadeCoeff * (eqInTgt - smoothEqIn);
+        smoothCompIn   += modFadeCoeff * (compInTgt - smoothCompIn);
+        smoothGateIn   += modFadeCoeff * (gateInTgt - smoothGateIn);
+        smoothClipIn   += modFadeCoeff * (clipInTgt - smoothClipIn);
 
         double sL = static_cast<double>(data[0][i]);
         double sR = (numChannels > 1) ? static_cast<double>(data[1][i]) : sL;
@@ -1563,19 +1863,23 @@ void Processor::processOversampledBlock(float* const* data,
         sL *= padScale * phaseSign;
         sR *= padScale * phaseSign;
 
-        if (isPreIn)
+        if (isPreIn || smoothPreIn > 1.0e-4)
         {
+            const double preDryL = sL;
+            const double preDryR = sR;
             const double inAbsL = std::abs(sL);
             const double inAbsR = std::abs(sR);
 
-            sL = processPreampSample(0, sL, pModel, isLine, smoothPreGain, smoothBias, smoothFlux, smoothStage2, smoothHarmNorm, smoothPreTrim);
-            sR = processPreampSample(1, sR, pModel, isLine, smoothPreGain, smoothBias, smoothFlux, smoothStage2, smoothHarmNorm, smoothPreTrim);
+            const double wetPreL = processPreampSample(0, sL, pModel, isLine, smoothPreGain, smoothBias, smoothFlux, smoothStage2, smoothHarmNorm, smoothPreTrim);
+            const double wetPreR = processPreampSample(1, sR, pModel, isLine, smoothPreGain, smoothBias, smoothFlux, smoothStage2, smoothHarmNorm, smoothPreTrim);
+            sL = preDryL + (wetPreL - preDryL) * smoothPreIn;
+            sR = preDryR + (wetPreR - preDryR) * smoothPreIn;
 
             // True nonlinear saturation activity indicator (0..100%)
             const double peakIn = std::max(inAbsL, inAbsR);
             const double driveEff = (pModel == params::preClean) ? 0.0 : (peakIn * smoothPreGain * (isLine ? 0.45 : 0.72));
             const double satMetric = (driveEff > 1.0e-5) ? std::clamp(1.0 - (std::tanh(driveEff) / driveEff), 0.0, 1.0) : 0.0;
-            blockMaxPreSat = std::max(blockMaxPreSat, std::min(1.0, std::sqrt(satMetric) * 1.45));
+            blockMaxPreSat = std::max(blockMaxPreSat, std::min(1.0, std::sqrt(satMetric) * 1.45) * smoothPreIn);
             blockMaxPreLvl = std::max(blockMaxPreLvl, std::max(std::abs(sL), std::abs(sR)));
         }
 
@@ -1653,7 +1957,7 @@ void Processor::processOversampledBlock(float* const* data,
         const bool unlinkedMsDyn = (isMsMode && numChannels > 1);
 
         // 4a. Gate / Expander (unlinked Mid & Side in M/S mode, stereo-linked in Stereo mode)
-        if (isGateIn)
+        if (isGateIn || smoothGateIn > 1.0e-4)
         {
             auto processGateCh = [&](int ch, double gateDet) {
                 const size_t ci = static_cast<size_t>(ch);
@@ -1711,9 +2015,11 @@ void Processor::processOversampledBlock(float* const* data,
                 gateGainSmooth[1]  = gateGainSmooth[0];
             }
 
-            sL *= gateGainSmooth[0];
-            sR *= gateGainSmooth[1];
-            const double gateGrNow = std::max(-linToDb(gateGainSmooth[0]), -linToDb(gateGainSmooth[1]));
+            const double gEffL = 1.0 + smoothGateIn * (gateGainSmooth[0] - 1.0);
+            const double gEffR = 1.0 + smoothGateIn * (gateGainSmooth[1] - 1.0);
+            sL *= gEffL;
+            sR *= gEffR;
+            const double gateGrNow = std::max(-linToDb(gEffL), -linToDb(gEffR));
             blockMaxGateGr = std::max(blockMaxGateGr, gateGrNow);
         }
         else
@@ -1723,7 +2029,7 @@ void Processor::processOversampledBlock(float* const* data,
         }
 
         // 4b. Compressor (FB-VCA / FF-BUS / DIODE / OPT-SM; unlinked Mid & Side in M/S mode)
-        if (isCompIn)
+        if (isCompIn || smoothCompIn > 1.0e-4)
         {
             const double preCompL = sL;
             const double preCompR = sR;
@@ -1808,11 +2114,12 @@ void Processor::processOversampledBlock(float* const* data,
                 wetCompR = diodeCompAdaa[1].process(wetCompR * kDiodeR, 0.06 * grNormR) / kDiodeR;
             }
 
-            // Parallel compression mix right inside the channel strip
-            sL = preCompL + (wetCompL - preCompL) * smoothCompMix;
-            sR = preCompR + (wetCompR - preCompR) * smoothCompMix;
+            // Parallel compression mix + click-free bypass crossfade right inside the channel strip
+            const double effCompMix = smoothCompMix * smoothCompIn;
+            sL = preCompL + (wetCompL - preCompL) * effCompMix;
+            sR = preCompR + (wetCompR - preCompR) * effCompMix;
 
-            const double compGrNow = std::max(-linToDb(compGainSmooth[0]), -linToDb(compGainSmooth[1]));
+            const double compGrNow = std::max(-linToDb(compGainSmooth[0]), -linToDb(compGainSmooth[1])) * smoothCompIn;
             blockMaxCompGr  = std::max(blockMaxCompGr, compGrNow);
             blockMaxCompOut = std::max(blockMaxCompOut, std::max(std::abs(sL), std::abs(sR)));
         }
@@ -1870,12 +2177,14 @@ void Processor::processOversampledBlock(float* const* data,
             sR = outDcBlocker[1].process(sR);
         }
 
-        if (isSoftClip)
+        if (isSoftClip || smoothClipIn > 1.0e-4)
         {
-            // -0.3 dBFS ceiling (~0.966) using ADAA1 tanh
+            // -0.3 dBFS ceiling (~0.966) using ADAA1 tanh with click-free crossfade
             constexpr double ceilLin = 0.9660508789898134;
-            sL = softClipAdaa[0].process(sL / ceilLin, 0.0) * ceilLin;
-            sR = softClipAdaa[1].process(sR / ceilLin, 0.0) * ceilLin;
+            const double clL = softClipAdaa[0].process(sL / ceilLin, 0.0) * ceilLin;
+            const double clR = softClipAdaa[1].process(sR / ceilLin, 0.0) * ceilLin;
+            sL = sL + (clL - sL) * smoothClipIn;
+            sR = sR + (clR - sR) * smoothClipIn;
         }
 
         if (isScListen)
