@@ -573,8 +573,8 @@ bool gateMixSpectrumAnalyzer()
     constexpr double sr = 48000.0;
     proc.prepareToPlay(sr, 512);
     auto& st = proc.getState();
-    setParam(st, NRass::params::kViewMode,  4.0f); // MIX SPECTRUM
-    setParam(st, NRass::params::kSmoothOct, 2.0f); // 1/12 oct
+    setParam(st, NRass::params::kViewMode,  4.0f); // MIX SPECTRUM (8192-pt HD)
+    setParam(st, NRass::params::kSmoothOct, 0.0f); // 1/48 crisp HD
     setParam(st, NRass::params::kRtaTilt,   0.0f);
     setParam(st, NRass::params::kSplWeight, 2.0f); // Z-FLAT
     setParam(st, NRass::params::kAvgTimeSec, 0.30f);
@@ -600,12 +600,18 @@ bool gateMixSpectrumAnalyzer()
     proc.runAnalysisNow();
 
     const auto snap = proc.getEngine().getSnapshot();
-    const float mix100  = sampleAtFreq(snap.mixTotalDb, 100.0);
-    const float mid100  = sampleAtFreq(snap.mixMidDb,   100.0);
+    auto peakNearFreq = [](const std::array<float, NRass::kNumFreqBins>& arr, double hz) -> float
+    {
+        const int c = std::clamp(static_cast<int>(std::lround(NRass::freqHzToBinFloat(hz))), 1, NRass::kNumFreqBins - 2);
+        return std::max({ arr[static_cast<size_t>(c - 1)], arr[static_cast<size_t>(c)], arr[static_cast<size_t>(c + 1)] });
+    };
+    const float mix100  = peakNearFreq(snap.mixTotalDb, 100.0);
+    const float mid100  = peakNearFreq(snap.mixMidDb,   100.0);
     const float corr100 = sampleAtFreq(snap.mixStereoCorr, 100.0);
-    const float mix2k   = sampleAtFreq(snap.mixTotalDb, 2000.0);
-    const float side2k  = sampleAtFreq(snap.mixSideDb,  2000.0);
-    const float corr2k  = sampleAtFreq(snap.mixStereoCorr, 2000.0);
+    const float mix2k   = peakNearFreq(snap.mixTotalDb, 2000.0);
+    const float side2k  = peakNearFreq(snap.mixSideDb,  2000.0);
+    const int b2k = std::clamp(static_cast<int>(std::lround(NRass::freqHzToBinFloat(2000.0))), 0, NRass::kNumFreqBins - 1);
+    const float corr2k  = snap.mixStereoCorr[static_cast<size_t>(b2k)];
 
     const bool ok = std::abs(mix100 - (-12.0f)) < 0.75f
                  && std::abs(mid100 - (-12.0f)) < 0.75f

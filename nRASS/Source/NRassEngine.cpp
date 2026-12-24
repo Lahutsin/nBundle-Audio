@@ -576,7 +576,9 @@ void Engine::process(juce::AudioBuffer<float>& mainBuffer,
         if (genMode != 0 && genToRef)
             refSmp = genSmp;
 
-        // In MIX SPECTRUM view, feed exact stereo Mid = (L+R)/2 and Side = (L-R)/2 into the 2-ch MR-FFT engine
+        const float splSmp = mixSpecOn ? ((ch1 != nullptr) ? 0.5f * (outL + outR) : outL) : measSmp;
+
+        // In MIX SPECTRUM view, feed exact stereo Mid = (L+R)/2 and Side = (L-R)/2 into the 2-ch FFT FIFO
         if (mixSpecOn)
         {
             refSmp  = (ch1 != nullptr) ? (0.5f * (outL + outR)) : outL;
@@ -591,8 +593,8 @@ void Engine::process(juce::AudioBuffer<float>& mainBuffer,
             ++wPos;
         }
 
-        // 3) Lightweight IEC 61672 Z / C / A-weighted SPL & LEQ metering on Measurement signal
-        const double zVal = static_cast<double>(measSmp);
+        // 3) Lightweight IEC 61672 Z / C / A-weighted SPL & LEQ metering on acoustic signal
+        const double zVal = static_cast<double>(splSmp);
         const double cVal = cWtLp.process(cWtHp.process(zVal)) * cWtGain;
         const double aVal = aWtExtraHp.process(cVal) * aWtExtraGain;
 
@@ -916,13 +918,15 @@ void Engine::runMixSpectrumFftFromFifoLocked(uint32_t latestWritePos, double avg
             auto evalLow = [&](const std::vector<double>& arr) -> double
             {
                 const double smoothP = sampleSmoothBinPow(arr, uC);
-                // 3-bin main-lobe energy / ENBW_BH recovers exact scalloping-free sine power when a tone sits between bins
                 const double lobeP = (arr[static_cast<size_t>(mNear - 1)]
                                     + arr[static_cast<size_t>(mNear)]
                                     + arr[static_cast<size_t>(mNear + 1)]) / 2.00435;
-                return (std::abs(uC - static_cast<double>(mNear)) < 0.52 && lobeP > smoothP * 1.15)
-                    ? std::max(smoothP, lobeP)
-                    : smoothP;
+                // Only engage scalloping-compensation on genuine narrowband tones (crest > 3x neighbors) with smooth cosine weight
+                const double flankP = 0.5 * (arr[static_cast<size_t>(std::max(1, mNear - 2))]
+                                           + arr[static_cast<size_t>(std::min(numBins, mNear + 2))]) + 1.0e-18;
+                const double tonal = std::clamp((lobeP / flankP - 3.0) / 4.0, 0.0, 1.0)
+                                   * std::max(0.0, std::cos(nbundle::dsp::kPi * std::min(0.5, std::abs(uC - static_cast<double>(mNear)))));
+                return (1.0 - tonal) * smoothP + tonal * std::max(smoothP, lobeP);
             };
             mixGridMid[static_cast<size_t>(i)]  = evalLow(mixBinAvgMid);
             mixGridSide[static_cast<size_t>(i)] = evalLow(mixBinAvgSide);
@@ -954,8 +958,9 @@ void Engine::runMixSpectrumFftFromFifoLocked(uint32_t latestWritePos, double avg
                                         + arr[static_cast<size_t>(maxIdx + 1)]) / 2.00435;
                     peakP = std::max(peakP, lobeP);
                 }
-                const double crest = (meanP > 1.0e-18) ? (peakP / meanP) : 1.0;
-                const double tonal = std::clamp((crest - 2.4) / 3.2, 0.0, 1.0);
+                const double flankP = 0.5 * (arr[static_cast<size_t>(std::max(1, maxIdx - 3))]
+                                           + arr[static_cast<size_t>(std::min(numBins, maxIdx + 3))]) + 1.0e-18;
+                const double tonal = std::clamp((peakP / flankP - 3.0) / 4.0, 0.0, 1.0);
                 return (1.0 - tonal) * meanP + tonal * peakP;
             };
 
@@ -1316,9 +1321,17 @@ void Engine::rebuildPublishedSnapshotLocked()
         snap.rtaPeakDb[si] = rtaPeakHoldDb[si];
 
         // High-Definition Stereo Mix Spectrum: NEVER polluted by SPL A-WT/C-WT bass cuts!
-        // Uses weighted average (* invW) so switching 1/48..1/3 oct smooths without shifting vertical dB level.
-        const double meanMixMid  = (smoothOct == 0) ? mixGridMid[si]  : (sumMixMid  * invW);
-        const double meanMixSide = (smoothOct == 0) ? mixGridSide[si] : (sumMixSide * invW);
+        // Preserves sharp narrowband tonal peaks when octave smoothing is active while keeping broadband PSD unbiased.
+        auto smoothWithTonalPeak = [&](double centerVal, double weightedMean) -> double
+        {
+            if (smoothOct == 0 || weightedMean <= 1.0e-18)
+                return centerVal;
+            const double crest = centerVal / weightedMean;
+            const double tonal = std::clamp((crest - 1.8) / 1.8, 0.0, 1.0);
+            return (1.0 - tonal) * weightedMean + tonal * centerVal;
+        };
+        const double meanMixMid  = smoothWithTonalPeak(mixGridMid[si],  sumMixMid  * invW);
+        const double meanMixSide = smoothWithTonalPeak(mixGridSide[si], sumMixSide * invW);
         const double totalMixPow = meanMixMid + meanMixSide;
         const float mixTot  = powerToDb(totalMixPow, -100.0f) + tiltDb;
         const float mixMid  = powerToDb(meanMixMid,  -100.0f) + tiltDb;
