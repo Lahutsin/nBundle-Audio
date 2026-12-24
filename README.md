@@ -1,6 +1,6 @@
 # nBundle-Audio
 
-A suite of **32 studio audio plugins** for mixing, mastering, audio restoration, guitar/bass amp modeling, vocal production, sound design, drums, performance, and metering, unified under an **Obsidian & Champagne Gold** visual design.
+A suite of **33 studio audio plugins** for mixing, mastering, audio restoration, guitar/bass amp modeling, vocal production, sound design, drums, performance, and metering, unified under an **Obsidian & Champagne Gold** visual design.
 
 - **Formats**: `AU` (macOS), `VST3`, `CLAP` (optional via `clap-juce-extensions`)
 - **Shared Features**: Unified preset browser (Factory + User XML presets with in-overlay rename/delete and favourites), tactile hardware-styled rotary knobs with right-click typed numeric entry and tabular monospace readouts, `TooltipWindow` across all 27 plugins, A/B comparison, Undo/Redo, persistent UI scaling (`75%–150%`), click-to-reset IEC `MeterBridge` v2 with peak-hold & clip readout, lock-free cached parameters, async PDC reporting, and `OutputSafetyGuard` protection against clipping, `NaN`/`Inf`, and sudden level spikes
@@ -8,7 +8,7 @@ A suite of **32 studio audio plugins** for mixing, mastering, audio restoration,
 
 ---
 
-## Plugin Catalog (32 Plugins)
+## Plugin Catalog (33 Plugins)
 
 ### 1. Dynamics, Transients & Mastering
 | Plugin | Purpose | Key Features | UI |
@@ -59,6 +59,7 @@ A suite of **32 studio audio plugins** for mixing, mastering, audio restoration,
 | **[nPhase](./nPhase/)** | Plugin Rack & Phase Linearizer | Async `AU`/`VST3` serial rack with per-slot `ON/OFF`, `BYP ALL`, side-by-side floating UIs, muted Farina Log-Sweep `CALIBRATE` + Welch `AUTO LEARN`, persistent session IR, unreported `FIX PDC` repair, Unity-Magnitude All-Pass FIR (`1024–8192` taps), `Pre-Ring Guard`, `LINKED`/`DUAL`/`M-S`, enlarged `PHASE`/`GROUP DLY`/`IMPULSE` OLED | [Plugin.png](./nPhase/docs/Plugin.png) |
 | **[nMix](./nMix/)** | AI Mix Console & 2.5D Mix Stage | Multi-instance `TRACK`+`MASTER` mixing console (up to 32 tracks), interactive 2.5D acoustic `Mix Stage` (`Pan`/`Depth`/`Width`), 8 Genre Stages & Tonal Balance corridors + `REF WAV` match, real-time inter-track `Anti-Masking`, GCC-PHAT `Auto-Align`, 7-module per-track rack + sub-ms analytical `nPhase` FIR (`512 smp` uniform PDC), Master Bus finishing & Global `RAW A/B` | [Plugin.png](./nMix/docs/Plugin.png) |
 | **[nMeter](./nMeter/)** | Studio Analyzer & Reference Player | Isolated Live vs async-loaded `REF` metering, exact symmetric ITU-R BS.1770-4 4x FIR True Peak + `Overs`, `LRA`, delivery targets, Loudness History, 4096-pt `M/S` FFT, Scrub/Loop A-B/DAW Sync | [Plugin.png](./nMeter/docs/Plugin.png) |
+| **[nRASS](./nRASS/)** | Real-Time Acoustic & Spectral Suite | Off-thread 7/8-stage multirate `MR-FFT` (`0.73 Hz` LF / `21 ms` HF, `< 0.75%` CPU), `MIX SPECTRUM` (`L+R`/`M`/`S` + Tonal Target + Resonance Callouts + Per-Band Stereo Corr), `H1` Transfer Fn + `Coherence`, `L/R` / `EXT SC` / `LINK TX-RX`, `FIND DELAY` + `Live IR/ETC/RT60`, `RTA + Spectrograph` & IEC 61672 `SPL/LEQ` | [Mix_Spectrum.png](./nRASS/docs/Mix_Spectrum.png) |
 | **[nDrumix](./nDrumix/)** | Multi-Out Drum Sampler | 32-pad lock-free drum machine with 32 stereo bus routes, 128-voice 4-pt Hermite + anti-alias LPF engine, AHDSR, choke groups, sample browser with live WAV preview, `NDK1`/`NDK2` kit support, UI scaling & output peak meter | [Plugin.png](./nDrumix/docs/Plugin.png) |
 | **[nSynth](./nSynth/)** | Polyphonic Synthesizer | Dual-layer 128-voice MPE synth (3 ms per-sample MPE smoothing), Per-Layer Arpeggiator, Mod Matrix `Via`, DDS1 Multi-Frame Wavetable Scan + `Phase Warp`, `C^inf` tanh filter drive, smart voice stealing, Live Scope | [Plugin.png](./nSynth/docs/Plugin.png) |
 
@@ -81,7 +82,7 @@ Requirements: **CMake >= 3.22**, **C++17 toolchain** (Xcode/Clang on macOS, GCC/
 
 ### One-Command Full-Suite Build & Install Scripts (`scripts/`)
 
-Each platform script discovers all 32 plugins automatically, reuses a single local JUCE checkout across builds, compiles Release bundles, and installs them into the OS standard plugin folders:
+Each platform script discovers all 33 plugins automatically, reuses a single local JUCE checkout across builds, compiles Release bundles, and installs them into the OS standard plugin folders:
 
 - **macOS** (`AU` + `VST3` + optional `CLAP`, ad-hoc codesign, refreshes `AudioComponentRegistrar`, optional `--auval`):
   ```bash
@@ -105,7 +106,7 @@ Each platform script discovers all 32 plugins automatically, reuses a single loc
 
 ### Single-Plugin Manual Build
 
-Most plugins keep their CMake project inside a `JUCE/` subdirectory (e.g., `nVerDel/JUCE`), while 14 plugins (`nAlign`, `nAlignMix`, `nAmp`, `nClean`, `nConv`, `nDouble`, `nDrumix`, `nGate`, `nImage`, `nMBComp`, `nMix`, `nPhase`, `nTape`, `nTune`) place `CMakeLists.txt` at their root.
+Most plugins keep their CMake project inside a `JUCE/` subdirectory (e.g., `nVerDel/JUCE`), while 15 plugins (`nAlign`, `nAlignMix`, `nAmp`, `nClean`, `nConv`, `nDouble`, `nDrumix`, `nGate`, `nImage`, `nMBComp`, `nMix`, `nPhase`, `nRASS`, `nTape`, `nTune`) place `CMakeLists.txt` at their root.
 
 Example Release build (`AU`, `VST3`, `CLAP`, and `*Analysis`):
 
