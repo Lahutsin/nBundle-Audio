@@ -61,7 +61,7 @@ bool NPhaseAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) co
     const auto& mainOut = layouts.getMainOutputChannelSet();
     if (mainOut != juce::AudioChannelSet::stereo() && mainOut != juce::AudioChannelSet::mono())
         return false;
-    if (mainIn != mainOut)
+    if (mainIn != mainOut && mainIn != juce::AudioChannelSet::mono())
         return false;
     return true;
 }
@@ -69,6 +69,9 @@ bool NPhaseAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) co
 void NPhaseAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
     juce::ScopedNoDenormals noDenormals;
+
+    if (getMainBusNumInputChannels() == 1 && buffer.getNumChannels() >= 2)
+        buffer.copyFrom(1, 0, buffer, 0, 0, buffer.getNumSamples());
 
     phaseEngine.process(buffer, midiMessages, getPlayHead(), hostChain, apvts);
     safetyGuard.process(buffer);

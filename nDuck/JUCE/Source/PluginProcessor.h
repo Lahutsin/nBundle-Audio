@@ -144,6 +144,7 @@ private:
 
     NDuck::DuckEngine engine;
     NDuck::DuckCurve curve;
+    juce::AudioBuffer<float> scCopyBuf;
 
     juce::SpinLock lutLock;
     NDuck::DuckCurve::Lut pendingLut {};

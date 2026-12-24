@@ -64,6 +64,7 @@ private:
     bool slotBActive { false };
     juce::ValueTree slotAState;
     juce::ValueTree slotBState;
+    juce::AudioBuffer<float> scCopyBuf;
     nbundle::dsp::OutputSafetyGuard safetyGuard;
     nbundle::dsp::AsyncLatencyReporter latencyReporter { *this };
 

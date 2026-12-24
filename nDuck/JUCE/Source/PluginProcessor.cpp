@@ -64,9 +64,10 @@ NDuckAudioProcessor::~NDuckAudioProcessor()
 }
 
 //==============================================================================
-void NDuckAudioProcessor::prepareToPlay(double sampleRate, int)
+void NDuckAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
     engine.prepare(sampleRate);
+    scCopyBuf.setSize(2, std::max(4096, samplesPerBlock), false, true, false);
     safetyGuard.prepare(sampleRate);
     lutDirty.store(true);
     sidechainSignalHold = 0;
@@ -88,10 +89,10 @@ bool NDuckAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) con
     const auto mainIn = layouts.getMainInputChannelSet();
     const auto mainOut = layouts.getMainOutputChannelSet();
 
-    if (mainIn != mainOut)
+    if (mainOut != juce::AudioChannelSet::mono() && mainOut != juce::AudioChannelSet::stereo())
         return false;
 
-    if (mainOut != juce::AudioChannelSet::mono() && mainOut != juce::AudioChannelSet::stereo())
+    if (mainIn != mainOut && mainIn != juce::AudioChannelSet::mono())
         return false;
 
     if (layouts.inputBuses.size() > 1)
@@ -158,9 +159,12 @@ void NDuckAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
 
     const int numSamples = buffer.getNumSamples();
     auto mainBuffer = getBusBuffer(buffer, false, 0);
+    const int mainInCh = getMainBusNumInputChannels();
+    const int mainOutCh = mainBuffer.getNumChannels();
 
     // Sidechain counts only while it carries signal; otherwise the track itself drives AUDIO mode.
     juce::AudioBuffer<float> sidechainView;
+    juce::AudioBuffer<float> scSafeView;
     const juce::AudioBuffer<float>* sidechain = nullptr;
 
     if (getBusCount(true) > 1 && getChannelCountOfBus(true, 1) > 0)
@@ -176,11 +180,30 @@ void NDuckAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
             sidechainSignalHold = juce::jmax(0, sidechainSignalHold - numSamples);
 
         if (sidechainSignalHold > 0)
-            sidechain = &sidechainView;
+        {
+            if (mainInCh == 1 && mainOutCh >= 2 && numSamples <= scCopyBuf.getNumSamples())
+            {
+                const int scCh = std::min(2, sidechainView.getNumChannels());
+                for (int c = 0; c < scCh; ++c)
+                    scCopyBuf.copyFrom(c, 0, sidechainView, c, 0, numSamples);
+                scSafeView.setDataToReferTo(scCopyBuf.getArrayOfWritePointers(), scCh, numSamples);
+                sidechain = &scSafeView;
+            }
+            else
+            {
+                sidechain = &sidechainView;
+            }
+        }
     }
     else
     {
         sidechainSignalHold = 0;
+    }
+
+    if (mainInCh == 1 && mainOutCh >= 2)
+    {
+        for (int ch = 1; ch < mainOutCh; ++ch)
+            mainBuffer.copyFrom(ch, 0, mainBuffer, 0, 0, numSamples);
     }
 
     sidechainConnected.store(sidechain != nullptr);

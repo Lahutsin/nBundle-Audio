@@ -22,6 +22,7 @@ void NEQAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     spec.maximumBlockSize = static_cast<juce::uint32>(samplesPerBlock);
     spec.numChannels = static_cast<juce::uint32>(juce::jmax(1, getMainBusNumOutputChannels()));
     dsp.prepare(spec);
+    scCopyBuf.setSize(2, std::max(4096, samplesPerBlock), false, true, false);
     safetyGuard.prepare(sampleRate);
 
     latencyReporter.reportImmediate(dsp.getLatencySamples());
@@ -38,10 +39,10 @@ bool NEQAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
     const auto mainInput = layouts.getMainInputChannelSet();
     const auto mainOutput = layouts.getMainOutputChannelSet();
 
-    if (mainInput != mainOutput)
+    if (mainOutput != juce::AudioChannelSet::mono() && mainOutput != juce::AudioChannelSet::stereo())
         return false;
 
-    if (mainInput != juce::AudioChannelSet::mono() && mainInput != juce::AudioChannelSet::stereo())
+    if (mainInput != mainOutput && mainInput != juce::AudioChannelSet::mono())
         return false;
 
     if (layouts.inputBuses.size() > 1)
@@ -62,19 +63,43 @@ void NEQAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     auto mainBuffer = getBusBuffer(buffer, false, 0);
     const int mainInCh = getMainBusNumInputChannels();
     const int mainOutCh = mainBuffer.getNumChannels();
-    for (int channel = mainInCh; channel < mainOutCh; ++channel)
-        mainBuffer.clear(channel, 0, mainBuffer.getNumSamples());
+    const int numSamples = mainBuffer.getNumSamples();
 
     const juce::AudioBuffer<float>* sidechainPtr = nullptr;
     juce::AudioBuffer<float> scBuffer;
+    juce::AudioBuffer<float> scSafeView;
     if (getBusCount(true) > 1)
     {
         if (auto* scBus = getBus(true, 1); scBus != nullptr && scBus->isEnabled())
         {
             scBuffer = getBusBuffer(buffer, true, 1);
-            if (scBuffer.getNumChannels() > 0 && scBuffer.getNumSamples() == mainBuffer.getNumSamples())
-                sidechainPtr = &scBuffer;
+            if (scBuffer.getNumChannels() > 0 && scBuffer.getNumSamples() == numSamples)
+            {
+                if (mainInCh == 1 && mainOutCh >= 2 && numSamples <= scCopyBuf.getNumSamples())
+                {
+                    const int scCh = std::min(2, scBuffer.getNumChannels());
+                    for (int c = 0; c < scCh; ++c)
+                        scCopyBuf.copyFrom(c, 0, scBuffer, c, 0, numSamples);
+                    scSafeView.setDataToReferTo(scCopyBuf.getArrayOfWritePointers(), scCh, numSamples);
+                    sidechainPtr = &scSafeView;
+                }
+                else
+                {
+                    sidechainPtr = &scBuffer;
+                }
+            }
         }
+    }
+
+    if (mainInCh == 1 && mainOutCh >= 2)
+    {
+        for (int channel = 1; channel < mainOutCh; ++channel)
+            mainBuffer.copyFrom(channel, 0, mainBuffer, 0, 0, numSamples);
+    }
+    else
+    {
+        for (int channel = mainInCh; channel < mainOutCh; ++channel)
+            mainBuffer.clear(channel, 0, numSamples);
     }
 
     dsp.process(mainBuffer, apvts, sidechainPtr, isNonRealtime());

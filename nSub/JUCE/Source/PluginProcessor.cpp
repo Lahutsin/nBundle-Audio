@@ -38,16 +38,19 @@ bool NSubAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) cons
     const auto mainIn  = layouts.getMainInputChannelSet();
     const auto mainOut = layouts.getMainOutputChannelSet();
 
-    if (mainIn != mainOut)
+    if (mainOut != juce::AudioChannelSet::mono() && mainOut != juce::AudioChannelSet::stereo())
         return false;
 
-    return mainIn == juce::AudioChannelSet::mono() || mainIn == juce::AudioChannelSet::stereo();
+    return mainIn == mainOut || mainIn == juce::AudioChannelSet::mono();
 }
 
 void NSubAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
     juce::ignoreUnused(midiMessages);
     juce::ScopedNoDenormals noDenormals;
+
+    if (getMainBusNumInputChannels() == 1 && buffer.getNumChannels() >= 2)
+        buffer.copyFrom(1, 0, buffer, 0, 0, buffer.getNumSamples());
 
     dsp.process(buffer, apvts);
     safetyGuard.process(buffer);
