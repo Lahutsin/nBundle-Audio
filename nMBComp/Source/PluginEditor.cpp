@@ -4,7 +4,7 @@
 namespace
 {
 constexpr int kBaseW = 1080;
-constexpr int kBaseH = 620;
+constexpr int kBaseH = 724;
 constexpr std::array<float, 4> kScales { 0.75f, 1.0f, 1.25f, 1.5f };
 constexpr std::array<const char*, 4> kScaleLabels { "75%", "100%", "125%", "150%" };
 
@@ -724,7 +724,7 @@ BandStripWidget::BandStripWidget(NMBCompAudioProcessor& proc, int bandIndexIn)
     soloAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(apvts, ids.solo, soloBtn);
 
     bypassBtn.getProperties().set("accent", "e05252");
-    bypassBtn.setTooltip("Bypass dynamics on this band (click-free)");
+    bypassBtn.setTooltip("Bypass dynamics and tube colour on this band");
     addAndMakeVisible(bypassBtn);
     bypassAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(apvts, ids.bypass, bypassBtn);
 
@@ -779,6 +779,12 @@ void BandStripWidget::refreshFromState()
     auto& st = processor.getState();
     const auto& ids = NMBComp::params::kBandIds[static_cast<size_t>(bandIndex)];
     const int mode = std::clamp(nbundle::dsp::loadInt(st, ids.mode, 0), 0, NMBComp::params::kBandModeCount - 1);
+    const int stage = nbundle::dsp::loadInt(st, NMBComp::params::kTube[static_cast<size_t>(bandIndex)].mode);
+    if (stage != tubeMode)
+    {
+        tubeMode = stage;
+        repaint();
+    }
     modeBtn.setButtonText(NMBComp::params::kBandModeNames[static_cast<size_t>(mode)]);
     modeBtn.setToggleState(mode != NMBComp::params::kStereo, juce::dontSendNotification);
 }
@@ -821,6 +827,14 @@ void BandStripWidget::paint(juce::Graphics& g)
     g.drawText(NMBComp::params::kBandShortNames[static_cast<size_t>(bandIndex)],
                12, 4, 48, 16, juce::Justification::centredLeft);
 
+    if (tubeMode != nbundle::tube::off)
+    {
+        g.setFont(makeUiFont(9.0f, true));
+        g.setColour(bandColour);
+        const auto label = tubeMode == nbundle::tube::variMu ? "MU"
+                         : tubeMode == nbundle::tube::line ? "LINE" : "COLOR";
+        g.drawText(label, 54, 4, 44, 16, juce::Justification::centredLeft);
+    }
     g.setFont(makeMonoFont(8.5f));
     g.setColour(kTextMuted);
     g.drawText(freqRangeText, 12, 19, 108, 13, juce::Justification::centredLeft);
@@ -859,6 +873,7 @@ NMBCompAudioProcessorEditor::NMBCompAudioProcessorEditor(NMBCompAudioProcessor& 
     : AudioProcessorEditor(&p), processor(p)
 {
     setLookAndFeel(&lookAndFeel);
+    addAndMakeVisible(tubePanel);
     auto& apvts = processor.getState();
 
     // Header Bar
@@ -1151,6 +1166,9 @@ void NMBCompAudioProcessorEditor::selectBand(int bandIdx)
     const auto& ids = NMBComp::params::kBandIds[static_cast<size_t>(selectedBand)];
     const juce::String accent = getBandAccentHex(selectedBand);
 
+    tubePanel.bind(apvts, NMBComp::params::kTube[static_cast<size_t>(selectedBand)],
+                   NMBComp::params::kBandShortNames[static_cast<size_t>(selectedBand)], getBandColour(selectedBand));
+
     // Reset attachments before rebinding to avoid stale callbacks
     bandThreshAtt.reset();
     bandRatioAtt.reset();
@@ -1367,6 +1385,7 @@ void NMBCompAudioProcessorEditor::paint(juce::Graphics& g)
 void NMBCompAudioProcessorEditor::resized()
 {
     // Header Bar (y = 0..46)
+    tubePanel.setBounds(12, 616, kBaseW - 24, 96);
     powerBtn.setBounds(168, 10, 28, 26);
     prevPresetBtn.setBounds(202, 10, 24, 26);
     presetDisplay.setBounds(228, 9, 254, 28);

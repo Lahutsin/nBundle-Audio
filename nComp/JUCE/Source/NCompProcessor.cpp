@@ -149,7 +149,9 @@ double NCompProcessor::evaluateStaticReductionDb(double inputDb,
                                                  double ratio,
                                                  double kneeDb,
                                                  double rangeDb,
-                                                 int characterMode) noexcept
+                                                 int characterMode,
+                                                 bool tubeMu,
+                                                 double tubeTran) noexcept
 {
     const double safeRatio = std::max(ratio, 1.0);
     if (safeRatio <= 1.0001)
@@ -175,7 +177,11 @@ double NCompProcessor::evaluateStaticReductionDb(double inputDb,
 
     double targetReductionDb = 0.0;
 
-    if (characterMode == 4)
+    if (characterMode == 4 && tubeMu)
+    {
+        targetReductionDb = nbundle::tube::muReduction(overDb, effectiveKnee, safeRatio, tubeTran);
+    }
+    else if (characterMode == 4)
     {
         // Progressive Vari-Mu transfer curve: ratio ramps smoothly with overshoot
         const double shiftedOver = std::max(0.0, overDb + halfKnee);
@@ -263,6 +269,7 @@ void NCompProcessor::bindParameters(juce::AudioProcessorValueTreeState& state) n
     paramsCache.sidechainFocusFreq.bind(state, params::sidechainFocusFreq, 2500.0f);
     paramsCache.knee.bind(state, params::knee, 6.0f);
     paramsCache.range.bind(state, params::range, 36.0f);
+    tubeParams.bind(state, params::kTube);
     paramsCache.drive.bind(state, params::drive, 20.0f);
     paramsCache.lookahead.bind(state, params::lookahead, 0.3f);
     paramsCache.oversampling.bind(state, params::oversampling, 1.0f);
@@ -333,6 +340,7 @@ void NCompProcessor::prepare(const juce::dsp::ProcessSpec& spec)
     prepareSidechainListenMonitor(sampleRate);
     prepareAutoGainTracking(sampleRate);
 
+    tubeStage.prepare(sampleRate * overSampler.getOversamplingFactor(activeOsMode));
     analogStage.setSampleRate(sampleRate * static_cast<double>(overSampler.getOversamplingFactor(activeOsMode)));
     analogStage.reset();
     softClipper.reset();
@@ -371,6 +379,8 @@ void NCompProcessor::reset() noexcept
     resetParallelDelay();
     comp1.initRuntime();
     comp2.initRuntime();
+    tubeStage.reset();
+    parameterSmoothersReady = false;
     analogStage.reset();
     softClipper.reset();
     overSampler.reset();
@@ -644,6 +654,7 @@ void NCompProcessor::resetParameterSmoothers() noexcept
     resetSmoother(bypassBlendSmoothed);
     resetSmoother(deltaBlendSmoothed);
     resetSmoother(driveSmoothed);
+    resetSmoother(dynamicsMix);
     parameterSmoothersReady = false;
 }
 
@@ -1184,6 +1195,7 @@ void NCompProcessor::SimpleComp::setSampleRate(double sr)
     longRmsAverage.setSampleRate(sampleRateHz);
     detectorEq.setSampleRate(sampleRateHz);
     detectorKWeight.setSampleRate(sampleRateHz);
+    recovery.prepare(sampleRateHz);
     optoMemoryAttackCoef = coefFromMs(120.0);
     optoMemoryReleaseCoef = coefFromMs(1850.0);
     antiZipperCoef = coefFromMs(0.06);
@@ -1291,6 +1303,7 @@ void NCompProcessor::SimpleComp::initRuntime() noexcept
     lfEnergyState = dcOffset;
     bbEnergyState = dcOffset;
     releaseProgramState = 0.5;
+    recovery.charge = 0;
     optoMemoryState = 0.0;
     gainLin = 1.0;
     releaseHoldCounter = 0;
@@ -1332,9 +1345,17 @@ double NCompProcessor::SimpleComp::detectKeyLevel(double sideIn, bool allowFeedb
         peakCatcherKeyLin = 0.65 * rect + 0.35 * rms;
     }
 
+    double effPeakWeight = detectorPeakWeight;
+    if (tubeMu && std::abs(tubeTran) > 0.01)
+    {
+        const double t = std::clamp(tubeTran * 0.01, -1.0, 1.0);
+        effPeakWeight = t >= 0.0 ? detectorPeakWeight * (1.0 - 0.90 * t)
+                                 : detectorPeakWeight + (-t) * (0.75 - detectorPeakWeight);
+    }
+
     const double keyLin = dualStageLeveler
         ? std::sqrt(longRmsState)
-        : (detectorPeakWeight * rect + detectorRmsWeight * rms);
+        : (effPeakWeight * rect + (1.0 - effPeakWeight) * rms);
 
     // Program-dependent release intelligence (crest + sustain + transient rise)
     const double sustainRatio = juce::jlimit(0.0, 1.0, rms / std::max(rect, dcOffset));
@@ -1412,8 +1433,11 @@ double NCompProcessor::SimpleComp::applyGainFromKeyLevel(double& in, double keyL
     }
     else
     {
-        const double targetReductionDb = NCompProcessor::evaluateStaticReductionDb(
-            keyDb, threshDb, ratio, kneeWidthDb, rangeDb, characterMode);
+        double targetReductionDb = NCompProcessor::evaluateStaticReductionDb(
+            keyDb, threshDb, ratio, kneeWidthDb, rangeDb, characterMode, tubeMu, tubeTran);
+        if (tubeMu)
+            targetReductionDb = std::min(rangeDb < 35.9 ? rangeDb : 120.0,
+                                         recovery.process(targetReductionDb, autoReleaseEnabled));
 
         // Update T4B optical photo-cell illumination memory (OPTO / MU / TUBE)
         if (optoMemoryWeight > 0.001)
@@ -1784,6 +1808,7 @@ void NCompProcessor::MultiRateOversampler::processBlock(double* outputL,
                                                         bool msMode,
                                                         bool softClipActive,
                                                         AnalogStage& saturator,
+                                                        nbundle::tube::Stage& tube,
                                                         SoftClipper& clipper,
                                                         int characterMode,
                                                         int osModeIndex)
@@ -1798,8 +1823,18 @@ void NCompProcessor::MultiRateOversampler::processBlock(double* outputL,
     {
         const double dry0 = s0;
         const double dry1 = s1;
-        const double wet0 = saturator.processSample(dry0 * g0, 0, drv, characterMode);
-        const double wet1 = isMono ? wet0 : saturator.processSample(dry1 * g1, 1, drv, characterMode);
+        const double valveMix = tube.advance();
+        auto wet = [&](double dry, double gain, int ch)
+        {
+            if (valveMix >= 1.0)
+                return tube.process(dry, gain, ch);
+            const double original = saturator.processSample(dry * gain, ch, drv, characterMode);
+            if (valveMix <= 0.0)
+                return original;
+            return lerp(original, tube.process(dry, gain, ch), valveMix);
+        };
+        const double wet0 = wet(dry0, g0, 0);
+        const double wet1 = isMono ? wet0 : wet(dry1, g1, 1);
 
         // Phase-coherent dry/wet mix inside the oversampler eliminates IIR parallel comb-filtering
         const double mixed0 = dry0 + mixNow * (wet0 - dry0);
@@ -2000,10 +2035,18 @@ void NCompProcessor::processChunk(float* outL,
         activeOsMode = requestedOsMode;
         overSampler.reset();
         setActiveParallelDelaySamples(overSampler.getLatencySamples(activeOsMode));
+        tubeStage.prepare(sampleRate * overSampler.getOversamplingFactor(activeOsMode));
         analogStage.setSampleRate(sampleRate * static_cast<double>(overSampler.getOversamplingFactor(activeOsMode)));
         analogStage.reset();
         softClipper.reset();
     }
+
+    const auto tube = tubeParams.load();
+    const bool tubeMu = tube.mode == nbundle::tube::colour && characterMode == 4;
+    const double dynamics = tube.mode == nbundle::tube::line ? 0.0 : 1.0;
+    if (modeStateInitialised && wasMsMode != msMode)
+        tubeStage.reset();
+    tubeStage.set(tube);
 
     if (softClipActive != wasSoftClipActive)
     {
@@ -2039,6 +2082,7 @@ void NCompProcessor::processChunk(float* outL,
         bypassBlendSmoothed.setCurrentAndTargetValue(powerOn ? 1.0 : 0.0);
         deltaBlendSmoothed.setCurrentAndTargetValue(deltaOn ? 1.0 : 0.0);
         driveSmoothed.setCurrentAndTargetValue(userDriveNorm);
+        dynamicsMix.setCurrentAndTargetValue(dynamics);
         parameterSmoothersReady = true;
     }
 
@@ -2054,12 +2098,16 @@ void NCompProcessor::processChunk(float* outL,
     bypassBlendSmoothed.setTargetValue(powerOn ? 1.0 : 0.0);
     deltaBlendSmoothed.setTargetValue(deltaOn ? 1.0 : 0.0);
     driveSmoothed.setTargetValue(userDriveNorm);
+    dynamicsMix.setTargetValue(dynamics);
 
-    const double effectiveAttackL = attackL * characterAttackMultiplier(characterMode);
-    const double effectiveAttackR = attackR * characterAttackMultiplier(characterMode);
+    const double tranAtkScale = tubeMu ? nbundle::tube::tranAttackScale(tube.tran) : 1.0;
+    const double effectiveAttackL = attackL * characterAttackMultiplier(characterMode) * tranAtkScale;
+    const double effectiveAttackR = attackR * characterAttackMultiplier(characterMode) * tranAtkScale;
     const double effectiveReleaseL = releaseL * characterReleaseMultiplier(characterMode);
     const double effectiveReleaseR = releaseR * characterReleaseMultiplier(characterMode);
 
+    comp1.setTubeMu(tubeMu, tube.tran);
+    comp2.setTubeMu(tubeMu, tube.tran);
     comp1.setCharacterMode(characterMode);
     comp2.setCharacterMode(characterMode);
     comp1.setAttack(effectiveAttackL);
@@ -2179,6 +2227,7 @@ void NCompProcessor::processChunk(float* outL,
             bypassBlendSmoothed.getNextValue();
             deltaBlendSmoothed.getNextValue();
             driveSmoothed.getNextValue();
+            dynamicsMix.getNextValue();
 
             const double srcL = (sideChainOn && scL != nullptr) ? static_cast<double>(scL[i]) : delayedBlockL[static_cast<size_t>(i)];
             const double srcR = (sideChainOn && scR != nullptr) ? static_cast<double>(scR[i]) : delayedBlockR[static_cast<size_t>(i)];
@@ -2403,6 +2452,11 @@ void NCompProcessor::processChunk(float* outL,
         double winRedDbR = rawRedDbR;
         processLookaheadGainWindow(rawRedDbL, rawRedDbR, winRedDbL, winRedDbR);
 
+        // Keep the detector warm during Line mode. Fade the audible GR and
+        // its meters together without changing host latency or dry alignment.
+        const double dynamicsNow = dynamicsMix.getNextValue();
+        winRedDbL *= dynamicsNow;
+        winRedDbR *= dynamicsNow;
         const double compGainL = compActiveL ? dbToLin(-winRedDbL) : 1.0;
         const double compGainR = compActiveR ? dbToLin(-winRedDbR) : 1.0;
         compGainBlockL[static_cast<size_t>(i)] = compGainL;
@@ -2513,6 +2567,7 @@ void NCompProcessor::processChunk(float* outL,
                              msMode,
                              softClipActive,
                              analogStage,
+                             tubeStage,
                              softClipper,
                              characterMode,
                              activeOsMode);

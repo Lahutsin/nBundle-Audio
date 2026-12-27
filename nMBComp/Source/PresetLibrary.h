@@ -20,6 +20,7 @@ struct BandSpec
     float makeup;   // -12..+18 dB
     int mode { 0 }; // 0=ST, 1=MID, 2=SIDE
     bool bypass { false };
+    nbundle::tube::Settings tube {};
 };
 
 struct PresetSpec
@@ -43,7 +44,7 @@ struct PresetSpec
 
 inline constexpr int kInitPresetIndex = 15;
 
-inline constexpr std::array<PresetSpec, 16> kFactoryPresets {{
+inline constexpr std::array<PresetSpec, 19> kFactoryPresets {{
     // 0: Mastering Glue
     {
         "Mastering Glue", "Mastering",
@@ -219,6 +220,36 @@ inline constexpr std::array<PresetSpec, 16> kFactoryPresets {{
             {   0.0f, 1.0f,  6.0f, 18.0f, -48.0f,  0.0f,  6.0f,  90.0f,  0.0f, 0, false },
             {   0.0f, 1.0f,  6.0f, 18.0f, -48.0f,  0.0f,  3.0f,  60.0f,  0.0f, 0, false }
         }}
+    },
+    {
+        "Vari-Mu Glue", "Tube",
+        1, 110, 900, 5800, 0, true, 1, 100, 100, false, 0, 0,
+        {{
+            { -16, 1.6f, 8, 3, -42, 0, 26, 175, 0, 0, false },
+            { -20, 2, 9, 4, -42, 0, 18, 160, 0, 0, false, { nbundle::tube::variMu, nbundle::tube::stock, 35, 2, -35, 35, 25 } },
+            { -22, 2, 8, 4, -42, 0, 12, 120, 0, 0, false, { nbundle::tube::variMu, nbundle::tube::modern, 26, 2, -20, 15, 15 } },
+            { -22, 1.6f, 7, 3, -42, 0, 5, 90, 0, 0, false }
+        }}
+    },
+    {
+        "Clean Sub / Warm Bass", "Tube",
+        0, 95, 650, 5200, 0, true, 0, 100, 100, false, 0, 0,
+        {{
+            { 0, 1, 6, 0, -48, 0, 18, 180, 0, 0, false },
+            { -18, 2.5f, 7, 6, -42, 0, 16, 140, 0, 0, false, { nbundle::tube::colour, nbundle::tube::vintage, 55, 0, -60, 50, 40 } },
+            { 0, 1, 6, 0, -48, 0, 8, 95, 0, 0, false },
+            { 0, 1, 6, 0, -48, 0, 4, 60, 0, 0, false }
+        }}
+    },
+    {
+        "Midrange Line Amp", "Tube",
+        0, 150, 1100, 4800, 0, true, 0, 100, 100, false, 0, 0,
+        {{
+            { 0, 1, 6, 0, -48, 0, 16, 150, 0, 0, false },
+            { -18, 2, 6, 8, -42, 0, 10, 120, 0, 1, false, { nbundle::tube::line, nbundle::tube::vintage, 52, 1, -50, 52, 35 } },
+            { -20, 2, 6, 8, -42, 0, 8, 95, 0, 1, false, { nbundle::tube::line, nbundle::tube::stock, 42, 1, 20, 20, 20 } },
+            { 0, 1, 6, 0, -48, 0, 4, 60, 0, 0, false }
+        }}
     }
 }};
 
@@ -247,6 +278,8 @@ inline void applyPreset(juce::AudioProcessorValueTreeState& apvts, int index)
     {
         const auto& ids = params::kBandIds[static_cast<size_t>(b)];
         const auto& bs  = p.bands[static_cast<size_t>(b)];
+        nbundle::tube::forEach(params::kTube[static_cast<size_t>(b)], bs.tube, true,
+                               [&](const char* id, float value) { nbundle::dsp::setParamPlain(apvts, id, value); });
         nbundle::dsp::setParamPlain(apvts, ids.thresh,   bs.thresh);
         nbundle::dsp::setParamPlain(apvts, ids.ratio,    bs.ratio);
         nbundle::dsp::setParamPlain(apvts, ids.knee,     bs.knee);

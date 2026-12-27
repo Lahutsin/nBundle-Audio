@@ -70,10 +70,18 @@ CURATED_PRESETS = [
   { folder: '07_Sidechain_Creative', name: '03_Vocal_Keyed_Bed_Duck',   char: 3, link: 0, mslr: 0, sc: 1, auto: 0, clip: 0, os: 1, in1: 0.0, in2: 0.0, out1: 0.0, out2: 0.0, thr1: -26.0, thr2: -26.0, rat1: 3.5, rat2: 3.5, att1: 15.0, att2: 15.0, rel1: 280.0, rel2: 280.0, mix: 100.0, link_amt: 100.0, hpf: 140.0, tilt:  0.5, foc: 1.0, knee: 10.0, range:  6.0, drive: 10.0, la: 0.3 },
   { folder: '07_Sidechain_Creative', name: '04_Heavy_Transformer_Color',char: 5, link: 0, mslr: 0, sc: 0, auto: 0, clip: 1, os: 2, in1: 2.5, in2: 2.5, out1:-1.5, out2:-1.5, thr1:  -6.0, thr2:  -6.0, rat1: 1.2, rat2: 1.2, att1: 40.0, att2: 40.0, rel1: 300.0, rel2: 300.0, mix:  85.0, link_amt: 100.0, hpf:  60.0, tilt: -0.5, foc: 0.0, knee: 12.0, range: 36.0, drive: 90.0, la: 0.0 },
   { folder: '07_Sidechain_Creative', name: '05_Parallel_Energy_Boost',  char: 2, link: 0, mslr: 0, sc: 0, auto: 0, clip: 0, os: 2, in1: 3.5, in2: 3.5, out1: 0.2, out2: 0.2, thr1: -26.0, thr2: -26.0, rat1:10.0, rat2:10.0, att1:  2.0, att2:  2.0, rel1:  75.0, rel2:  75.0, mix:  30.0, link_amt:  80.0, hpf: 110.0, tilt:  1.0, foc: 1.0, knee:  3.0, range: 36.0, drive: 60.0, la: 0.0 },
+  # 08 Tube (5)
+  { folder: '08_Tube', name: '01_Vari_Mu_Mix_Bus',    char: 4, link: 0, mslr: 0, sc: 0, auto: 0, clip: 0, os: 2, in1: 0.0, in2: 0.0, out1: 0.0, out2: 0.0, thr1: -17.0, thr2: -17.0, rat1: 2.0, rat2: 2.0, att1: 30.0, att2: 30.0, rel1: 200.0, rel2: 200.0, mix: 100.0, link_amt: 100.0, hpf:  90.0, tilt: 0.0, foc: 0.0, knee:  9.0, range:  4.0, drive: 28.0, la: 0.3, tube: [1, 1,  3.0, -25.0, 30.0, 25.0, 0,   0.0,  0.0, 1800.0] },
+  { folder: '08_Tube', name: '02_Vocal_Velvet',       char: 3, link: 0, mslr: 0, sc: 0, auto: 0, clip: 0, os: 2, in1: 0.0, in2: 0.0, out1: 0.0, out2: 0.0, thr1: -21.0, thr2: -21.0, rat1: 3.0, rat2: 3.0, att1: 12.0, att2: 12.0, rel1: 165.0, rel2: 165.0, mix: 100.0, link_amt: 100.0, hpf: 100.0, tilt: 0.0, foc: 0.0, knee:  8.0, range:  8.0, drive: 42.0, la: 0.5, tube: [1, 0,  2.0, -58.0, 22.0, 34.0, 0,   0.0,  0.0, 1800.0] },
+  { folder: '08_Tube', name: '03_Line_Amp',           char: 5, link: 0, mslr: 0, sc: 0, auto: 0, clip: 0, os: 2, in1: 0.0, in2: 0.0, out1: 0.0, out2: 0.0, thr1: -18.0, thr2: -18.0, rat1: 2.0, rat2: 2.0, att1: 20.0, att2: 20.0, rel1: 180.0, rel2: 180.0, mix: 100.0, link_amt: 100.0, hpf:  80.0, tilt: 0.0, foc: 0.0, knee:  6.0, range:  8.0, drive: 45.0, la: 0.0, tube: [2, 0, -1.0, -38.0, 60.0, 55.0, 0,   0.0,  0.0, 1800.0] },
+  { folder: '08_Tube', name: '04_Broadcast_6A_Slam',  char: 4, link: 0, mslr: 0, sc: 0, auto: 0, clip: 0, os: 2, in1: 1.5, in2: 1.5, out1: 0.5, out2: 0.5, thr1: -21.0, thr2: -21.0, rat1: 4.5, rat2: 4.5, att1: 18.0, att2: 18.0, rel1: 240.0, rel2: 240.0, mix: 100.0, link_amt: 100.0, hpf:  85.0, tilt: 0.0, foc: 0.0, knee: 10.0, range: 14.0, drive: 52.0, la: 0.2, tube: [1, 0, -2.0, -42.0, 62.0, 54.0, 1,  35.0, -1.8,  340.0] },
+  { folder: '08_Tube', name: '05_MEQ_Vocal_Presence', char: 4, link: 0, mslr: 0, sc: 0, auto: 0, clip: 0, os: 2, in1: 0.5, in2: 0.5, out1: 1.2, out2: 1.2, thr1: -20.0, thr2: -20.0, rat1: 3.0, rat2: 3.0, att1: 22.0, att2: 22.0, rel1: 260.0, rel2: 260.0, mix: 100.0, link_amt: 100.0, hpf:  95.0, tilt: 0.0, foc: 0.0, knee: 12.0, range: 12.0, drive: 38.0, la: 0.3, tube: [1, 0,  1.5, -65.0, 35.0, 40.0, 0, -45.0,  2.8, 2400.0] },
 ].freeze
 
+TUBE_ORDER = %w[tubeMode tubeVoice tubeHeadroom tubeBalance tubeInputIron tubeOutputIron tubeNfb tubeTran tubeTone tubeFreq].freeze
+
 def to_attrs(p)
-  {
+  attrs = {
     'input1' => p[:in1],
     'input2' => p[:in2],
     'output1' => p[:out1],
@@ -110,13 +118,18 @@ def to_attrs(p)
     'meterL' => 0.0,
     'meterR' => 0.0
   }
+  if p[:tube]
+    attrs.merge!('sidechainLpf' => 20000.0, 'sidechainFocusFreq' => 2500.0, 'autoRelease' => 1)
+    attrs.merge!(TUBE_ORDER.zip(p[:tube]).to_h)
+  end
+  attrs
 end
 
 def preset_xml(attrs)
   xml = String.new
   xml << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
   xml << "<ncomp_params>\n"
-  PARAM_ORDER.each do |key|
+  (PARAM_ORDER | attrs.keys).each do |key|
     value = attrs.fetch(key)
     formatted = value.is_a?(Integer) ? value.to_s : format('%.4f', value)
     xml << "  <PARAM id=\"#{key}\" value=\"#{formatted}\"/>\n"
@@ -127,7 +140,7 @@ end
 
 def write_library(root)
   FileUtils.mkdir_p(root)
-  %w[STD VCA FET OPTO MU TUBE 01_Mastering 02_Mix_Bus 03_Drums 04_Vocals 05_Bass 06_Instruments 07_Sidechain_Creative].each do |dir|
+  %w[STD VCA FET OPTO MU TUBE 01_Mastering 02_Mix_Bus 03_Drums 04_Vocals 05_Bass 06_Instruments 07_Sidechain_Creative 08_Tube].each do |dir|
     FileUtils.rm_rf(File.join(root, dir))
   end
 

@@ -7,24 +7,30 @@ This repository now includes two validation layers:
 
 ## Offline Analysis
 
-Build and run the analysis harness from the repository root:
+Build and run the analysis harness from the `nComp/` root:
 
 ```bash
 cmake -S JUCE -B JUCE/build -DCMAKE_BUILD_TYPE=Release
 cmake --build JUCE/build --target nCompAnalysis -j8
 ./JUCE/build/nCompAnalysis_artefacts/Release/nCompAnalysis --output JUCE/build/ncomp-analysis-report.md
+./JUCE/build/nCompAnalysis_artefacts/Release/nCompAnalysis --screenshot docs/Plugin.png
 ```
 
 ## Latest Verified Baseline (`nCompAnalysis`)
 
 | Metric | Latest Verified Result | Acceptance Gate |
 | --- | --- | --- |
-| Alias-fold stress | `-88.8 dBr` | `<= -55 dBr` |
-| Reference 1 kHz THD | `0.01%` | `<= 1.2%` (THD+N) |
-| Sample-accurate SoftClip Auto-Gain | `0.00 dB` error | Level-matched |
-| CPU headroom | `50.8x` realtime | `> 3x` realtime |
+| Alias-fold stress (16.04 kHz @ 2x OS) | `-88.8 dBr` | `<= -55 dBr` |
+| Native 1x Tube Stage 16.3 kHz fold | `-93.4 dBr` | `< -65 dBr` |
+| Reference 1 kHz THD / THD+N | `0.01%` / `0.04%` | `<= 1.2%` (THD+N) |
+| Sample-accurate SoftClip Auto-Gain | `0.00 dB` error | `<= 0.35 dB` |
+| Tube `LINE` GR / `Headroom` GR drift | `0.00 dB` / `0.00 dB` | `< 0.01 dB` |
+| Tube `NFB` Open-Loop Drive + B+ Sag | `+7.3 / +13.0 dB` H2/H3, `0.85 dB` sag, `0.65 dB` trim drift | `> +4 dB` lift, `< 1.8 dB` drift |
+| Tube `Tran` Vari-Mu Curvature & Snap | `10.1 / 6.5 / 4.4 dB` GR, `+4.35 dB` transient crest | Monotonic GR + snap boost |
+| Tube `MEQ-A` Tone (`±5 dB`) & GR Isolation | `+4.84 dB` @ 2.5k / `-4.95 dB` @ 350 Hz, `0.00 dB` GR drift | `3.6..5.6 dB`, `< 0.05 dB` GR drift |
+| CPU headroom | `79.2x` realtime (`0.135 ms` / 512 smp) | `> 3x` realtime |
 
-Recent DSP & engine verification upgrades covered in this baseline: zero RT heap allocations with `maxBlockSize` chunking, `CachedParam` zero-lookup reads, raised-cosine Hann FIR lookahead + adaptive LF hold, sample-accurate SoftClip Auto-Gain, phase-aligned oversampled parallel mix, managed `PresetScanThread`, and Mono→Stereo bus handling.
+Recent DSP & engine verification upgrades covered in this baseline: dedicated 9-tube & dual-iron `Tube Stage` (`OFF / COLOR / LINE`, `VINTAGE / STOCK / MODERN`, open-loop `+5 dB` `NFB` with B+ rail sag, GR-independent `Headroom`, `H2 / H3` balance, independent `Input / Output Iron`, `Tran` remote-cutoff transient shaper, and post-detector passive LC `MEQ Tone & Freq`), zero RT heap allocations with `maxBlockSize` chunking, `CachedParam` zero-lookup reads, raised-cosine Hann FIR lookahead + adaptive LF hold, sample-accurate SoftClip Auto-Gain, phase-aligned oversampled parallel mix, managed `PresetScanThread`, and Mono→Stereo bus handling.
 
 The harness reports:
 
@@ -38,6 +44,7 @@ The harness reports:
 - CPU headroom in blocks-per-second / realtime-factor terms
 - 7-topology matrix (`STD`, `VCA`, `FET`, `OPT`, `MU`, `TUB`, `TRN`) measuring 1 kHz THD and 40 Hz sub-bass retention
 - 20+ dB GR transparency stress test on `TRN | DUAL-STAGE` at 4x oversampling
+- `Tube Stage` verification suite (`H2 / H3` harmonic isolation & DC `< 1e-4`, `LINE` dynamics bypass, GR-independent `Headroom`, dual-capacitor `Recovery`, open-loop `NFB` + B+ sag, `Tran` remote-cutoff curvature & transient snap, passive `MEQ-A` boost/dip & detector isolation, multi-rate automation, and pre-tube project state migration)
 
 ## Provisional Acceptance Gate
 
@@ -61,7 +68,7 @@ Run the plug-in manually in the hosts you care about and verify these behaviours
 - instantiation as VST3 on every supported platform (plus optional CLAP when `Common/clap-juce-extensions` is present)
 - instantiation as AU on macOS
 - correct latency compensation when bypass toggles and when `SC Listen` is enabled or disabled
-- stable automation playback for `Threshold`, `Mix`, `Link %`, `SC HPF`, `SC LPF`, and `SC Tilt`
+- stable automation playback for `Threshold`, `Mix`, `Link %`, `SC HPF`, `SC LPF`, `SC Tilt`, and `Tube Stage` controls (`Stage`, `Voice`, `NFB`, `Headroom`, `H2 / H3`, `In / Out Iron`, `Tran`, `MEQ Tone / Freq`)
 - preset recall from both the host preset browser and the in-plugin `PresetBrowser` (including inline rename and managed background preset scanning)
 - A/B slot changes while transport is running
 - external sidechain routing plus `SC Listen` audition path

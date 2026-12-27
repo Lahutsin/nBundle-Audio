@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include "NBundleTube.h"
 #include <juce_audio_processors/juce_audio_processors.h>
 
 namespace NComp::params
@@ -43,6 +44,11 @@ static constexpr auto softClip = "softClip";
 static constexpr auto meterMode = "meterMode";
 static constexpr auto meterL = "meterL";
 static constexpr auto meterR = "meterR";
+
+inline constexpr nbundle::tube::Ids kTube {
+    "tubeMode", "tubeVoice", drive, "tubeHeadroom", "tubeBalance", "tubeInputIron", "tubeOutputIron",
+    "tubeNfb", "tubeTran", "tubeTone", "tubeFreq"
+};
 
 inline constexpr std::array<float, 9> kAttackLegendValues { 0.05f, 0.2f, 1.0f, 3.0f, 10.0f, 30.0f, 80.0f, 160.0f, 300.0f };
 inline constexpr std::array<float, 9> kReleaseLegendValues { 5.0f, 25.0f, 60.0f, 120.0f, 250.0f, 500.0f, 1000.0f, 2000.0f, 4000.0f };
@@ -250,6 +256,7 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     params.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ meterL, 1 }, "Meter L", NormalisableRange<float>{ 0.0f, 1.0f, 0.0001f }, 0.0f, AudioParameterFloatAttributes{}.withLabel("peak").withAutomatable(false)));
     params.emplace_back(std::make_unique<AudioParameterFloat>(ParameterID{ meterR, 1 }, "Meter R", NormalisableRange<float>{ 0.0f, 1.0f, 0.0001f }, 0.0f, AudioParameterFloatAttributes{}.withLabel("peak").withAutomatable(false)));
 
+    nbundle::tube::appendParameters(params, kTube, "Tube ", false);
     return { params.begin(), params.end() };
 }
 } // namespace NComp::params

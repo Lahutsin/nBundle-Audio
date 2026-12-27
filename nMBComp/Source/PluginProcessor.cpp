@@ -161,6 +161,8 @@ bool NMBCompAudioProcessor::loadPresetFromFile(const juce::File& file)
     if (!vt.isValid() || vt.getType() != apvts.state.getType())
         return false;
 
+    for (const auto& id : NMBComp::params::kTube)
+        nbundle::tube::migrate(vt, id, true);
     apvts.replaceState(vt);
     customPresetName = file.getFileNameWithoutExtension();
     return true;
@@ -216,7 +218,11 @@ void NMBCompAudioProcessor::setStateInformation(const void* data, int sizeInByte
         customPresetName = xml->getStringAttribute("customPresetName", {});
         auto vt = juce::ValueTree::fromXml(*xml);
         if (vt.isValid() && vt.getType() == apvts.state.getType())
+        {
+            for (const auto& id : NMBComp::params::kTube)
+                nbundle::tube::migrate(vt, id, true);
             apvts.replaceState(vt);
+        }
     }
 }
 

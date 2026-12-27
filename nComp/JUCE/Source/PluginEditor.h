@@ -4,6 +4,7 @@
 #include <juce_gui_extra/juce_gui_extra.h>
 #include "PluginProcessor.h"
 #include "NBundleLookAndFeel.h"
+#include "NBundleTubePanel.h"
 #include "NBundlePresetDisplay.h"
 #include "NBundlePresetBrowser.h"
 
@@ -159,6 +160,7 @@ private:
 
     NCompAudioProcessor& processor;
     NCompLookAndFeel lnf;
+    nbundle::tube::Panel tubePanel;
     juce::TooltipWindow tooltipWindow { this, 500 };
     juce::Image cachedBackground;
 

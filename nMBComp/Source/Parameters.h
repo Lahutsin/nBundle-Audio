@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include "NBundleTube.h"
 #include <juce_audio_processors/juce_audio_processors.h>
 
 namespace NMBComp::params
@@ -21,6 +22,13 @@ enum BandChannelMode
     kMid    = 1,
     kSide   = 2
 };
+
+inline constexpr std::array<nbundle::tube::Ids, kNumBands> kTube {{
+    { "b1_tubeMode", "b1_tubeVoice", "b1_tubeDrive", "b1_tubeHeadroom", "b1_tubeBalance", "b1_tubeInputIron", "b1_tubeOutputIron", "b1_tubeNfb", "b1_tubeTran" },
+    { "b2_tubeMode", "b2_tubeVoice", "b2_tubeDrive", "b2_tubeHeadroom", "b2_tubeBalance", "b2_tubeInputIron", "b2_tubeOutputIron", "b2_tubeNfb", "b2_tubeTran" },
+    { "b3_tubeMode", "b3_tubeVoice", "b3_tubeDrive", "b3_tubeHeadroom", "b3_tubeBalance", "b3_tubeInputIron", "b3_tubeOutputIron", "b3_tubeNfb", "b3_tubeTran" },
+    { "b4_tubeMode", "b4_tubeVoice", "b4_tubeDrive", "b4_tubeHeadroom", "b4_tubeBalance", "b4_tubeInputIron", "b4_tubeOutputIron", "b4_tubeNfb", "b4_tubeTran" }
+}};
 
 // Global parameters
 inline constexpr const char* kPower      = "power";
@@ -146,6 +154,9 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
         addChoice(ids.mode,    pfx + "Mode",      bandModeChoices, kStereo);
     }
 
+    // Keep the original parameter ordering and Audio Unit version hints intact.
+    for (size_t b = 0; b < kTube.size(); ++b)
+        nbundle::tube::appendParameters(layout, kTube[b], juce::String(kBandShortNames[b]) + " Tube ", true);
     return { layout.begin(), layout.end() };
 }
 } // namespace NMBComp::params

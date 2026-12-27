@@ -1,6 +1,6 @@
 # nMBComp Validation And QA
 
-`nMBComp` is validated with an automated 10-gate offline DSP verification suite (`nMBCompAnalysis`) plus real-world DAW host QA checks.
+`nMBComp` is validated with an automated 13-gate offline DSP verification suite (`nMBCompAnalysis`) plus real-world DAW host QA checks.
 
 ## Offline Verification (`nMBCompAnalysis`)
 
@@ -12,13 +12,13 @@ cmake --build nMBComp/build --config Release --target nMBComp_AU nMBComp_VST3 nM
 ./nMBComp/build/nMBCompAnalysis_artefacts/Release/nMBCompAnalysis
 ```
 
-To regenerate the 2x Retina UI screenshot (`2160 x 1240`):
+To regenerate the 2x Retina UI screenshot (`2160 x 1448`):
 
 ```bash
 ./nMBComp/build/nMBCompAnalysis_artefacts/Release/nMBCompAnalysis --screenshot nMBComp/docs/Plugin.png
 ```
 
-## Automated Acceptance Gates (10 / 10 Passing)
+## Automated Acceptance Gates (13 / 13 Passing)
 
 | Gate | Scenario | Measured Baseline | Threshold | Status |
 | :--- | :--- | :--- | :--- | :---: |
@@ -31,11 +31,14 @@ To regenerate the 2x Retina UI screenshot (`2160 x 1240`):
 | **Gate 7** | M/S Per-Band Independence (Compressing HIGH `SIDE` only) | `MID change = 0.0000 dB`, `SIDE change = -18.29 dB` | `MID < 0.05 dB`, `SIDE < -12 dB` | PASS |
 | **Gate 8** | External Sidechain Band Ducking (`LOW` keyed by 75 Hz SC) | `busLayout = OK`, `ducking = -16.80 dB` | `< -12 dB` | PASS |
 | **Gate 9** | Mono-in -> Stereo-out Bus & Oversized Block Chunking (`2048 > 512`) | `applied = OK`, `rmsL = 0.1917`, `rmsR = 0.1917`, `maxLRDiff = 0.0000000` | Finite, identical L/R | PASS |
-| **Gate 10** | State Round-Trip + `NaN`/`Inf` `OutputSafetyGuard` + CPU Headroom | `state = OK`, `safety = OK`, `MIN_CPU = 0.84%`, `LIN_CPU = 3.31%` | `< 5.0%` RT CPU | PASS |
+| **Gate 10** | State Round-Trip + `NaN`/`Inf` `OutputSafetyGuard` + CPU Headroom | `state = OK`, `safety = OK`, `MIN_CPU = 1.06%`, `LIN_CPU = 3.56%` | `< 5.0%` RT CPU | PASS |
+| **Gate 11** | Per-Band `Tube Stage` (`H2/H3`, `LINE`/`VARI-MU`, `Headroom`, `NFB` + B+ Sag, `Tran` Snap, Recall & Automation) | `H3 fold = -93.4 dBr`, `NFB lift = +8.1/+13.7 dB` (`0.29 dB` drift, `0.85 dB` sag), `Tran = 10.6 / 7.1 / 5.1 dB` (`+8.1 dB` crest) | `< -65 dBr` fold, `< 1.8 dB` drift, `< 1e-4` DC | PASS |
+| **Gate 12** | LMF `Tube Stage` `SIDE` Routing, Band Bypass Isolation & `40 Hz` Sub-Bass Retention | `Mid = 0.400000`, `Side H3 = -26.44 dBr`, `bypass H3 = -140.00 dBr`, `40 Hz = 0.399997` | Exact Mid/40 Hz unity, `bypass < -100 dBr` | PASS |
+| **Gate 13** | Legacy Pre-Tube Project State Migration | `4/4` bands reset to `Tube Stage = Off` when loading pre-tube XML | All bands `mode == 0` | PASS |
 
 ## Real-Time & Thread-Safety Guarantees
 
-- **Zero Audio-Thread Allocations or String Lookups**: All 63 parameters are bound via `nbundle::dsp::CachedParam`; delay lines, lookahead smoothers, and FIR rings are pre-allocated in `prepareToPlay()`; oversized host buffers are automatically chunked (`<= 512` samples).
+- **Zero Audio-Thread Allocations or String Lookups**: All 99 parameters (15 global + 48 dynamics + 36 per-band Tube Stage) are bound via `nbundle::dsp::CachedParam`; delay lines, lookahead smoothers, and FIR rings are pre-allocated in `prepareToPlay()`; oversized host buffers are automatically chunked (`<= 512` samples).
 - **Zero-Drift Lookahead Smoother**: `LookaheadGainSmoother` uses a fixed-point `int64_t` (`2^24` scale) 2-pass running sum, providing $O(1)$ raised-cosine smoothing with zero floating-point accumulation drift and bit-exact `0.0 dB` unity at neutral.
 - **Lock-Free Visualization**: Pre/Post 2048-pt FFT spectrum rings and per-band GR/level meters publish via relaxed/release-acquire atomics without any mutexes on the audio thread.
 - **UI & Host Lifecycle Safety**: `undoManager` is declared before `apvts`, async `FileChooser` callbacks capture `juce::Component::SafePointer`, all interactive OLED drags pair `beginChangeGesture()` / `endChangeGesture()` (with destructor cleanup), and `OutputSafetyGuard` protects downstream outputs against `NaN`/`Inf` or runaway peaks.

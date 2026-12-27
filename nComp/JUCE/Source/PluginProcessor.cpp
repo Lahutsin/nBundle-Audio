@@ -8,7 +8,7 @@
 
 namespace
 {
-static constexpr std::array<const char*, 35> kObservedParamIds = {
+static constexpr std::array<const char*, 45> kObservedParamIds = {
     NComp::params::link,
     NComp::params::input1,
     NComp::params::input2,
@@ -44,6 +44,9 @@ static constexpr std::array<const char*, 35> kObservedParamIds = {
     NComp::params::delta,
     NComp::params::softClip,
     NComp::params::meterMode,
+    NComp::params::kTube.mode, NComp::params::kTube.voice, NComp::params::kTube.headroom,
+    NComp::params::kTube.balance, NComp::params::kTube.inputIron, NComp::params::kTube.outputIron,
+    NComp::params::kTube.nfb, NComp::params::kTube.tran, NComp::params::kTube.tone, NComp::params::kTube.freq,
 };
 
 static constexpr std::array<std::pair<const char*, const char*>, 6> kLinkedPairs = {
@@ -67,7 +70,7 @@ static constexpr const char* kApvtsValueNodeType = "PARAM";
 static constexpr const char* kApvtsValueProperty = "value";
 static constexpr const char* kApvtsIdProperty = "id";
 
-static constexpr std::array<const char*, 38> kPresetParamIds = {
+static constexpr std::array<const char*, 48> kPresetParamIds = {
     NComp::params::input1,
     NComp::params::input2,
     NComp::params::output1,
@@ -104,6 +107,9 @@ static constexpr std::array<const char*, 38> kPresetParamIds = {
     NComp::params::delta,
     NComp::params::softClip,
     NComp::params::meterMode,
+    NComp::params::kTube.mode, NComp::params::kTube.voice, NComp::params::kTube.headroom,
+    NComp::params::kTube.balance, NComp::params::kTube.inputIron, NComp::params::kTube.outputIron,
+    NComp::params::kTube.nfb, NComp::params::kTube.tran, NComp::params::kTube.tone, NComp::params::kTube.freq,
     NComp::params::meterL,
     NComp::params::meterR,
 };
@@ -134,10 +140,11 @@ struct FactoryPresetSpec
     float range;
     float drive;
     float lookahead;
+    nbundle::tube::Settings tube {};
 };
 
-// 43 Hand-Crafted Curated Studio Factory Presets (including true M/S & 20dB Transparent Leveler)
-static constexpr std::array<FactoryPresetSpec, 43> kFactoryPresets = {{
+// New programs are appended so old DAW program numbers keep their meaning.
+static constexpr std::array<FactoryPresetSpec, 48> kFactoryPresets = {{
     // 01 MASTERING (7)
     { "01 Mastering", "Invisible 20dB Leveler",6, 0, 0, 0, 1, 0, 2,  0.0f, 0.0f,  0.0f, 0.0f, -34.0f, -34.0f,  6.0f,  6.0f, 45.0f, 45.0f, 750.0f, 750.0f, 100.0f, 100.0f, 100.0f,  0.0f,  0.0f, 22.0f, 36.0f,  0.0f, 2.5f },
     { "01 Mastering", "Transparent Glue",      0, 0, 0, 0, 0, 0, 2,  0.0f, 0.0f,  0.5f, 0.5f, -15.0f, -15.0f,  1.4f,  1.4f, 30.0f, 30.0f, 250.0f, 250.0f, 100.0f, 100.0f,  85.0f,  0.0f,  0.0f, 10.0f,  4.0f,  5.0f, 0.5f },
@@ -194,6 +201,16 @@ static constexpr std::array<FactoryPresetSpec, 43> kFactoryPresets = {{
     { "07 Sidechain", "Vocal-Keyed Bed Duck",  3, 0, 0, 1, 0, 0, 1,  0.0f, 0.0f,  0.0f, 0.0f, -26.0f, -26.0f,  3.5f,  3.5f, 15.0f, 15.0f, 280.0f, 280.0f, 100.0f, 100.0f, 140.0f,  0.5f,  1.0f, 10.0f,  6.0f, 10.0f, 0.3f },
     { "07 Creative",  "Heavy Transformer Color",5,0, 0, 0, 0, 1, 2,  2.5f, 2.5f, -1.5f,-1.5f,  -6.0f,  -6.0f,  1.2f,  1.2f, 40.0f, 40.0f, 300.0f, 300.0f,  85.0f, 100.0f,  60.0f, -0.5f,  0.0f, 12.0f, 36.0f, 90.0f, 0.0f },
     { "07 Creative",  "Parallel Energy Boost", 2, 0, 0, 0, 0, 0, 2,  3.5f, 3.5f,  0.2f, 0.2f, -26.0f, -26.0f, 10.0f, 10.0f,  2.0f,  2.0f,  75.0f,  75.0f,  30.0f,  80.0f, 110.0f,  1.0f,  1.0f,  3.0f, 36.0f, 60.0f, 0.0f },
+    { "08 Tube", "Vari-Mu Mix Bus", 4, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, -17, -17, 2, 2, 30, 30, 200, 200, 100, 100, 90, 0, 0, 9, 4, 28, 0.3f,
+      { nbundle::tube::colour, nbundle::tube::stock, 28, 3, -25, 30, 25 } },
+    { "08 Tube", "Vocal Velvet", 3, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, -21, -21, 3, 3, 12, 12, 165, 165, 100, 100, 100, 0, 0, 8, 8, 42, 0.5f,
+      { nbundle::tube::colour, nbundle::tube::vintage, 42, 2, -58, 22, 34 } },
+    { "08 Tube", "Line Amp", 5, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, -18, -18, 2, 2, 20, 20, 180, 180, 100, 100, 80, 0, 0, 6, 8, 45, 0,
+      { nbundle::tube::line, nbundle::tube::vintage, 45, -1, -38, 60, 55 } },
+    { "08 Tube", "Broadcast 6A Slam", 4, 0, 0, 0, 0, 0, 2, 1.5f, 1.5f, 0.5f, 0.5f, -21, -21, 4.5f, 4.5f, 18, 18, 240, 240, 100, 100, 85, 0, 0, 10, 14, 52, 0.2f,
+      { nbundle::tube::colour, nbundle::tube::vintage, 52, -2, -42, 62, 54, 1, 35, -1.8f, 340 } },
+    { "08 Tube", "MEQ Vocal Presence", 4, 0, 0, 0, 0, 0, 2, 0.5f, 0.5f, 1.2f, 1.2f, -20, -20, 3.0f, 3.0f, 22, 22, 260, 260, 100, 100, 95, 0, 0, 12, 12, 38, 0.3f,
+      { nbundle::tube::colour, nbundle::tube::vintage, 38, 1.5f, -65, 35, 40, 0, -45, 2.8f, 2400 } },
 }};
 
 static constexpr int kNumFactoryPresets = static_cast<int>(kFactoryPresets.size());
@@ -287,6 +304,7 @@ void applyPresetValues(int index, SetFloatFn&& setFloat, SetChoiceFn&& setChoice
     setFloat(NComp::params::range, p.range);
     setFloat(NComp::params::drive, p.drive);
     setFloat(NComp::params::lookahead, p.lookahead);
+    nbundle::tube::forEach(NComp::params::kTube, p.tube, false, setFloat);
 }
 
 bool isFlatPresetState(const juce::ValueTree& tree)
@@ -514,6 +532,7 @@ bool NCompAudioProcessor::loadPresetFromFile(const juce::File& file, juce::Strin
     applyPresetMetadata(presetState, PresetKind::user, 0, presetFile, false);
 
     suppressCallbacks.store(true);
+    nbundle::tube::migrate(presetState, NComp::params::kTube, false);
     apvts.replaceState(presetState);
     suppressCallbacks.store(false);
 
@@ -725,6 +744,7 @@ void NCompAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
 
             if (current.isValid())
             {
+                nbundle::tube::migrate(current, NComp::params::kTube, false);
                 apvts.replaceState(current);
                 restorePresetMetadata(current);
                 initialiseABSlotsFromCurrentState();
@@ -733,6 +753,7 @@ void NCompAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
         }
 
         // Legacy format compatibility: APVTS state was stored directly.
+        nbundle::tube::migrate(tree, NComp::params::kTube, false);
         apvts.replaceState(tree);
         restorePresetMetadata(tree);
         initialiseABSlotsFromCurrentState();

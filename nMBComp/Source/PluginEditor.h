@@ -8,6 +8,7 @@
 #include "PluginProcessor.h"
 #include "NBundleTheme.h"
 #include "NBundleLookAndFeel.h"
+#include "NBundleTubePanel.h"
 #include "NBundlePresetDisplay.h"
 #include "NBundlePresetBrowser.h"
 
@@ -98,6 +99,7 @@ private:
     bool selected { false };
     juce::String freqRangeText;
     float dynGainDb { 0.0f };
+    int tubeMode = 0;
     juce::Colour bandColour;
     juce::String bandAccentHex;
 
@@ -118,6 +120,7 @@ public:
 
     void paint(juce::Graphics&) override;
     void resized() override;
+    void selectBand(int bandIdx);
     void refreshVisualsNow() { timerCallback(); }
 
 private:
@@ -125,7 +128,6 @@ private:
     using ButtonAttachment = juce::AudioProcessorValueTreeState::ButtonAttachment;
 
     void timerCallback() override;
-    void selectBand(int bandIdx);
     void applyUiScale(int newScaleIndex, bool persist = true);
     void savePresetDialog();
     void updatePresetDisplay();
@@ -134,6 +136,7 @@ private:
 
     NMBCompAudioProcessor& processor;
     nbundle::LookAndFeel lookAndFeel;
+    nbundle::tube::Panel tubePanel;
     juce::TooltipWindow tooltipWindow { this, 500 };
     int scaleIndex { 1 }; // 0=75%, 1=100%, 2=125%, 3=150%
     int selectedBand { 0 };

@@ -20,6 +20,7 @@
 #include "Parameters.h"
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "NBundleDynamicsTest.h"
 
 namespace
 {
@@ -971,6 +972,12 @@ std::string buildReport()
 
 int main(int argc, char* argv[])
 {
+    if (argc == 3 && std::string(argv[1]) == "--render-legacy")
+    {
+        juce::ScopedJuceInitialiser_GUI init;
+        return nbundle::test::renderLegacy<NCompAudioProcessor>(argv[2], 1, 43);
+    }
+
     juce::ScopedJuceInitialiser_GUI juceInitialiser;
     juce::ScopedNoDenormals noDenormals;
 
@@ -978,11 +985,11 @@ int main(int argc, char* argv[])
     {
         NCompAudioProcessor processor;
         processor.prepareToPlay(48000.0, 512);
-        // Load Classic VCA Glue (index 4 if available, else 1)
+        // Show the valve stage, NFB open-loop drive, MEQ-A contour, and harmonic preview.
         int presetIdx = 1;
         for (int i = 1; i < processor.getNumPrograms(); ++i)
         {
-            if (processor.getProgramName(i).containsIgnoreCase("Classic VCA Glue"))
+            if (processor.getProgramName(i).containsIgnoreCase("Broadcast 6A Slam"))
             {
                 presetIdx = i;
                 break;
@@ -1033,5 +1040,28 @@ int main(int argc, char* argv[])
         output << report;
     }
 
-    return 0;
+    const bool tubeOk = nbundle::test::testTube<NCompAudioProcessor>(
+        NComp::params::kTube, nbundle::tube::colour,
+        [](NCompAudioProcessor& p)
+        {
+            p.setCurrentProgram(3); // Original Vari-Mu Silk
+            nbundle::dsp::setParamPlain(p.getState(), NComp::params::threshold1, -28);
+            nbundle::dsp::setParamPlain(p.getState(), NComp::params::ratio1, 4);
+            nbundle::dsp::setParamPlain(p.getState(), NComp::params::range, 18);
+        },
+        [](NCompAudioProcessor& p) { return p.getTransferReductionDb().load(); });
+
+    NCompAudioProcessor legacy;
+    auto tree = legacy.getState().copyState();
+    nbundle::tube::forEach(NComp::params::kTube, {}, false, [&](const char* id, float)
+    {
+        tree.removeChild(tree.getChildWithProperty("id", id), nullptr);
+    });
+    juce::MemoryOutputStream bytes;
+    tree.writeToStream(bytes);
+    legacy.setCurrentProgram(46);
+    legacy.setStateInformation(bytes.getData(), int(bytes.getDataSize()));
+    const bool legacyOk = nbundle::dsp::loadInt(legacy.getState(), NComp::params::kTube.mode) == 0;
+    std::cout << (legacyOk ? "[PASS]" : "[FAIL]") << " Pre-tube nComp project clears a loaded Line preset\n";
+    return tubeOk && legacyOk && report.find("[FAIL]") == std::string::npos ? 0 : 1;
 }

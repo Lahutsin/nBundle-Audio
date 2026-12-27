@@ -55,6 +55,7 @@ void Processor::bindParameters(juce::AudioProcessorValueTreeState& apvts) noexce
         pb.solo.bind(apvts, ids.solo, 0.0f);
         pb.bypass.bind(apvts, ids.bypass, 0.0f);
         pb.mode.bind(apvts, ids.mode, 0.0f);
+        pb.tube.bind(apvts, params::kTube[static_cast<size_t>(b)]);
     }
 
     paramsBound = true;
@@ -104,7 +105,7 @@ void Processor::reset() noexcept
     }
 
     for (auto& bs : bandState)
-        bs.reset();
+        bs.reset(sampleRate);
 
     kwInEnergy = 1.0e-6;
     kwWetEnergy = 1.0e-6;
@@ -169,7 +170,10 @@ double Processor::computeBandStaticGainDb(double levelDb,
                                           double rangeDb,
                                           double upThreshDb,
                                           double upAmountPct,
-                                          double ottPct) noexcept
+                                          double ottPct,
+                                          bool tubeMu,
+                                          double feedbackDb,
+                                          double tubeTran) noexcept
 {
     const double ottFrac = std::clamp(ottPct * 0.01, 0.0, 1.0);
     const double baseUpFrac = std::clamp(upAmountPct * 0.01, 0.0, 1.0);
@@ -187,8 +191,10 @@ double Processor::computeBandStaticGainDb(double levelDb,
     if (effRatio > 1.0001 && effRange > 0.0001)
     {
         const double slope = 1.0 - 1.0 / effRatio;
-        const double over = levelDb - effThresh;
-        if (effKnee <= 0.01)
+        const double over = levelDb + feedbackDb - effThresh;
+        if (tubeMu)
+            downGr = nbundle::tube::muReduction(over, effKnee, effRatio, tubeTran);
+        else if (effKnee <= 0.01)
         {
             if (over > 0.0)
                 downGr = over * slope;
@@ -347,6 +353,8 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
         double makeupLin, makeupDb;
         double bypassTarget, soloTarget;
         int mode;
+        bool tubeMu;
+        double tubeTran;
         double rmsCoeff;
     };
 
@@ -386,8 +394,31 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
         dst.mode = std::clamp(src.mode.loadInt(), 0, params::kBandModeCount - 1);
         dst.rmsCoeff = 1.0 - std::exp(-1.0 / (sampleRate * kBandRmsMs[static_cast<size_t>(b)] * 0.001));
 
-        for (int ch = 0; ch < 2; ++ch)
-            bandState[static_cast<size_t>(b)].laSmoother[static_cast<size_t>(ch)].setWindowSamples(laSmoothWin);
+        auto& st = bandState[static_cast<size_t>(b)];
+        const auto settings = src.tube.load();
+        dst.tubeMu = settings.mode == nbundle::tube::variMu;
+        dst.tubeTran = dst.tubeMu ? settings.tran : 0.0;
+        if (dst.tubeMu)
+        {
+            const double scaledAtkMs = std::clamp(atkMs * nbundle::tube::tranAttackScale(settings.tran), 0.03, 350.0);
+            dst.atkCoeff = 1.0 - std::exp(-1.0 / (sampleRate * scaledAtkMs * 0.001));
+        }
+        const double dynamics = settings.mode == nbundle::tube::line ? 0.0 : 1.0;
+        if (st.lastRouting < 0)
+        {
+            st.dynamicsMix.setCurrentAndTargetValue(dynamics);
+            if (settings.mode != nbundle::tube::off)
+                st.smoothBypass = dst.bypassTarget;
+        }
+        if (st.lastRouting != dst.mode)
+            st.tube.reset();
+        if (st.lastRouting != dst.mode || !dst.tubeMu)
+            for (auto& r : st.recovery) r.charge = 0;
+        st.lastRouting = dst.mode;
+        st.dynamicsMix.setTargetValue(dynamics);
+        st.tube.set(settings);
+        for (auto& smoother : st.laSmoother)
+            smoother.setWindowSamples(laSmoothWin);
     }
 
     const double fastPeakAtk = 1.0 - std::exp(-1.0 / (sampleRate * 0.00015)); // 0.15 ms
@@ -544,6 +575,20 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
             const double detSrcL = scBandL[static_cast<size_t>(b)];
             const double detSrcR = scBandR[static_cast<size_t>(b)];
 
+            const double dynamics = st.dynamicsMix.getNextValue();
+            const double colour = st.tube.advance();
+            auto processAudio = [&](double dry, double gain, int ch)
+            {
+                // Keep bypass outside the nonlinear stage. Only the selected
+                // L/R or M/S component enters the two transformer cores.
+                const double effLin = gain + st.smoothBypass * (1.0 - gain);
+                const double original = dry * effLin;
+                if (colour == 0.0)
+                    return original;
+                const double tube = st.tube.process(dry, gain, ch);
+                return original + colour * (1.0 - st.smoothBypass) * (tube - dry * gain);
+            };
+
             auto runDetector = [&](int chIdx, double xDet, double& outLevelDb) noexcept -> double
             {
                 // Peak-calibrated RMS (2*x^2 mean == A^2 for sine wave) + fast transient peak
@@ -554,12 +599,26 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
                 double& fp = st.fastPeak[static_cast<size_t>(chIdx)];
                 fp += (ax > fp ? fastPeakAtk : fastPeakRel) * (ax - fp);
 
-                const double envLin = std::max(rmsCal, fp);
+                const double pkBlend = pb.tubeMu
+                    ? std::clamp(0.55 - 0.50 * (pb.tubeTran * 0.01), 0.05, 1.0)
+                    : 1.0;
+                const double envLin = rmsCal + pkBlend * std::max(0.0, fp - rmsCal);
                 outLevelDb = nbundle::dsp::linToDb(envLin);
 
-                const double targetGainDb = computeBandStaticGainDb(
+                double& eg = st.envGainDb[static_cast<size_t>(chIdx)];
+                // Feed a fraction of the previous attenuation back to the
+                // internal detector only. An external key stays independent.
+                const double feedback = pb.tubeMu && !hasExtSc ? 0.40 * std::min(0.0, eg) : 0.0;
+                double targetGainDb = computeBandStaticGainDb(
                     outLevelDb, pb.thresh, pb.ratio, pb.knee, pb.range,
-                    pb.upThresh, pb.upAmount, ottPct);
+                    pb.upThresh, pb.upAmount, ottPct, pb.tubeMu, feedback, pb.tubeTran);
+                if (pb.tubeMu)
+                {
+                    const double down = std::max(0.0, -targetGainDb);
+                    const double tail = st.recovery[static_cast<size_t>(chIdx)].process(down, autoRelOn);
+                    const double limit = std::max(pb.range, ottPct * 0.24);
+                    targetGainDb += down - std::min(limit, tail);
+                }
 
                 // Program-dependent Auto-Release memory
                 const double instGr = std::max(0.0, -targetGainDb);
@@ -572,12 +631,11 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
                     relCoeff = pb.relFastCoeff + sustainFrac * (pb.relSlowCoeff - pb.relFastCoeff);
                 }
 
-                double& eg = st.envGainDb[static_cast<size_t>(chIdx)];
                 const double coeff = (targetGainDb < eg) ? pb.atkCoeff : relCoeff;
                 eg += coeff * (targetGainDb - eg);
 
                 // Lookahead raised-cosine smoothing (exact passthrough when lookSamples <= 2)
-                return st.laSmoother[static_cast<size_t>(chIdx)].process(eg);
+                return dynamics * st.laSmoother[static_cast<size_t>(chIdx)].process(eg);
             };
 
             double outBandL = audL;
@@ -601,12 +659,8 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
                 const double dynLin0 = nbundle::dsp::dbToLin(gDb0) * st.smoothMakeupLin;
                 const double dynLin1 = nbundle::dsp::dbToLin(gDb1) * st.smoothMakeupLin;
 
-                // Click-free band bypass crossfade (1.0 when bypassed)
-                const double effLin0 = dynLin0 + st.smoothBypass * (1.0 - dynLin0);
-                const double effLin1 = dynLin1 + st.smoothBypass * (1.0 - dynLin1);
-
-                outBandL = audL * effLin0;
-                outBandR = audR * effLin1;
+                outBandL = processAudio(audL, dynLin0, 0);
+                outBandR = isStereo ? processAudio(audR, dynLin1, 1) : outBandL;
 
                 visDynDb = (1.0 - st.smoothBypass) * 0.5 * (gDb0 + gDb1);
                 visLvlDb = std::max(lvl0, lvl1);
@@ -621,9 +675,7 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
                 double lvlM = -60.0;
                 const double gDbM = runDetector(0, detM, lvlM);
                 const double dynLinM = nbundle::dsp::dbToLin(gDbM) * st.smoothMakeupLin;
-                const double effLinM = dynLinM + st.smoothBypass * (1.0 - dynLinM);
-
-                const double outM = audM * effLinM;
+                const double outM = processAudio(audM, dynLinM, 0);
                 outBandL = outM + audS;
                 outBandR = outM - audS;
 
@@ -640,9 +692,7 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
                 double lvlS = -60.0;
                 const double gDbS = runDetector(1, detS, lvlS);
                 const double dynLinS = nbundle::dsp::dbToLin(gDbS) * st.smoothMakeupLin;
-                const double effLinS = dynLinS + st.smoothBypass * (1.0 - dynLinS);
-
-                const double outS = audS * effLinS;
+                const double outS = processAudio(audS, dynLinS, 1);
                 outBandL = audM + outS;
                 outBandR = audM - outS;
 

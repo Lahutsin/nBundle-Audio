@@ -394,7 +394,10 @@ public:
                                           double rangeDb,
                                           double upThreshDb,
                                           double upAmountPct,
-                                          double ottPct) noexcept;
+                                          double ottPct,
+                                          bool tubeMu = false,
+                                          double feedbackDb = 0.0,
+                                          double tubeTran = 0.0) noexcept;
 
 private:
     struct CachedBandParams
@@ -403,6 +406,7 @@ private:
         nbundle::dsp::CachedParam upThresh, upAmount;
         nbundle::dsp::CachedParam attack, release, makeup;
         nbundle::dsp::CachedParam solo, bypass, mode;
+        nbundle::tube::Controls tube;
     };
 
     struct BandDynState
@@ -414,13 +418,21 @@ private:
         std::array<double, 2> slowGrDb { 0.0, 0.0 };
         std::array<LookaheadGainSmoother, 2> laSmoother;
         std::array<DelayLine, 2> bandDelay;
+        nbundle::tube::Stage tube;
+        std::array<nbundle::tube::Recovery, 2> recovery;
+        juce::SmoothedValue<double> dynamicsMix;
+        int lastRouting = -1;
 
         double smoothBypass { 0.0 }; // 0 = active, 1 = bypassed
         double smoothSoloGain { 1.0 };
         double smoothMakeupLin { 1.0 };
 
-        void reset() noexcept
+        void reset(double sampleRate) noexcept
         {
+            tube.prepare(sampleRate);
+            for (auto& r : recovery) r.prepare(sampleRate);
+            dynamicsMix.reset(sampleRate, 0.015);
+            lastRouting = -1;
             rmsSq.fill(0.0);
             fastPeak.fill(0.0);
             envGainDb.fill(0.0);

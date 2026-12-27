@@ -45,7 +45,9 @@ public:
                                             double ratio,
                                             double kneeDb,
                                             double rangeDb,
-                                            int characterMode) noexcept;
+                                            int characterMode,
+                                            bool tubeMu = false,
+                                            double tubeTran = 0.0) noexcept;
 
 private:
     using SmoothedValue = juce::SmoothedValue<double, juce::ValueSmoothingTypes::Linear>;
@@ -242,6 +244,12 @@ private:
     public:
         SimpleComp();
         void setCharacterMode(int modeIndex);
+        void setTubeMu(bool enabled, double tranPct = 0.0) noexcept
+        {
+            if (!enabled) recovery.charge = 0;
+            tubeMu = enabled;
+            tubeTran = enabled ? tranPct : 0.0;
+        }
         int getCharacterMode() const noexcept { return characterMode; }
         void setSampleRate(double sr);
         void setAttack(double ms);
@@ -309,6 +317,9 @@ private:
         double optoMemoryAttackCoef { 0.0 };
         double optoMemoryReleaseCoef { 0.0 };
 
+        bool tubeMu = false;
+        double tubeTran = 0.0;
+        nbundle::tube::Recovery recovery;
         double envDb { 0.0 };
         double levelerEnvDb { 0.0 };
         double peakEnvDb { 0.0 };
@@ -395,6 +406,7 @@ private:
                           bool msMode,
                           bool softClipActive,
                           AnalogStage& saturator,
+                          nbundle::tube::Stage& tube,
                           SoftClipper& clipper,
                           int characterMode,
                           int osModeIndex);
@@ -496,6 +508,9 @@ private:
     SimpleComp comp1;
     SimpleComp comp2;
     AnalogStage analogStage;
+    nbundle::tube::Controls tubeParams;
+    nbundle::tube::Stage tubeStage;
+    SmoothedValue dynamicsMix;
     SoftClipper softClipper;
     MultiRateOversampler overSampler;
     DetectorEq detectorMonitorL;

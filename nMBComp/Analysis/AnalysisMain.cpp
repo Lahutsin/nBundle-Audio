@@ -14,6 +14,7 @@
 #include "NMBCompProcessor.h"
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "NBundleDynamicsTest.h"
 
 namespace
 {
@@ -107,7 +108,7 @@ int renderScreenshot(const juce::String& outPath)
 
     NMBCompAudioProcessor proc;
     proc.prepareToPlay(kSr, 512);
-    proc.setCurrentProgram(2); // OTT Punch 50% for rich dynamic multiband visual
+    proc.setCurrentProgram(16); // Vari-Mu Glue
 
     juce::AudioBuffer<float> buf(2, 512);
     juce::MidiBuffer midi;
@@ -134,7 +135,10 @@ int renderScreenshot(const juce::String& outPath)
 
     std::unique_ptr<juce::AudioProcessorEditor> editor(proc.createEditor());
     if (auto* e = dynamic_cast<NMBCompAudioProcessorEditor*>(editor.get()))
+    {
+        e->selectBand(1);
         e->refreshVisualsNow();
+    }
 
     const int w = editor->getWidth();
     const int h = editor->getHeight();
@@ -170,6 +174,12 @@ std::string fmt(double v, int prec = 4)
 
 int main(int argc, char* argv[])
 {
+    if (argc == 3 && std::string(argv[1]) == "--render-legacy")
+    {
+        juce::ScopedJuceInitialiser_GUI init;
+        return nbundle::test::renderLegacy<NMBCompAudioProcessor>(argv[2], 0, 16);
+    }
+
     for (int i = 1; i < argc; ++i)
     {
         if (std::string(argv[i]) == "--screenshot" && i + 1 < argc)
@@ -700,6 +710,54 @@ int main(int argc, char* argv[])
              + ", MIN_CPU=" + fmt(minCpuPct, 2) + "%, LIN_CPU=" + fmt(linCpuPct, 2) + "% (< 5%)");
     }
 
-    std::cout << "\nSummary: " << (10 - failures) << "/10 gates passed.\n";
+    const bool tubeOk = nbundle::test::testTube<NMBCompAudioProcessor>(
+        NMBComp::params::kTube[1], nbundle::tube::variMu,
+        [](NMBCompAudioProcessor& p)
+        {
+            p.initPreset();
+            nbundle::dsp::setParamPlain(p.getState(), NMBComp::params::kBandIds[1].thresh, -28);
+            nbundle::dsp::setParamPlain(p.getState(), NMBComp::params::kBandIds[1].ratio, 4);
+        },
+        [](NMBCompAudioProcessor& p) { return p.getDsp().getMeterSnapshot().maxGrDb; });
+    gate("Gate 11: Tube transfer, dynamics, state and automation", tubeOk);
+
+    {
+        NMBCompAudioProcessor p;
+        p.initPreset();
+        auto& state = p.getState();
+        const auto& band = NMBComp::params::kBandIds[1];
+        const auto& valve = NMBComp::params::kTube[1];
+        setParam(state, valve.mode, nbundle::tube::line);
+        setParam(state, valve.drive, 85);
+        setParam(state, band.mode, NMBComp::params::kSide);
+        const auto mid = nbundle::test::measure(p);
+        const auto side = nbundle::test::measure(p, 500, true);
+        setParam(state, band.bypass, 1);
+        const auto bypass = nbundle::test::measure(p, 500, true);
+        setParam(state, band.bypass, 0);
+        const auto sub = nbundle::test::measure(p, 40, true);
+        const bool ok = std::abs(mid.amplitude[0] - 0.4) < 1.e-5 && side.harmonicDb(3) > -55
+                     && std::abs(bypass.amplitude[0] - 0.4) < 1.e-5 && bypass.harmonicDb(3) < -100
+                     && std::abs(sub.amplitude[0] - 0.4) < 0.001;
+        gate("Gate 12: LMF tube Side routing, bypass and sub retention", ok,
+             "Mid=" + fmt(mid.amplitude[0], 6) + ", Side H3=" + fmt(side.harmonicDb(3), 2)
+             + " dBr, bypass H3=" + fmt(bypass.harmonicDb(3), 2) + " dBr, 40Hz=" + fmt(sub.amplitude[0], 6));
+
+        auto old = state.copyState();
+        for (const auto& ids : NMBComp::params::kTube)
+            nbundle::tube::forEach(ids, {}, true, [&](const char* id, float)
+            {
+                old.removeChild(old.getChildWithProperty("id", id), nullptr);
+            });
+        juce::MemoryBlock data;
+        juce::AudioProcessor::copyXmlToBinary(*old.createXml(), data);
+        p.setCurrentProgram(16);
+        p.setStateInformation(data.getData(), int(data.getSize()));
+        bool cleared = true;
+        for (const auto& ids : NMBComp::params::kTube)
+            cleared &= nbundle::dsp::loadInt(state, ids.mode) == 0;
+        gate("Gate 13: Pre-tube nMBComp project resets all tube stages", cleared);
+    }
+    std::cout << "\nSummary: " << (13 - failures) << "/13 gates passed.\n";
     return failures == 0 ? 0 : 1;
 }

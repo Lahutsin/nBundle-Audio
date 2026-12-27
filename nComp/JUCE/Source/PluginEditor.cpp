@@ -16,7 +16,7 @@ constexpr int kUserPresetItemBase = 2000;
 struct Layout
 {
     static constexpr int width = 1180;
-    static constexpr int height = 428;
+    static constexpr int height = 532;
 
     static constexpr int toolbarX = 10;
     static constexpr int toolbarY = 8;
@@ -531,6 +531,8 @@ void OledTransferDisplay::paintTransferCurve(juce::Graphics& g, juce::Rectangle<
     const double range  = getVal(NComp::params::range, 36.0);
     const int charIdx   = juce::roundToInt(getVal(NComp::params::character, 0.0));
 
+    const int stage = juce::roundToInt(getVal(NComp::params::kTube.mode, 0.0));
+    const double tubeTran = getVal(NComp::params::kTube.tran, 0.0);
     // Subtle grid (-48 to 0 dB)
     g.setColour(juce::Colours::white.withAlpha(0.06f));
     for (int step = 1; step <= 3; ++step)
@@ -559,7 +561,9 @@ void OledTransferDisplay::paintTransferCurve(juce::Graphics& g, juce::Rectangle<
     {
         const float normX = static_cast<float>(i) / static_cast<float>(numPts);
         const double inDb = -48.0 + normX * 48.0;
-        const double grDb = NComp::NCompProcessor::evaluateStaticReductionDb(inDb, thresh, ratio, knee, range, charIdx);
+        const double grDb = stage == nbundle::tube::line ? 0.0
+            : NComp::NCompProcessor::evaluateStaticReductionDb(inDb, thresh, ratio, knee, range, charIdx,
+                                                                stage == nbundle::tube::colour, tubeTran);
         const double outDb = juce::jlimit(-48.0, 0.0, inDb - grDb);
         const float normY = static_cast<float>((outDb + 48.0) / 48.0);
 
@@ -1043,6 +1047,8 @@ NCompAudioProcessorEditor::NCompAudioProcessorEditor(NCompAudioProcessor& p)
     addAndMakeVisible(inputLedMeter);
     addAndMakeVisible(outputLedMeter);
     addAndMakeVisible(oledDisplay);
+    addAndMakeVisible(tubePanel);
+    tubePanel.bind(processor.getState(), NComp::params::kTube);
 
     // Channel knobs
     addSlider(in1Slider, "Input", NComp::params::input1, "dB");
@@ -1487,6 +1493,7 @@ void NCompAudioProcessorEditor::paint(juce::Graphics& g)
 
 void NCompAudioProcessorEditor::resized()
 {
+    tubePanel.setBounds(10, 424, Layout::width - 20, 96);
     // 1. Top Toolbar Layout
     const int ty = Layout::toolbarY + (Layout::toolbarH - Layout::toolbarBtnH) / 2;
     const int bh = Layout::toolbarBtnH;

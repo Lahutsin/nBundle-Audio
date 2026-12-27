@@ -13,8 +13,8 @@ A suite of **33 studio audio plugins** for mixing, mastering, audio restoration,
 ### 1. Dynamics, Transients & Mastering
 | Plugin | Purpose | Key Features | UI |
 | :--- | :--- | :--- | :---: |
-| **[nComp](./nComp/)** | Compressor | 7 compression models, oversampled `SoftClip`, M/S detector linking, SC `HPF/LPF/Focus`, `AUTO REL`, parallel `Mix`, OLED transfer curve & GR meter | [Plugin.png](./nComp/docs/Plugin.png) |
-| **[nMBComp](./nMBComp/)** | Multiband Compressor / OTT | 4-band `TptSvf64` LR4 (`0 smp`) & 1025-tap `Linear-Phase` FIR (`512 smp`), downward + upward (`OTT` macro), per-band `ST/M/S`, `Solo`/`Bypass`, `Lookahead` PDC, `EXT SC`, BS.1770-4 `Auto-Gain`, interactive FFT OLED | [Plugin.png](./nMBComp/docs/Plugin.png) |
+| **[nComp](./nComp/)** | Compressor | 7 compression models + 9-tube/iron `Tube Stage` (`COLOR/LINE`, `NFB` B+ sag, `Tran` snap, passive `MEQ Tone/Freq`), oversampled `SoftClip`, M/S linking, SC `HPF/LPF/Focus`, `AUTO REL`, parallel `Mix`, OLED curve & harmonic meter | [Plugin.png](./nComp/docs/Plugin.png) |
+| **[nMBComp](./nMBComp/)** | Multiband Compressor / OTT | 4-band `TptSvf64` LR4 (`0 smp`) & 1025-tap `Linear-Phase` FIR (`512 smp`), downward + upward (`OTT` macro), per-band `Tube Stage` (`COLOR/LINE/VARI-MU`, `NFB` sag, `Tran`), `ST/M/S`, `Solo`/`Bypass`, `Lookahead` PDC, `EXT SC`, BS.1770-4 `Auto-Gain`, interactive FFT OLED | [Plugin.png](./nMBComp/docs/Plugin.png) |
 | **[nStrip](./nStrip/)** | Channel Strip | Gate (`Lookahead`, `Hysteresis`, `2:1/4:1`), unlinked `M/S` dynamics, per-band `ST/M/S` Dynamic EQ, `SC LISTEN`, preamp & saturation | [Plugin.png](./nStrip/docs/Plugin.png) |
 | **[nLimit](./nLimit/)** | True Peak Mastering Limiter | 5 algorithms, BS.1770-4 4x FIR True Peak + ISP catch, `Transient/Release Link`, Noise-Shaped Dither + Auto-Blanking, LUFS target presets, `Unity` & `Delta` | [Plugin.png](./nLimit/docs/Plugin.png) |
 | **[nClip](./nClip/)** | Mastering Clipper | ADAA1 `Hard`/`Soft`/`Tube`/`Cubic` + Multiband (`Solo`/`Bypass` & curve selector), `STRICT CEILING` ISP guard, `GAIN LINK`, `L/R \| M/S \| LINKED` | [Plugin.png](./nClip/docs/Plugin.png) |
@@ -71,6 +71,7 @@ All plugins share core header-only modules from [`./Common/`](./Common/):
 - `NBundleTheme.h` — **Obsidian & Champagne Gold** palette, `kCardTop` lighting, `drawOledFrame`, `drawGlowingPath`, UI & tabular monospace font helpers
 - `NBundleLookAndFeel.h` — tactile hardware-styled rotary knobs, full JUCE control overrides (`ComboBox`, `PopupMenu`, `ToggleButton`, `LinearSlider`, `ScrollBar`, `Tooltip`), lifetime-safe right-click numeric entry, persistent UI scaling, and IEC `MeterBridge` v2
 - `NBundleDsp.h` — exact symmetric 48-tap ITU-R BS.1770-4 `TruePeak4xFir`, exact bilinear `KWeightFilter`, `TptSvf64` & `LinkwitzRiley3Band`, `ThiranHalfSampleDelay`, `AdaaTanh`, `CachedParam`, `AsyncLatencyReporter`, and `OutputSafetyGuard`
+- `NBundleTube.h` / `NBundleTubePanel.h` — shared ADAA1 9-tube & dual-transformer stage (`COLOR / LINE / VARI-MU`, `VINTAGE / STOCK / MODERN`, open-loop `+5 dB` `NFB` with B+ sag, `Headroom`, `H2 / H3`, `Input / Output Iron`, `Tran` remote-cutoff shaper, passive `MEQ-A Tone / Freq`, and live `H2..H7` OLED analyzer)
 - `NBundlePresetDisplay.h` / `NBundlePresetBrowser.h` — unified factory and user XML preset browser with in-overlay rename and favourites
 - `clap-juce-extensions/` — optional **CLAP** format wrapper (auto-skipped if not initialized)
 
