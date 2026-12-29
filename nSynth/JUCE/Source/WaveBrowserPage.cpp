@@ -180,15 +180,17 @@ WaveBrowserPage::WaveBrowserPage (SynthEngine& e)
 {
     setOpaque (true);
     slots.onSelect = [this] (int) { repaint(); };
-    status.setText ("Pick a slot, then import one waveform cycle (.ws6, .wav, .aif) into it or export it as .ws6.",
+    status.setText ("Pick a slot to import a single cycle (.ws6/.wav), import a Serum/Vital 2048-smp multi-frame WAV wavetable, or FFT spectral-morph 8 frames.",
                     juce::dontSendNotification);
     status.setJustificationType (juce::Justification::topLeft);
     status.setColour (juce::Label::textColourId, kTextDim);
     status.setFont (juce::Font (juce::FontOptions (12.5f)));
     importButton.setTooltip ("Replace the selected slot with one cycle from a .ws6, .wav or .aif file");
+    importWtButton.setTooltip ("Import a Serum/Vital multi-frame WAV wavetable (2048 smp/frame) into up to 16 consecutive slots starting at the selected slot");
+    spectralMorphButton.setTooltip ("Generate an 8-frame FFT harmonic + phase spectral morph from the selected slot to slot+7 (for DDS1 Wave Scan)");
     exportButton.setTooltip ("Save the selected slot as a .ws6 file");
-    for (juce::Component* component : std::array<juce::Component*, 5> {
-             &slots, &importButton, &exportButton, &closeButton, &status })
+    for (juce::Component* component : std::array<juce::Component*, 7> {
+             &slots, &importButton, &importWtButton, &spectralMorphButton, &exportButton, &closeButton, &status })
         addAndMakeVisible (*component);
 
     importButton.onClick = [this]
@@ -210,6 +212,35 @@ WaveBrowserPage::WaveBrowserPage (SynthEngine& e)
             else
                 safeThis->status.setText ("Building mip tables off the audio thread...", juce::dontSendNotification);
         });
+    };
+    importWtButton.onClick = [this]
+    {
+        chooser = std::make_unique<juce::FileChooser> ("Import Multi-Frame WAV Wavetable (Serum/Vital 2048 smp)", juce::File(),
+                                                       "*.wav;*.aif;*.aiff");
+        juce::Component::SafePointer<WaveBrowserPage> safeThis (this);
+        chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                              [safeThis] (const juce::FileChooser& fc)
+        {
+            if (safeThis == nullptr) return;
+            const auto file = fc.getResult();
+            if (file == juce::File()) return;
+            juce::String error;
+            if (! safeThis->engine.requestMultiFrameWaveImport (safeThis->layer, safeThis->slots.getSelected(), file, 2048, 16, &error))
+                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Wavetable import failed", error);
+            else
+                safeThis->status.setText ("Importing multi-frame wavetable & building mip tables...", juce::dontSendNotification);
+        });
+    };
+    spectralMorphButton.onClick = [this]
+    {
+        const int startSlot = slots.getSelected();
+        const int endSlot = std::min (WaveBank::kNumAltWaves - 1, startSlot + 7);
+        const int numFrames = endSlot - startSlot + 1;
+        juce::String error;
+        if (! engine.requestSpectralMorph (layer, startSlot, numFrames, startSlot, endSlot, &error))
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Spectral morph failed", error);
+        else
+            status.setText ("Building " + juce::String (numFrames) + "-frame FFT spectral morph...", juce::dontSendNotification);
     };
     exportButton.onClick = [this]
     {
@@ -322,11 +353,16 @@ void WaveBrowserPage::resized()
     slots.setBounds (area.removeFromLeft (area.getWidth() * 3 / 5));
     area.removeFromLeft (24);
     preview = area.removeFromTop (kPreviewNameHeight + kPreviewGap + kPreviewPlotHeight);
-    area.removeFromTop (16);
-    auto buttons = area.removeFromTop (32);
-    importButton.setBounds (buttons.removeFromLeft (150));
-    buttons.removeFromLeft (8);
-    exportButton.setBounds (buttons.removeFromLeft (170));
-    area.removeFromTop (10);
+    area.removeFromTop (14);
+    auto row1 = area.removeFromTop (30);
+    importButton.setBounds (row1.removeFromLeft (145));
+    row1.removeFromLeft (8);
+    importWtButton.setBounds (row1.removeFromLeft (180));
+    area.removeFromTop (8);
+    auto row2 = area.removeFromTop (30);
+    spectralMorphButton.setBounds (row2.removeFromLeft (145));
+    row2.removeFromLeft (8);
+    exportButton.setBounds (row2.removeFromLeft (180));
+    area.removeFromTop (8);
     status.setBounds (area.removeFromTop (44));
 }

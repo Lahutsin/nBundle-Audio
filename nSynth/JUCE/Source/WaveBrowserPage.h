@@ -46,7 +46,8 @@ private:
     const nsynth::WaveBank* shownBank { nullptr };
     WaveSlotGrid slots;
     juce::Rectangle<int> preview;
-    juce::TextButton importButton { "IMPORT..." }, exportButton { "EXPORT .WS6..." }, closeButton { "CLOSE" };
+    juce::TextButton importButton { "IMPORT CYCLE..." }, importWtButton { "IMPORT WT (16 FR)..." },
+                     spectralMorphButton { "SPECTRAL MORPH" }, exportButton { "EXPORT .WS6..." }, closeButton { "CLOSE" };
     juce::Label status;
     std::unique_ptr<juce::FileChooser> chooser;
 };

@@ -300,6 +300,53 @@ int main(int argc,char** argv) {
     const float velHard=block.getSample(0,10);
     CHECK(velHard > velSoft * 8.0f); // 3x layer gain * 3.6x velocity
     p.clearPadLayers(0);
-    std::cout<<"Per-pad TPT SVF filter, ADAA1 punch drive, Round-Robin & Velocity Layers passed\n";
+
+    // 5) Pitch Envelope, Transient Shaper, 2D Acoustic Descriptors, 16-Step Sequencer & EXT3 Round-Trip
+    {
+        hiTone->analyse();
+        loTone->analyse();
+        CHECK(hiTone->brightness > loTone->brightness + 0.3f);
+
+        p.pads[0].pitchEnvSt.store(12.0f);
+        p.pads[0].transientAmt.store(80.0f);
+        p.pads[0].filterMode.store(1);
+        p.pads[0].filterCutoffHz.store(2400.0f);
+        p.pads[0].drivePct.store(35.0f);
+        p.setPadLayers(0, { { layerA, 0.0f, 0.5f }, { layerB, 0.5f, 1.0f } }, LayerMode::Velocity);
+        p.seqPattern[0][0].store(127);
+        p.seqPattern[0][4].store(100);
+        p.seqBpm.store(128.0f);
+
+        // Sequencer triggers audio on step 0 when seqPlaying is true
+        p.seqPlaying.store(true);
+        p.reset();
+        block.clear();
+        midi.clear();
+        p.processBlock(block, midi);
+        CHECK(block.getMagnitude(0, 0, 256) > 0.05f && p.seqCurrentStep.load() == 0);
+        p.seqPlaying.store(false);
+
+        // EXT3 State Round-Trip (preserves Pad FX + Velocity Layers + 16-Step Sequencer)
+        MemoryBlock extState;
+        p.getStateInformation(extState);
+        Processor p2;
+        p2.prepareToPlay(48000, 256);
+        CHECK(p2.restore(extState.getData(), int(extState.getSize())));
+        CHECK(p2.pads[0].filterMode.load() == 1);
+        CHECK(near(p2.pads[0].filterCutoffHz.load(), 2400.0f));
+        CHECK(near(p2.pads[0].pitchEnvSt.load(), 12.0f));
+        CHECK(near(p2.pads[0].transientAmt.load(), 80.0f));
+        CHECK(p2.seqPattern[0][0].load() == 127 && p2.seqPattern[0][4].load() == 100);
+        CHECK(near(p2.seqBpm.load(), 128.0f));
+        const auto ls2 = p2.getPadLayers(0);
+        CHECK(ls2.mode == LayerMode::Velocity && ls2.layers.size() == 2);
+
+        // MIDI export writes valid non-empty Standard MIDI File
+        const File tmpMid = File::getSpecialLocation(File::tempDirectory).getChildFile("ndrumix_test_seq.mid");
+        tmpMid.deleteFile();
+        CHECK(p2.exportSequencerMidi(tmpMid) && tmpMid.existsAsFile() && tmpMid.getSize() > 20);
+        tmpMid.deleteFile();
+    }
+    std::cout<<"Per-pad TPT SVF filter, ADAA1 punch drive, PitchEnv, Transient, 2D Map, Seq & EXT3 passed\n";
     return 0;
 }

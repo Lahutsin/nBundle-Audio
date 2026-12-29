@@ -59,7 +59,8 @@ EqOledDisplay::EqOledDisplay(NEQAudioProcessor& proc, std::function<int()> getEd
 {
     preSpectrumDb.fill(-90.0f);
     postSpectrumDb.fill(-90.0f);
-    setTooltip("Drag band nodes to adjust Frequency & Gain; scroll wheel for Q (Alt+scroll for Dynamic Range); double-click to reset; right-click to bypass");
+    collisionData.fill(0.0f);
+    setTooltip("Double-click empty plot to add up to 16 precision bands (20 total); drag nodes for Freq/Gain; wheel=Q (Alt+wheel=Dyn); right-click for shape/M-S/delete");
 }
 
 EqOledDisplay::~EqOledDisplay()
@@ -139,7 +140,99 @@ void EqOledDisplay::updateData(const NEQ::MeterSnapshot& meters)
         computeSpectrum(postRaw, postSpectrumDb);
     }
 
+    if (showHub)
+    {
+        cachedInstances = processor.getDsp().getActiveInstances();
+        processor.getDsp().computeCollisions(collisionData, hubCompareSlot);
+    }
+
     repaint();
+}
+
+double EqOledDisplay::computeExtraBandsMagDb(double freqHz, double sr) const noexcept
+{
+    double totalDb = 0.0;
+    const double fs = std::max(8000.0, sr);
+    const double w = 2.0 * juce::MathConstants<double>::pi * freqHz / fs;
+    const double cosW = std::cos(w);
+    const double sinW = std::sin(w);
+    const double cos2W = std::cos(2.0 * w);
+    const double sin2W = std::sin(2.0 * w);
+
+    for (int i = 0; i < NEQ::kExtraBandCount; ++i)
+    {
+        const auto eb = processor.getDsp().getExtraBand(i);
+        if (!eb.enabled)
+            continue;
+        if (eb.type == NEQ::ExtraBandType::AllPass)
+            continue;
+
+        const double fc = std::clamp(static_cast<double>(eb.freqHz), 20.0, fs * 0.45);
+        const double q  = std::clamp(static_cast<double>(eb.q), 0.2, 16.0);
+        const double g  = std::clamp(static_cast<double>(eb.gainDb), -18.0, 18.0);
+        if (eb.type == NEQ::ExtraBandType::Tilt)
+        {
+            const double oct = std::log2(std::max(10.0, freqHz) / fc);
+            totalDb += std::clamp(g * std::tanh(oct * 0.45), -18.0, 18.0);
+            continue;
+        }
+        if ((eb.type == NEQ::ExtraBandType::Bell || eb.type == NEQ::ExtraBandType::LowShelf || eb.type == NEQ::ExtraBandType::HighShelf)
+            && std::abs(g) < 0.02)
+            continue;
+
+        const double w0 = 2.0 * juce::MathConstants<double>::pi * fc / fs;
+        const double cw0 = std::cos(w0);
+        const double sw0 = std::sin(w0);
+        const double alpha = sw0 / (2.0 * q);
+        const double A = std::pow(10.0, g / 40.0);
+
+        double b0 = 1.0, b1 = 0.0, b2 = 0.0, a0 = 1.0, a1 = 0.0, a2 = 0.0;
+        switch (eb.type)
+        {
+            case NEQ::ExtraBandType::Bell:
+                b0 = 1.0 + alpha * A; b1 = -2.0 * cw0; b2 = 1.0 - alpha * A;
+                a0 = 1.0 + alpha / A; a1 = -2.0 * cw0; a2 = 1.0 - alpha / A;
+                break;
+            case NEQ::ExtraBandType::LowShelf:
+            {
+                const double sq = 2.0 * std::sqrt(A) * alpha;
+                b0 = A * ((A + 1.0) - (A - 1.0) * cw0 + sq);
+                b1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cw0);
+                b2 = A * ((A + 1.0) - (A - 1.0) * cw0 - sq);
+                a0 = (A + 1.0) + (A - 1.0) * cw0 + sq;
+                a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cw0);
+                a2 = (A + 1.0) + (A - 1.0) * cw0 - sq;
+                break;
+            }
+            case NEQ::ExtraBandType::HighShelf:
+            {
+                const double sq = 2.0 * std::sqrt(A) * alpha;
+                b0 = A * ((A + 1.0) + (A - 1.0) * cw0 + sq);
+                b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cw0);
+                b2 = A * ((A + 1.0) + (A - 1.0) * cw0 - sq);
+                a0 = (A + 1.0) - (A - 1.0) * cw0 + sq;
+                a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cw0);
+                a2 = (A + 1.0) - (A - 1.0) * cw0 - sq;
+                break;
+            }
+            case NEQ::ExtraBandType::Notch:
+                b0 = 1.0; b1 = -2.0 * cw0; b2 = 1.0;
+                a0 = 1.0 + alpha; a1 = -2.0 * cw0; a2 = 1.0 - alpha;
+                break;
+            case NEQ::ExtraBandType::BandPass:
+                b0 = alpha; b1 = 0.0; b2 = -alpha;
+                a0 = 1.0 + alpha; a1 = -2.0 * cw0; a2 = 1.0 - alpha;
+                break;
+            default: break;
+        }
+        const double numRe = (b0 + b1 * cosW + b2 * cos2W) / a0;
+        const double numIm = -(b1 * sinW + b2 * sin2W) / a0;
+        const double denRe = 1.0 + (a1 * cosW + a2 * cos2W) / a0;
+        const double denIm = -(a1 * sinW + a2 * sin2W) / a0;
+        const double mag2 = (numRe * numRe + numIm * numIm) / std::max(1.0e-18, denRe * denRe + denIm * denIm);
+        totalDb += 10.0 * std::log10(std::max(1.0e-12, mag2));
+    }
+    return totalDb;
 }
 
 void EqOledDisplay::paint(juce::Graphics& g)
@@ -233,6 +326,37 @@ void EqOledDisplay::paint(juce::Graphics& g)
         drawRta(postSpectrumDb, kGold.withAlpha(0.11f), kGold.withAlpha(0.28f));
     }
 
+    // Spectral Dynamics Active Frequency Band Glow
+    if (params.spectralDynDepthDb > 0.05f)
+    {
+        const float xLo = freqToX(params.spectralDynLowHz, plot);
+        const float xHi = freqToX(params.spectralDynHighHz, plot);
+        const float alpha = juce::jlimit(0.06f, 0.22f, (params.spectralDynDepthDb / 18.0f) * 0.20f);
+        g.setColour(nbundle::theme::kCyan.withAlpha(alpha));
+        g.fillRect(xLo, plot.getY(), std::max(2.0f, xHi - xLo), plot.getHeight());
+        g.setColour(nbundle::theme::kCyan.withAlpha(0.65f));
+        g.drawVerticalLine(juce::roundToInt(xLo), plot.getY(), plot.getBottom());
+        g.drawVerticalLine(juce::roundToInt(xHi), plot.getY(), plot.getBottom());
+    }
+
+    // Cross-Instance Collision Heatmap Curtains (from NEQ::InstanceHub)
+    if (showHub)
+    {
+        for (int b = 0; b < NEQ::kHubSpecBands; ++b)
+        {
+            const float coll = collisionData[static_cast<size_t>(b)];
+            if (coll < 0.08f) continue;
+            const float t0 = static_cast<float>(b) / static_cast<float>(NEQ::kHubSpecBands);
+            const float t1 = static_cast<float>(b + 1) / static_cast<float>(NEQ::kHubSpecBands);
+            const float f0 = 25.0f * std::pow(18000.0f / 25.0f, t0);
+            const float f1 = 25.0f * std::pow(18000.0f / 25.0f, t1);
+            const float x0 = freqToX(f0, plot);
+            const float x1 = freqToX(f1, plot);
+            g.setColour(nbundle::theme::kRedAlert.withAlpha(std::clamp(coll * 0.36f, 0.05f, 0.42f)));
+            g.fillRect(x0, plot.getY(), std::max(2.0f, x1 - x0), plot.getHeight());
+        }
+    }
+
     // Draw inactive path curve softly if unlinked or M/S
     const bool showDualCurves = params.midSideMode || !params.linkChannels;
     if (showDualCurves)
@@ -266,26 +390,27 @@ void EqOledDisplay::paint(juce::Graphics& g)
 
     for (int px = 0; px <= static_cast<int>(plot.getWidth()); px += 2)
     {
-        const float x = plot.getX() + static_cast<float>(px);
-        const double f = static_cast<double>(xToFreq(x, plot));
-        const double staticDb = NEQ::Processor::computePathMagnitudeDb(activePath, params.eqModel, f, fs, nullptr);
-        const double dynDb = NEQ::Processor::computePathMagnitudeDb(activePath, params.eqModel, f, fs, &activeDyn);
+        const double x = static_cast<double>(plot.getX() + static_cast<float>(px));
+        const double f = static_cast<double>(xToFreq(static_cast<float>(x), plot));
+        const double extraDb = computeExtraBandsMagDb(f, fs);
+        const double staticDb = NEQ::Processor::computePathMagnitudeDb(activePath, params.eqModel, f, fs, nullptr) + extraDb;
+        const double dynDb = NEQ::Processor::computePathMagnitudeDb(activePath, params.eqModel, f, fs, &activeDyn) + extraDb;
 
         const float yS = dbToY(static_cast<float>(staticDb), plot);
         const float yD = dbToY(static_cast<float>(dynDb), plot);
 
         if (px == 0)
         {
-            staticCurve.startNewSubPath(x, yS);
-            dynamicCurve.startNewSubPath(x, yD);
-            fillArea.startNewSubPath(x, zeroY);
-            fillArea.lineTo(x, yD);
+            staticCurve.startNewSubPath(static_cast<float>(x), yS);
+            dynamicCurve.startNewSubPath(static_cast<float>(x), yD);
+            fillArea.startNewSubPath(static_cast<float>(x), zeroY);
+            fillArea.lineTo(static_cast<float>(x), yD);
         }
         else
         {
-            staticCurve.lineTo(x, yS);
-            dynamicCurve.lineTo(x, yD);
-            fillArea.lineTo(x, yD);
+            staticCurve.lineTo(static_cast<float>(x), yS);
+            dynamicCurve.lineTo(static_cast<float>(x), yD);
+            fillArea.lineTo(static_cast<float>(x), yD);
         }
     }
 
@@ -341,6 +466,58 @@ void EqOledDisplay::paint(juce::Graphics& g)
                    juce::roundToInt(r * 2.0f), juce::roundToInt(r * 2.0f), juce::Justification::centred);
     }
 
+    // Extra Precision Bands (Bands 5..20) interactive nodes
+    for (int ebIdx = 0; ebIdx < NEQ::kExtraBandCount; ++ebIdx)
+    {
+        const auto eb = processor.getDsp().getExtraBand(ebIdx);
+        if (!eb.enabled)
+            continue;
+        const int globalIdx = NEQ::params::bandCount + ebIdx;
+        const float x = freqToX(eb.freqHz, plot);
+        const float y = dbToY(eb.gainDb, plot);
+        const auto col = nbundle::theme::kCyan;
+        const float r = (draggedBand == globalIdx) ? 7.5f : 6.0f;
+
+        g.setColour(col.withAlpha(0.24f));
+        g.fillEllipse(x - r - 2.5f, y - r - 2.5f, (r + 2.5f) * 2.0f, (r + 2.5f) * 2.0f);
+        g.setColour(kBgOled);
+        g.fillEllipse(x - r, y - r, r * 2.0f, r * 2.0f);
+        g.setColour(col);
+        g.drawEllipse(x - r, y - r, r * 2.0f, r * 2.0f, 1.8f);
+        g.setFont(juce::FontOptions(7.5f, juce::Font::bold));
+        g.drawText(juce::String(globalIdx + 1), juce::roundToInt(x - r), juce::roundToInt(y - r),
+                   juce::roundToInt(r * 2.0f), juce::roundToInt(r * 2.0f), juce::Justification::centred);
+    }
+
+    // Cross-Instance Hub Floating List (top-left inside plot when HUB active)
+    if (showHub)
+    {
+        const int rows = std::max(1, std::min(6, static_cast<int>(cachedInstances.size())));
+        auto hubBox = juce::Rectangle<float>(plot.getX() + 6.0f, plot.getY() + 6.0f, 198.0f, 22.0f + rows * 16.0f);
+        g.setColour(juce::Colour::fromRGBA(12, 15, 22, 232));
+        g.fillRoundedRectangle(hubBox, 5.0f);
+        g.setColour(nbundle::theme::kRedAlert.withAlpha(0.65f));
+        g.drawRoundedRectangle(hubBox, 5.0f, 1.0f);
+
+        g.setFont(nbundle::theme::makeUiFont(9.0f, true));
+        g.setColour(kGold);
+        g.drawText("INSTANCE HUB (" + juce::String(static_cast<int>(cachedInstances.size())) + " ACTIVE)",
+                   hubBox.toNearestInt().reduced(8, 4).removeFromTop(14), juce::Justification::centredLeft);
+
+        const int selfId = processor.getDsp().getInstanceSlotId();
+        for (int i = 0; i < std::min(6, static_cast<int>(cachedInstances.size())); ++i)
+        {
+            const auto& inst = cachedInstances[static_cast<size_t>(i)];
+            auto rowR = juce::Rectangle<int>(juce::roundToInt(hubBox.getX() + 8.0f),
+                                             juce::roundToInt(hubBox.getY() + 20.0f) + i * 16,
+                                             182, 14);
+            const bool isSelf = (inst.slotId == selfId);
+            g.setFont(nbundle::theme::makeMonoFont(9.0f, isSelf));
+            g.setColour(isSelf ? nbundle::theme::kGoldBright : (inst.slotId == hubCompareSlot ? nbundle::theme::kRedAlert : kTextPrimary));
+            g.drawFittedText((isSelf ? "* " : "  ") + inst.name + (isSelf ? " (THIS)" : ""), rowR, juce::Justification::centredLeft, 1);
+        }
+    }
+
     g.restoreState();
 
     // Top status strip inside OLED
@@ -359,7 +536,7 @@ void EqOledDisplay::paint(juce::Graphics& g)
         const juce::String agText = "AUTO " + juce::String(latestMeters.autoGainDb >= 0.0f ? "+" : "")
                                   + juce::String(latestMeters.autoGainDb, 1) + " dB";
         g.setColour(kGold);
-        g.drawText(agText, juce::roundToInt(bounds.getWidth() - 180), 4, 110, 14, juce::Justification::centredRight);
+        g.drawText(agText, juce::roundToInt(bounds.getWidth() - 370), 4, 110, 14, juce::Justification::centredRight);
     }
 
     // Active drag readout badge
@@ -384,6 +561,21 @@ void EqOledDisplay::paint(juce::Graphics& g)
         g.setColour(kBandColours[static_cast<size_t>(draggedBand)]);
         g.drawText(tip, tipRect.toNearestInt(), juce::Justification::centred);
     }
+    else if (draggedBand >= NEQ::params::bandCount)
+    {
+        const int ebIdx = draggedBand - NEQ::params::bandCount;
+        const auto eb = processor.getDsp().getExtraBand(ebIdx);
+        const juce::String fStr = eb.freqHz >= 1000.0f ? juce::String(eb.freqHz / 1000.0f, 2) + " kHz"
+                                                       : juce::String(juce::roundToInt(eb.freqHz)) + " Hz";
+        const juce::String tip = "B" + juce::String(draggedBand + 1) + "  " + fStr + "  "
+                               + (eb.gainDb >= 0.0f ? "+" : "") + juce::String(eb.gainDb, 1) + " dB  Q "
+                               + juce::String(eb.q, 2);
+        auto tipRect = juce::Rectangle<float>(bounds.getCentreX() - 130.0f, 4.0f, 260.0f, 16.0f);
+        g.setColour(juce::Colour::fromRGBA(18, 22, 28, 220));
+        g.fillRoundedRectangle(tipRect, 4.0f);
+        g.setColour(nbundle::theme::kCyan);
+        g.drawText(tip, tipRect.toNearestInt(), juce::Justification::centred);
+    }
 }
 
 int EqOledDisplay::hitTestBand(juce::Point<float> pos, juce::Rectangle<float> plot) const noexcept
@@ -404,7 +596,62 @@ int EqOledDisplay::hitTestBand(juce::Point<float> pos, juce::Rectangle<float> pl
             best = b;
         }
     }
+    for (int ebIdx = 0; ebIdx < NEQ::kExtraBandCount; ++ebIdx)
+    {
+        const auto eb = processor.getDsp().getExtraBand(ebIdx);
+        if (!eb.enabled) continue;
+        const juce::Point<float> pt(freqToX(eb.freqHz, plot), dbToY(eb.gainDb, plot));
+        const float d = pos.getDistanceFrom(pt);
+        if (d < bestDist)
+        {
+            bestDist = d;
+            best = NEQ::params::bandCount + ebIdx;
+        }
+    }
     return best;
+}
+
+void EqOledDisplay::showExtraBandMenu(int extraIdx)
+{
+    const auto cur = processor.getDsp().getExtraBand(extraIdx);
+    juce::PopupMenu menu;
+    static constexpr std::array<const char*, 7> kTypeNames { "Bell", "Low Shelf", "High Shelf", "Notch", "Band Pass", "All Pass", "Tilt" };
+    for (int t = 0; t < 7; ++t)
+        menu.addItem(t + 1, juce::String("Shape: ") + kTypeNames[static_cast<size_t>(t)], true, static_cast<int>(cur.type) == t);
+    menu.addSeparator();
+    static constexpr std::array<const char*, 3> kPlNames { "Stereo", "Mid Only", "Side Only" };
+    for (int pl = 0; pl < 3; ++pl)
+        menu.addItem(20 + pl, juce::String("Placement: ") + kPlNames[static_cast<size_t>(pl)], true, cur.placement == pl);
+    menu.addSeparator();
+    menu.addItem(90, "Delete Band");
+    menu.addItem(91, "Clear All Extra Bands");
+
+    juce::Component::SafePointer<EqOledDisplay> safeThis(this);
+    menu.showMenuAsync(juce::PopupMenu::Options(), [safeThis, extraIdx](int choice)
+    {
+        if (safeThis == nullptr || choice <= 0) return;
+        auto spec = safeThis->processor.getDsp().getExtraBand(extraIdx);
+        if (choice >= 1 && choice <= 7)
+        {
+            spec.type = static_cast<NEQ::ExtraBandType>(choice - 1);
+            safeThis->processor.getDsp().setExtraBand(extraIdx, spec);
+        }
+        else if (choice >= 20 && choice <= 22)
+        {
+            spec.placement = choice - 20;
+            safeThis->processor.getDsp().setExtraBand(extraIdx, spec);
+        }
+        else if (choice == 90)
+        {
+            spec.enabled = false;
+            safeThis->processor.getDsp().setExtraBand(extraIdx, spec);
+        }
+        else if (choice == 91)
+        {
+            safeThis->processor.getDsp().clearExtraBands();
+        }
+        safeThis->repaint();
+    });
 }
 
 void EqOledDisplay::setBandParam(int pathIdx, int bandIdx, float freqHz, float gainDb)
@@ -475,6 +722,19 @@ void EqOledDisplay::mouseDown(const juce::MouseEvent& e)
     if (hit < 0)
         return;
 
+    if (hit >= NEQ::params::bandCount)
+    {
+        const int ebIdx = hit - NEQ::params::bandCount;
+        if (e.mods.isRightButtonDown())
+        {
+            showExtraBandMenu(ebIdx);
+            return;
+        }
+        draggedBand = hit;
+        repaint();
+        return;
+    }
+
     if (e.mods.isRightButtonDown())
     {
         toggleBandEnable(getEditPath(), hit);
@@ -503,6 +763,16 @@ void EqOledDisplay::mouseDrag(const juce::MouseEvent& e)
     const auto plot = getPlotArea();
     const float freq = xToFreq(e.position.x, plot);
     const float gain = juce::jlimit(-15.0f, 15.0f, yToDb(e.position.y, plot));
+    if (draggedBand >= NEQ::params::bandCount)
+    {
+        const int ebIdx = draggedBand - NEQ::params::bandCount;
+        auto spec = processor.getDsp().getExtraBand(ebIdx);
+        spec.freqHz = juce::jlimit(20.0f, 22000.0f, freq);
+        spec.gainDb = gain;
+        processor.getDsp().setExtraBand(ebIdx, spec);
+        repaint();
+        return;
+    }
     setBandParam(getEditPath(), draggedBand, freq, gain);
     repaint();
 }
@@ -527,7 +797,7 @@ void EqOledDisplay::mouseDoubleClick(const juce::MouseEvent& e)
 {
     const auto plot = getPlotArea();
     const int hit = hitTestBand(e.position, plot);
-    if (hit >= 0)
+    if (hit >= 0 && hit < NEQ::params::bandCount)
     {
         auto& state = processor.getState();
         const auto ids = NEQ::params::idsForPath(getEditPath());
@@ -539,14 +809,53 @@ void EqOledDisplay::mouseDoubleClick(const juce::MouseEvent& e)
             gp->endChangeGesture();
         }
     }
+    else if (hit >= NEQ::params::bandCount)
+    {
+        // Double-click an extra band to delete it
+        const int ebIdx = hit - NEQ::params::bandCount;
+        auto spec = processor.getDsp().getExtraBand(ebIdx);
+        spec.enabled = false;
+        processor.getDsp().setExtraBand(ebIdx, spec);
+        repaint();
+    }
+    else if (plot.contains(e.position))
+    {
+        // Double-click empty plot area to create a new precision band (up to 20 total)
+        for (int i = 0; i < NEQ::kExtraBandCount; ++i)
+        {
+            if (!processor.getDsp().getExtraBand(i).enabled)
+            {
+                NEQ::ExtraBandSpec spec;
+                spec.enabled = true;
+                spec.type = NEQ::ExtraBandType::Bell;
+                spec.freqHz = juce::jlimit(20.0f, 22000.0f, xToFreq(e.position.x, plot));
+                spec.gainDb = juce::jlimit(-15.0f, 15.0f, yToDb(e.position.y, plot));
+                spec.q = 1.4f;
+                spec.placement = NEQ::params::placeStereo;
+                processor.getDsp().setExtraBand(i, spec);
+                repaint();
+                break;
+            }
+        }
+    }
 }
 
 void EqOledDisplay::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel)
 {
     const auto plot = getPlotArea();
     const int hit = hitTestBand(e.position, plot);
-    if (hit >= 0)
+    if (hit >= 0 && hit < NEQ::params::bandCount)
+    {
         adjustBandQOrDyn(getEditPath(), hit, wheel.deltaY * 4.0f, e.mods.isAltDown());
+    }
+    else if (hit >= NEQ::params::bandCount)
+    {
+        const int ebIdx = hit - NEQ::params::bandCount;
+        auto spec = processor.getDsp().getExtraBand(ebIdx);
+        spec.q = juce::jlimit(0.2f, 16.0f, spec.q * (1.0f + wheel.deltaY * 0.6f));
+        processor.getDsp().setExtraBand(ebIdx, spec);
+        repaint();
+    }
 }
 
 // ============================================================================
@@ -726,15 +1035,53 @@ NEQAudioProcessorEditor::NEQAudioProcessorEditor(NEQAudioProcessor& p)
              &phaseBtn, &linResBtn, &osBtn, &scaleBtn })
         addAndMakeVisible(*b);
 
-    // OLED Display & RTA Toggle & Meter
+    // OLED Display & Pro-Q 4 Toolbar (MATCH / HUB / SPEC / RTA) & Meter
     oledDisplay = std::make_unique<EqOledDisplay>(processor, [this] { return activeEditPath; });
     addAndMakeVisible(*oledDisplay);
+
+    matchBtn.getProperties().set("accent", kGold.toDisplayString(false));
+    matchBtn.setTooltip("Spectrum EQ Match: capture Reference & Source and solve EQ curve");
+    matchBtn.onClick = [this] { showEqMatchMenu(); };
+    addAndMakeVisible(matchBtn);
+
+    hubToggleBtn.setClickingTogglesState(true);
+    hubToggleBtn.getProperties().set("accent", nbundle::theme::kRedAlert.toDisplayString(false));
+    hubToggleBtn.setTooltip("Cross-Instance Hub: view active nEQ tracks & frequency collisions");
+    hubToggleBtn.onClick = [this] { oledDisplay->setShowHub(hubToggleBtn.getToggleState()); };
+    addAndMakeVisible(hubToggleBtn);
+
+    specToggleBtn.setClickingTogglesState(true);
+    specToggleBtn.getProperties().set("accent", nbundle::theme::kCyan.toDisplayString(false));
+    specToggleBtn.setTooltip("Toggle Spectral Dynamics (WOLA per-bin resonance suppressor) controls");
+    specToggleBtn.onClick = [this]
+    {
+        showSpecDrawer = specToggleBtn.getToggleState();
+        specDepthSlider.setVisible(showSpecDrawer);
+        specThreshSlider.setVisible(showSpecDrawer);
+        specLowHzSlider.setVisible(showSpecDrawer);
+        specHighHzSlider.setVisible(showSpecDrawer);
+        repaint();
+    };
+    addAndMakeVisible(specToggleBtn);
 
     rtaToggleBtn.setClickingTogglesState(true);
     rtaToggleBtn.setToggleState(true, juce::dontSendNotification);
     rtaToggleBtn.onClick = [this] { oledDisplay->setShowRta(rtaToggleBtn.getToggleState()); };
     addAndMakeVisible(rtaToggleBtn);
     addAndMakeVisible(ledMeter);
+
+    // Floating Spectral Dynamics drawer knobs (bound directly to APVTS)
+    const auto cyanHex = nbundle::theme::kCyan.toDisplayString(false);
+    configureRotary(specDepthSlider, cyanHex, false, 0.0);
+    configureRotary(specThreshSlider, cyanHex, false, -18.0);
+    configureRotary(specLowHzSlider, cyanHex, false, 250.0);
+    configureRotary(specHighHzSlider, cyanHex, false, 8000.0);
+    for (auto* s : { &specDepthSlider, &specThreshSlider, &specLowHzSlider, &specHighHzSlider })
+        addChildComponent(*s);
+    globalSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, NEQ::params::spectralDynDepth, specDepthSlider));
+    globalSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, NEQ::params::spectralDynThresh, specThreshSlider));
+    globalSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, NEQ::params::spectralDynLowHz, specLowHzSlider));
+    globalSliderAttachments.emplace_back(std::make_unique<SliderAttachment>(state, NEQ::params::spectralDynHighHz, specHighHzSlider));
 
     // Topology Buttons (6)
     for (int i = 0; i < NEQ::params::kEqModelCount; ++i)
@@ -1300,6 +1647,46 @@ void NEQAudioProcessorEditor::paint(juce::Graphics& g)
         const float dynDb = currentMeters.dynGainDb[static_cast<size_t>(activeEditPath)][static_cast<size_t>(b)];
         drawBandCard(g, bandCardRect(b), b, kBandNames[static_cast<size_t>(b)], kBandColours[static_cast<size_t>(b)], dynDb);
     }
+
+    // Floating Spectral Dynamics Drawer backdrop (rendered cleanly over bottom-right of OLED when SPEC is open)
+    if (showSpecDrawer)
+    {
+        const auto drawer = juce::Rectangle<float>(496.0f, 238.0f, 286.0f, 84.0f);
+        g.setColour(juce::Colour::fromRGBA(11, 14, 20, 238));
+        g.fillRoundedRectangle(drawer, 6.0f);
+        g.setColour(nbundle::theme::kCyan.withAlpha(0.75f));
+        g.drawRoundedRectangle(drawer, 6.0f, 1.2f);
+        g.setFont(nbundle::theme::makeUiFont(8.5f, true));
+        g.setColour(nbundle::theme::kCyan);
+        g.drawText("SPECTRAL DYNAMICS (WOLA)", 506, 241, 180, 12, juce::Justification::centredLeft);
+        drawKnobReadout(g, specDepthSlider,  "DEPTH",  fmtDb(specDepthSlider.getValue(), false));
+        drawKnobReadout(g, specThreshSlider, "THRESH", fmtDb(specThreshSlider.getValue(), false));
+        drawKnobReadout(g, specLowHzSlider,  "LOW",    fmtFreq(specLowHzSlider.getValue()));
+        drawKnobReadout(g, specHighHzSlider, "HIGH",   fmtFreq(specHighHzSlider.getValue()));
+    }
+}
+
+void NEQAudioProcessorEditor::showEqMatchMenu()
+{
+    juce::PopupMenu menu;
+    menu.addItem(1, "1. Capture Reference Spectrum (Live)");
+    menu.addItem(2, "2. Capture Source Spectrum (Live)");
+    menu.addSeparator();
+    const bool ready = processor.getDsp().hasMatchProfiles();
+    menu.addItem(3, "Apply EQ Match (100%)", ready);
+    menu.addItem(4, "Apply EQ Match (50%)", ready);
+
+    juce::Component::SafePointer<NEQAudioProcessorEditor> safeThis(this);
+    menu.showMenuAsync(juce::PopupMenu::Options(), [safeThis](int choice)
+    {
+        if (safeThis == nullptr || choice <= 0) return;
+        auto& dsp = safeThis->processor.getDsp();
+        if (choice == 1) dsp.captureMatchReferenceLive();
+        else if (choice == 2) dsp.captureMatchSourceLive();
+        else if (choice == 3) dsp.solveEqMatch(safeThis->processor.getState(), 100.0f);
+        else if (choice == 4) dsp.solveEqMatch(safeThis->processor.getState(), 50.0f);
+        safeThis->repaint();
+    });
 }
 
 void NEQAudioProcessorEditor::resized()
@@ -1331,8 +1718,17 @@ void NEQAudioProcessorEditor::resized()
     // Upper Deck: OLED Display (14..790), Right Control Deck (800..1050), Stereo Meter (1058..1106)
     if (oledDisplay != nullptr)
         oledDisplay->setBounds(14, 56, 776, 274);
-    rtaToggleBtn.setBounds(742, 62, 40, 18);
+    matchBtn.setBounds(584, 62, 50, 18);
+    hubToggleBtn.setBounds(638, 62, 42, 18);
+    specToggleBtn.setBounds(684, 62, 46, 18);
+    rtaToggleBtn.setBounds(734, 62, 44, 18);
     ledMeter.setBounds(1058, 56, 48, 274);
+
+    // Floating Spectral Dynamics Drawer Knobs
+    specDepthSlider.setBounds(510, 268, 42, 40);
+    specThreshSlider.setBounds(578, 268, 42, 40);
+    specLowHzSlider.setBounds(646, 268, 42, 40);
+    specHighHzSlider.setBounds(714, 268, 42, 40);
 
     // Topology 2x3 buttons inside Right Deck
     for (int i = 0; i < NEQ::params::kEqModelCount; ++i)

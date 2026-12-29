@@ -27,7 +27,7 @@ CardLayout layoutFor (FxModule module)
                                      pid::eqLowQ, pid::eqMidQ, pid::eqHighQ }, 44 };
         case FxModule::compressor:
             return { pid::compOn, 4, { pid::compThreshold, pid::compRatio, pid::compAttack, pid::compRelease,
-                                       pid::compMakeup, pid::compKey, pid::compMix, nullptr }, 22 };
+                                       pid::compMakeup, pid::compKey, pid::compMix, pid::compMode }, 22 };
         case FxModule::chorus:
             return { nullptr, 4, { pid::chorus, pid::chorusRate, pid::chorusDepth, pid::chorusDelay,
                                    pid::chorusFeedback, pid::chorusWidth, pid::chorusMix, nullptr }, 0 };

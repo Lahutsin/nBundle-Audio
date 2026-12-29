@@ -1,4 +1,5 @@
 #include "PluginEditor.h"
+#include "NamPresets.h"
 #include <cmath>
 
 namespace
@@ -52,13 +53,15 @@ void NAmpOledDisplay::updateData(const NAmp::MeterSnapshot& meters)
 
     processor.getDsp().computeCombinedResponseCurve(cp, toneCurveDb, totalCurveDb);
     processor.getDsp().getLiveSpectrumDb(liveSpecDb);
+    if (showTuner)
+        latestTuner = processor.getDsp().getTunerReading();
     repaint();
 }
 
 bool NAmpOledDisplay::isSupportedAudioFile(const juce::String& path)
 {
     const auto ext = juce::File(path).getFileExtension().toLowerCase();
-    return ext == ".wav" || ext == ".aiff" || ext == ".aif" || ext == ".flac";
+    return ext == ".wav" || ext == ".aiff" || ext == ".aif" || ext == ".flac" || ext == ".nam";
 }
 
 bool NAmpOledDisplay::isInterestedInFileDrag(const juce::StringArray& files)
@@ -89,12 +92,13 @@ void NAmpOledDisplay::filesDropped(const juce::StringArray& files, int, int)
     {
         if (isSupportedAudioFile(path))
         {
+            juce::File f(path);
             juce::String err;
-            if (processor.loadCustomIr(juce::File(path), err, targetSlotB))
-            {
-                if (onIrDropped)
-                    onIrDropped();
-            }
+            const bool loaded = f.getFileExtension().equalsIgnoreCase(".nam")
+                ? processor.loadNamFile(f, err)
+                : processor.loadCustomIr(f, err, targetSlotB);
+            if (loaded && onIrDropped)
+                onIrDropped();
             break;
         }
     }
@@ -264,9 +268,12 @@ void NAmpOledDisplay::paint(juce::Graphics& g)
         g.drawFittedText(text, r.toNearestInt().reduced(4, 0), juce::Justification::centred, 1);
     };
 
-    const juce::String ampBadge = juce::String(NAmp::params::kAmpModelNames[static_cast<size_t>(ampModel)]).toUpperCase()
-                                + "  [" + juce::String(NAmp::params::kOsNames[static_cast<size_t>(osIdx)]) + "]";
-    drawPill(12.0f, 8.0f, 198.0f, 20.0f, ampBadge, kGold, true);
+    const bool namOn = processor.getDsp().isNamActive();
+    const juce::String ampBadge = namOn
+        ? ("NAM: " + processor.getDsp().getNamModelName())
+        : (juce::String(NAmp::params::kAmpModelNames[static_cast<size_t>(ampModel)]).toUpperCase()
+           + "  [" + juce::String(NAmp::params::kOsNames[static_cast<size_t>(osIdx)]) + "]");
+    drawPill(12.0f, 8.0f, 198.0f, 20.0f, ampBadge, namOn ? kCyan : kGold, true);
 
     // Gate Open/Closed LED Pill
     {
@@ -475,8 +482,63 @@ void NAmpOledDisplay::paint(juce::Graphics& g)
         g.fillRoundedRectangle(bounds.reduced(2.0f), 6.0f);
         g.setFont(makeUiFont(14.0f, true));
         g.setColour(kCyan.brighter(0.2f));
-        g.drawText("DROP WAV / AIFF CABINET IR (HOLD SHIFT FOR CAB B)",
+        g.drawText("DROP .NAM PROFILE OR WAV CABINET IR (SHIFT FOR CAB B)",
                    bounds.toNearestInt(), juce::Justification::centred);
+    }
+
+    // Chromatic Tuner Overlay inside OLED when TUNER is toggled ON
+    if (showTuner)
+    {
+        const auto tBox = plot.reduced(120.0f, 10.0f);
+        g.setColour(juce::Colour::fromRGBA(10, 13, 19, 240));
+        g.fillRoundedRectangle(tBox, 7.0f);
+        g.setColour(kCyan.withAlpha(0.8f));
+        g.drawRoundedRectangle(tBox, 7.0f, 1.3f);
+
+        static constexpr std::array<const char*, 12> kNotes { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
+        juce::String noteStr = "--";
+        juce::String hzStr = "PLAY A NOTE";
+        juce::String ctStr = "0.0 ct";
+        float cents = 0.0f;
+        bool inTune = false;
+        if (latestTuner.locked && latestTuner.detectedHz > 20.0f)
+        {
+            const int pc = ((latestTuner.midiNote % 12) + 12) % 12;
+            const int oct = (latestTuner.midiNote / 12) - 1;
+            noteStr = juce::String(kNotes[static_cast<size_t>(pc)]) + juce::String(oct);
+            hzStr = juce::String(latestTuner.detectedHz, 2) + " Hz";
+            cents = std::clamp(latestTuner.centsError, -50.0f, 50.0f);
+            ctStr = (cents >= 0.0f ? "+" : "") + juce::String(cents, 1) + " ct";
+            inTune = std::abs(cents) < 3.5f;
+        }
+
+        g.setFont(makeUiFont(9.5f, true));
+        g.setColour(kCyan);
+        g.drawText("CHROMATIC DI TUNER", tBox.toNearestInt().reduced(10, 6).removeFromTop(14), juce::Justification::centred);
+
+        g.setFont(makeUiFont(36.0f, true));
+        g.setColour(inTune ? kEmerald : (latestTuner.locked ? kGold : kTextMuted));
+        g.drawText(noteStr, tBox.toNearestInt().withY(juce::roundToInt(tBox.getY() + 20.0f)).withHeight(42), juce::Justification::centred);
+
+        g.setFont(makeMonoFont(10.5f, true));
+        g.setColour(kTextMain);
+        g.drawText(hzStr + "   |   " + ctStr,
+                   tBox.toNearestInt().withY(juce::roundToInt(tBox.getY() + 64.0f)).withHeight(16), juce::Justification::centred);
+
+        // Strobe/needle cents bar (-50..+50 ct)
+        const auto bar = juce::Rectangle<float>(tBox.getX() + 28.0f, tBox.getBottom() - 28.0f, tBox.getWidth() - 56.0f, 12.0f);
+        g.setColour(kSurfaceWell);
+        g.fillRoundedRectangle(bar, 4.0f);
+        g.setColour(kCardBorder);
+        g.drawRoundedRectangle(bar, 4.0f, 1.0f);
+        g.setColour(kEmerald.withAlpha(0.65f));
+        g.drawVerticalLine(juce::roundToInt(bar.getCentreX()), bar.getY() - 3.0f, bar.getBottom() + 3.0f);
+        if (latestTuner.locked)
+        {
+            const float nx = bar.getCentreX() + (cents / 50.0f) * (bar.getWidth() * 0.48f);
+            g.setColour(inTune ? kEmerald : (std::abs(cents) < 12.0f ? kGold : kCoral));
+            g.fillRoundedRectangle(nx - 4.0f, bar.getY() + 1.0f, 8.0f, bar.getHeight() - 2.0f, 2.5f);
+        }
     }
 }
 
@@ -553,6 +615,60 @@ NAmpAudioProcessorEditor::NAmpAudioProcessorEditor(NAmpAudioProcessor& p)
     redoBtn.onClick = [this] { processor.getUndoManager().redo(); refreshControlStates(); };
     addAndMakeVisible(redoBtn);
 
+    namBtn.getProperties().set("accent", "42b8d4");
+    namBtn.setTooltip("Load Neural Amp Modeler (.nam WaveNet/LSTM) file, or right-click to clear");
+    namBtn.onClick = [this]
+    {
+        juce::PopupMenu m;
+        m.addSectionHeader("BUILT-IN NEURAL AMP MODELS (.nam)");
+        const juce::String curPath = processor.getLoadedNamPath();
+        for (int i = 0; i < NAmp::nam_presets::kBuiltInNamCount; ++i)
+        {
+            const auto& sp = NAmp::nam_presets::kBuiltInNamSpecs[static_cast<size_t>(i)];
+            const bool isTicked = processor.getDsp().isNamActive() && curPath == ("builtin:" + juce::String(i));
+            m.addItem(100 + i, juce::String(sp.name) + "  [" + sp.category + "]", true, isTicked);
+        }
+        m.addSeparator();
+        m.addItem(1, "Load Custom .nam File...");
+        m.addItem(2, "Clear .nam (Return to Built-In Tube DSP)", processor.getDsp().isNamActive());
+
+        juce::Component::SafePointer<NAmpAudioProcessorEditor> safeThis(this);
+        m.showMenuAsync(juce::PopupMenu::Options(), [safeThis](int c)
+        {
+            if (safeThis == nullptr || c <= 0) return;
+            if (c >= 100 && c < 100 + NAmp::nam_presets::kBuiltInNamCount)
+            {
+                juce::String err;
+                safeThis->processor.loadBuiltInNamPreset(c - 100, err);
+                safeThis->refreshControlStates();
+            }
+            else if (c == 1)
+                safeThis->loadNamDialog();
+            else if (c == 2)
+            {
+                safeThis->processor.clearNamModel();
+                safeThis->refreshControlStates();
+            }
+        });
+    };
+    addAndMakeVisible(namBtn);
+
+    tunerBtn.setClickingTogglesState(true);
+    tunerBtn.getProperties().set("accent", "42c288");
+    tunerBtn.setTooltip("Toggle built-in Chromatic Guitar/Bass DI Tuner");
+    tunerBtn.onClick = [this]
+    {
+        if (oledDisplay)
+            oledDisplay->setShowTuner(tunerBtn.getToggleState());
+    };
+    addAndMakeVisible(tunerBtn);
+
+    pedalsBtn.setClickingTogglesState(true);
+    pedalsBtn.getProperties().set("accent", "c78cff");
+    pedalsBtn.setTooltip("Switch between Amp/Cab Rack and Pre/Post Pedalboard (Comp, OD, Chorus, Delay)");
+    pedalsBtn.onClick = [this] { setPedalboardMode(pedalsBtn.getToggleState()); };
+    addAndMakeVisible(pedalsBtn);
+
     osBtn.getProperties().set("accent", "42b8d4");
     osBtn.setTooltip("Switch Oversampling quality (2x HQ / 4x HQ) with automatic host PDC");
     osBtn.onClick = [this]
@@ -618,6 +734,7 @@ NAmpAudioProcessorEditor::NAmpAudioProcessorEditor(NAmpAudioProcessor& p)
         btn.setTooltip(NAmp::params::kAmpModelNames[static_cast<size_t>(i)]);
         btn.onClick = [this, i]
         {
+            processor.clearNamModel();
             nbundle::dsp::setParamPlain(processor.getState(), NAmp::params::kAmpModel, static_cast<float>(i));
             refreshControlStates();
         };
@@ -707,6 +824,35 @@ NAmpAudioProcessorEditor::NAmpAudioProcessorEditor(NAmpAudioProcessor& p)
     cabAirAtt   = std::make_unique<SliderAttachment>(apvts, NAmp::params::kCabAir, cabAirSlider);
     roomMixAtt  = std::make_unique<SliderAttachment>(apvts, NAmp::params::kRoomMix, roomMixSlider);
     outputAtt   = std::make_unique<SliderAttachment>(apvts, NAmp::params::kOutput, outputSlider);
+
+    // Pedalboard View Controls (hidden until PEDALS tab is active)
+    auto initPedalKnob = [this](juce::Slider& s, const juce::String& accent, double defVal, const juce::String& tip)
+    {
+        nbundle::configureRotary(s, accent, false, defVal);
+        s.setTooltip(tip);
+        addChildComponent(s);
+    };
+    compOnBtn.getProperties().set("accent", "eab354");
+    addChildComponent(compOnBtn);
+    compOnAtt = std::make_unique<ButtonAttachment>(apvts, NAmp::params::kCompOn, compOnBtn);
+    initPedalKnob(compAmtSlider, "eab354", 45.0, "Pre-Amp Optical/Studio Compressor Sustain");
+    compAmtAtt = std::make_unique<SliderAttachment>(apvts, NAmp::params::kCompAmt, compAmtSlider);
+
+    chorusOnBtn.getProperties().set("accent", "4ea8e8");
+    addChildComponent(chorusOnBtn);
+    chorusOnAtt = std::make_unique<ButtonAttachment>(apvts, NAmp::params::kChorusOn, chorusOnBtn);
+    initPedalKnob(chorusMixSlider, "4ea8e8", 35.0, "Post-Cab Stereo Analog Chorus Depth/Mix");
+    chorusMixAtt = std::make_unique<SliderAttachment>(apvts, NAmp::params::kChorusMix, chorusMixSlider);
+
+    delayOnBtn.getProperties().set("accent", "c78cff");
+    addChildComponent(delayOnBtn);
+    delayOnAtt = std::make_unique<ButtonAttachment>(apvts, NAmp::params::kDelayOn, delayOnBtn);
+    initPedalKnob(delayMsSlider,  "c78cff", 340.0, "Post-Cab Stereo Tape Ping-Pong Delay Time (ms)");
+    initPedalKnob(delayFbSlider,  "c78cff",  38.0, "Delay Feedback Repeats");
+    initPedalKnob(delayMixSlider, "c78cff",  28.0, "Delay Wet Mix");
+    delayMsAtt  = std::make_unique<SliderAttachment>(apvts, NAmp::params::kDelayMs,  delayMsSlider);
+    delayFbAtt  = std::make_unique<SliderAttachment>(apvts, NAmp::params::kDelayFb,  delayFbSlider);
+    delayMixAtt = std::make_unique<SliderAttachment>(apvts, NAmp::params::kDelayMix, delayMixSlider);
 
     // Unified PresetBrowser Overlay
     nbundle::PresetBrowser::Adapter adapter;
@@ -910,6 +1056,43 @@ void NAmpAudioProcessorEditor::loadCustomIrDialog(bool slotB)
                              });
 }
 
+void NAmpAudioProcessorEditor::loadNamDialog()
+{
+    const auto startDir = juce::File::getSpecialLocation(juce::File::userHomeDirectory);
+    fileChooser = std::make_unique<juce::FileChooser>("Load Neural Amp Modeler (.nam)", startDir, "*.nam");
+    juce::Component::SafePointer<NAmpAudioProcessorEditor> safeThis(this);
+    fileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                             [safeThis](const juce::FileChooser& fc)
+                             {
+                                 if (safeThis == nullptr) return;
+                                 const auto file = fc.getResult();
+                                 if (!file.existsAsFile()) return;
+                                 juce::String err;
+                                 if (safeThis->processor.loadNamFile(file, err))
+                                     safeThis->refreshControlStates();
+                             });
+}
+
+void NAmpAudioProcessorEditor::setPedalboardMode(bool showPedals)
+{
+    showPedalboard = showPedals;
+    const bool showAmp = !showPedalboard;
+
+    for (auto& b : ampModelBtns) b.setVisible(showAmp);
+    for (juce::Component* c : std::initializer_list<juce::Component*>{
+             &brightBtn, &gainSlider, &bassSlider, &midSlider, &trebleSlider, &presenceSlider, &depthSlider, &masterSlider,
+             &cabABox, &loadCabABtn, &cabBBox, &loadCabBBtn, &cabBPhaseBtn,
+             &cabBlendSlider, &cabAHpfSlider, &cabALpfSlider, &cabBHpfSlider, &cabBLpfSlider, &cabAirSlider, &roomMixSlider, &outputSlider })
+        c->setVisible(showAmp);
+
+    for (juce::Component* c : std::initializer_list<juce::Component*>{
+             &compOnBtn, &compAmtSlider, &chorusOnBtn, &chorusMixSlider,
+             &delayOnBtn, &delayMsSlider, &delayFbSlider, &delayMixSlider })
+        c->setVisible(showPedalboard);
+
+    repaint();
+}
+
 void NAmpAudioProcessorEditor::updatePresetDisplay()
 {
     const bool isUser = currentUserPresetPath.isNotEmpty();
@@ -962,6 +1145,10 @@ void NAmpAudioProcessorEditor::refreshControlStates()
     const bool custB = processor.getDsp().isCustomIrActive(true);
     loadCabABtn.setToggleState(custA, juce::dontSendNotification);
     loadCabBBtn.setToggleState(custB, juce::dontSendNotification);
+
+    const bool namActive = processor.getDsp().isNamActive();
+    namBtn.setToggleState(namActive, juce::dontSendNotification);
+    namBtn.setButtonText(namActive ? "NAM ON" : "NAM");
 
     const bool isB = processor.isSlotBActive();
     slotABtn.setToggleState(!isB, juce::dontSendNotification);
@@ -1026,12 +1213,15 @@ void NAmpAudioProcessorEditor::resized()
     copyABBtn.setBounds(666, 10, 22, 26);
     slotBBtn.setBounds(690, 10, 26, 26);
 
-    undoBtn.setBounds(730, 10, 46, 26);
-    redoBtn.setBounds(780, 10, 46, 26);
+    undoBtn.setBounds(710, 10, 40, 26);
+    redoBtn.setBounds(754, 10, 40, 26);
 
-    osBtn.setBounds(842, 10, 76, 26);
-    cabOnBtn.setBounds(926, 10, 86, 26);
-    scaleBtn.setBounds(1042, 10, 66, 26);
+    namBtn.setBounds(800, 10, 52, 26);
+    tunerBtn.setBounds(856, 10, 50, 26);
+    pedalsBtn.setBounds(910, 10, 54, 26);
+    osBtn.setBounds(968, 10, 48, 26);
+    cabOnBtn.setBounds(1020, 10, 44, 26);
+    scaleBtn.setBounds(1068, 10, 44, 26);
 
     // Upper OLED & Right-Hand Master MeterBridge
     if (oledDisplay)
@@ -1090,6 +1280,18 @@ void NAmpAudioProcessorEditor::resized()
     placeKnob(roomMixSlider,  896, 526, 48);
     placeKnob(outputSlider,   980, 526, 50);
 
+    // Pedalboard View Layout (occupies x=260..1024, y=278..608 when PEDALS active)
+    compOnBtn.setBounds(300, 316, 150, 28);
+    placeKnob(compAmtSlider, 375, 440, 76);
+
+    chorusOnBtn.setBounds(540, 316, 160, 28);
+    placeKnob(chorusMixSlider, 620, 440, 76);
+
+    delayOnBtn.setBounds(780, 316, 200, 28);
+    placeKnob(delayMsSlider,  810, 434, 62);
+    placeKnob(delayFbSlider,  950, 434, 62);
+    placeKnob(delayMixSlider, 880, 536, 62);
+
     if (presetBrowser)
         presetBrowser->setBounds(0, 0, kBaseW, kBaseH);
 }
@@ -1107,10 +1309,19 @@ void NAmpAudioProcessorEditor::paint(juce::Graphics& g)
 
     drawBrandBadge(g, { 14, 3, 152, 40 }, "nAmp", "TUBE AMP & CABINET");
 
-    // 3 Studio Rack Cards
+    // 3 Studio Rack Cards (Amp/Cab view OR Pedalboard view)
     nbundle::drawCard(g, { 12,  278, 238, 330 }, "PRE-FX (GATE + OVERDRIVE)", kEmerald);
-    nbundle::drawCard(g, { 260, 278, 412, 330 }, "AMP HEAD",                  kGold);
-    nbundle::drawCard(g, { 682, 278, 342, 330 }, "DUAL CABINET IR MIXER",     kSky);
+    if (showPedalboard)
+    {
+        nbundle::drawCard(g, { 260, 278, 230, 330 }, "PRE-COMPRESSOR PEDAL", kGold);
+        nbundle::drawCard(g, { 500, 278, 240, 330 }, "STEREO ANALOG CHORUS", kSky);
+        nbundle::drawCard(g, { 750, 278, 274, 330 }, "STEREO TAPE PING-PONG DELAY", kModAccent);
+    }
+    else
+    {
+        nbundle::drawCard(g, { 260, 278, 412, 330 }, "AMP HEAD",                  kGold);
+        nbundle::drawCard(g, { 682, 278, 342, 330 }, "DUAL CABINET IR MIXER",     kSky);
+    }
 
     // Subtle divider inside Card 1 between Input/Gate and Overdrive Pedal
     g.setColour(kCardBorder.withAlpha(0.75f));
@@ -1120,11 +1331,14 @@ void NAmpAudioProcessorEditor::paint(juce::Graphics& g)
     g.drawText("TUBE SCREAMER OVERDRIVE", 24, 402, 214, 13, juce::Justification::centredLeft);
 
     // Cab A / Cab B row labels inside Card 3
-    g.setFont(makeUiFont(9.5f, true));
-    g.setColour(kSky);
-    g.drawText("CAB A", 690, 306, 36, 24, juce::Justification::centredLeft);
-    g.setColour(kModAccent);
-    g.drawText("CAB B", 690, 336, 36, 24, juce::Justification::centredLeft);
+    if (!showPedalboard)
+    {
+        g.setFont(makeUiFont(9.5f, true));
+        g.setColour(kSky);
+        g.drawText("CAB A", 690, 306, 36, 24, juce::Justification::centredLeft);
+        g.setColour(kModAccent);
+        g.drawText("CAB B", 690, 336, 36, 24, juce::Justification::centredLeft);
+    }
 
     auto& apvts = processor.getState();
     const float inputDb    = nbundle::dsp::loadFloat(apvts, NAmp::params::kInput, 0.0f);
@@ -1158,35 +1372,55 @@ void NAmpAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawKnobReadout(g, odToneSlider,     "TONE",  nbundle::fmtPct(odTone));
     nbundle::drawKnobReadout(g, odLevelSlider,    "LEVEL", nbundle::fmtPct(odLevel));
 
-    // Card 2 Knob Readouts
-    nbundle::drawKnobReadout(g, gainSlider,     "GAIN",     fmtAmpDial(gainVal));
-    nbundle::drawKnobReadout(g, bassSlider,     "BASS",     fmtAmpDial(bassVal));
-    nbundle::drawKnobReadout(g, midSlider,      "MID",      fmtAmpDial(midVal));
-    nbundle::drawKnobReadout(g, trebleSlider,   "TREBLE",   fmtAmpDial(trebleVal));
-    nbundle::drawKnobReadout(g, presenceSlider, "PRESENCE", fmtAmpDial(presVal));
-    nbundle::drawKnobReadout(g, depthSlider,    "DEPTH",    fmtAmpDial(depthVal));
-    nbundle::drawKnobReadout(g, masterSlider,   "MASTER",   fmtAmpDial(masterVal));
-
-    // Card 2 Bottom Topology Pill
+    // Card 2 & 3 Readouts (Amp/Cab view OR Pedalboard view)
+    if (showPedalboard)
     {
-        const juce::Rectangle<float> pill(272.0f, 566.0f, 388.0f, 28.0f);
-        g.setColour(kSurfaceWell);
-        g.fillRoundedRectangle(pill, 5.0f);
-        g.setColour(kCardBorder);
-        g.drawRoundedRectangle(pill, 5.0f, 1.0f);
-        g.setFont(makeMonoFont(9.2f, true));
-        g.setColour(kGold.withAlpha(0.92f));
-        g.drawFittedText(NAmp::params::kAmpTopologySubtitles[static_cast<size_t>(ampModel)],
-                         pill.toNearestInt().reduced(8, 2), juce::Justification::centred, 1);
-    }
+        const float compAmt   = nbundle::dsp::loadFloat(apvts, NAmp::params::kCompAmt, 45.0f);
+        const float chorusMix = nbundle::dsp::loadFloat(apvts, NAmp::params::kChorusMix, 35.0f);
+        const float delayMs   = nbundle::dsp::loadFloat(apvts, NAmp::params::kDelayMs, 340.0f);
+        const float delayFb   = nbundle::dsp::loadFloat(apvts, NAmp::params::kDelayFb, 38.0f);
+        const float delayMix  = nbundle::dsp::loadFloat(apvts, NAmp::params::kDelayMix, 28.0f);
 
-    // Card 3 Knob Readouts
-    nbundle::drawKnobReadout(g, cabBlendSlider, "BLEND",   nbundle::fmtPct(cabBlend));
-    nbundle::drawKnobReadout(g, cabAHpfSlider,  "A HPF",   nbundle::fmtFreq(cabAHpf));
-    nbundle::drawKnobReadout(g, cabALpfSlider,  "A LPF",   nbundle::fmtFreq(cabALpf));
-    nbundle::drawKnobReadout(g, cabAirSlider,   "MIC AIR", nbundle::fmtPct(cabAir));
-    nbundle::drawKnobReadout(g, cabBHpfSlider,  "B HPF",   nbundle::fmtFreq(cabBHpf));
-    nbundle::drawKnobReadout(g, cabBLpfSlider,  "B LPF",   nbundle::fmtFreq(cabBLpf));
-    nbundle::drawKnobReadout(g, roomMixSlider,  "ROOM",    nbundle::fmtPct(roomMix));
-    nbundle::drawKnobReadout(g, outputSlider,   "OUTPUT",  nbundle::fmtDb(outputDb));
+        nbundle::drawKnobReadout(g, compAmtSlider,   "SUSTAIN",  nbundle::fmtPct(compAmt));
+        nbundle::drawKnobReadout(g, chorusMixSlider, "DEPTH",    nbundle::fmtPct(chorusMix));
+        nbundle::drawKnobReadout(g, delayMsSlider,   "TIME",     juce::String(juce::roundToInt(delayMs)) + " ms");
+        nbundle::drawKnobReadout(g, delayFbSlider,   "FEEDBACK", nbundle::fmtPct(delayFb));
+        nbundle::drawKnobReadout(g, delayMixSlider,  "MIX",      nbundle::fmtPct(delayMix));
+    }
+    else
+    {
+        // Card 2 Knob Readouts
+        nbundle::drawKnobReadout(g, gainSlider,     "GAIN",     fmtAmpDial(gainVal));
+        nbundle::drawKnobReadout(g, bassSlider,     "BASS",     fmtAmpDial(bassVal));
+        nbundle::drawKnobReadout(g, midSlider,      "MID",      fmtAmpDial(midVal));
+        nbundle::drawKnobReadout(g, trebleSlider,   "TREBLE",   fmtAmpDial(trebleVal));
+        nbundle::drawKnobReadout(g, presenceSlider, "PRESENCE", fmtAmpDial(presVal));
+        nbundle::drawKnobReadout(g, depthSlider,    "DEPTH",    fmtAmpDial(depthVal));
+        nbundle::drawKnobReadout(g, masterSlider,   "MASTER",   fmtAmpDial(masterVal));
+
+        // Card 2 Bottom Topology Pill
+        {
+            const juce::Rectangle<float> pill(272.0f, 566.0f, 388.0f, 28.0f);
+            g.setColour(kSurfaceWell);
+            g.fillRoundedRectangle(pill, 5.0f);
+            g.setColour(kCardBorder);
+            g.drawRoundedRectangle(pill, 5.0f, 1.0f);
+            g.setFont(makeMonoFont(9.2f, true));
+            g.setColour(processor.getDsp().isNamActive() ? kCyan : kGold.withAlpha(0.92f));
+            const juce::String sub = processor.getDsp().isNamActive()
+                ? ("NEURAL AMP MODELER ACTIVE  /  " + processor.getDsp().getNamModelName())
+                : juce::String(NAmp::params::kAmpTopologySubtitles[static_cast<size_t>(ampModel)]);
+            g.drawFittedText(sub, pill.toNearestInt().reduced(8, 2), juce::Justification::centred, 1);
+        }
+
+        // Card 3 Knob Readouts
+        nbundle::drawKnobReadout(g, cabBlendSlider, "BLEND",   nbundle::fmtPct(cabBlend));
+        nbundle::drawKnobReadout(g, cabAHpfSlider,  "A HPF",   nbundle::fmtFreq(cabAHpf));
+        nbundle::drawKnobReadout(g, cabALpfSlider,  "A LPF",   nbundle::fmtFreq(cabALpf));
+        nbundle::drawKnobReadout(g, cabAirSlider,   "MIC AIR", nbundle::fmtPct(cabAir));
+        nbundle::drawKnobReadout(g, cabBHpfSlider,  "B HPF",   nbundle::fmtFreq(cabBHpf));
+        nbundle::drawKnobReadout(g, cabBLpfSlider,  "B LPF",   nbundle::fmtFreq(cabBLpf));
+        nbundle::drawKnobReadout(g, roomMixSlider,  "ROOM",    nbundle::fmtPct(roomMix));
+        nbundle::drawKnobReadout(g, outputSlider,   "OUTPUT",  nbundle::fmtDb(outputDb));
+    }
 }

@@ -35,6 +35,79 @@ juce::String fmtTolCents(double ct)
 TuneOledDisplay::TuneOledDisplay(NTuneAudioProcessor& proc)
     : processor(proc)
 {
+    graphCapBtn.setClickingTogglesState(true);
+    graphCapBtn.getProperties().set("accent", "e05252");
+    graphCapBtn.setTooltip("Arm Graph Pitch Capture while DAW transport plays");
+    graphCapAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
+        processor.getState(), NTune::params::kGraphCapture, graphCapBtn);
+
+    graphSegBtn.getProperties().set("accent", "eab354");
+    graphSegBtn.setTooltip("Auto-segment captured pitch track into editable Melodyne-style note blobs");
+    graphSegBtn.onClick = [this]
+    {
+        processor.getDsp().segmentCapturedPitchToBlobs();
+        cachedBlobs = processor.getDsp().getGraphBlobs();
+        selectedBlobIdx = cachedBlobs.empty() ? -1 : 0;
+        repaint();
+    };
+
+    graphSplitBtn.getProperties().set("accent", "42b8d4");
+    graphSplitBtn.setTooltip("Split selected note blob at its midpoint");
+    graphSplitBtn.onClick = [this]
+    {
+        if (selectedBlobIdx >= 0 && selectedBlobIdx < static_cast<int>(cachedBlobs.size()))
+        {
+            const auto& b = cachedBlobs[static_cast<size_t>(selectedBlobIdx)];
+            const double mid = 0.5 * (b.startSec + b.endSec);
+            if (processor.getDsp().splitGraphBlob(selectedBlobIdx, mid))
+            {
+                cachedBlobs = processor.getDsp().getGraphBlobs();
+                repaint();
+            }
+        }
+    };
+
+    graphJoinBtn.getProperties().set("accent", "42b8d4");
+    graphJoinBtn.setTooltip("Join selected note blob with the next blob");
+    graphJoinBtn.onClick = [this]
+    {
+        if (selectedBlobIdx >= 0 && selectedBlobIdx + 1 < static_cast<int>(cachedBlobs.size()))
+        {
+            if (processor.getDsp().joinGraphBlobs(selectedBlobIdx, selectedBlobIdx + 1))
+            {
+                cachedBlobs = processor.getDsp().getGraphBlobs();
+                repaint();
+            }
+        }
+    };
+
+    graphClearBtn.getProperties().set("accent", "e05252");
+    graphClearBtn.setTooltip("Clear all Graph Mode note blobs and captured pitch points");
+    graphClearBtn.onClick = [this]
+    {
+        processor.getDsp().clearGraphBlobs();
+        processor.getDsp().clearGraphCapture();
+        cachedBlobs.clear();
+        selectedBlobIdx = -1;
+        repaint();
+    };
+
+    for (auto* b : { &graphCapBtn, &graphSegBtn, &graphSplitBtn, &graphJoinBtn, &graphClearBtn })
+        addChildComponent(*b);
+}
+
+bool TuneOledDisplay::isGraphMode() const noexcept
+{
+    return nbundle::dsp::loadBool(processor.getState(), NTune::params::kGraphMode, false);
+}
+
+void TuneOledDisplay::resized()
+{
+    graphCapBtn.setBounds(118, 8, 52, 22);
+    graphSegBtn.setBounds(176, 8, 74, 22);
+    graphSplitBtn.setBounds(256, 8, 52, 22);
+    graphJoinBtn.setBounds(314, 8, 48, 22);
+    graphClearBtn.setBounds(368, 8, 54, 22);
 }
 
 void TuneOledDisplay::updateData(const NTune::MeterSnapshot& meters)
@@ -42,6 +115,17 @@ void TuneOledDisplay::updateData(const NTune::MeterSnapshot& meters)
     latestMeters = meters;
     pitchHistory = processor.getDsp().getPitchHistory();
     targetHistory = processor.getDsp().getTargetHistory();
+    const bool gm = isGraphMode();
+    for (auto* b : { &graphCapBtn, &graphSegBtn, &graphSplitBtn, &graphJoinBtn, &graphClearBtn })
+        b->setVisible(gm);
+    if (gm)
+    {
+        cachedBlobs = processor.getDsp().getGraphBlobs();
+        if (selectedBlobIdx >= static_cast<int>(cachedBlobs.size()))
+            selectedBlobIdx = cachedBlobs.empty() ? -1 : static_cast<int>(cachedBlobs.size()) - 1;
+        graphSplitBtn.setEnabled(selectedBlobIdx >= 0);
+        graphJoinBtn.setEnabled(selectedBlobIdx >= 0 && selectedBlobIdx + 1 < static_cast<int>(cachedBlobs.size()));
+    }
     repaint();
 }
 
@@ -76,75 +160,106 @@ void TuneOledDisplay::paint(juce::Graphics& g)
         g.drawText(text, r, juce::Justification::centred);
     };
 
-    const juce::String keyStr = (scale == NTune::params::kScaleCustom)
-        ? "KEY: CUSTOM"
-        : ("KEY: " + juce::String(NTune::params::kKeyNames[static_cast<size_t>(std::clamp(key, 0, 11))]));
-    const juce::String scaleStr = "SCALE: " + juce::String(NTune::params::kScaleNames[static_cast<size_t>(std::clamp(scale, 0, NTune::params::kScaleCount - 1))]).toUpperCase();
-    drawPill(12, 8, 84, 22, keyStr, kGold);
-    drawPill(102, 8, 146, 22, scaleStr, scale == NTune::params::kScaleBypass ? kTextMuted : kSky);
-
-    const int confPct = static_cast<int>(std::lround(latestMeters.confidence * 100.0f));
-    const juce::String confStr = latestMeters.voiced ? ("TRACK: " + juce::String(confPct) + "%") : "TRACK: --";
-    drawPill(254, 8, 92, 22, confStr, latestMeters.voiced ? kEmerald : kTextDim);
-
-    drawPill(352, 8, 84, 22, "UNVOICED", latestMeters.unvoiced ? kAmber : kTextDim);
-
-    if (latestMeters.midiActive && latestMeters.midiNote >= 0)
+    const bool graphMode = isGraphMode();
+    if (graphMode)
     {
-        drawPill(442, 8, 96, 22, "MIDI: " + NTune::Processor::midiToNoteName(latestMeters.midiNote), juce::Colour(0xffc78cff));
+        drawPill(12, 8, 98, 22, "GRAPH MODE", kCyan);
+
+        const int capPts = processor.getDsp().getCapturedPointCount();
+        juce::String rightStatus;
+        if (selectedBlobIdx >= 0 && selectedBlobIdx < static_cast<int>(cachedBlobs.size()))
+        {
+            const auto& sb = cachedBlobs[static_cast<size_t>(selectedBlobIdx)];
+            const int noteInt = static_cast<int>(std::lround(sb.targetMidi));
+            const int fineCt = static_cast<int>(std::lround((sb.targetMidi - static_cast<float>(noteInt)) * 100.0f));
+            rightStatus = "BLOB " + juce::String(selectedBlobIdx + 1) + "/" + juce::String(static_cast<int>(cachedBlobs.size()))
+                        + "  |  " + NTune::Processor::midiToNoteName(noteInt) + " " + fmtCents(fineCt)
+                        + "  |  VIB " + juce::String(static_cast<int>(std::lround(sb.vibratoScale * 100.0f))) + "%"
+                        + "  |  FMT " + fmtSt(sb.formantShiftSt)
+                        + "  |  GAIN " + nbundle::fmtDb(sb.gainDb, true);
+        }
+        else
+        {
+            rightStatus = "BLOBS: " + juce::String(static_cast<int>(cachedBlobs.size()))
+                        + "   |   CAPTURED PTS: " + juce::String(capPts);
+        }
+        g.setFont(juce::Font(juce::FontOptions(10.0f, juce::Font::bold)));
+        g.setColour(kGoldBright);
+        g.drawFittedText(rightStatus, 434, 8, static_cast<int>(b.getWidth()) - 446, 22,
+                         juce::Justification::centredRight, 1, 0.85f);
     }
     else
     {
-        const double latMs = (static_cast<double>(latestMeters.latencySamples) * 1000.0)
-                           / std::max(8000.0, processor.getActiveSampleRate());
-        const juce::String latStr = (latestMeters.liveMode ? "LIVE " : "STUDIO ")
-                                  + juce::String(latMs, 1) + " ms";
-        drawPill(442, 8, 114, 22, latStr, latestMeters.liveMode ? kEmerald : kTextMuted);
-    }
+        const juce::String keyStr = (scale == NTune::params::kScaleCustom)
+            ? "KEY: CUSTOM"
+            : ("KEY: " + juce::String(NTune::params::kKeyNames[static_cast<size_t>(std::clamp(key, 0, 11))]));
+        const juce::String scaleStr = "SCALE: " + juce::String(NTune::params::kScaleNames[static_cast<size_t>(std::clamp(scale, 0, NTune::params::kScaleCount - 1))]).toUpperCase();
+        drawPill(12, 8, 84, 22, keyStr, kGold);
+        drawPill(102, 8, 146, 22, scaleStr, scale == NTune::params::kScaleBypass ? kTextMuted : kSky);
 
-    // Right side of top strip: Note readout + Cents error meter
-    const juce::String noteStr = latestMeters.voiced
-        ? NTune::Processor::midiToNoteName(static_cast<int>(std::lround(latestMeters.targetMidi)))
-        : "--";
-    const juce::String hzStr = latestMeters.voiced
-        ? juce::String(latestMeters.detectedHz, 1) + " Hz"
-        : "0.0 Hz";
+        const int confPct = static_cast<int>(std::lround(latestMeters.confidence * 100.0f));
+        const juce::String confStr = latestMeters.voiced ? ("TRACK: " + juce::String(confPct) + "%") : "TRACK: --";
+        drawPill(254, 8, 92, 22, confStr, latestMeters.voiced ? kEmerald : kTextDim);
 
-    g.setFont(juce::Font(juce::FontOptions(15.0f, juce::Font::bold)));
-    g.setColour(latestMeters.voiced ? kGoldBright : kTextDim);
-    g.drawText(noteStr, 620, 7, 48, 24, juce::Justification::centredRight);
+        drawPill(352, 8, 84, 22, "UNVOICED", latestMeters.unvoiced ? kAmber : kTextDim);
 
-    g.setFont(juce::Font(juce::FontOptions(11.0f)));
-    g.setColour(kTextMuted);
-    g.drawText(hzStr, 674, 8, 76, 22, juce::Justification::centredLeft);
-
-    // Bipolar Cents Meter (-50..+50 ct)
-    {
-        const juce::Rectangle<float> cm(758.0f, 11.0f, 190.0f, 16.0f);
-        g.setColour(kCardBg);
-        g.fillRoundedRectangle(cm, 4.0f);
-        g.setColour(kCardBorder);
-        g.drawRoundedRectangle(cm, 4.0f, 1.0f);
-
-        const float midX = cm.getCentreX();
-        g.setColour(kTextDim);
-        g.drawVerticalLine(juce::roundToInt(midX), cm.getY() + 2.0f, cm.getBottom() - 2.0f);
-
-        if (latestMeters.voiced)
+        if (latestMeters.midiActive && latestMeters.midiNote >= 0)
         {
-            const float norm = std::clamp(latestMeters.centsError / 50.0f, -1.0f, 1.0f);
-            const float barW = std::abs(norm) * (cm.getWidth() * 0.46f);
-            const float barX = (norm >= 0.0f) ? midX : (midX - barW);
-            const juce::Colour col = (std::abs(latestMeters.centsError) < 12.0f) ? kEmerald
-                                   : (std::abs(latestMeters.centsError) < 28.0f ? kGold : kAmber);
-            g.setColour(col);
-            g.fillRoundedRectangle(barX, cm.getY() + 3.0f, std::max(3.0f, barW), cm.getHeight() - 6.0f, 2.0f);
+            drawPill(442, 8, 96, 22, "MIDI: " + NTune::Processor::midiToNoteName(latestMeters.midiNote), juce::Colour(0xffc78cff));
+        }
+        else
+        {
+            const double latMs = (static_cast<double>(latestMeters.latencySamples) * 1000.0)
+                               / std::max(8000.0, processor.getActiveSampleRate());
+            const juce::String latStr = (latestMeters.liveMode ? "LIVE " : "STUDIO ")
+                                      + juce::String(latMs, 1) + " ms";
+            drawPill(442, 8, 114, 22, latStr, latestMeters.liveMode ? kEmerald : kTextMuted);
         }
 
-        const juce::String ctTxt = latestMeters.voiced ? fmtCents(latestMeters.centsError) : "0 ct";
-        g.setFont(juce::Font(juce::FontOptions(10.5f, juce::Font::bold)));
-        g.setColour(latestMeters.voiced ? kTextMain : kTextDim);
-        g.drawText(ctTxt, 954, 8, 64, 22, juce::Justification::centredRight);
+        // Right side of top strip: Note readout + Cents error meter
+        const juce::String noteStr = latestMeters.voiced
+            ? NTune::Processor::midiToNoteName(static_cast<int>(std::lround(latestMeters.targetMidi)))
+            : "--";
+        const juce::String hzStr = latestMeters.voiced
+            ? juce::String(latestMeters.detectedHz, 1) + " Hz"
+            : "0.0 Hz";
+
+        g.setFont(juce::Font(juce::FontOptions(15.0f, juce::Font::bold)));
+        g.setColour(latestMeters.voiced ? kGoldBright : kTextDim);
+        g.drawText(noteStr, 620, 7, 48, 24, juce::Justification::centredRight);
+
+        g.setFont(juce::Font(juce::FontOptions(11.0f)));
+        g.setColour(kTextMuted);
+        g.drawText(hzStr, 674, 8, 76, 22, juce::Justification::centredLeft);
+
+        // Bipolar Cents Meter (-50..+50 ct)
+        {
+            const juce::Rectangle<float> cm(758.0f, 11.0f, 190.0f, 16.0f);
+            g.setColour(kCardBg);
+            g.fillRoundedRectangle(cm, 4.0f);
+            g.setColour(kCardBorder);
+            g.drawRoundedRectangle(cm, 4.0f, 1.0f);
+
+            const float midX = cm.getCentreX();
+            g.setColour(kTextDim);
+            g.drawVerticalLine(juce::roundToInt(midX), cm.getY() + 2.0f, cm.getBottom() - 2.0f);
+
+            if (latestMeters.voiced)
+            {
+                const float norm = std::clamp(latestMeters.centsError / 50.0f, -1.0f, 1.0f);
+                const float barW = std::abs(norm) * (cm.getWidth() * 0.46f);
+                const float barX = (norm >= 0.0f) ? midX : (midX - barW);
+                const juce::Colour col = (std::abs(latestMeters.centsError) < 12.0f) ? kEmerald
+                                       : (std::abs(latestMeters.centsError) < 28.0f ? kGold : kAmber);
+                g.setColour(col);
+                g.fillRoundedRectangle(barX, cm.getY() + 3.0f, std::max(3.0f, barW), cm.getHeight() - 6.0f, 2.0f);
+            }
+
+            const juce::String ctTxt = latestMeters.voiced ? fmtCents(latestMeters.centsError) : "0 ct";
+            g.setFont(juce::Font(juce::FontOptions(10.5f, juce::Font::bold)));
+            g.setColour(latestMeters.voiced ? kTextMain : kTextDim);
+            g.drawText(ctTxt, 954, 8, 64, 22, juce::Justification::centredRight);
+        }
     }
 
     // Main Pitch Track Plot Area
@@ -192,6 +307,81 @@ void TuneOledDisplay::paint(juce::Graphics& g)
             g.drawText(NTune::Processor::midiToNoteName(m), 10, juce::roundToInt(y) - 6, 38, 12,
                        juce::Justification::centredRight);
         }
+    }
+
+    if (graphMode)
+    {
+        // Vertical timeline grid
+        double t0 = 0.0, t1 = 6.0;
+        getGraphTimeRange(t0, t1);
+        const double span = std::max(1.0, t1 - t0);
+        const double stepSec = (span <= 4.0) ? 0.5 : (span <= 12.0 ? 1.0 : 2.0);
+        g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
+        for (double t = std::ceil(t0 / stepSec) * stepSec; t < t1; t += stepSec)
+        {
+            const float x = timeSecToX(t);
+            g.setColour(kCardBorder.withAlpha(0.28f));
+            g.drawVerticalLine(juce::roundToInt(x), plot.getY() + 1.0f, plot.getBottom() - 1.0f);
+            g.setColour(kTextDim.withAlpha(0.65f));
+            g.drawText(juce::String(t, 1) + "s", juce::roundToInt(x) + 3, static_cast<int>(plot.getY()) + 3, 34, 12,
+                       juce::Justification::centredLeft);
+        }
+
+        // Draw Melodyne-style Note Blobs
+        g.saveState();
+        g.reduceClipRegion(plot.toNearestInt().reduced(1));
+        for (int i = 0; i < static_cast<int>(cachedBlobs.size()); ++i)
+        {
+            const auto& blob = cachedBlobs[static_cast<size_t>(i)];
+            const float x1 = timeSecToX(blob.startSec);
+            const float x2 = std::max(x1 + 10.0f, timeSecToX(blob.endSec));
+            const float yDet = midiToY(blob.detectedMidi);
+            const float yTgt = midiToY(blob.targetMidi);
+            const float blobH = std::clamp(rowH * 0.82f, 10.0f, 18.0f);
+
+            // Detected pitch ghost & vertical pitch shift tether
+            if (std::abs(blob.targetMidi - blob.detectedMidi) > 0.05f)
+            {
+                g.setColour(kCyan.withAlpha(0.28f));
+                g.drawLine(x1, yDet, x2, yDet, 1.5f);
+                g.drawLine(0.5f * (x1 + x2), yDet, 0.5f * (x1 + x2), yTgt, 1.2f);
+            }
+
+            const bool isSel = (i == selectedBlobIdx);
+            const bool isAct = (i == latestMeters.activeGraphBlobIndex);
+            const juce::Rectangle<float> br(x1, yTgt - blobH * 0.5f, x2 - x1, blobH);
+            const juce::Colour fillCol = blob.muted ? kTextDim
+                                       : (isAct ? kEmerald : (isSel ? kGoldBright : kGold));
+
+            g.setColour(fillCol.withAlpha(blob.muted ? 0.14f : (isSel ? 0.42f : 0.28f)));
+            g.fillRoundedRectangle(br, 5.0f);
+            g.setColour(fillCol.withAlpha(blob.muted ? 0.55f : 0.95f));
+            g.drawRoundedRectangle(br, 5.0f, isSel ? 1.8f : 1.2f);
+
+            if (blob.muted)
+                g.drawLine(br.getX() + 3.0f, br.getCentreY(), br.getRight() - 3.0f, br.getCentreY(), 1.2f);
+
+            if (br.getWidth() > 28.0f)
+            {
+                g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
+                g.setColour(blob.muted ? kTextDim : kTextMain);
+                const juce::String lbl = NTune::Processor::midiToNoteName(static_cast<int>(std::lround(blob.targetMidi)));
+                g.drawFittedText(lbl, br.toNearestInt().reduced(3, 0), juce::Justification::centred, 1);
+            }
+        }
+        g.restoreState();
+
+        // Bottom HUD for Graph Mode
+        g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
+        const juce::Rectangle<int> hudRect(static_cast<int>(plot.getX()) + 8,
+                                           static_cast<int>(plot.getBottom()) - 18,
+                                           static_cast<int>(plot.getWidth()) - 16, 14);
+        g.setColour(cachedBlobs.empty() ? kGold.withAlpha(0.85f) : kTextDim.withAlpha(0.75f));
+        const juce::String hint = cachedBlobs.empty()
+            ? "ARM CAP + PLAY DAW -> CLICK SEGMENT   |   OR DOUBLE-CLICK TIMELINE TO ADD A NOTE BLOB"
+            : "DRAG BLOB: PITCH (SHIFT: CENTS)  |  DBL-CLICK: ADD / SNAP SCALE  |  RIGHT-CLICK: DRIFT/VIB/FORMANT/SPLIT  |  WHEEL: GAIN";
+        g.drawFittedText(hint, hudRect, juce::Justification::centredLeft, 1, 0.85f);
+        return;
     }
 
     // Draw Target Pitch (gold) and Detected Pitch (cyan/amber) paths
@@ -281,6 +471,21 @@ juce::Rectangle<float> TuneOledDisplay::getPlotRect() const noexcept
 
 void TuneOledDisplay::getMidiRange(float& minMidi, float& maxMidi) const noexcept
 {
+    if (isGraphMode() && !cachedBlobs.empty())
+    {
+        float lo = 127.0f, hi = 0.0f;
+        for (const auto& b : cachedBlobs)
+        {
+            lo = std::min({ lo, b.detectedMidi, b.targetMidi });
+            hi = std::max({ hi, b.detectedMidi, b.targetMidi });
+        }
+        const float center = 0.5f * (lo + hi);
+        const float half = std::max(7.0f, 0.5f * (hi - lo) + 2.5f);
+        minMidi = std::floor(center - half);
+        maxMidi = std::ceil(center + half);
+        return;
+    }
+
     float centerMidi = 64.0f;
     float sumM = 0.0f;
     int countM = 0;
@@ -299,14 +504,165 @@ void TuneOledDisplay::getMidiRange(float& minMidi, float& maxMidi) const noexcep
     maxMidi = centerMidi + 7.0f;
 }
 
-int TuneOledDisplay::yToMidiNote(float y) const noexcept
+void TuneOledDisplay::getGraphTimeRange(double& startSec, double& endSec) const noexcept
+{
+    if (cachedBlobs.empty())
+    {
+        startSec = 0.0;
+        endSec = 6.0;
+        return;
+    }
+    double lo = cachedBlobs.front().startSec;
+    double hi = cachedBlobs.front().endSec;
+    for (const auto& b : cachedBlobs)
+    {
+        lo = std::min(lo, b.startSec);
+        hi = std::max(hi, b.endSec);
+    }
+    startSec = std::max(0.0, lo - 0.25);
+    endSec = std::max(startSec + 4.0, hi + 0.5);
+}
+
+float TuneOledDisplay::yToMidiFloat(float y) const noexcept
 {
     const auto plot = getPlotRect();
-    float minMidi = 57.0f;
-    float maxMidi = 71.0f;
+    float minMidi = 57.0f, maxMidi = 71.0f;
     getMidiRange(minMidi, maxMidi);
     const float norm = std::clamp((plot.getBottom() - y) / std::max(1.0f, plot.getHeight()), 0.0f, 1.0f);
-    return static_cast<int>(std::lround(minMidi + norm * (maxMidi - minMidi)));
+    return minMidi + norm * (maxMidi - minMidi);
+}
+
+int TuneOledDisplay::yToMidiNote(float y) const noexcept
+{
+    return static_cast<int>(std::lround(yToMidiFloat(y)));
+}
+
+double TuneOledDisplay::xToTimeSec(float x) const noexcept
+{
+    const auto plot = getPlotRect();
+    double t0 = 0.0, t1 = 6.0;
+    getGraphTimeRange(t0, t1);
+    const double norm = std::clamp(static_cast<double>(x - plot.getX()) / std::max(1.0, static_cast<double>(plot.getWidth())), 0.0, 1.0);
+    return t0 + norm * (t1 - t0);
+}
+
+float TuneOledDisplay::timeSecToX(double t) const noexcept
+{
+    const auto plot = getPlotRect();
+    double t0 = 0.0, t1 = 6.0;
+    getGraphTimeRange(t0, t1);
+    const double norm = (t - t0) / std::max(0.01, t1 - t0);
+    return plot.getX() + static_cast<float>(norm) * plot.getWidth();
+}
+
+int TuneOledDisplay::hitTestGraphBlob(juce::Point<float> pos) const noexcept
+{
+    const auto plot = getPlotRect();
+    if (!plot.contains(pos)) return -1;
+    float minMidi = 57.0f, maxMidi = 71.0f;
+    getMidiRange(minMidi, maxMidi);
+    const float rowH = plot.getHeight() / std::max(1.0f, maxMidi - minMidi);
+    const float blobH = std::clamp(rowH * 0.85f, 12.0f, 20.0f);
+
+    for (int i = 0; i < static_cast<int>(cachedBlobs.size()); ++i)
+    {
+        const auto& b = cachedBlobs[static_cast<size_t>(i)];
+        const float x1 = timeSecToX(b.startSec);
+        const float x2 = std::max(x1 + 10.0f, timeSecToX(b.endSec));
+        const float norm = std::clamp((b.targetMidi - minMidi) / (maxMidi - minMidi), 0.0f, 1.0f);
+        const float yTgt = plot.getBottom() - norm * plot.getHeight();
+        const juce::Rectangle<float> br(x1 - 2.0f, yTgt - blobH * 0.65f, (x2 - x1) + 4.0f, blobH * 1.3f);
+        if (br.contains(pos))
+            return i;
+    }
+    return -1;
+}
+
+void TuneOledDisplay::showGraphBlobMenu(int blobIdx, double clickTimeSec)
+{
+    if (blobIdx < 0 || blobIdx >= static_cast<int>(cachedBlobs.size())) return;
+    const auto blob = cachedBlobs[static_cast<size_t>(blobIdx)];
+
+    juce::PopupMenu menu;
+    menu.addItem(1, "Snap to Active Scale");
+    menu.addItem(2, blob.muted ? "Unmute Blob" : "Mute Blob");
+    menu.addItem(3, "Split Blob Here");
+    menu.addItem(4, "Join with Next Blob", blobIdx + 1 < static_cast<int>(cachedBlobs.size()));
+    menu.addSeparator();
+
+    juce::PopupMenu driftMenu;
+    driftMenu.addItem(10, "0% (Flat Center)", true, blob.pitchDriftScale < 0.25f);
+    driftMenu.addItem(11, "50% (Natural)", true, blob.pitchDriftScale >= 0.25f && blob.pitchDriftScale < 0.75f);
+    driftMenu.addItem(12, "100% (Original Drift)", true, blob.pitchDriftScale >= 0.75f);
+    menu.addSubMenu("Pitch Drift", driftMenu);
+
+    juce::PopupMenu vibMenu;
+    vibMenu.addItem(20, "0% (Flat)", true, blob.vibratoScale < 0.25f);
+    vibMenu.addItem(21, "50% (Tamed)", true, blob.vibratoScale >= 0.25f && blob.vibratoScale < 0.75f);
+    vibMenu.addItem(22, "100% (Natural)", true, blob.vibratoScale >= 0.75f && blob.vibratoScale < 1.25f);
+    vibMenu.addItem(23, "150% (Enhanced)", true, blob.vibratoScale >= 1.25f);
+    menu.addSubMenu("Vibrato Depth", vibMenu);
+
+    juce::PopupMenu fmtMenu;
+    for (int i = 0; i < 5; ++i)
+    {
+        const float st = static_cast<float>((i - 2) * 2);
+        fmtMenu.addItem(30 + i, fmtSt(st), true, std::abs(blob.formantShiftSt - st) < 0.5f);
+    }
+    menu.addSubMenu("Per-Note Formant", fmtMenu);
+
+    juce::PopupMenu gainMenu;
+    for (int i = 0; i < 5; ++i)
+    {
+        const float db = static_cast<float>((i - 2) * 3);
+        gainMenu.addItem(40 + i, nbundle::fmtDb(db, true), true, std::abs(blob.gainDb - db) < 0.5f);
+    }
+    menu.addSubMenu("Per-Note Gain", gainMenu);
+
+    menu.addSeparator();
+    menu.addItem(90, "Delete Blob");
+
+    juce::Component::SafePointer<TuneOledDisplay> safeThis(this);
+    menu.showMenuAsync(juce::PopupMenu::Options(), [safeThis, blobIdx, clickTimeSec](int choice)
+    {
+        if (safeThis == nullptr || choice <= 0) return;
+        auto blobs = safeThis->processor.getDsp().getGraphBlobs();
+        if (blobIdx < 0 || blobIdx >= static_cast<int>(blobs.size())) return;
+        auto b = blobs[static_cast<size_t>(blobIdx)];
+
+        if (choice == 1)
+        {
+            auto& apvts = safeThis->processor.getState();
+            const int key = nbundle::dsp::loadInt(apvts, NTune::params::kKey, 0);
+            const int scale = nbundle::dsp::loadInt(apvts, NTune::params::kScale, 1);
+            const int mask = nbundle::dsp::loadInt(apvts, NTune::params::kScaleMask, 4095);
+            b.targetMidi = static_cast<float>(NTune::Processor::quantizeMidiNote(b.detectedMidi, key, scale, mask));
+            safeThis->processor.getDsp().editGraphBlob(blobIdx, b.targetMidi, b.pitchDriftScale, b.vibratoScale, b.formantShiftSt, b.gainDb, b.muted);
+        }
+        else if (choice == 2)
+            safeThis->processor.getDsp().editGraphBlob(blobIdx, b.targetMidi, b.pitchDriftScale, b.vibratoScale, b.formantShiftSt, b.gainDb, !b.muted);
+        else if (choice == 3)
+            safeThis->processor.getDsp().splitGraphBlob(blobIdx, clickTimeSec);
+        else if (choice == 4)
+            safeThis->processor.getDsp().joinGraphBlobs(blobIdx, blobIdx + 1);
+        else if (choice >= 10 && choice <= 12)
+            safeThis->processor.getDsp().editGraphBlob(blobIdx, b.targetMidi, static_cast<float>(choice - 10) * 0.5f, b.vibratoScale, b.formantShiftSt, b.gainDb, b.muted);
+        else if (choice >= 20 && choice <= 23)
+            safeThis->processor.getDsp().editGraphBlob(blobIdx, b.targetMidi, b.pitchDriftScale, static_cast<float>(choice - 20) * 0.5f, b.formantShiftSt, b.gainDb, b.muted);
+        else if (choice >= 30 && choice <= 34)
+            safeThis->processor.getDsp().editGraphBlob(blobIdx, b.targetMidi, b.pitchDriftScale, b.vibratoScale, static_cast<float>((choice - 32) * 2), b.gainDb, b.muted);
+        else if (choice >= 40 && choice <= 44)
+            safeThis->processor.getDsp().editGraphBlob(blobIdx, b.targetMidi, b.pitchDriftScale, b.vibratoScale, b.formantShiftSt, static_cast<float>((choice - 42) * 3), b.muted);
+        else if (choice == 90)
+        {
+            blobs.erase(blobs.begin() + blobIdx);
+            safeThis->processor.getDsp().setGraphBlobs(blobs);
+            safeThis->selectedBlobIdx = blobs.empty() ? -1 : std::min(blobIdx, static_cast<int>(blobs.size()) - 1);
+        }
+
+        safeThis->cachedBlobs = safeThis->processor.getDsp().getGraphBlobs();
+        safeThis->repaint();
+    });
 }
 
 void TuneOledDisplay::toggleNoteInScale(int pitchClass)
@@ -350,7 +706,27 @@ void TuneOledDisplay::mouseDown(const juce::MouseEvent& e)
 {
     const auto plot = getPlotRect();
     isDraggingGraph = false;
+    draggedBlobIdx = -1;
     dragStartPos = e.position;
+
+    if (isGraphMode())
+    {
+        const int hit = hitTestGraphBlob(e.position);
+        selectedBlobIdx = hit;
+        if (hit >= 0)
+        {
+            if (e.mods.isRightButtonDown())
+            {
+                showGraphBlobMenu(hit, xToTimeSec(e.position.x));
+                repaint();
+                return;
+            }
+            draggedBlobIdx = hit;
+            dragBlobStartMidi = cachedBlobs[static_cast<size_t>(hit)].targetMidi;
+        }
+        repaint();
+        return;
+    }
 
     auto& apvts = processor.getState();
     dragStartRetune = nbundle::dsp::loadFloat(apvts, NTune::params::kRetuneSpeed, 25.0f);
@@ -365,6 +741,23 @@ void TuneOledDisplay::mouseDown(const juce::MouseEvent& e)
 
 void TuneOledDisplay::mouseDrag(const juce::MouseEvent& e)
 {
+    if (isGraphMode())
+    {
+        if (draggedBlobIdx >= 0 && draggedBlobIdx < static_cast<int>(cachedBlobs.size()))
+        {
+            float newMidi = yToMidiFloat(e.position.y);
+            if (!e.mods.isShiftDown())
+                newMidi = std::round(newMidi);
+            newMidi = std::clamp(newMidi, 24.0f, 108.0f);
+            auto& b = cachedBlobs[static_cast<size_t>(draggedBlobIdx)];
+            b.targetMidi = newMidi;
+            processor.getDsp().editGraphBlob(draggedBlobIdx, b.targetMidi, b.pitchDriftScale,
+                                             b.vibratoScale, b.formantShiftSt, b.gainDb, b.muted);
+            repaint();
+        }
+        return;
+    }
+
     const auto plot = getPlotRect();
     if (dragStartPos.x < plot.getX() || dragStartPos.y < plot.getY() || dragStartPos.y > plot.getBottom())
         return;
@@ -391,6 +784,13 @@ void TuneOledDisplay::mouseDrag(const juce::MouseEvent& e)
 
 void TuneOledDisplay::mouseUp(const juce::MouseEvent& e)
 {
+    if (isGraphMode())
+    {
+        draggedBlobIdx = -1;
+        repaint();
+        return;
+    }
+
     const auto plot = getPlotRect();
     if (!isDraggingGraph)
     {
@@ -402,6 +802,68 @@ void TuneOledDisplay::mouseUp(const juce::MouseEvent& e)
         }
     }
     isDraggingGraph = false;
+    repaint();
+}
+
+void TuneOledDisplay::mouseDoubleClick(const juce::MouseEvent& e)
+{
+    if (!isGraphMode()) return;
+    const auto plot = getPlotRect();
+    if (!plot.contains(e.position)) return;
+
+    const int hit = hitTestGraphBlob(e.position);
+    if (hit >= 0 && hit < static_cast<int>(cachedBlobs.size()))
+    {
+        // Snap blob to nearest active scale note
+        auto& apvts = processor.getState();
+        const int key = nbundle::dsp::loadInt(apvts, NTune::params::kKey, 0);
+        const int scale = nbundle::dsp::loadInt(apvts, NTune::params::kScale, 1);
+        const int mask = nbundle::dsp::loadInt(apvts, NTune::params::kScaleMask, 4095);
+        auto b = cachedBlobs[static_cast<size_t>(hit)];
+        b.targetMidi = static_cast<float>(NTune::Processor::quantizeMidiNote(b.detectedMidi, key, scale, mask));
+        processor.getDsp().editGraphBlob(hit, b.targetMidi, b.pitchDriftScale, b.vibratoScale,
+                                         b.formantShiftSt, b.gainDb, b.muted);
+        cachedBlobs = processor.getDsp().getGraphBlobs();
+        repaint();
+        return;
+    }
+
+    // Create new 0.5s editable note blob at cursor
+    const double t = std::max(0.0, xToTimeSec(e.position.x));
+    const float m = std::round(yToMidiFloat(e.position.y));
+    NTune::GraphNoteBlob nb;
+    nb.startSec = t;
+    nb.endSec = t + 0.5;
+    nb.detectedMidi = m;
+    nb.targetMidi = m;
+    auto blobs = processor.getDsp().getGraphBlobs();
+    blobs.push_back(nb);
+    std::sort(blobs.begin(), blobs.end(), [](const auto& a, const auto& b) { return a.startSec < b.startSec; });
+    processor.getDsp().setGraphBlobs(blobs);
+    cachedBlobs = processor.getDsp().getGraphBlobs();
+    for (int i = 0; i < static_cast<int>(cachedBlobs.size()); ++i)
+        if (std::abs(cachedBlobs[static_cast<size_t>(i)].startSec - t) < 0.001) { selectedBlobIdx = i; break; }
+    repaint();
+}
+
+void TuneOledDisplay::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel)
+{
+    if (!isGraphMode()) return;
+    const int hit = hitTestGraphBlob(e.position);
+    if (hit < 0 || hit >= static_cast<int>(cachedBlobs.size())) return;
+
+    auto b = cachedBlobs[static_cast<size_t>(hit)];
+    if (e.mods.isAltDown())
+        b.formantShiftSt = std::clamp(b.formantShiftSt + wheel.deltaY * 4.0f, -12.0f, 12.0f);
+    else if (e.mods.isShiftDown())
+        b.vibratoScale = std::clamp(b.vibratoScale + wheel.deltaY * 0.5f, 0.0f, 2.0f);
+    else
+        b.gainDb = std::clamp(b.gainDb + wheel.deltaY * 4.0f, -24.0f, 12.0f);
+
+    processor.getDsp().editGraphBlob(hit, b.targetMidi, b.pitchDriftScale, b.vibratoScale,
+                                     b.formantShiftSt, b.gainDb, b.muted);
+    cachedBlobs = processor.getDsp().getGraphBlobs();
+    selectedBlobIdx = hit;
     repaint();
 }
 
@@ -459,6 +921,18 @@ NTuneAudioProcessorEditor::NTuneAudioProcessorEditor(NTuneAudioProcessor& p)
     redoBtn.onClick = [this] { processor.getUndoManager().redo(); refreshControlStates(); };
     addAndMakeVisible(undoBtn);
     addAndMakeVisible(redoBtn);
+
+    graphModeBtn.setClickingTogglesState(true);
+    graphModeBtn.getProperties().set("accent", "42b8d4");
+    graphModeBtn.setTooltip("Toggle Melodyne-style Piano-Roll Graph Mode (Note-Blob Editor)");
+    graphModeAtt = std::make_unique<ButtonAttachment>(apvts, NTune::params::kGraphMode, graphModeBtn);
+    addAndMakeVisible(graphModeBtn);
+
+    justIntBtn.setClickingTogglesState(true);
+    justIntBtn.getProperties().set("accent", "42c288");
+    justIntBtn.setTooltip("Apply Pure Just Intonation microtonal intervals relative to active Key");
+    justIntAtt = std::make_unique<ButtonAttachment>(apvts, NTune::params::kJustIntonation, justIntBtn);
+    addAndMakeVisible(justIntBtn);
 
     liveModeBtn.getProperties().set("accent", "42c288");
     liveModeBtn.setTooltip("Toggle Studio (64 ms) vs Low-Latency Live (~15 ms) tracking mode");
@@ -589,7 +1063,14 @@ NTuneAudioProcessorEditor::NTuneAudioProcessorEditor(NTuneAudioProcessor& p)
     humanizeAtt       = std::make_unique<SliderAttachment>(apvts, NTune::params::kHumanize, humanizeSlider);
     vibratoAtt        = std::make_unique<SliderAttachment>(apvts, NTune::params::kVibrato, vibratoSlider);
 
-    // Card 2: Formant & Tone
+    // Card 2: Formant & Tone / 4-Voice Poly Harmony
+    toneTabBtn.getProperties().set("accent", "42b8d4");
+    harmonyTabBtn.getProperties().set("accent", "c78cff");
+    toneTabBtn.onClick = [this] { setCard2HarmonyTab(false); };
+    harmonyTabBtn.onClick = [this] { setCard2HarmonyTab(true); };
+    addAndMakeVisible(toneTabBtn);
+    addAndMakeVisible(harmonyTabBtn);
+
     initKnob(formantSlider,  "42b8d4", 0.0, true);
     initKnob(detuneSlider,   "f0a038", 0.0, true);
     initKnob(refPitchSlider, "eab354", 440.0, false);
@@ -601,6 +1082,36 @@ NTuneAudioProcessorEditor::NTuneAudioProcessorEditor(NTuneAudioProcessor& p)
     refPitchAtt = std::make_unique<SliderAttachment>(apvts, NTune::params::kRefPitch, refPitchSlider);
     mixAtt      = std::make_unique<SliderAttachment>(apvts, NTune::params::kMix, mixSlider);
     outputAtt   = std::make_unique<SliderAttachment>(apvts, NTune::params::kOutput, outputSlider);
+
+    static constexpr std::array<const char*, 3> kHarmNames { "OFF", "INTERVALS", "MIDI CHORD" };
+    for (int i = 0; i < 3; ++i)
+    {
+        auto& hb = harmonyModeBtns[static_cast<size_t>(i)];
+        hb.setButtonText(kHarmNames[static_cast<size_t>(i)]);
+        hb.getProperties().set("accent", i == 0 ? "7a8290" : "c78cff");
+        hb.onClick = [this, i]
+        {
+            nbundle::dsp::setParamPlain(processor.getState(), NTune::params::kHarmonyMode, static_cast<float>(i));
+            refreshControlStates();
+        };
+        addChildComponent(hb);
+    }
+
+    auto initHiddenKnob = [this](juce::Slider& s, const juce::String& accent, double defVal, bool bipolar = false)
+    {
+        nbundle::configureRotary(s, accent, bipolar, defVal);
+        s.onValueChange = [this, &s] { repaint(s.getBounds().expanded(22, 18)); };
+        addChildComponent(s);
+    };
+    initHiddenKnob(harmonyMixSlider,    "c78cff", 0.0,  false);
+    initHiddenKnob(harmonySpreadSlider, "42b8d4", 75.0, false);
+    initHiddenKnob(harmonyVoice1Slider, "eab354", 4.0,  true);
+    initHiddenKnob(harmonyVoice2Slider, "42c288", 7.0,  true);
+
+    harmonyMixAtt    = std::make_unique<SliderAttachment>(apvts, NTune::params::kHarmonyMix, harmonyMixSlider);
+    harmonySpreadAtt = std::make_unique<SliderAttachment>(apvts, NTune::params::kHarmonySpread, harmonySpreadSlider);
+    harmonyVoice1Att = std::make_unique<SliderAttachment>(apvts, NTune::params::kHarmonyVoice1, harmonyVoice1Slider);
+    harmonyVoice2Att = std::make_unique<SliderAttachment>(apvts, NTune::params::kHarmonyVoice2, harmonyVoice2Slider);
 
     // Preset Browser Overlay
     nbundle::PresetBrowser::Adapter adapter;
@@ -745,6 +1256,19 @@ void NTuneAudioProcessorEditor::updatePresetDisplay()
                              isUser ? nbundle::theme::kSky : nbundle::theme::kGold);
 }
 
+void NTuneAudioProcessorEditor::setCard2HarmonyTab(bool showHarmony)
+{
+    showHarmonyTab = showHarmony;
+    for (auto* s : { &formantSlider, &detuneSlider, &refPitchSlider, &mixSlider, &outputSlider })
+        s->setVisible(!showHarmonyTab);
+    for (auto& b : harmonyModeBtns)
+        b.setVisible(showHarmonyTab);
+    for (auto* s : { &harmonyMixSlider, &harmonySpreadSlider, &harmonyVoice1Slider, &harmonyVoice2Slider })
+        s->setVisible(showHarmonyTab);
+    refreshControlStates();
+    repaint(juce::Rectangle<int>(644, 286, 484, 302));
+}
+
 void NTuneAudioProcessorEditor::refreshControlStates()
 {
     auto& apvts = processor.getState();
@@ -797,6 +1321,17 @@ void NTuneAudioProcessorEditor::refreshControlStates()
     slotBBtn.setToggleState(processor.isSlotBActive(), juce::dontSendNotification);
     undoBtn.setEnabled(processor.getUndoManager().canUndo());
     redoBtn.setEnabled(processor.getUndoManager().canRedo());
+
+    toneTabBtn.setToggleState(!showHarmonyTab, juce::dontSendNotification);
+    harmonyTabBtn.setToggleState(showHarmonyTab, juce::dontSendNotification);
+    const int harmMode = nbundle::dsp::loadInt(apvts, NTune::params::kHarmonyMode, 0);
+    for (int i = 0; i < 3; ++i)
+        harmonyModeBtns[static_cast<size_t>(i)].setToggleState(i == harmMode, juce::dontSendNotification);
+    const bool harmActive = (harmMode > 0);
+    harmonyMixSlider.setEnabled(harmActive);
+    harmonySpreadSlider.setEnabled(harmActive);
+    harmonyVoice1Slider.setEnabled(harmMode == 1);
+    harmonyVoice2Slider.setEnabled(harmMode == 1);
 
     if (key != lastPaintedKey || scale != lastPaintedScale || customMask != lastPaintedMask)
     {
@@ -855,6 +1390,8 @@ void NTuneAudioProcessorEditor::resized()
     slotBBtn.setBounds(654, 11, 26, 26);
     undoBtn.setBounds(694, 11, 48, 26);
     redoBtn.setBounds(744, 11, 48, 26);
+    graphModeBtn.setBounds(816, 11, 74, 26);
+    justIntBtn.setBounds(896, 11, 84, 26);
     liveModeBtn.setBounds(990, 11, 78, 26);
     scaleBtn.setBounds(1076, 11, 52, 26);
 
@@ -889,12 +1426,22 @@ void NTuneAudioProcessorEditor::resized()
     placeKnob(humanizeSlider,       470, 424, 58);
     placeKnob(vibratoSlider,        569, 424, 58);
 
-    // Card 2: Formant & Tone (x=644..1128, y=286..588)
+    // Card 2: Formant & Tone / 4-Voice Poly Harmony (x=644..1128, y=286..588)
+    toneTabBtn.setBounds(966, 294, 64, 20);
+    harmonyTabBtn.setBounds(1034, 294, 82, 20);
+
     placeKnob(formantSlider,  696, 394, 58);
     placeKnob(detuneSlider,   791, 394, 58);
     placeKnob(refPitchSlider, 886, 394, 58);
     placeKnob(mixSlider,      981, 394, 58);
     placeKnob(outputSlider,  1076, 394, 58);
+
+    for (int i = 0; i < 3; ++i)
+        harmonyModeBtns[static_cast<size_t>(i)].setBounds(664 + i * 150, 336, 142, 24);
+    placeKnob(harmonyMixSlider,    718, 412, 58);
+    placeKnob(harmonySpreadSlider, 830, 412, 58);
+    placeKnob(harmonyVoice1Slider, 942, 412, 58);
+    placeKnob(harmonyVoice2Slider, 1054, 412, 58);
 
     if (presetBrowser)
         presetBrowser->setBounds(0, 0, kBaseW, kBaseH);
@@ -915,7 +1462,8 @@ void NTuneAudioProcessorEditor::paint(juce::Graphics& g)
 
     // Cards
     nbundle::drawCard(g, { 12,  286, 620, 302 }, "PITCH CORRECTION", kGold);
-    nbundle::drawCard(g, { 644, 286, 484, 302 }, "FORMANT & TONE",   kCyan);
+    nbundle::drawCard(g, { 644, 286, 484, 302 }, showHarmonyTab ? "4-VOICE HARMONY ENGINE" : "FORMANT & TONE",
+                      showHarmonyTab ? juce::Colour(0xffc78cff) : kCyan);
 
     // Voice range row label
     g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
@@ -931,11 +1479,21 @@ void NTuneAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawKnobReadout(g, vibratoSlider,        "VIBRATO",    nbundle::fmtPct(vibratoSlider.getValue()));
 
     // Knob readouts - Card 2
-    nbundle::drawKnobReadout(g, formantSlider,  "FORMANT", fmtSt(formantSlider.getValue()));
-    nbundle::drawKnobReadout(g, detuneSlider,   "DETUNE",  fmtCents(detuneSlider.getValue()));
-    nbundle::drawKnobReadout(g, refPitchSlider, "A4 REF",  juce::String(refPitchSlider.getValue(), 1) + " Hz");
-    nbundle::drawKnobReadout(g, mixSlider,      "MIX",     nbundle::fmtPct(mixSlider.getValue()));
-    nbundle::drawKnobReadout(g, outputSlider,   "OUTPUT",  nbundle::fmtDb(outputSlider.getValue()));
+    if (showHarmonyTab)
+    {
+        nbundle::drawKnobReadout(g, harmonyMixSlider,    "HARM MIX", nbundle::fmtPct(harmonyMixSlider.getValue()));
+        nbundle::drawKnobReadout(g, harmonySpreadSlider, "SPREAD",   nbundle::fmtPct(harmonySpreadSlider.getValue()));
+        nbundle::drawKnobReadout(g, harmonyVoice1Slider, "VOICE 1",  fmtSt(harmonyVoice1Slider.getValue()));
+        nbundle::drawKnobReadout(g, harmonyVoice2Slider, "VOICE 2",  fmtSt(harmonyVoice2Slider.getValue()));
+    }
+    else
+    {
+        nbundle::drawKnobReadout(g, formantSlider,  "FORMANT", fmtSt(formantSlider.getValue()));
+        nbundle::drawKnobReadout(g, detuneSlider,   "DETUNE",  fmtCents(detuneSlider.getValue()));
+        nbundle::drawKnobReadout(g, refPitchSlider, "A4 REF",  juce::String(refPitchSlider.getValue(), 1) + " Hz");
+        nbundle::drawKnobReadout(g, mixSlider,      "MIX",     nbundle::fmtPct(mixSlider.getValue()));
+        nbundle::drawKnobReadout(g, outputSlider,   "OUTPUT",  nbundle::fmtDb(outputSlider.getValue()));
+    }
 
     auto& apvts = processor.getState();
     const int key = nbundle::dsp::loadInt(apvts, NTune::params::kKey, 0);

@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "NamPresets.h"
 
 NAmpAudioProcessor::NAmpAudioProcessor()
     : AudioProcessor(BusesProperties()
@@ -105,6 +106,39 @@ void NAmpAudioProcessor::selectBuiltInCab(int cabIndex, bool slotB)
                                 static_cast<float>(std::clamp(cabIndex, 0, NAmp::params::kCabCount - 1)));
 }
 
+bool NAmpAudioProcessor::loadNamFile(const juce::File& file, juce::String& errorOut)
+{
+    if (dsp.loadNamFile(file, errorOut))
+    {
+        loadedNamPath = file.getFullPathName();
+        return true;
+    }
+    return false;
+}
+
+bool NAmpAudioProcessor::loadBuiltInNamPreset(int index, juce::String& errorOut)
+{
+    if (index < 0 || index >= NAmp::nam_presets::kBuiltInNamCount)
+    {
+        errorOut = "Invalid built-in NAM preset index.";
+        return false;
+    }
+    const auto& spec = NAmp::nam_presets::kBuiltInNamSpecs[static_cast<size_t>(index)];
+    const auto json = NAmp::nam_presets::buildBuiltInNamJson(index);
+    if (dsp.loadNamJsonString(spec.name, json, errorOut))
+    {
+        loadedNamPath = "builtin:" + juce::String(index);
+        return true;
+    }
+    return false;
+}
+
+void NAmpAudioProcessor::clearNamModel()
+{
+    dsp.clearNamModel();
+    loadedNamPath.clear();
+}
+
 void NAmpAudioProcessor::setCurrentProgram(int index)
 {
     const int clamped = std::clamp(index, 0, getNumPrograms() - 1);
@@ -183,6 +217,8 @@ juce::ValueTree NAmpAudioProcessor::captureFullSlotState()
     state.setProperty("customCabAActive", dsp.isCustomIrActive(false), nullptr);
     state.setProperty("customCabBPath", dsp.getCustomIrPath(true), nullptr);
     state.setProperty("customCabBActive", dsp.isCustomIrActive(true), nullptr);
+    state.setProperty("namPath", loadedNamPath, nullptr);
+    state.setProperty("namActive", dsp.isNamActive(), nullptr);
     return state;
 }
 
@@ -195,8 +231,29 @@ void NAmpAudioProcessor::restoreFullSlotState(const juce::ValueTree& state)
     const bool irAActive       = static_cast<bool>(state.getProperty("customCabAActive", false));
     const juce::String irBPath = state.getProperty("customCabBPath", "").toString();
     const bool irBActive       = static_cast<bool>(state.getProperty("customCabBActive", false));
+    const juce::String namPath = state.getProperty("namPath", "").toString();
+    const bool namAct          = static_cast<bool>(state.getProperty("namActive", false));
 
     apvts.replaceState(state.createCopy());
+
+    if (namAct && namPath.isNotEmpty())
+    {
+        if (!dsp.isNamActive() || loadedNamPath != namPath)
+        {
+            juce::String err;
+            bool ok = false;
+            if (namPath.startsWith("builtin:"))
+                ok = loadBuiltInNamPreset(namPath.fromFirstOccurrenceOf("builtin:", false, false).getIntValue(), err);
+            else
+                ok = loadNamFile(juce::File(namPath), err);
+            if (!ok)
+                clearNamModel();
+        }
+    }
+    else if (dsp.isNamActive())
+    {
+        clearNamModel();
+    }
 
     if (irAActive && irAPath.isNotEmpty())
     {

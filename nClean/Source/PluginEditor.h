@@ -28,9 +28,17 @@ public:
 
     void paint(juce::Graphics& g) override;
     void mouseMove(const juce::MouseEvent& e) override;
+    void mouseDown(const juce::MouseEvent& e) override;
+    void mouseDrag(const juce::MouseEvent& e) override;
+    void mouseUp(const juce::MouseEvent& e) override;
+    void mouseDoubleClick(const juce::MouseEvent& e) override;
     void mouseExit(const juce::MouseEvent& e) override;
 
 private:
+    juce::Rectangle<float> getPlotRect() const noexcept;
+    int hitTestThreshNode(juce::Point<float> pos, juce::Rectangle<float> plot) const noexcept;
+    float nodeOffsetToY(float offsetDb, juce::Rectangle<float> plot) const noexcept;
+    float yToNodeOffset(float y, juce::Rectangle<float> plot) const noexcept;
     float freqToX(float hz, juce::Rectangle<float> plot) const noexcept;
     float xToFreq(float x, juce::Rectangle<float> plot) const noexcept;
     float dbToY(float db, juce::Rectangle<float> plot) const noexcept;
@@ -50,6 +58,8 @@ private:
     bool hovering { false };
     juce::Point<float> hoverPt {};
     float pulsePhase { 0.0f };
+    int draggedNode { -1 };
+    int hoveredNode { -1 };
 };
 
 class NCleanAudioProcessorEditor : public juce::AudioProcessorEditor,
@@ -108,9 +118,16 @@ private:
     juce::Slider deHumAmtSlider;
     juce::Slider deHumHarmSlider;
 
-    // Card 2: De-Click
+    // Card 2: De-Click / De-Clip / De-Plosive
+    juce::TextButton clickTabBtn { "CLICK" };
+    juce::TextButton clipPlosTabBtn { "CLIP/PLOS" };
+    bool showClipPlosiveTab { false };
+    void setCard2Tab(bool showClipPlos);
     juce::Slider deClickAmtSlider;
     juce::Slider deClickSensSlider;
+    juce::Slider deClipAmtSlider;
+    juce::Slider deClipThreshSlider;
+    juce::Slider dePlosiveAmtSlider;
 
     // Card 3: Spectral De-Noise
     juce::ToggleButton learnNoiseBtn { "LEARN NOISE" };
@@ -142,6 +159,9 @@ private:
     std::unique_ptr<SliderAttachment> deHumHarmAtt;
     std::unique_ptr<SliderAttachment> deClickAmtAtt;
     std::unique_ptr<SliderAttachment> deClickSensAtt;
+    std::unique_ptr<SliderAttachment> deClipAmtAtt;
+    std::unique_ptr<SliderAttachment> deClipThreshAtt;
+    std::unique_ptr<SliderAttachment> dePlosiveAmtAtt;
     std::unique_ptr<SliderAttachment> denoiseRedAtt;
     std::unique_ptr<SliderAttachment> denoiseThreshAtt;
     std::unique_ptr<SliderAttachment> smoothnessAtt;

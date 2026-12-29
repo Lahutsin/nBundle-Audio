@@ -13,7 +13,11 @@ class SampleBrowser final : public Component,private ListBoxModel,private Timer 
     static constexpr int width=312, padX=14, innerW=width-2*padX;
     Processor& proc;
     nbundle::LookAndFeel dialSkin;
-    TextButton choose{"Folder..."};
+    TextButton choose{"Folder..."}, mapModeBtn{"2D MAP"}, swapSimilarBtn{"SIMILAR"};
+    bool show2dMap=false;
+    struct MapDot { String name; Sound sound; File file; float x=0.5f, y=0.5f; };
+    std::vector<MapDot> mapDots;
+    int hoveredDot=-1, selectedDot=-1;
     Slider volume;
     ListBox list{"Sample files",this};
     std::unique_ptr<FileChooser> chooser;
@@ -77,7 +81,52 @@ class SampleBrowser final : public Component,private ListBoxModel,private Timer 
         list.setVerticalPosition(0);
         if(proc.browserFolder==File()) info="Click Folder... to choose samples";
         else info=countEntries()==0?"No audio files in this folder":"Click to preview, drag to pad";
+        rebuildMapDots();
         repaint();
+    }
+    void rebuildMapDots() {
+        mapDots.clear();
+        hoveredDot=-1; selectedDot=-1;
+        // Always populate 2D Acoustic Map with the 32 factory drums (instant XLN XO space even with no external folder)
+        const auto& fk=factoryKit();
+        for(int i=0;i<count;++i) {
+            if(fk[size_t(i)]) {
+                const auto& s=fk[size_t(i)];
+                mapDots.push_back({s->name, s, File(), s->brightness, s->decayNorm});
+            }
+        }
+    }
+    Rectangle<float> mapRect() const noexcept { return { float(padX), 122.f, float(innerW), 540.f }; }
+    int hitTestDot(Point<float> pos) const noexcept {
+        const auto r=mapRect().reduced(14.f, 22.f);
+        int best=-1; float bestD=14.f;
+        for(int i=0;i<int(mapDots.size());++i) {
+            const float dx=r.getX()+mapDots[size_t(i)].x*r.getWidth();
+            const float dy=r.getBottom()-mapDots[size_t(i)].y*r.getHeight();
+            const float d=pos.getDistanceFrom({dx,dy});
+            if(d<bestD) { bestD=d; best=i; }
+        }
+        return best;
+    }
+    void swapSimilarOnTarget() {
+        if(mapDots.empty()) rebuildMapDots();
+        auto cur=proc.sound(target);
+        const float cx=cur?cur->brightness:0.5f;
+        const float cy=cur?cur->decayNorm:0.5f;
+        const String curName=cur?cur->name:String();
+        int best=-1; float bestDist=1e9f;
+        for(int i=0;i<int(mapDots.size());++i) {
+            if(mapDots[size_t(i)].name==curName) continue;
+            const float dx=mapDots[size_t(i)].x-cx;
+            const float dy=mapDots[size_t(i)].y-cy;
+            const float d=dx*dx+dy*dy;
+            if(d<bestDist) { bestDist=d; best=i; }
+        }
+        if(best>=0 && onLoad) {
+            selectedDot=best;
+            onLoad(target, mapDots[size_t(best)].sound, mapDots[size_t(best)].file);
+            repaint();
+        }
     }
     void showFolder(File dir,bool persist=true) {
         auto token=++requests->scan;
@@ -156,7 +205,21 @@ public:
         auto put=[this](Component& c,int x,int y,int w,int h=30) {
             addAndMakeVisible(c); c.setBounds(x,y,w,h);
         };
-        put(choose,padX,55,innerW);
+        put(choose,padX,55,114,28);
+        put(mapModeBtn,padX+120,55,78,28);
+        put(swapSimilarBtn,padX+204,55,80,28);
+        mapModeBtn.setClickingTogglesState(true);
+        mapModeBtn.getProperties().set("accent","42b8d4");
+        mapModeBtn.setTooltip("Toggle XLN XO-style 2D Acoustic Sample Map (Brightness x Decay)");
+        mapModeBtn.onClick=[this]{
+            show2dMap=mapModeBtn.getToggleState();
+            list.setVisible(!show2dMap);
+            if(show2dMap && mapDots.empty()) rebuildMapDots();
+            repaint();
+        };
+        swapSimilarBtn.getProperties().set("accent","eab354");
+        swapSimilarBtn.setTooltip("Swap selected pad with the acoustically closest drum sample in 2D similarity space");
+        swapSimilarBtn.onClick=[this]{ swapSimilarOnTarget(); };
         put(list,padX,122,innerW,540);
         list.setRowHeight(24);
         list.setColour(ListBox::backgroundColourId,kSurfaceWell);
@@ -236,6 +299,70 @@ public:
         g.setColour(kSurfaceWell);
         g.fillRoundedRectangle(218.f,682.f,80.f,142.f,8.f);
         label("Vol",218,688,80,15,kTextMain,true,Justification::centred);
+
+        if(show2dMap) {
+            const auto mr=mapRect();
+            nbundle::theme::drawOledFrame(g, mr, kCyan, 6.f);
+            // Subtle acoustic quadrant grid
+            g.setColour(kCardBorder.withAlpha(0.32f));
+            g.drawHorizontalLine(roundToInt(mr.getCentreY()), mr.getX()+6.f, mr.getRight()-6.f);
+            g.drawVerticalLine(roundToInt(mr.getCentreX()), mr.getY()+6.f, mr.getBottom()-6.f);
+
+            g.setFont(Font(FontOptions(9.f,Font::bold)));
+            g.setColour(kTextDim.withAlpha(0.75f));
+            g.drawText("DARK / SUB", int(mr.getX())+8, int(mr.getBottom())-16, 80, 12, Justification::centredLeft);
+            g.drawText("BRIGHT / AIR", int(mr.getRight())-88, int(mr.getBottom())-16, 80, 12, Justification::centredRight);
+            g.drawText("LONG TAIL", int(mr.getX())+8, int(mr.getY())+6, 80, 12, Justification::centredLeft);
+            g.drawText("XO 2D MAP", int(mr.getRight())-88, int(mr.getY())+6, 80, 12, Justification::centredRight);
+
+            const auto inner=mr.reduced(14.f, 22.f);
+            for(int i=0;i<int(mapDots.size());++i) {
+                const auto& d=mapDots[size_t(i)];
+                const float x=inner.getX()+d.x*inner.getWidth();
+                const float y=inner.getBottom()-d.y*inner.getHeight();
+                const Colour col=d.x<0.32f?kAmber:(d.x<0.65f?kGold:kCyan);
+                const bool sel=(i==selectedDot);
+                const bool hov=(i==hoveredDot);
+                const float rad=sel?6.5f:(hov?5.8f:4.4f);
+                g.setColour(col.withAlpha(sel?0.35f:0.18f));
+                g.fillEllipse(x-rad-3.f,y-rad-3.f,(rad+3.f)*2.f,(rad+3.f)*2.f);
+                g.setColour(sel?kTextMain:col);
+                g.fillEllipse(x-rad,y-rad,rad*2.f,rad*2.f);
+            }
+            const int showIdx=(hoveredDot>=0)?hoveredDot:selectedDot;
+            if(showIdx>=0 && showIdx<int(mapDots.size())) {
+                const auto& d=mapDots[size_t(showIdx)];
+                const auto badge=Rectangle<float>(mr.getX()+10.f, mr.getBottom()-38.f, mr.getWidth()-20.f, 18.f);
+                g.setColour(Colour::fromRGBA(14,17,24,225));
+                g.fillRoundedRectangle(badge,4.f);
+                g.setColour(kGoldBright);
+                g.setFont(Font(FontOptions(10.5f,Font::bold)));
+                g.drawFittedText(d.name+"  (DBL-CLICK -> PAD)", badge.toNearestInt().reduced(6,0), Justification::centred, 1);
+            }
+        }
+    }
+    void mouseMove(const MouseEvent& e) override {
+        if(!show2dMap) return;
+        const int hit=hitTestDot(e.position);
+        if(hit!=hoveredDot) { hoveredDot=hit; repaint(mapRect().toNearestInt()); }
+    }
+    void mouseDown(const MouseEvent& e) override {
+        if(!show2dMap) return;
+        const int hit=hitTestDot(e.position);
+        if(hit>=0 && hit<int(mapDots.size())) {
+            selectedDot=hit;
+            if(mapDots[size_t(hit)].sound) ready(mapDots[size_t(hit)].sound);
+            repaint(mapRect().toNearestInt());
+        }
+    }
+    void mouseDoubleClick(const MouseEvent& e) override {
+        if(!show2dMap) return;
+        const int hit=hitTestDot(e.position);
+        if(hit>=0 && hit<int(mapDots.size()) && onLoad) {
+            selectedDot=hit;
+            onLoad(target, mapDots[size_t(hit)].sound, mapDots[size_t(hit)].file);
+            repaint(mapRect().toNearestInt());
+        }
     }
 };
 }

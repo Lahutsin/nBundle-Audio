@@ -129,8 +129,23 @@ private:
     TextButton open{"Open kit"},save{"Save kit"},factory{"Init"},separate{"Split 1-32"},stop{"Stop"},scaleBtn{"100%"};
     TextButton load{"Load sound"},clear{"Clear"},mute{"Mute"},solo{"Solo"},reverse{"Reverse"};
     EnvelopeView graph;
+    TextButton tabEnvBtn{"AMP ENV"}, tabFxBtn{"PAD FX"}, tabLayersSeqBtn{"LAYERS / SEQ"};
+    int lowerTab=0; // 0=Amp Env, 1=Pad FX, 2=Layers & 16-Step Sequencer
     TextButton amp{"Amp Env"},gate{"Gate"};
     Slider knobs[11];
+
+    // Tab 1: Per-Pad FX Strip (TPT SVF Filter, ADAA1 Drive, Pitch Env, Transient)
+    std::array<TextButton,4> fltModeBtns;
+    TextButton velToFltBtn{"VEL -> FLT"};
+    Slider fxKnobs[5]; // Cutoff, Res, Drive, Pitch Env, Transient
+
+    // Tab 2: Velocity/RR Layers & 16-Step Pattern Sequencer
+    std::array<TextButton,3> layerModeBtns;
+    TextButton addLayerBtn{"ADD LAYERS..."}, clearLayersBtn{"CLEAR"};
+    TextButton seqPlayBtn{"PLAY"}, seqBpmDownBtn{"-"}, seqBpmUpBtn{"+"}, seqClearBtn{"CLR"}, seqExportMidiBtn{"MIDI"};
+    std::array<TextButton,Processor::kSeqSteps> seqStepBtns;
+    int lastSeqStep=-1;
+
     std::array<float,7> previousEnv{};
     ComboBox output,choke;
     String status;
@@ -144,6 +159,10 @@ private:
     float previousStart=-1,previousEnd=-1;
     int previousActive=-1;
     void applyUiScale(int newScaleIndex,bool persist=true);
+    void setLowerTab(int tab);
+    void refreshPadFxAndLayersUi();
+    void addLayersDialog();
+    void exportMidiDialog();
     void select(int);
     void timerCallback() override;
     void importFiles(StringArray,int);

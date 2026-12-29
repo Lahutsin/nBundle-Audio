@@ -211,7 +211,8 @@ private:
     bool designed { false };
 };
 
-// Feed-forward stereo-linked compressor with a 6 dB soft knee. The detector listens to the
+// Feed-forward stereo-linked compressor with a 6 dB soft knee, plus optional 3-band LR4 OTT
+// upward+downward multiband mode (200 Hz / 2.5 kHz crossovers). The detector listens to the
 // layer itself or to a key signal (the other layer: sidechain ducking).
 class Compressor
 {
@@ -219,6 +220,7 @@ public:
     struct Settings
     {
         float thresholdDb { -18.0f }, ratio { 4.0f }, attackMs { 5.0f }, releaseMs { 120.0f }, makeupDb { 0.0f }, mix { 1.0f };
+        bool multiband { false };
     };
     void prepare (double sampleRate);
     void reset();
@@ -228,8 +230,28 @@ public:
     static float staticCurveDb (float inputDb, const Settings& settings) noexcept;   // gain change in dB
 
 private:
+    struct Lr2Biquad
+    {
+        float b0 { 1.0f }, b1 { 0.0f }, b2 { 0.0f }, a1 { 0.0f }, a2 { 0.0f };
+        float z1[2] {}, z2[2] {};
+        void reset() noexcept { z1[0] = z1[1] = z2[0] = z2[1] = 0.0f; }
+        inline float tick (int ch, float x) noexcept
+        {
+            const float y = b0 * x + z1[ch];
+            z1[ch] = b1 * x - a1 * y + z2[ch];
+            z2[ch] = b2 * x - a2 * y;
+            return y;
+        }
+    };
+    static Lr2Biquad designBw2 (bool highpass, double fcHz, double sampleRate) noexcept;
+    static float ottBandGainDb (float inputDb, const Settings& s) noexcept;
+
     double sr { 44100.0 };
     float reductionDb { 0.0f };
+    // 3-band LR4 crossover (200 Hz low/mid-high, 2500 Hz mid/high)
+    Lr2Biquad loLp1, loLp2, loHp1, loHp2;
+    Lr2Biquad hiLp1, hiLp2, hiHp1, hiHp2;
+    std::array<float, 3> bandGainDb { 0.0f, 0.0f, 0.0f };
 };
 
 // Six-stage stereo phaser (first-order all-passes, swept 200 Hz .. ~4 kHz) with feedback.

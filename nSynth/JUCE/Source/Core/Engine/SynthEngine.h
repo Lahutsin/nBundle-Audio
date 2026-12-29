@@ -85,6 +85,9 @@ public:
     // The newest bank of a layer (the audio thread picks it up at its next block).
     WaveBankPtr getWaveBank (Layer l) const { return waveBanks[(size_t) toInt (l)].latest(); }
     bool requestWaveImport (Layer l, int slot, const juce::File& file, juce::String* error = nullptr);
+    bool requestMultiFrameWaveImport (Layer l, int startSlot, const juce::File& file, int frameSamples = 2048,
+                                      int maxFrames = 16, juce::String* error = nullptr);
+    bool requestSpectralMorph (Layer l, int startSlot, int numFrames, int slotA, int slotB, juce::String* error = nullptr);
     WaveImportState getWaveImportState() const noexcept { return waveImportState.load(); }
     void acknowledgeWaveImport() noexcept;   // ready/failed -> idle once the editor has shown it
     juce::String getWaveImportError() const;

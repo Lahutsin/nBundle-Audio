@@ -18,6 +18,8 @@ public:
     explicit NAmpOledDisplay(NAmpAudioProcessor& proc);
 
     void updateData(const NAmp::MeterSnapshot& meters);
+    void setShowTuner(bool show) { showTuner = show; repaint(); }
+    bool isShowingTuner() const noexcept { return showTuner; }
     void paint(juce::Graphics& g) override;
 
     void mouseMove(const juce::MouseEvent& e) override;
@@ -57,6 +59,8 @@ private:
     int hoverHandle  { 0 };
     juce::RangedAudioParameter* activeParam { nullptr };
     bool isFileDragOver { false };
+    bool showTuner { false };
+    NAmp::TunerReading latestTuner {};
 };
 
 class NAmpAudioProcessorEditor : public juce::AudioProcessorEditor,
@@ -79,6 +83,8 @@ private:
     void applyUiScale(int newScaleIndex, bool persist = true);
     void savePresetDialog();
     void loadCustomIrDialog(bool slotB);
+    void loadNamDialog();
+    void setPedalboardMode(bool showPedals);
     void updatePresetDisplay();
     void refreshControlStates();
     static juce::File getUserPresetDir();
@@ -105,9 +111,13 @@ private:
     juce::TextButton slotBBtn { "B" };
     juce::TextButton undoBtn { "UNDO" };
     juce::TextButton redoBtn { "REDO" };
+    juce::TextButton namBtn { "NAM" };
+    juce::TextButton tunerBtn { "TUNER" };
+    juce::TextButton pedalsBtn { "PEDALS" };
     juce::TextButton osBtn { "4x HQ" };
     juce::ToggleButton cabOnBtn { "CAB ON" };
     juce::TextButton scaleBtn { "100%" };
+    bool showPedalboard { false };
 
     // Upper Deck + Right MeterBridge
     std::unique_ptr<NAmpOledDisplay> oledDisplay;
@@ -147,9 +157,21 @@ private:
     juce::Slider roomMixSlider;
     juce::Slider outputSlider;
 
+    // Pedalboard View Controls (Pre-Comp, Stereo Chorus, Tape Ping-Pong Delay)
+    juce::ToggleButton compOnBtn { "COMP ON" };
+    juce::Slider compAmtSlider;
+    juce::ToggleButton chorusOnBtn { "CHORUS ON" };
+    juce::Slider chorusMixSlider;
+    juce::ToggleButton delayOnBtn { "DELAY ON" };
+    juce::Slider delayMsSlider;
+    juce::Slider delayFbSlider;
+    juce::Slider delayMixSlider;
+
     // Attachments
     std::unique_ptr<ButtonAttachment> powerAtt, cabOnAtt, odOnAtt, brightAtt, cabBPhaseAtt;
+    std::unique_ptr<ButtonAttachment> compOnAtt, chorusOnAtt, delayOnAtt;
     std::unique_ptr<SliderAttachment> inputAtt, gateThreshAtt, odDriveAtt, odToneAtt, odLevelAtt;
+    std::unique_ptr<SliderAttachment> compAmtAtt, chorusMixAtt, delayMsAtt, delayFbAtt, delayMixAtt;
     std::unique_ptr<SliderAttachment> gainAtt, bassAtt, midAtt, trebleAtt, presenceAtt, depthAtt, masterAtt;
     std::unique_ptr<SliderAttachment> cabBlendAtt, cabAHpfAtt, cabALpfAtt, cabBHpfAtt, cabBLpfAtt, cabAirAtt, roomMixAtt, outputAtt;
 

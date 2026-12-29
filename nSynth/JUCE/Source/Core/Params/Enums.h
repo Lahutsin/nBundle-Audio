@@ -50,6 +50,7 @@ enum class Filter2Routing { off = 0, serial, parallel };
 enum class Filter2Type { lp12 = 0, lp24, hp12, hp24, bandpass, notch, combPlus, combMinus, formant };
 enum class DistortionType { soft = 0, hard, tube, fold, crush };
 enum class CompressorKey { self = 0, otherLayer };
+enum class CompressorMode { single = 0, ottMultiband };
 // Layer effect modules; their processing order is patch data (see ModMatrixData::fxOrder).
 enum class FxModule { distortion = 0, eq, compressor, chorus, phaser, flanger, delay, reverb, count };
 

@@ -9,6 +9,7 @@
 #include <random>
 #include <vector>
 #include "PluginProcessor.h"
+#include "PluginEditor.h"
 
 namespace
 {
@@ -101,9 +102,31 @@ void fillNoise(juce::AudioBuffer<float>& buf, double stdDev, uint32_t seed, bool
 }
 } // namespace
 
-int main()
+int main(int argc, char* argv[])
 {
     juce::ScopedJuceInitialiser_GUI juceInit;
+    for (int i = 1; i + 1 < argc; ++i)
+    {
+        if (juce::String(argv[i]) == "--screenshot")
+        {
+            NCleanAudioProcessor proc;
+            proc.prepareToPlay(kSr, kBlock);
+            std::unique_ptr<juce::AudioProcessorEditor> ed(proc.createEditor());
+            if (!ed) return 2;
+            ed->setBounds(0, 0, ed->getWidth(), ed->getHeight());
+            if (auto* ce = dynamic_cast<NCleanAudioProcessorEditor*>(ed.get()))
+                ce->refreshVisualsNow();
+            const juce::File outFile(argv[i + 1]);
+            outFile.getParentDirectory().createDirectory();
+            auto img = ed->createComponentSnapshot(ed->getLocalBounds(), true, 2.0f);
+            juce::PNGImageFormat png;
+            juce::FileOutputStream fos(outFile);
+            if (!fos.openedOk() || !fos.setPosition(0) || !fos.truncate().wasOk() || !png.writeImageToStream(img, fos)) return 3;
+            std::cout << "Saved 2x UI screenshot to " << outFile.getFullPathName()
+                      << " (" << img.getWidth() << "x" << img.getHeight() << ")\n";
+            return 0;
+        }
+    }
     int passed = 0;
     constexpr int kTotalGates = 11;
 

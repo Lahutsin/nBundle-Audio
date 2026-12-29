@@ -14,6 +14,8 @@ struct Sample {
     int rate=44100, factory=-1;
     AudioBuffer<float> data;
     std::array<float,320> peaks{};
+    float brightness=0.5f; // 0=sub/dark, 1=bright/cymbal (for 2D acoustic map & Swap Similar)
+    float decayNorm=0.5f;  // 0=tight/click, 1=long/ringing
     void analyse();
 };
 using Sound=std::shared_ptr<const Sample>;
@@ -37,12 +39,14 @@ struct Pad {
     Envelope envelope(double rate,int length) const;
     AudioParameterBool *mute, *solo, *reverse;
     AudioParameterInt *output, *choke;
-    // Lock-free per-pad 64-bit TPT SVF Filter & ADAA1 Punch Drive (appended without altering NDK1/NDK2 param indices)
+    // Lock-free per-pad 64-bit TPT SVF Filter, ADAA1 Punch Drive, Pitch Env & Transient Shaper
     std::atomic<int>   filterMode{0};        // 0=Off, 1=LP12, 2=HP12, 3=BP12
     std::atomic<float> filterCutoffHz{18000.f};
     std::atomic<float> filterRes{0.15f};     // 0..0.92
     std::atomic<float> velToFilter{0.0f};    // 0..1 (higher velocity opens LP cutoff)
     std::atomic<float> drivePct{0.0f};       // 0..100 % ADAA1 analog punch saturation
+    std::atomic<float> pitchEnvSt{0.0f};     // -24..+24 st fast attack pitch drop (28 ms)
+    std::atomic<float> transientAmt{0.0f};   // -100..+100 % dual-env attack punch shaper
     std::atomic<int> flash{0};
     std::atomic<float> playhead{-1},gateOff{1};
     int latest=-1;
@@ -60,12 +64,13 @@ struct Pad {
     std::array<Voice,polyphony> voices{};
     nbundle::dsp::TptSvf64 svfL, svfR;
     nbundle::dsp::AdaaTanh punchL, punchR;
+    float trFast=0.f, trSlow=0.f, trFastA=0.05f, trSlowA=0.002f;
     float lastVoiceVelocity=1.f;
     float smGl=0.5f, smGr=0.5f, smCoeff=0.995f;
     bool smInit=false;
     double padRate=44100;
     void prepare(double sr);
-    void silence() { voices={}; latest=-1; playhead=-1; gateOff=1; smInit=false; svfL.reset(); svfR.reset(); punchL.reset(); punchR.reset(); }
+    void silence() { voices={}; latest=-1; playhead=-1; gateOff=1; smInit=false; trFast=trSlow=0.f; svfL.reset(); svfR.reset(); punchL.reset(); punchR.reset(); }
     void fade(double sr);
     void trigger(const Sample&,float velocity,double rate,int key);
     void render(const Sample&,AudioBuffer<float>&,int offset,int frames);
@@ -73,6 +78,7 @@ struct Pad {
 
 class Processor final : public AudioProcessor {
 public:
+    static constexpr int kSeqSteps = 16;
     Processor();
     ~Processor() override;
     std::array<Pad,count> pads;
@@ -81,6 +87,13 @@ public:
     std::atomic<bool> panic{false};
     std::atomic<uint32_t> audition{0},previewOff{0};
     std::atomic<float> outPeakDbL{-60.f}, outPeakDbR{-60.f};
+    // Built-in 16-step pattern sequencer (0=off, 64=ghost, 100=hit, 127=accent)
+    std::array<std::array<std::atomic<uint8_t>, kSeqSteps>, count> seqPattern{};
+    std::atomic<bool> seqPlaying{false};
+    std::atomic<float> seqBpm{120.f};
+    std::atomic<int> seqCurrentStep{-1};
+    bool exportSequencerMidi(const File& file) const;
+
     void preview(int i) { audition.fetch_or(uint32_t(1)<<i); }
     // Browser audio never occupies a pad or enters kit state.
     File browserFolder;
@@ -94,6 +107,7 @@ public:
     Sound sound(int);
     void replace(int,Sound);
     void setPadLayers(int padIndex, std::vector<PadLayer> layers, LayerMode mode);
+    PadLayerSet getPadLayers(int padIndex) const;
     void clearPadLayers(int padIndex);
     void resetKit(bool factory);
     static Sound readSample(const File&);
@@ -147,6 +161,8 @@ private:
     void pruneRetiredLocked();
     void mixListen(AudioBuffer<float>&);
     double rate=44100;
+    double seqSampleCursor=0.0;
+    int seqLastStep=-1;
     std::array<nbundle::dsp::OutputSafetyGuard,count> guards;
     void hit(const Kit&,const LayerBank*,int,float,int key=-1);
     void releaseKey(int key);

@@ -942,15 +942,55 @@ void ThreeBandEq::process (juce::AudioBuffer<float>& buffer, int start, int num,
 }
 
 //==============================================================================
+Compressor::Lr2Biquad Compressor::designBw2 (bool highpass, double fcHz, double sampleRate) noexcept
+{
+    const double fc = juce::jlimit (20.0, sampleRate * 0.45, fcHz);
+    const double w0 = juce::MathConstants<double>::twoPi * fc / sampleRate;
+    const double c = std::cos (w0), s = std::sin (w0);
+    const double alpha = s / std::sqrt (2.0);
+    const double a0 = 1.0 + alpha;
+    double b0, b1, b2;
+    if (highpass)
+    {
+        b0 =  (1.0 + c) * 0.5;
+        b1 = -(1.0 + c);
+        b2 =  (1.0 + c) * 0.5;
+    }
+    else
+    {
+        b0 =  (1.0 - c) * 0.5;
+        b1 =  (1.0 - c);
+        b2 =  (1.0 - c) * 0.5;
+    }
+    Lr2Biquad q;
+    q.b0 = (float) (b0 / a0);
+    q.b1 = (float) (b1 / a0);
+    q.b2 = (float) (b2 / a0);
+    q.a1 = (float) ((-2.0 * c) / a0);
+    q.a2 = (float) ((1.0 - alpha) / a0);
+    return q;
+}
+
 void Compressor::prepare (double sampleRate)
 {
     sr = sampleRate;
+    loLp1 = designBw2 (false, 200.0, sr);
+    loLp2 = loLp1;
+    loHp1 = designBw2 (true, 200.0, sr);
+    loHp2 = loHp1;
+    hiLp1 = designBw2 (false, 2500.0, sr);
+    hiLp2 = hiLp1;
+    hiHp1 = designBw2 (true, 2500.0, sr);
+    hiHp2 = hiHp1;
     reset();
 }
 
 void Compressor::reset()
 {
     reductionDb = 0.0f;
+    bandGainDb.fill (0.0f);
+    loLp1.reset(); loLp2.reset(); loHp1.reset(); loHp2.reset();
+    hiLp1.reset(); hiLp2.reset(); hiHp1.reset(); hiHp2.reset();
 }
 
 float Compressor::staticCurveDb (float inputDb, const Settings& s) noexcept
@@ -966,6 +1006,21 @@ float Compressor::staticCurveDb (float inputDb, const Settings& s) noexcept
     return slope * x * x / (2.0f * knee);
 }
 
+float Compressor::ottBandGainDb (float inputDb, const Settings& s) noexcept
+{
+    // Downward compression above threshold + classic OTT upward compression below (threshold - 14 dB)
+    const float downDb = staticCurveDb (inputDb, s);
+    const float upThresh = s.thresholdDb - 14.0f;
+    float upDb = 0.0f;
+    if (inputDb < upThresh && inputDb > -72.0f)
+    {
+        const float under = upThresh - inputDb;
+        const float upSlope = 1.0f - 1.0f / juce::jmax (1.25f, s.ratio * 0.75f);
+        upDb = juce::jlimit (0.0f, 12.0f, under * upSlope * 0.65f);
+    }
+    return downDb + upDb;
+}
+
 void Compressor::process (juce::AudioBuffer<float>& buffer, int start, int num, const Settings& s,
                           const juce::AudioBuffer<float>* key) noexcept
 {
@@ -977,6 +1032,50 @@ void Compressor::process (juce::AudioBuffer<float>& buffer, int start, int num, 
 
     constexpr double kLog2ToDb = 6.020599913279624;      // 20 / log2(10)
     constexpr float kDbToLog2 = 0.16609640474436812f;    // log2(10) / 20
+
+    if (s.multiband)
+    {
+        float* dL = buffer.getWritePointer (0);
+        float* dR = buffer.getWritePointer (1);
+        for (int i = start; i < start + num; ++i)
+        {
+            const float xL = dL[i], xR = dR[i];
+            // 3-band LR4 split: Low (<200 Hz), Mid (200..2500 Hz), High (>2500 Hz)
+            const float loL = loLp2.tick (0, loLp1.tick (0, xL));
+            const float loR = loLp2.tick (1, loLp1.tick (1, xR));
+            const float mhL = loHp2.tick (0, loHp1.tick (0, xL));
+            const float mhR = loHp2.tick (1, loHp1.tick (1, xR));
+            const float midL = hiLp2.tick (0, hiLp1.tick (0, mhL));
+            const float midR = hiLp2.tick (1, hiLp1.tick (1, mhR));
+            const float hiL = hiHp2.tick (0, hiHp1.tick (0, mhL));
+            const float hiR = hiHp2.tick (1, hiHp1.tick (1, mhR));
+
+            const float peaks[3] = {
+                juce::jmax (std::abs (loL), std::abs (loR)),
+                juce::jmax (std::abs (midL), std::abs (midR)),
+                juce::jmax (std::abs (hiL), std::abs (hiR))
+            };
+            float gains[3];
+            float worstGr = 0.0f;
+            for (int b = 0; b < 3; ++b)
+            {
+                const float db = peaks[b] > 1.0e-6f ? (float) (kLog2ToDb * fastmath::log2 ((double) peaks[b])) : -120.0f;
+                const float tgt = ottBandGainDb (db, s);
+                bandGainDb[(size_t) b] += (tgt - bandGainDb[(size_t) b]) * (tgt < bandGainDb[(size_t) b] ? attack : release);
+                bandGainDb[(size_t) b] = flushDenormal (bandGainDb[(size_t) b]);
+                gains[b] = fastmath::exp2 (bandGainDb[(size_t) b] * kDbToLog2);
+                worstGr = juce::jmin (worstGr, bandGainDb[(size_t) b]);
+            }
+            reductionDb = worstGr;
+
+            const float wetL = (loL * gains[0] + midL * gains[1] + hiL * gains[2]) * makeup;
+            const float wetR = (loR * gains[0] + midR * gains[1] + hiR * gains[2]) * makeup;
+            dL[i] = xL + (wetL - xL) * mix;
+            dR[i] = xR + (wetR - xR) * mix;
+        }
+        return;
+    }
+
     for (int i = start; i < start + num; ++i)
     {
         const float level = juce::jmax (std::abs (detector.getSample (0, i)), std::abs (detector.getSample (1, i)));

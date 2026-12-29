@@ -140,6 +140,16 @@ private:
     juce::Slider decaySlider;
     juce::Slider irBlendSlider;
 
+    // 3-Band Frequency-Dependent Decay & ER/Late Split controls (toggleable via SPACE pill)
+    juce::TextButton spaceModeBtn { "ER / 3B" };
+    bool showSpaceControls { false };
+    juce::Slider decayLowSlider;
+    juce::Slider decayHighSlider;
+    juce::Slider erSplitSlider;
+    juce::Slider erGainSlider;
+    juce::Slider lateGainSlider;
+    void setSpaceControlsMode(bool showSpace);
+
     // Card 2: Tone & Master
     juce::ToggleButton extScBtn { "EXT SC" };
     juce::Slider hpfSlider;
@@ -163,6 +173,7 @@ private:
     std::unique_ptr<ButtonAttachment> reverseAtt;
     std::unique_ptr<ButtonAttachment> extScAtt;
     std::unique_ptr<SliderAttachment> preDelayAtt, irStartAtt, irTrimAtt, irAttackAtt, irStretchAtt, decayAtt, irBlendAtt;
+    std::unique_ptr<SliderAttachment> decayLowAtt, decayHighAtt, erSplitAtt, erGainAtt, lateGainAtt;
     std::unique_ptr<SliderAttachment> hpfAtt, eqLowAtt, eqMidAtt, eqHighAtt, lpfAtt, widthAtt, tailModAtt, duckAtt, mixAtt, outputAtt;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(NConvAudioProcessorEditor)

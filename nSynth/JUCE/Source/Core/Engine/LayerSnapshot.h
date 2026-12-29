@@ -5,7 +5,7 @@
 
 namespace nsynth
 {
-inline constexpr size_t kLayerParamCount = 231;
+inline constexpr size_t kLayerParamCount = 232;
 
 // MSEG settings default: the first value for MSEG 1, the second for every other one.
 template <typename T>
@@ -140,6 +140,9 @@ struct LayerSnapshot
     ArpDivision arpDivision { ArpDivision::d1_8 };
     float arpGate { 0.70f };
     float arpSwing { 0.0f };
+
+    // ---- version 6 -----------------------------------------------------------------------
+    CompressorMode compMode { CompressorMode::single };
 
     // The float field holding continuous layer parameter `specIndex` (getLayerParamSpecs() order),
     // nullptr for choice, int and bool parameters. Used to apply modulation to any parameter.

@@ -919,12 +919,37 @@ int main(int argc, char** argv)
         for (float v : wnOut) wnRms += v * v;
         wnRms = std::sqrt(wnRms / std::max<size_t>(1, wnOut.size()));
 
+        // Verify all 6 built-in .nam neural amp profiles load & produce finite audio + XML state round-trip
+        bool builtInNamOk = true;
+        for (int bi = 0; bi < 6; ++bi)
+        {
+            juce::String bErr;
+            if (!proc.loadBuiltInNamPreset(bi, bErr)) { builtInNamOk = false; break; }
+            const auto bOut = runSine(proc, 110.0, 0.25, 4);
+            double bRms = 0.0;
+            for (float v : bOut)
+            {
+                if (!std::isfinite(v)) { builtInNamOk = false; break; }
+                bRms += v * v;
+            }
+            if (std::sqrt(bRms / std::max<size_t>(1, bOut.size())) < 0.01) { builtInNamOk = false; break; }
+        }
+        if (builtInNamOk)
+        {
+            juce::MemoryBlock namState;
+            proc.getStateInformation(namState);
+            NAmpAudioProcessor procRestore;
+            procRestore.prepareToPlay(kSr, kBlock);
+            procRestore.setStateInformation(namState.getData(), static_cast<int>(namState.getSize()));
+            builtInNamOk = procRestore.getDsp().isNamActive() && procRestore.getLoadedNamPath() == "builtin:5";
+        }
+
         // Chromatic tuner on 110.0 Hz A2 DI input
         const auto tuner = proc.getDsp().getTunerReading();
         const bool tunerOk = tuner.locked && tuner.midiNote == 45 && std::abs(tuner.centsError) < 3.0f;
 
         // Pedalboard: Pre-Comp + Post Stereo Chorus + Post Stereo Delay
-        proc.getDsp().clearNamModel();
+        proc.clearNamModel();
         setParam(st, NAmp::params::kCompOn, 1.0f);
         setParam(st, NAmp::params::kCompAmt, 70.0f);
         setParam(st, NAmp::params::kChorusOn, 1.0f);
@@ -951,11 +976,11 @@ int main(int argc, char** argv)
                     tailEnergy += std::abs(pbBuf.getSample(0, i)) + std::abs(pbBuf.getSample(1, i));
         }
 
-        const bool ok = lstmLoaded && wnLoaded && lstmRms > 0.02 && wnRms > 0.02 && tunerOk && tailEnergy > 1.0f;
+        const bool ok = lstmLoaded && wnLoaded && builtInNamOk && lstmRms > 0.02 && wnRms > 0.02 && tunerOk && tailEnergy > 1.0f;
         std::ostringstream ss;
         ss << std::fixed << std::setprecision(3)
-           << "NAM(LSTM=" << lstmRms << ", WaveNet=" << wnRms << "), Tuner(A2=" << tuner.detectedHz
-           << "Hz, err=" << tuner.centsError << "ct), PedalTail=" << tailEnergy;
+           << "NAM(LSTM=" << lstmRms << ", WaveNet=" << wnRms << ", 6xBuiltIn=" << (builtInNamOk ? "OK" : "FAIL")
+           << "), Tuner(A2=" << tuner.detectedHz << "Hz, err=" << tuner.centsError << "ct), PedalTail=" << tailEnergy;
         report(12, "Native .nam (LSTM/WaveNet), Pedalboard & Tuner", ok, ss.str());
     }
 

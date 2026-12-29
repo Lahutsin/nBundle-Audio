@@ -43,9 +43,13 @@ public:
     const NAmp::Processor& getDsp() const noexcept { return dsp; }
     double getActiveSampleRate() const noexcept { return activeSampleRate; }
 
-    // Custom WAV IR (Cab A & Cab B)
+    // Custom WAV IR (Cab A & Cab B) & Native .nam Neural Amp Loader
     bool loadCustomIr(const juce::File& file, juce::String& errorOut, bool slotB = false);
     void selectBuiltInCab(int cabIndex, bool slotB = false);
+    bool loadNamFile(const juce::File& file, juce::String& errorOut);
+    bool loadBuiltInNamPreset(int index, juce::String& errorOut);
+    void clearNamModel();
+    juce::String getLoadedNamPath() const noexcept { return loadedNamPath; }
 
     // Presets
     juce::String getCurrentPresetName() const;
@@ -72,6 +76,7 @@ private:
 
     int currentPresetIndex { 0 };
     juce::String customPresetName;
+    juce::String loadedNamPath;
 
     bool slotBActive { false };
     juce::ValueTree slotAState;

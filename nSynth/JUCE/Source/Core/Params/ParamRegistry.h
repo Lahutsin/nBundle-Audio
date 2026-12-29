@@ -260,6 +260,9 @@ namespace pid
     inline constexpr const char* arpGate = "arp_gate";
     inline constexpr const char* arpSwing = "arp_swing";
 
+    // ---- version 6 -------------------------------------------------------------
+    inline constexpr const char* compMode = "comp_mode";
+
     // performance
     inline constexpr const char* kbdMode = "kbd_mode";
     inline constexpr const char* singleLayer = "single_layer";

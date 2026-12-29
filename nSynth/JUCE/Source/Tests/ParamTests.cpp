@@ -11,7 +11,7 @@ public:
     void runTest() override
     {
         beginTest ("registry sizes are the documented ones");
-        expectEquals ((int) getLayerParamSpecs().size(), 231);
+        expectEquals ((int) getLayerParamSpecs().size(), 232);
         expectEquals ((int) getLayerParamSpecs().size(), (int) kLayerParamCount);
         expectEquals ((int) getPerformanceParamSpecs().size(), 15);
 
@@ -29,7 +29,7 @@ public:
             }
             for (auto& spec : getPerformanceParamSpecs())
                 expect (s.getParameter (perfParamId (spec.suffix)) != nullptr, spec.suffix);
-            expectEquals (proc.getParameters().size(), 2 * 231 + 15);
+            expectEquals (proc.getParameters().size(), 2 * 232 + 15);
 
             // Each parameter version follows every older one (host parameter order).
             int newestVersion = 1;
@@ -73,6 +73,7 @@ public:
         expectEquals (choices (pid::filter2EnvSource), toInt (EnvSource::env2) + 1);
         expectEquals (choices (pid::distType), toInt (DistortionType::crush) + 1);
         expectEquals (choices (pid::compKey), toInt (CompressorKey::otherLayer) + 1);
+        expectEquals (choices (pid::compMode), toInt (CompressorMode::ottMultiband) + 1);
         expectEquals (choices (pid::dds1WaveScan), toInt (Dds1WaveScan::scan16) + 1);
         expectEquals (choices (pid::dds1WarpMode), toInt (Dds1WarpMode::sync) + 1);
         expectEquals (choices (pid::monoPriority), toInt (MonoPriority::high) + 1);

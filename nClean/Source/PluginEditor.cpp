@@ -20,7 +20,7 @@ constexpr float kMaxSpecDb = 0.0f;
 SpectralRestorationOled::SpectralRestorationOled(NCleanAudioProcessor& proc)
     : processor(proc)
 {
-    setTooltip("Real-time Input (amber), Cleaned Output (cyan), Noise Floor (dashed gold), and Reduction Activity");
+    setTooltip("Real-time Input (amber), Cleaned Output (cyan), Noise Floor (dashed gold). Drag the 5 emerald nodes vertically to shape per-band threshold (-18..+18 dB); double-click to reset.");
 }
 
 void SpectralRestorationOled::updateData(const NClean::MeterSnapshot& snap,
@@ -50,16 +50,83 @@ void SpectralRestorationOled::updateData(const NClean::MeterSnapshot& snap,
     repaint();
 }
 
+juce::Rectangle<float> SpectralRestorationOled::getPlotRect() const noexcept
+{
+    const auto b = getLocalBounds().toFloat();
+    return { 36.0f, 36.0f, b.getWidth() - 48.0f, b.getHeight() - 56.0f };
+}
+
+float SpectralRestorationOled::nodeOffsetToY(float offsetDb, juce::Rectangle<float> plot) const noexcept
+{
+    const float norm = std::clamp(offsetDb / 18.0f, -1.0f, 1.0f);
+    return plot.getCentreY() - norm * (plot.getHeight() * 0.38f);
+}
+
+float SpectralRestorationOled::yToNodeOffset(float y, juce::Rectangle<float> plot) const noexcept
+{
+    const float norm = std::clamp((plot.getCentreY() - y) / std::max(1.0f, plot.getHeight() * 0.38f), -1.0f, 1.0f);
+    return std::round(norm * 18.0f * 2.0f) * 0.5f;
+}
+
+int SpectralRestorationOled::hitTestThreshNode(juce::Point<float> pos, juce::Rectangle<float> plot) const noexcept
+{
+    static constexpr std::array<float, NClean::kThreshBands> kNodeHz { 120.0f, 500.0f, 1500.0f, 4000.0f, 10000.0f };
+    for (int i = 0; i < NClean::kThreshBands; ++i)
+    {
+        const float x = freqToX(kNodeHz[static_cast<size_t>(i)], plot);
+        const float y = nodeOffsetToY(processor.getDsp().getBandThresholdOffsetDb(i), plot);
+        if (pos.getDistanceFrom({ x, y }) <= 11.0f)
+            return i;
+    }
+    return -1;
+}
+
 void SpectralRestorationOled::mouseMove(const juce::MouseEvent& e)
 {
     hovering = true;
     hoverPt = e.position;
+    hoveredNode = hitTestThreshNode(e.position, getPlotRect());
+    setMouseCursor(hoveredNode >= 0 ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::NormalCursor);
     repaint();
+}
+
+void SpectralRestorationOled::mouseDown(const juce::MouseEvent& e)
+{
+    const auto plot = getPlotRect();
+    draggedNode = hitTestThreshNode(e.position, plot);
+    if (draggedNode >= 0)
+        mouseDrag(e);
+}
+
+void SpectralRestorationOled::mouseDrag(const juce::MouseEvent& e)
+{
+    if (draggedNode < 0) return;
+    const auto plot = getPlotRect();
+    processor.getDsp().setBandThresholdOffsetDb(draggedNode, yToNodeOffset(e.position.y, plot));
+    repaint();
+}
+
+void SpectralRestorationOled::mouseUp(const juce::MouseEvent&)
+{
+    draggedNode = -1;
+    repaint();
+}
+
+void SpectralRestorationOled::mouseDoubleClick(const juce::MouseEvent& e)
+{
+    const int hit = hitTestThreshNode(e.position, getPlotRect());
+    if (hit >= 0)
+    {
+        processor.getDsp().setBandThresholdOffsetDb(hit, 0.0f);
+        repaint();
+    }
 }
 
 void SpectralRestorationOled::mouseExit(const juce::MouseEvent&)
 {
     hovering = false;
+    hoveredNode = -1;
+    setMouseCursor(juce::MouseCursor::NormalCursor);
     repaint();
 }
 
@@ -113,6 +180,11 @@ void SpectralRestorationOled::paint(juce::Graphics& g)
         {
             statusText = "NOISE ONLY (SPECTRAL RESIDUAL)";
             statusCol = kCoral;
+        }
+        else if (curDenoiseMode == 2)
+        {
+            statusText = "NEURAL VOICE ISOLATOR (22-BAND GRU)";
+            statusCol = kEmerald;
         }
         else if (curDenoiseMode == 1 && latest.hasLearnedProfile)
         {
@@ -333,6 +405,41 @@ void SpectralRestorationOled::paint(juce::Graphics& g)
         g.setColour((latest.isLearning ? kCoral : kGold).withAlpha(0.88f));
         g.fillPath(dashedNoise);
 
+        // 5-Node Interactive Spectral Threshold Shaping Curve (120 / 500 / 1.5k / 4k / 10k Hz)
+        {
+            static constexpr std::array<float, NClean::kThreshBands> kNodeHz { 120.0f, 500.0f, 1500.0f, 4000.0f, 10000.0f };
+            juce::Path curvePath;
+            for (int n = 0; n < NClean::kThreshBands; ++n)
+            {
+                const float nx = freqToX(kNodeHz[static_cast<size_t>(n)], plot);
+                const float ny = nodeOffsetToY(processor.getDsp().getBandThresholdOffsetDb(n), plot);
+                if (n == 0) curvePath.startNewSubPath(nx, ny);
+                else        curvePath.lineTo(nx, ny);
+            }
+            g.setColour(kEmerald.withAlpha(0.55f));
+            g.strokePath(curvePath, juce::PathStrokeType(1.4f));
+
+            for (int n = 0; n < NClean::kThreshBands; ++n)
+            {
+                const float offDb = processor.getDsp().getBandThresholdOffsetDb(n);
+                const float nx = freqToX(kNodeHz[static_cast<size_t>(n)], plot);
+                const float ny = nodeOffsetToY(offDb, plot);
+                const bool hot = (n == draggedNode || n == hoveredNode || std::abs(offDb) > 0.25f);
+                const float r = (n == draggedNode) ? 6.0f : (hot ? 5.0f : 3.8f);
+                g.setColour(kBgObsidian);
+                g.fillEllipse(nx - r, ny - r, r * 2.0f, r * 2.0f);
+                g.setColour(hot ? kEmerald.brighter(0.2f) : kEmerald.withAlpha(0.65f));
+                g.drawEllipse(nx - r, ny - r, r * 2.0f, r * 2.0f, 1.5f);
+                if (n == draggedNode || n == hoveredNode)
+                {
+                    g.setFont(makeMonoFont(8.5f, true));
+                    g.setColour(kEmerald.brighter(0.25f));
+                    const juce::String lbl = (offDb >= 0.0f ? "+" : "") + juce::String(offDb, 1) + "dB";
+                    g.drawText(lbl, juce::roundToInt(nx - 24.0f), juce::roundToInt(ny - 18.0f), 48, 12, juce::Justification::centred);
+                }
+            }
+        }
+
         // Hover crosshair readout
         if (hovering && plot.contains(hoverPt))
         {
@@ -483,9 +590,28 @@ NCleanAudioProcessorEditor::NCleanAudioProcessorEditor(NCleanAudioProcessor& p)
     initKnob(deHumAmtSlider, "e87b4a", 75.0, "Surgical notch comb depth for mains hum removal (0 - 100%)");
     initKnob(deHumHarmSlider, "f0a038", 5.0, "Number of harmonic notches (1 - 8x fundamental)");
 
-    // Card 2: De-Click
+    // Card 2: De-Click / De-Clip / De-Plosive
+    clickTabBtn.getProperties().set("accent", "f0a038");
+    clickTabBtn.onClick = [this] { setCard2Tab(false); };
+    addAndMakeVisible(clickTabBtn);
+
+    clipPlosTabBtn.getProperties().set("accent", "42c288");
+    clipPlosTabBtn.onClick = [this] { setCard2Tab(true); };
+    addAndMakeVisible(clipPlosTabBtn);
+
     initKnob(deClickAmtSlider, "f0a038", 0.0, "Zero-latency mouth click, lip smack & vinyl tick repair strength");
     initKnob(deClickSensSlider, "eab354", 55.0, "Impulse detector sensitivity (higher catches subtler mouth ticks)");
+
+    auto initSubKnob = [this](juce::Slider& s, const juce::String& accentHex, double defVal, const juce::String& tip)
+    {
+        nbundle::configureRotary(s, accentHex, false, defVal);
+        s.setTooltip(tip);
+        s.onValueChange = [this] { repaint(); };
+        addChildComponent(s);
+    };
+    initSubKnob(deClipAmtSlider,    "e87b4a",  0.0, "Cubic Hermite De-Clip peak reconstruction strength (0 - 100%)");
+    initSubKnob(deClipThreshSlider, "f0a038", -0.3, "Clip ceiling threshold (-12 to 0 dBFS)");
+    initSubKnob(dePlosiveAmtSlider, "42c288",  0.0, "Dynamic 20-165 Hz vocal air-blast De-Plosive suppressor");
 
     // Card 3: Spectral De-Noise
     learnNoiseBtn.getProperties().set("accent", "e87b4a");
@@ -504,10 +630,11 @@ NCleanAudioProcessorEditor::NCleanAudioProcessorEditor(NCleanAudioProcessor& p)
     {
         auto& b = denoiseModeBtns[static_cast<size_t>(i)];
         b.setButtonText(NClean::params::kDenoiseModeNames[static_cast<size_t>(i)]);
-        b.getProperties().set("accent", i == 0 ? "42b8d4" : "eab354");
+        b.getProperties().set("accent", i == 0 ? "42b8d4" : (i == 1 ? "eab354" : "42c288"));
         b.setTooltip(i == 0
             ? "Adaptive Minimum-Statistics tracking (auto-tracks HVAC & room hiss)"
-            : "Use captured LEARN NOISE profile (persisted in DAW project state)");
+            : (i == 1 ? "Use captured LEARN NOISE profile (persisted in DAW project state)"
+                      : "Neural 22-band ERB GRU Voice Isolator (rejects non-stationary noise bursts)"));
         b.onClick = [this, i]
         {
             nbundle::dsp::setParamPlain(processor.getState(), NClean::params::kDenoiseMode, static_cast<float>(i));
@@ -534,6 +661,9 @@ NCleanAudioProcessorEditor::NCleanAudioProcessorEditor(NCleanAudioProcessor& p)
     deHumHarmAtt     = std::make_unique<SliderAttachment>(apvts, NClean::params::kDeHumHarmonics,   deHumHarmSlider);
     deClickAmtAtt    = std::make_unique<SliderAttachment>(apvts, NClean::params::kDeClickAmount,    deClickAmtSlider);
     deClickSensAtt   = std::make_unique<SliderAttachment>(apvts, NClean::params::kDeClickSens,      deClickSensSlider);
+    deClipAmtAtt     = std::make_unique<SliderAttachment>(apvts, NClean::params::kDeClipAmount,     deClipAmtSlider);
+    deClipThreshAtt  = std::make_unique<SliderAttachment>(apvts, NClean::params::kDeClipThresh,     deClipThreshSlider);
+    dePlosiveAmtAtt  = std::make_unique<SliderAttachment>(apvts, NClean::params::kDePlosiveAmount,  dePlosiveAmtSlider);
     denoiseRedAtt    = std::make_unique<SliderAttachment>(apvts, NClean::params::kDenoiseReduction, denoiseRedSlider);
     denoiseThreshAtt = std::make_unique<SliderAttachment>(apvts, NClean::params::kDenoiseThresh,    denoiseThreshSlider);
     smoothnessAtt    = std::make_unique<SliderAttachment>(apvts, NClean::params::kSmoothness,       smoothnessSlider);
@@ -736,6 +866,21 @@ void NCleanAudioProcessorEditor::updatePresetDisplay()
                              isUser ? nbundle::theme::kSky : nbundle::theme::kGold);
 }
 
+void NCleanAudioProcessorEditor::setCard2Tab(bool showClipPlos)
+{
+    showClipPlosiveTab = showClipPlos;
+
+    deClickAmtSlider.setVisible(!showClipPlosiveTab);
+    deClickSensSlider.setVisible(!showClipPlosiveTab);
+
+    deClipAmtSlider.setVisible(showClipPlosiveTab);
+    deClipThreshSlider.setVisible(showClipPlosiveTab);
+    dePlosiveAmtSlider.setVisible(showClipPlosiveTab);
+
+    refreshControlStates();
+    repaint(cardClickRect);
+}
+
 void NCleanAudioProcessorEditor::refreshControlStates()
 {
     auto& apvts = processor.getState();
@@ -758,6 +903,9 @@ void NCleanAudioProcessorEditor::refreshControlStates()
 
     const bool learning = nbundle::dsp::loadBool(apvts, NClean::params::kLearnNoise, false);
     learnNoiseBtn.setButtonText(learning ? "LEARNING..." : (currentMeters.hasLearnedProfile ? "RE-LEARN NOISE" : "LEARN NOISE"));
+
+    clickTabBtn.setToggleState(!showClipPlosiveTab, juce::dontSendNotification);
+    clipPlosTabBtn.setToggleState(showClipPlosiveTab, juce::dontSendNotification);
 
     slotABtn.setToggleState(!processor.isSlotBActive(), juce::dontSendNotification);
     slotBBtn.setToggleState(processor.isSlotBActive(), juce::dontSendNotification);
@@ -811,32 +959,10 @@ void NCleanAudioProcessorEditor::paint(juce::Graphics& g)
 
     // 4 Clean Flagship Module Cards
     nbundle::drawCard(g, cardHumRect,      "DE-HUM & RUMBLE",            kCoral);
-    nbundle::drawCard(g, cardClickRect,    "DE-CLICK",                   kAmber);
+    nbundle::drawCard(g, cardClickRect,    showClipPlosiveTab ? "DE-CLIP & PLOSIVE" : "DE-CLICK",
+                      showClipPlosiveTab ? kEmerald : kAmber);
     nbundle::drawCard(g, cardDenoiseRect,  "SPECTRAL DE-NOISE",          kGold);
     nbundle::drawCard(g, cardDereverbRect, "DE-REVERB & VOICE PROTECT",  kCyan);
-
-    // De-Click Activity Status Strip inside Card 2
-    {
-        const auto strip = juce::Rectangle<float>(static_cast<float>(cardClickRect.getX() + 12),
-                                                  static_cast<float>(cardClickRect.getY() + 34),
-                                                  static_cast<float>(cardClickRect.getWidth() - 24),
-                                                  24.0f);
-        g.setColour(kSurfaceWell);
-        g.fillRoundedRectangle(strip, 4.0f);
-        g.setColour(kCardBorder);
-        g.drawRoundedRectangle(strip, 4.0f, 0.8f);
-
-        const float act = std::clamp(currentMeters.clickActivity, 0.0f, 1.0f);
-        g.setColour(act > 0.05f ? kAmber.withAlpha(0.35f + 0.65f * act) : kTextDim.withAlpha(0.35f));
-        g.fillEllipse(strip.getX() + 8.0f, strip.getCentreY() - 3.5f, 7.0f, 7.0f);
-
-        g.setFont(makeMonoFont(9.5f, true));
-        g.setColour(act > 0.05f ? kGoldBright : kTextMuted);
-        const juce::String txt = (currentMeters.recentClicks > 0)
-            ? ("REPAIRED: " + juce::String(currentMeters.recentClicks))
-            : "ZERO-LAT READY";
-        g.drawText(txt, strip.reduced(20.0f, 0.0f), juce::Justification::centredLeft);
-    }
 
     // Tabular Knob Readouts
     const double rumbleVal = rumbleHzSlider.getValue();
@@ -845,8 +971,17 @@ void NCleanAudioProcessorEditor::paint(juce::Graphics& g)
     nbundle::drawKnobReadout(g, deHumAmtSlider,  "HUM DEPTH",  nbundle::fmtPct(deHumAmtSlider.getValue()));
     nbundle::drawKnobReadout(g, deHumHarmSlider, "HARMONICS",  juce::String(static_cast<int>(std::round(deHumHarmSlider.getValue()))) + "x");
 
-    nbundle::drawKnobReadout(g, deClickAmtSlider,  "AMOUNT",      nbundle::fmtPct(deClickAmtSlider.getValue()));
-    nbundle::drawKnobReadout(g, deClickSensSlider, "SENSITIVITY", nbundle::fmtPct(deClickSensSlider.getValue()));
+    if (showClipPlosiveTab)
+    {
+        nbundle::drawKnobReadout(g, deClipAmtSlider,    "DE-CLIP",   nbundle::fmtPct(deClipAmtSlider.getValue()));
+        nbundle::drawKnobReadout(g, deClipThreshSlider, "CLIP THR",  nbundle::fmtDb(deClipThreshSlider.getValue(), false));
+        nbundle::drawKnobReadout(g, dePlosiveAmtSlider, "DE-PLOS",   nbundle::fmtPct(dePlosiveAmtSlider.getValue()));
+    }
+    else
+    {
+        nbundle::drawKnobReadout(g, deClickAmtSlider,  "AMOUNT",      nbundle::fmtPct(deClickAmtSlider.getValue()));
+        nbundle::drawKnobReadout(g, deClickSensSlider, "SENSITIVITY", nbundle::fmtPct(deClickSensSlider.getValue()));
+    }
 
     nbundle::drawKnobReadout(g, denoiseRedSlider,    "REDUCTION", juce::String(denoiseRedSlider.getValue(), 1) + " dB");
     nbundle::drawKnobReadout(g, denoiseThreshSlider, "THRESHOLD", nbundle::fmtDb(denoiseThreshSlider.getValue(), true));
@@ -911,11 +1046,20 @@ void NCleanAudioProcessorEditor::resized()
         deHumHarmSlider.setBounds(cardHumRect.getRight() - 86, cardY + 188, 60, 60);
     }
 
-    // Card 2: DE-CLICK (176 x 284)
+    // Card 2: DE-CLICK / DE-CLIP / DE-PLOSIVE (176 x 284)
     {
+        const int x0 = cardClickRect.getX() + 12;
+        const int tw = (cardClickRect.getWidth() - 28) / 2;
+        clickTabBtn.setBounds(x0, cardY + 32, tw, 22);
+        clipPlosTabBtn.setBounds(x0 + tw + 4, cardY + 32, tw, 22);
+
         const int cx = cardClickRect.getCentreX();
         deClickAmtSlider.setBounds(cx - 36, cardY + 84, 72, 72);
         deClickSensSlider.setBounds(cx - 30, cardY + 188, 60, 60);
+
+        deClipAmtSlider.setBounds(cardClickRect.getX() + 18, cardY + 86, 58, 58);
+        deClipThreshSlider.setBounds(cardClickRect.getRight() - 76, cardY + 86, 58, 58);
+        dePlosiveAmtSlider.setBounds(cx - 32, cardY + 186, 64, 64);
     }
 
     // Card 3: SPECTRAL DE-NOISE (278 x 284)

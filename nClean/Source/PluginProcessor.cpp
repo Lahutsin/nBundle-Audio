@@ -205,6 +205,8 @@ void NCleanAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
             xml->setAttribute("learnedSampleRate", learnedSr);
             xml->setAttribute("learnedNoiseB64", juce::Base64::toBase64(learnedPsd.data(), learnedPsd.size() * sizeof(float)));
         }
+        for (int b = 0; b < NClean::kThreshBands; ++b)
+            xml->setAttribute("bandThreshOff" + juce::String(b), static_cast<double>(dsp.getBandThresholdOffsetDb(b)));
 
         copyXmlToBinary(*xml, destData);
     }
@@ -253,6 +255,9 @@ void NCleanAudioProcessor::setStateInformation(const void* data, int sizeInBytes
     }
     if (!restored)
         dsp.clearLearnedNoiseProfile();
+
+    for (int b = 0; b < NClean::kThreshBands; ++b)
+        dsp.setBandThresholdOffsetDb(b, static_cast<float>(xml->getDoubleAttribute("bandThreshOff" + juce::String(b), 0.0)));
 }
 
 juce::AudioProcessorEditor* NCleanAudioProcessor::createEditor()

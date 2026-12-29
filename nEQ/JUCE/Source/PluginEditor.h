@@ -26,6 +26,8 @@ public:
     void updateData(const NEQ::MeterSnapshot& meters);
     void setShowRta(bool show) { showRta = show; repaint(); }
     bool isShowingRta() const noexcept { return showRta; }
+    void setShowHub(bool show) { showHub = show; repaint(); }
+    bool isShowingHub() const noexcept { return showHub; }
 
     void paint(juce::Graphics& g) override;
     void mouseDown(const juce::MouseEvent& e) override;
@@ -44,14 +46,20 @@ private:
     void setBandParam(int pathIdx, int bandIdx, float freqHz, float gainDb);
     void adjustBandQOrDyn(int pathIdx, int bandIdx, float delta, bool adjustDyn);
     void toggleBandEnable(int pathIdx, int bandIdx);
+    void showExtraBandMenu(int extraIdx);
+    double computeExtraBandsMagDb(double freqHz, double sr) const noexcept;
 
     NEQAudioProcessor& processor;
     std::function<int()> getEditPath;
 
     NEQ::MeterSnapshot latestMeters {};
     bool showRta { true };
-    int draggedBand { -1 };
+    bool showHub { false };
+    int hubCompareSlot { -1 };
+    int draggedBand { -1 };       // 0..3 = classic, 4..19 = extraBands[0..15]
     int hoveredBand { -1 };
+    std::array<float, NEQ::kHubSpecBands> collisionData {};
+    std::vector<NEQ::InstanceInfo> cachedInstances;
     juce::RangedAudioParameter* draggedFreqParam { nullptr };
     juce::RangedAudioParameter* draggedGainParam { nullptr };
 
@@ -153,10 +161,21 @@ private:
     juce::TextButton osBtn { "2x" };
     juce::TextButton scaleBtn { "100%" };
 
-    // OLED Display & Meters
+    // OLED Display & Pro-Q 4 Toolbar (MATCH / HUB / SPEC / RTA) & Meters
     std::unique_ptr<EqOledDisplay> oledDisplay;
+    juce::TextButton matchBtn { "MATCH" };
+    juce::TextButton hubToggleBtn { "HUB" };
+    juce::TextButton specToggleBtn { "SPEC" };
     juce::TextButton rtaToggleBtn { "RTA" };
     StereoLedMeter ledMeter;
+
+    // Floating Spectral Dynamics drawer controls (shown when SPEC toggled on)
+    juce::Slider specDepthSlider;
+    juce::Slider specThreshSlider;
+    juce::Slider specLowHzSlider;
+    juce::Slider specHighHzSlider;
+    bool showSpecDrawer { false };
+    void showEqMatchMenu();
 
     // Right Deck: Topology & Global Controls
     std::array<juce::TextButton, NEQ::params::kEqModelCount> modelButtons;

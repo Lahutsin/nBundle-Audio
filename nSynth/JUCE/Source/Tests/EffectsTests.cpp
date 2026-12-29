@@ -336,6 +336,37 @@ public:
             expectWithinAbsoluteError (gainDb (16000.0), (double) AirShelf::kGainDb, 0.5);
             expectGreaterThan (gainDb (9000.0), 0.5);
         }
+
+        beginTest ("compressor: OTT 3-band multiband compresses loud lows and lifts quiet highs");
+        {
+            Compressor c;
+            c.prepare (sr);
+            Compressor::Settings s;
+            s.thresholdDb = -18.0f;
+            s.ratio = 6.0f;
+            s.attackMs = 2.0f;
+            s.releaseMs = 60.0f;
+            s.makeupDb = 0.0f;
+            s.mix = 1.0f;
+            s.multiband = true;
+
+            juce::AudioBuffer<float> b (2, 24000);
+            for (int i = 0; i < b.getNumSamples(); ++i)
+            {
+                // Loud 80 Hz sub (-3 dBFS -> downward compressed) + quiet 6 kHz shimmer (-42 dBFS -> upward boosted!)
+                const float v = 0.70f * (float) std::sin (juce::MathConstants<double>::twoPi * 80.0 * i / sr)
+                              + 0.008f * (float) std::sin (juce::MathConstants<double>::twoPi * 6000.0 * i / sr);
+                b.setSample (0, i, v);
+                b.setSample (1, i, v);
+            }
+            c.process (b, 0, b.getNumSamples(), s, nullptr);
+            const auto l = channel (b, 0, 0, b.getNumSamples());
+            expect (allFinite (l));
+            const double lowOut = toneAmplitude (l, 80.0, sr, 8192);
+            const double highOut = toneAmplitude (l, 6000.0, sr, 8192);
+            expectLessThan (lowOut, 0.45);    // loud 80 Hz pushed down
+            expectGreaterThan (highOut, 0.014); // quiet 6 kHz lifted upward by OTT!
+        }
     }
 };
 

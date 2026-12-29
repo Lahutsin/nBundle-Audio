@@ -317,7 +317,8 @@ void SynthLayer::processFxModule (FxModule module, juce::AudioBuffer<float>& buf
                                             fx.eqHighGain, fx.eqLowQ, fx.eqHighQ });
             break;
         case FxModule::compressor:
-            compressor.process (buffer, start, n, { fx.compThreshold, fx.compRatio, fx.compAttackMs, fx.compReleaseMs, fx.compMakeup, fx.compMix },
+            compressor.process (buffer, start, n, { fx.compThreshold, fx.compRatio, fx.compAttackMs, fx.compReleaseMs, fx.compMakeup, fx.compMix,
+                                                    fx.compMode == CompressorMode::ottMultiband },
                                 fx.compKey == CompressorKey::otherLayer ? key : nullptr);
             break;
         case FxModule::chorus:

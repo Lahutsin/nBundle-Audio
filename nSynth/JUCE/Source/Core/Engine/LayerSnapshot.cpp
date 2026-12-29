@@ -217,6 +217,7 @@ void LayerParamReader::read (LayerSnapshot& o) const noexcept
     o.arpDivision = (ArpDivision) e();
     o.arpGate = f();
     o.arpSwing = f();
+    o.compMode = (CompressorMode) e();
     jassert (idx == values.size());
 }
 

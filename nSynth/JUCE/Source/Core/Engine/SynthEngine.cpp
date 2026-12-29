@@ -1147,6 +1147,94 @@ bool SynthEngine::requestWaveImport (Layer l, int slot, const juce::File& file, 
     return true;
 }
 
+bool SynthEngine::requestMultiFrameWaveImport (Layer l, int startSlot, const juce::File& file,
+                                               int frameSamples, int maxFrames, juce::String* error)
+{
+    if (! juce::isPositiveAndBelow (startSlot, WaveBank::kNumAltWaves))
+    {
+        if (error) *error = "Start slot must be in the range 1..32.";
+        return false;
+    }
+    if (! file.existsAsFile())
+    {
+        if (error) *error = "Wavetable file does not exist: " + file.getFullPathName();
+        return false;
+    }
+
+    auto state = waveImportState.load();
+    while (state != WaveImportState::building)
+        if (waveImportState.compare_exchange_weak (state, WaveImportState::building))
+            break;
+    if (state == WaveImportState::building)
+    {
+        if (error) *error = "A wavetable import is already in progress.";
+        return false;
+    }
+
+    {
+        const std::lock_guard<std::mutex> lock (waveImportMutex);
+        waveImportError.clear();
+    }
+    waveImportPool.addJob (new WaveImportJob ([this, l, startSlot, file, frameSamples, maxFrames]
+    {
+        juce::String failure;
+        auto rebuilt = std::make_shared<WaveBank> (*getWaveBank (l));
+        const int loaded = rebuilt->importMultiFrameWavetable (file, startSlot, frameSamples, maxFrames, &failure);
+        if (loaded > 0)
+        {
+            setWaveBank (l, std::move (rebuilt));
+            waveImportState.store (WaveImportState::ready);
+            return;
+        }
+        {
+            const std::lock_guard<std::mutex> lock (waveImportMutex);
+            waveImportError = failure.isNotEmpty() ? failure : "Multi-frame wavetable import failed.";
+        }
+        waveImportState.store (WaveImportState::failed);
+    }), true);
+    return true;
+}
+
+bool SynthEngine::requestSpectralMorph (Layer l, int startSlot, int numFrames, int slotA, int slotB, juce::String* error)
+{
+    if (! juce::isPositiveAndBelow (startSlot, WaveBank::kNumAltWaves)
+        || ! juce::isPositiveAndBelow (slotA, WaveBank::kNumAltWaves)
+        || ! juce::isPositiveAndBelow (slotB, WaveBank::kNumAltWaves))
+    {
+        if (error) *error = "Morph wave slots must be in 1..32.";
+        return false;
+    }
+
+    auto state = waveImportState.load();
+    while (state != WaveImportState::building)
+        if (waveImportState.compare_exchange_weak (state, WaveImportState::building))
+            break;
+    if (state == WaveImportState::building)
+    {
+        if (error) *error = "A wavetable build is already in progress.";
+        return false;
+    }
+
+    waveImportPool.addJob (new WaveImportJob ([this, l, startSlot, numFrames, slotA, slotB]
+    {
+        auto rebuilt = std::make_shared<WaveBank> (*getWaveBank (l));
+        const auto cycleA = rebuilt->altCycle (slotA);
+        const auto cycleB = rebuilt->altCycle (slotB);
+        if (rebuilt->buildSpectralMorphFrames (startSlot, numFrames, cycleA, cycleB))
+        {
+            setWaveBank (l, std::move (rebuilt));
+            waveImportState.store (WaveImportState::ready);
+            return;
+        }
+        {
+            const std::lock_guard<std::mutex> lock (waveImportMutex);
+            waveImportError = "Spectral morph failed (need at least 2 slots).";
+        }
+        waveImportState.store (WaveImportState::failed);
+    }), true);
+    return true;
+}
+
 void SynthEngine::acknowledgeWaveImport() noexcept
 {
     auto state = waveImportState.load();

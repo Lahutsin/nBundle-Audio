@@ -15,6 +15,25 @@ void Sample::analyse() {
         int a=int(i*n/peaks.size()), b=int((i+1)*n/peaks.size());
         peaks[i]=data.getMagnitude(a,std::max(1,b-a));
     }
+    // Acoustic 2D Map descriptors: brightness (spectral ZCR/slope) & decayNorm (energy centroid)
+    if(n>4 && data.getNumChannels()>0) {
+        const float* x=data.getReadPointer(0);
+        int zc=0;
+        double eSum=0.0, tSum=0.0;
+        const int evalN=std::min(n, std::max(512, rate)); // first 1 s
+        for(int i=1;i<evalN;++i) {
+            if((x[i]>=0.f) != (x[i-1]>=0.f)) ++zc;
+            const double e=double(x[i])*double(x[i]);
+            eSum+=e;
+            tSum+=e*(double(i)/double(std::max(1,rate)));
+        }
+        const float zcrHz=float(zc)*0.5f*float(rate)/float(std::max(1,evalN));
+        brightness=std::clamp(std::log2(std::max(40.f,zcrHz)/40.f)/7.5f, 0.03f, 0.97f);
+        const float centroidSec=(eSum>1.0e-12)?float(tSum/eSum):0.05f;
+        decayNorm=std::clamp(std::sqrt(std::max(0.0f,centroidSec)/0.45f), 0.04f, 0.96f);
+    } else {
+        brightness=0.5f; decayNorm=0.5f;
+    }
 }
 namespace {
 inline float evalHermite4(float ym1, float y0, float y1, float y2, float t) noexcept {
@@ -28,6 +47,9 @@ inline float evalHermite4(float ym1, float y0, float y1, float y2, float t) noex
 void Pad::prepare(double sr) {
     padRate = std::max(8000.0, sr);
     smCoeff = float(std::exp(-1.0 / (0.005 * padRate))); // 5 ms smooth per-pad gain/pan
+    trFastA = float(1.0 - std::exp(-1.0 / (0.0012 * padRate)));
+    trSlowA = float(1.0 - std::exp(-1.0 / (0.022 * padRate)));
+    trFast = trSlow = 0.f;
     smInit = false;
     svfL.reset(); svfR.reset();
     punchL.reset(); punchR.reset();
@@ -96,6 +118,11 @@ void Pad::render(const Sample& fallbackSample,AudioBuffer<float>& output,int off
     }
     const double driveGain = 1.0 + double(driveAmt) * 5.0;
     const double driveComp = (driveAmt > 1.0e-4f) ? (1.0 / std::tanh(driveGain * 0.65) * 0.65) : 1.0;
+    const float pEnvSt = std::clamp(pitchEnvSt.load(std::memory_order_relaxed), -24.0f, 24.0f);
+    const bool usePitchEnv = (std::abs(pEnvSt) > 0.05f);
+    const double pEnvDecaySamples = std::max(64.0, 0.028 * padRate);
+    const float trAmt = std::clamp(transientAmt.load(std::memory_order_relaxed) * 0.01f, -1.0f, 1.0f);
+    const bool useTransient = (std::abs(trAmt) > 0.01f);
 
     for(int j=0;j<frames;++j) {
         smGl=tgtGl+smCoeff*(smGl-tgtGl);
@@ -129,13 +156,29 @@ void Pad::render(const Sample& fallbackSample,AudioBuffer<float>& output,int off
             if(v.release) amp*=float(v.release)/float(std::max(1,v.releaseTotal));
             sumL+=amp*sL;
             sumR+=amp*sR;
-            v.pos+=v.step;
+            double stepNow = v.step;
+            if(usePitchEnv) {
+                const double envVal = std::exp(-double(age) / pEnvDecaySamples);
+                stepNow *= std::exp2(double(pEnvSt) * envVal / 12.0);
+            }
+            v.pos+=stepNow;
             v.level*=v.multiplier;
             --v.left;
             if(v.release && !--v.release) v.left=0;
         }
         double pL = double(sumL);
         double pR = double(sumR);
+        if(useTransient) {
+            const float envIn = std::max(std::abs(sumL), std::abs(sumR));
+            trFast += trFastA * (envIn - trFast);
+            trSlow += trSlowA * (envIn - trSlow);
+            const float diff = std::clamp((trFast - trSlow) * 6.0f, 0.0f, 1.5f);
+            const double trGain = (trAmt >= 0.0f)
+                ? (1.0 + double(trAmt) * double(diff) * 1.4)
+                : std::max(0.25, 1.0 + double(trAmt) * double(diff) * 0.75);
+            pL *= trGain;
+            pR *= trGain;
+        }
         if(fMode > 0) {
             pL = svfL.process(pL);
             pR = svfR.process(pR);
@@ -296,6 +339,37 @@ void Processor::setPadLayers(int padIndex, std::vector<PadLayer> layers, LayerMo
 void Processor::clearPadLayers(int padIndex) {
     setPadLayers(padIndex, {}, LayerMode::Single);
 }
+PadLayerSet Processor::getPadLayers(int padIndex) const {
+    if(!isPositiveAndBelow(padIndex,count)) return {};
+    std::lock_guard<std::mutex> lock(stateMutex);
+    return ownedLayers ? (*ownedLayers)[size_t(padIndex)] : PadLayerSet{};
+}
+bool Processor::exportSequencerMidi(const File& file) const {
+    MidiFile mf;
+    constexpr int tpq = 480;
+    mf.setTicksPerQuarterNote(tpq);
+    MidiMessageSequence seq;
+    const double bpm = std::clamp(double(seqBpm.load(std::memory_order_relaxed)), 40.0, 240.0);
+    seq.addEvent(MidiMessage::tempoMetaEvent(int(std::lround(60000000.0 / bpm))), 0.0);
+    const double stepTicks = tpq * 0.25; // 16th note
+    for(int step=0; step<kSeqSteps; ++step) {
+        const double t0 = step * stepTicks;
+        for(int p=0; p<count; ++p) {
+            const uint8_t vel = seqPattern[size_t(p)][size_t(step)].load(std::memory_order_relaxed);
+            if(vel > 0) {
+                seq.addEvent(MidiMessage::noteOn(10, firstNote + p, vel), t0);
+                seq.addEvent(MidiMessage::noteOff(10, firstNote + p), t0 + stepTicks * 0.8);
+            }
+        }
+    }
+    seq.updateMatchedPairs();
+    mf.addTrack(seq);
+    FileOutputStream out(file);
+    if(!out.openedOk()) return false;
+    out.setPosition(0);
+    out.truncate();
+    return mf.writeTo(out);
+}
 void Processor::resetKit(bool factory) {
     auto next=std::make_shared<Kit>(factory?factoryKit():Kit{});
     for(auto* p:getParameters()) p->setValueNotifyingHost(p->getDefaultValue());
@@ -432,12 +506,43 @@ void Processor::processBlock(AudioBuffer<float>& output,MidiBuffer& midi) {
     if(uint32_t silMask=pendingPadSilenceMask.exchange(0,std::memory_order_acq_rel)) {
         for(int i=0;i<count;++i) if(silMask & (uint32_t(1)<<i)) pads[i].silence();
     }
-    if(panic.exchange(false)) {reset();listenPosition=-1;}
+    if(panic.exchange(false)) {reset();listenPosition=-1;seqPlaying.store(false,std::memory_order_relaxed);seqCurrentStep.store(-1,std::memory_order_relaxed);}
     bool solo=std::any_of(pads.begin(),pads.end(),[](auto& p){return p.solo->get();});
     auto pending=audition.exchange(0);
     for(int i=0;i<count;++i) if(pending & (uint32_t(1)<<i)) hit(curKit,curLayersPtr,i,1,-1-i);
     auto up=previewOff.exchange(0);
     for(int i=0;i<count;++i) if(up & (uint32_t(1)<<i)) releaseKey(-1-i);
+
+    // Built-in 16-Step Pattern Sequencer (injects sample-accurate triggers into local MidiBuffer)
+    if(seqPlaying.load(std::memory_order_relaxed)) {
+        double bpm = std::clamp(double(seqBpm.load(std::memory_order_relaxed)), 40.0, 240.0);
+        if(auto* ph = getPlayHead()) {
+            if(auto pos = ph->getPosition()) {
+                if(auto hb = pos->getBpm()) if(*hb >= 30.0 && *hb <= 300.0) bpm = *hb;
+            }
+        }
+        const double stepSamples = std::max(64.0, (60.0 / bpm) * 0.25 * rate);
+        const int numSamples = output.getNumSamples();
+        for(int s=0; s<numSamples; ++s) {
+            const int stepIdx = int(std::floor(seqSampleCursor / stepSamples)) % kSeqSteps;
+            if(stepIdx != seqLastStep) {
+                seqLastStep = stepIdx;
+                seqCurrentStep.store(stepIdx, std::memory_order_relaxed);
+                for(int p=0; p<count; ++p) {
+                    const uint8_t vel = seqPattern[size_t(p)][size_t(stepIdx)].load(std::memory_order_relaxed);
+                    if(vel > 0)
+                        midi.addEvent(MidiMessage::noteOn(10, firstNote + p, vel), s);
+                }
+            }
+            seqSampleCursor += 1.0;
+            if(seqSampleCursor >= stepSamples * double(kSeqSteps))
+                seqSampleCursor -= stepSamples * double(kSeqSteps);
+        }
+    } else if(seqLastStep != -1) {
+        seqLastStep = -1;
+        seqSampleCursor = 0.0;
+        seqCurrentStep.store(-1, std::memory_order_relaxed);
+    }
     int cursor=0;
     for(auto event:midi) {
         if(event.numBytes!=3) continue;
@@ -499,6 +604,44 @@ void Processor::getStateInformation(MemoryBlock& data) {
         for(int c=0;c<s->data.getNumChannels();++c)
             for(int j=0;j<s->data.getNumSamples();++j) out.writeFloat(s->data.getSample(c,j));
     }
+    // Optional EXT3 trailing chunk: Per-Pad FX + Velocity/RR Layers + 16-Step Sequencer
+    LayerBank layerSnap;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex);
+        if(ownedLayers) layerSnap = *ownedLayers;
+    }
+    out.write("EXT3",4);
+    out.writeFloat(seqBpm.load(std::memory_order_relaxed));
+    for(int i=0;i<count;++i) {
+        const auto& p=pads[size_t(i)];
+        out.writeInt(p.filterMode.load(std::memory_order_relaxed));
+        out.writeFloat(p.filterCutoffHz.load(std::memory_order_relaxed));
+        out.writeFloat(p.filterRes.load(std::memory_order_relaxed));
+        out.writeFloat(p.velToFilter.load(std::memory_order_relaxed));
+        out.writeFloat(p.drivePct.load(std::memory_order_relaxed));
+        out.writeFloat(p.pitchEnvSt.load(std::memory_order_relaxed));
+        out.writeFloat(p.transientAmt.load(std::memory_order_relaxed));
+        for(int s=0;s<kSeqSteps;++s)
+            out.writeByte(char(seqPattern[size_t(i)][size_t(s)].load(std::memory_order_relaxed)));
+        const auto& lset = layerSnap[size_t(i)];
+        out.writeInt(int(lset.mode));
+        const int nLayers = std::min(8, int(lset.layers.size()));
+        out.writeInt(nLayers);
+        for(int li=0;li<nLayers;++li) {
+            const auto& ly = lset.layers[size_t(li)];
+            out.writeFloat(ly.velMin);
+            out.writeFloat(ly.velMax);
+            const auto& ls = ly.sample;
+            out.writeInt(ls?ls->factory:-2);
+            if(!ls || ls->factory>=0) continue;
+            out.writeString(ls->name);
+            out.writeInt(ls->rate);
+            out.writeInt(ls->data.getNumChannels());
+            out.writeInt(ls->data.getNumSamples());
+            for(int c=0;c<ls->data.getNumChannels();++c)
+                for(int j=0;j<ls->data.getNumSamples();++j) out.writeFloat(ls->data.getSample(c,j));
+        }
+    }
 }
 bool Processor::restore(const void* ptr,int size) {
     if(!ptr || size<8) return false;
@@ -539,7 +682,77 @@ bool Processor::restore(const void* ptr,int size) {
         sample->analyse();
         s=sample;
     }
-    if(!in.isExhausted()) return false;
+    LayerBank restoredLayers;
+    bool hasExt3 = false;
+    if(!in.isExhausted()) {
+        if(in.getNumBytesRemaining()<4) return false;
+        char tag[4]{};
+        in.read(tag,4);
+        if(std::memcmp(tag,"EXT3",4)!=0) return false;
+        hasExt3 = true;
+        if(in.getNumBytesRemaining()<4) return false;
+        const float bpm = in.readFloat();
+        seqBpm.store(std::clamp(bpm,40.f,240.f),std::memory_order_relaxed);
+        for(int pi=0;pi<count;++pi) {
+            if(in.getNumBytesRemaining()<28+kSeqSteps+8) return false;
+            auto& p=pads[size_t(pi)];
+            p.filterMode.store(std::clamp(in.readInt(),0,3),std::memory_order_relaxed);
+            p.filterCutoffHz.store(std::clamp(in.readFloat(),20.f,20000.f),std::memory_order_relaxed);
+            p.filterRes.store(std::clamp(in.readFloat(),0.f,0.92f),std::memory_order_relaxed);
+            p.velToFilter.store(std::clamp(in.readFloat(),0.f,1.f),std::memory_order_relaxed);
+            p.drivePct.store(std::clamp(in.readFloat(),0.f,100.f),std::memory_order_relaxed);
+            p.pitchEnvSt.store(std::clamp(in.readFloat(),-24.f,24.f),std::memory_order_relaxed);
+            p.transientAmt.store(std::clamp(in.readFloat(),-100.f,100.f),std::memory_order_relaxed);
+            for(int st=0;st<kSeqSteps;++st)
+                seqPattern[size_t(pi)][size_t(st)].store(uint8_t(in.readByte()),std::memory_order_relaxed);
+            const int lmode = std::clamp(in.readInt(),0,2);
+            const int nLayers = std::clamp(in.readInt(),0,8);
+            restoredLayers[size_t(pi)].mode = static_cast<LayerMode>(lmode);
+            for(int li=0;li<nLayers;++li) {
+                if(in.getNumBytesRemaining()<12) return false;
+                PadLayer ly;
+                ly.velMin = std::clamp(in.readFloat(),0.f,1.f);
+                ly.velMax = std::clamp(in.readFloat(),0.f,1.f);
+                const int id = in.readInt();
+                if(id>=0 && id<count) ly.sample = factoryKit()[size_t(id)];
+                else if(id==-1) {
+                    auto sample=std::make_shared<Sample>();
+                    char name[405]{};
+                    int len=0;
+                    while(len<404 && !in.isExhausted() && (name[len]=in.readByte())!=0) ++len;
+                    if(len>=404 || !CharPointer_UTF8::isValidString(name,len) || in.getNumBytesRemaining()<12) return false;
+                    sample->name=String::fromUTF8(name,len);
+                    sample->rate=in.readInt();
+                    int channels=in.readInt(), frames=in.readInt();
+                    if(sample->rate<8000 || sample->rate>192000 || channels<1 || channels>2 ||
+                       frames<1 || frames>sample->rate*12 || in.getNumBytesRemaining()<int64(frames)*channels*4) return false;
+                    sample->data.setSize(channels,frames);
+                    for(int c=0;c<channels;++c) for(int k=0;k<frames;++k) {
+                        float value=in.readFloat();
+                        if(!std::isfinite(value) || std::abs(value)>64) return false;
+                        sample->data.setSample(c,k,value);
+                    }
+                    sample->analyse();
+                    ly.sample=sample;
+                }
+                if(ly.sample) restoredLayers[size_t(pi)].layers.push_back(std::move(ly));
+            }
+        }
+        if(!in.isExhausted()) return false;
+    } else {
+        for(int pi=0;pi<count;++pi) {
+            auto& p=pads[size_t(pi)];
+            p.filterMode.store(0,std::memory_order_relaxed);
+            p.filterCutoffHz.store(18000.f,std::memory_order_relaxed);
+            p.filterRes.store(0.15f,std::memory_order_relaxed);
+            p.velToFilter.store(0.f,std::memory_order_relaxed);
+            p.drivePct.store(0.f,std::memory_order_relaxed);
+            p.pitchEnvSt.store(0.f,std::memory_order_relaxed);
+            p.transientAmt.store(0.f,std::memory_order_relaxed);
+            for(int st=0;st<kSeqSteps;++st)
+                seqPattern[size_t(pi)][size_t(st)].store(0,std::memory_order_relaxed);
+        }
+    }
     int i=0;
     for(auto* p:getParameters()) {
         if(i<count*12 && i%12==11) ++i; // Ignore old custom MIDI assignments.
@@ -549,6 +762,7 @@ bool Processor::restore(const void* ptr,int size) {
     {
         std::lock_guard<std::mutex> lock(stateMutex);
         publishKitLocked(std::make_shared<Kit>(std::move(next)));
+        publishLayersLocked(std::make_shared<LayerBank>(hasExt3 ? std::move(restoredLayers) : LayerBank{}));
         pendingFullReset.store(true,std::memory_order_release);
     }
     ++revision;

@@ -605,6 +605,21 @@ void NConvOledDisplay::paint(juce::Graphics& g)
 
             drawTrimHandle(startX, kEmerald, hoverHandle == 3 || activeHandle == 3, true);
             drawTrimHandle(endX,   kGold,    hoverHandle == 4 || activeHandle == 4, false);
+
+            // ER / Late Split marker on IR waveform
+            const float erSplitMs = nbundle::dsp::loadFloat(apvts, NConv::params::kErSplitMs, 55.0f);
+            const float erGainDb  = nbundle::dsp::loadFloat(apvts, NConv::params::kErGainDb, 0.0f);
+            const float lateGainDb = nbundle::dsp::loadFloat(apvts, NConv::params::kLateGainDb, 0.0f);
+            if (latestMeters.irLengthMs > 15.0f && (std::abs(erGainDb) > 0.05f || std::abs(lateGainDb) > 0.05f || std::abs(erSplitMs - 55.0f) > 0.5f))
+            {
+                const float erFrac = std::clamp(erSplitMs / std::max(50.0f, latestMeters.irLengthMs), 0.02f, 0.90f);
+                const float erX = irPlot.getX() + erFrac * irPlot.getWidth();
+                g.setColour(kCyan.withAlpha(0.75f));
+                g.drawVerticalLine(juce::roundToInt(erX), wfBox.getY() + 12.0f, wfBox.getBottom() - 2.0f);
+                g.setFont(makeMonoFont(8.0f, true));
+                g.drawText("ER " + juce::String(juce::roundToInt(erSplitMs)) + "ms",
+                           juce::roundToInt(erX + 3.0f), juce::roundToInt(wfBox.getY() + 12.0f), 58, 10, juce::Justification::centredLeft);
+            }
         }
 
         // Bottom time scale labels
@@ -945,6 +960,30 @@ NConvAudioProcessorEditor::NConvAudioProcessorEditor(NConvAudioProcessor& p)
     decayAtt     = std::make_unique<SliderAttachment>(apvts, NConv::params::kDecay,     decaySlider);
     irBlendAtt   = std::make_unique<SliderAttachment>(apvts, NConv::params::kIrBlend,   irBlendSlider);
 
+    // 3-Band Decay & ER/Late Split Controls (toggled via ER / 3B pill)
+    spaceModeBtn.setClickingTogglesState(true);
+    spaceModeBtn.getProperties().set("accent", "42b8d4");
+    spaceModeBtn.setTooltip("Toggle 3-Band Frequency-Dependent Decay & Early/Late Split controls");
+    spaceModeBtn.onClick = [this] { setSpaceControlsMode(spaceModeBtn.getToggleState()); };
+    addAndMakeVisible(spaceModeBtn);
+
+    auto initSpaceKnob = [this](juce::Slider& s, const juce::String& accent, double defVal, bool bipolar = false)
+    {
+        nbundle::configureRotary(s, accent, bipolar, defVal);
+        addChildComponent(s);
+    };
+    initSpaceKnob(decayLowSlider,  "e87b4a", 100.0);
+    initSpaceKnob(decayHighSlider, "4ea8e8", 100.0);
+    initSpaceKnob(erSplitSlider,   "42b8d4",  55.0);
+    initSpaceKnob(erGainSlider,    "42c288",   0.0, true);
+    initSpaceKnob(lateGainSlider,  "eab354",   0.0, true);
+
+    decayLowAtt  = std::make_unique<SliderAttachment>(apvts, NConv::params::kDecayLow,   decayLowSlider);
+    decayHighAtt = std::make_unique<SliderAttachment>(apvts, NConv::params::kDecayHigh,  decayHighSlider);
+    erSplitAtt   = std::make_unique<SliderAttachment>(apvts, NConv::params::kErSplitMs,  erSplitSlider);
+    erGainAtt    = std::make_unique<SliderAttachment>(apvts, NConv::params::kErGainDb,   erGainSlider);
+    lateGainAtt  = std::make_unique<SliderAttachment>(apvts, NConv::params::kLateGainDb, lateGainSlider);
+
     // Card 2: Tone & Master
     extScBtn.getProperties().set("accent", "e87b4a");
     extScAtt = std::make_unique<ButtonAttachment>(apvts, NConv::params::kExtSc, extScBtn);
@@ -1207,6 +1246,12 @@ void NConvAudioProcessorEditor::timerCallback()
     mixVal(irStretchSlider.getValue());
     mixVal(decaySlider.getValue());
     mixVal(irBlendSlider.getValue());
+    mixVal(decayLowSlider.getValue());
+    mixVal(decayHighSlider.getValue());
+    mixVal(erSplitSlider.getValue());
+    mixVal(erGainSlider.getValue());
+    mixVal(lateGainSlider.getValue());
+    mixVal(showSpaceControls ? 1.0 : 0.0);
     mixVal(hpfSlider.getValue());
     mixVal(eqLowSlider.getValue());
     mixVal(eqMidSlider.getValue());
@@ -1225,6 +1270,19 @@ void NConvAudioProcessorEditor::timerCallback()
         lastReadoutHash = hash;
         repaint(0, 272, kBaseW, kBaseH - 272);
     }
+}
+
+void NConvAudioProcessorEditor::setSpaceControlsMode(bool showSpace)
+{
+    showSpaceControls = showSpace;
+    const bool showBase = !showSpaceControls;
+    for (juce::Component* c : std::initializer_list<juce::Component*>{
+             &preDelaySlider, &irStartSlider, &irTrimSlider, &irAttackSlider, &irStretchSlider, &decaySlider, &irBlendSlider })
+        c->setVisible(showBase);
+    for (juce::Component* c : std::initializer_list<juce::Component*>{
+             &decayLowSlider, &decayHighSlider, &erSplitSlider, &erGainSlider, &lateGainSlider })
+        c->setVisible(showSpaceControls);
+    repaint(0, 272, kBaseW, kBaseH - 272);
 }
 
 void NConvAudioProcessorEditor::resized()
@@ -1283,7 +1341,15 @@ void NConvAudioProcessorEditor::resized()
     placeKnob(decaySlider,     414, 404, 44);
     placeKnob(irBlendSlider,   485, 404, 44);
 
+    // 5 Space Shaping knobs (3-Band Decay & ER/Late) when ER/3B active
+    placeKnob(decayLowSlider,   76, 400, 50);
+    placeKnob(decayHighSlider, 174, 400, 50);
+    placeKnob(erSplitSlider,   272, 400, 50);
+    placeKnob(erGainSlider,    370, 400, 50);
+    placeKnob(lateGainSlider,  468, 400, 50);
+
     // Card 2: Tone & Master (x=542..988, y=274..548) — 2x5 symmetric grid
+    spaceModeBtn.setBounds(838, 280, 68, 22);
     extScBtn.setBounds(912, 280, 64, 22);
 
     placeKnob(hpfSlider,     596, 326, 44);
@@ -1349,17 +1415,33 @@ void NConvAudioProcessorEditor::paint(juce::Graphics& g)
     g.setColour(kTextMuted);
     g.drawText("IR B", 182, 280, 26, 22, juce::Justification::centredRight);
 
-    // Card 1 Knobs
-    const juce::String preVal = preDelaySync
-        ? juce::String(NConv::params::kPreDelayDivNames[static_cast<size_t>(preDelayDiv)])
-        : nbundle::fmtMs(preDelayMs);
-    nbundle::drawKnobReadout(g, preDelaySlider,  "PRE-DEL", preVal);
-    nbundle::drawKnobReadout(g, irStartSlider,   "START",   nbundle::fmtPct(irStart));
-    nbundle::drawKnobReadout(g, irTrimSlider,    "LENGTH",  nbundle::fmtPct(irTrim));
-    nbundle::drawKnobReadout(g, irAttackSlider,  "ATTACK",  nbundle::fmtMs(irAttack));
-    nbundle::drawKnobReadout(g, irStretchSlider, "STRETCH", juce::String(irStretch, 2) + "x");
-    nbundle::drawKnobReadout(g, decaySlider,     "DECAY",   nbundle::fmtPct(decay));
-    nbundle::drawKnobReadout(g, irBlendSlider,   "BLEND",   nbundle::fmtPct(irBlend));
+    // Card 1 Knobs (Standard IR Shaping OR 3-Band Decay / ER-Late view)
+    if (showSpaceControls)
+    {
+        const float dLo    = nbundle::dsp::loadFloat(apvts, NConv::params::kDecayLow,   100.0f);
+        const float dHi    = nbundle::dsp::loadFloat(apvts, NConv::params::kDecayHigh,  100.0f);
+        const float erMs   = nbundle::dsp::loadFloat(apvts, NConv::params::kErSplitMs,   55.0f);
+        const float erDb   = nbundle::dsp::loadFloat(apvts, NConv::params::kErGainDb,     0.0f);
+        const float lateDb = nbundle::dsp::loadFloat(apvts, NConv::params::kLateGainDb,   0.0f);
+        nbundle::drawKnobReadout(g, decayLowSlider,  "DECAY LO", nbundle::fmtPct(dLo));
+        nbundle::drawKnobReadout(g, decayHighSlider, "DECAY HI", nbundle::fmtPct(dHi));
+        nbundle::drawKnobReadout(g, erSplitSlider,   "ER SPLIT", nbundle::fmtMs(erMs));
+        nbundle::drawKnobReadout(g, erGainSlider,    "ER GAIN",  nbundle::fmtDb(erDb));
+        nbundle::drawKnobReadout(g, lateGainSlider,  "LATE",     nbundle::fmtDb(lateDb));
+    }
+    else
+    {
+        const juce::String preVal = preDelaySync
+            ? juce::String(NConv::params::kPreDelayDivNames[static_cast<size_t>(preDelayDiv)])
+            : nbundle::fmtMs(preDelayMs);
+        nbundle::drawKnobReadout(g, preDelaySlider,  "PRE-DEL", preVal);
+        nbundle::drawKnobReadout(g, irStartSlider,   "START",   nbundle::fmtPct(irStart));
+        nbundle::drawKnobReadout(g, irTrimSlider,    "LENGTH",  nbundle::fmtPct(irTrim));
+        nbundle::drawKnobReadout(g, irAttackSlider,  "ATTACK",  nbundle::fmtMs(irAttack));
+        nbundle::drawKnobReadout(g, irStretchSlider, "STRETCH", juce::String(irStretch, 2) + "x");
+        nbundle::drawKnobReadout(g, decaySlider,     "DECAY",   nbundle::fmtPct(decay));
+        nbundle::drawKnobReadout(g, irBlendSlider,   "BLEND",   nbundle::fmtPct(irBlend));
+    }
 
     // Card 1 Bottom Status Pill
     const juce::Rectangle<float> statusPill(24.0f, 502.0f, 496.0f, 30.0f);

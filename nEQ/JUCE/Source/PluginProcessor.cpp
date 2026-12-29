@@ -150,7 +150,22 @@ juce::String NEQAudioProcessor::getCurrentPresetName() const
 bool NEQAudioProcessor::savePresetToFile(const juce::File& file)
 {
     if (auto xml = apvts.copyState().createXml())
+    {
+        auto* exXml = xml->createNewChildElement("ExtraBands");
+        for (int i = 0; i < NEQ::kExtraBandCount; ++i)
+        {
+            const auto eb = dsp.getExtraBand(i);
+            if (!eb.enabled) continue;
+            auto* b = exXml->createNewChildElement("Band");
+            b->setAttribute("idx", i);
+            b->setAttribute("type", static_cast<int>(eb.type));
+            b->setAttribute("freq", static_cast<double>(eb.freqHz));
+            b->setAttribute("gain", static_cast<double>(eb.gainDb));
+            b->setAttribute("q", static_cast<double>(eb.q));
+            b->setAttribute("place", eb.placement);
+        }
         return xml->writeTo(file);
+    }
     return false;
 }
 
@@ -160,7 +175,29 @@ bool NEQAudioProcessor::loadPresetFromFile(const juce::File& file)
     {
         if (xml->hasTagName(apvts.state.getType()))
         {
-            apvts.replaceState(juce::ValueTree::fromXml(*xml));
+            dsp.clearExtraBands();
+            if (auto* exXml = xml->getChildByName("ExtraBands"))
+            {
+                for (auto* b : exXml->getChildWithTagNameIterator("Band"))
+                {
+                    const int idx = b->getIntAttribute("idx", -1);
+                    if (idx >= 0 && idx < NEQ::kExtraBandCount)
+                    {
+                        NEQ::ExtraBandSpec spec;
+                        spec.enabled   = true;
+                        spec.type      = static_cast<NEQ::ExtraBandType>(juce::jlimit(0, 6, b->getIntAttribute("type", 0)));
+                        spec.freqHz    = static_cast<float>(b->getDoubleAttribute("freq", 1000.0));
+                        spec.gainDb    = static_cast<float>(b->getDoubleAttribute("gain", 0.0));
+                        spec.q         = static_cast<float>(b->getDoubleAttribute("q", 1.0));
+                        spec.placement = juce::jlimit(0, 2, b->getIntAttribute("place", 0));
+                        dsp.setExtraBand(idx, spec);
+                    }
+                }
+            }
+            auto stateCopy = std::make_unique<juce::XmlElement>(*xml);
+            if (auto* c = stateCopy->getChildByName("ExtraBands"))
+                stateCopy->removeChildElement(c, true);
+            apvts.replaceState(juce::ValueTree::fromXml(*stateCopy));
             customPresetName = file.getFileNameWithoutExtension();
             return true;
         }
@@ -195,14 +232,55 @@ void NEQAudioProcessor::copyActiveToInactive()
 void NEQAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
 {
     if (auto xml = apvts.copyState().createXml())
+    {
+        auto* exXml = xml->createNewChildElement("ExtraBands");
+        for (int i = 0; i < NEQ::kExtraBandCount; ++i)
+        {
+            const auto eb = dsp.getExtraBand(i);
+            if (!eb.enabled) continue;
+            auto* b = exXml->createNewChildElement("Band");
+            b->setAttribute("idx", i);
+            b->setAttribute("type", static_cast<int>(eb.type));
+            b->setAttribute("freq", static_cast<double>(eb.freqHz));
+            b->setAttribute("gain", static_cast<double>(eb.gainDb));
+            b->setAttribute("q", static_cast<double>(eb.q));
+            b->setAttribute("place", eb.placement);
+        }
         copyXmlToBinary(*xml, destData);
+    }
 }
 
 void NEQAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
 {
     if (auto xml = getXmlFromBinary(data, sizeInBytes))
+    {
         if (xml->hasTagName(apvts.state.getType()))
-            apvts.replaceState(juce::ValueTree::fromXml(*xml));
+        {
+            dsp.clearExtraBands();
+            if (auto* exXml = xml->getChildByName("ExtraBands"))
+            {
+                for (auto* b : exXml->getChildWithTagNameIterator("Band"))
+                {
+                    const int idx = b->getIntAttribute("idx", -1);
+                    if (idx >= 0 && idx < NEQ::kExtraBandCount)
+                    {
+                        NEQ::ExtraBandSpec spec;
+                        spec.enabled   = true;
+                        spec.type      = static_cast<NEQ::ExtraBandType>(juce::jlimit(0, 6, b->getIntAttribute("type", 0)));
+                        spec.freqHz    = static_cast<float>(b->getDoubleAttribute("freq", 1000.0));
+                        spec.gainDb    = static_cast<float>(b->getDoubleAttribute("gain", 0.0));
+                        spec.q         = static_cast<float>(b->getDoubleAttribute("q", 1.0));
+                        spec.placement = juce::jlimit(0, 2, b->getIntAttribute("place", 0));
+                        dsp.setExtraBand(idx, spec);
+                    }
+                }
+            }
+            auto stateCopy = std::make_unique<juce::XmlElement>(*xml);
+            if (auto* c = stateCopy->getChildByName("ExtraBands"))
+                stateCopy->removeChildElement(c, true);
+            apvts.replaceState(juce::ValueTree::fromXml(*stateCopy));
+        }
+    }
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()

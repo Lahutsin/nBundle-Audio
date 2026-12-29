@@ -411,6 +411,19 @@ std::vector<ParamSpec> buildLayerSpecsV5()
     return specs;
 }
 
+// Parameters added in version 6: 3-Band OTT Multiband Compressor mode.
+std::vector<ParamSpec> buildLayerSpecsV6()
+{
+    using S = Section;
+    std::vector<ParamSpec> specs {
+        C (pid::compMode, "Comp Mode", S::fxCompressor, { "Single", "OTT 3-Band" }, 0, -1, "-",
+           "Single: classic broadband stereo compressor. OTT 3-Band: Linkwitz-Riley 3-band upward + downward multiband compressor."),
+    };
+    for (auto& spec : specs)
+        spec.version = 6;
+    return specs;
+}
+
 std::vector<ParamSpec> buildPerformanceSpecs()
 {
     using S = Section;
@@ -446,6 +459,8 @@ const std::vector<ParamSpec>& getLayerParamSpecs()
         for (auto& spec : buildLayerSpecsV4())
             all.push_back (std::move (spec));
         for (auto& spec : buildLayerSpecsV5())
+            all.push_back (std::move (spec));
+        for (auto& spec : buildLayerSpecsV6())
             all.push_back (std::move (spec));
         return all;
     }();
