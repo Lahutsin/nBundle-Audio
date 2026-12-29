@@ -79,6 +79,20 @@ public:
     // WAV/AIFF audio is interpreted as one periodic cycle, downmixed to mono,
     // resampled to kTableSize, DC-removed and peak-normalised.
     static bool readAudioCycle (const juce::File& file, std::vector<float>& cycleOut, juce::String* error = nullptr);
+    // Serum/Vital-compatible multi-frame WAV wavetable import (e.g. 2048- or 4096-sample frames):
+    // evenly extracts up to maxFrames (2..32) band-limited cycles into cyclesOut (each kTableSize).
+    static bool readMultiFrameWavetable (const juce::File& file,
+                                         std::vector<std::vector<float>>& cyclesOut,
+                                         int frameSamples = 2048,
+                                         int maxFrames = 16,
+                                         juce::String* error = nullptr);
+    // Imports multi-frame wavetable directly into consecutive alt slots [startSlot .. startSlot + loaded - 1].
+    int importMultiFrameWavetable (const juce::File& file, int startSlot, int frameSamples = 2048,
+                                   int maxFrames = 16, juce::String* error = nullptr);
+    // FFT Spectral Harmonic + Shortest-Arc Phase Morph across numFrames (2..32) consecutive alt slots.
+    bool buildSpectralMorphFrames (int startSlot, int numFrames,
+                                   const std::vector<float>& cycleA,
+                                   const std::vector<float>& cycleB);
     juce::ValueTree toValueTree() const;
     // Hash of the alternative waveforms as toValueTree() stores them: equal hashes = same saved content.
     uint64_t getContentHash() const noexcept;

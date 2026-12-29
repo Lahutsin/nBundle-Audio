@@ -47,6 +47,7 @@ public:
     }
 
     bool loadCustomIrFromFile(const juce::File& file, juce::String& errorOut, bool slotB = false);
+    bool loadTrueStereoIrPair(const juce::File& fileL, const juce::File& fileR, juce::String& errorOut, bool slotB = false);
     bool loadCustomIrBuffer(const juce::AudioBuffer<float>& irBuffer, double irSampleRate,
                             const juce::String& displayName, bool slotB = false);
     bool stepCustomIrFolder(int delta, juce::String& errorOut, bool slotB = false);
@@ -72,6 +73,14 @@ public:
 
     MeterSnapshot getMeterSnapshot() const noexcept;
     std::array<float, kWaveformPoints> getIrWaveform() const noexcept;
+
+    // Independent Early Reflections / Late Tail split & gain shaping (Altiverb / Seventh Heaven style)
+    void setErTailSplitMs(float ms) noexcept { erSplitMs.store(std::clamp(ms, 15.0f, 120.0f), std::memory_order_relaxed); requestIrRebuild(); }
+    void setErGainDb(float db) noexcept      { erGainDb.store(std::clamp(db, -24.0f, 12.0f), std::memory_order_relaxed); requestIrRebuild(); }
+    void setLateGainDb(float db) noexcept    { lateGainDb.store(std::clamp(db, -24.0f, 12.0f), std::memory_order_relaxed); requestIrRebuild(); }
+    float getErTailSplitMs() const noexcept  { return erSplitMs.load(std::memory_order_relaxed); }
+    float getErGainDb() const noexcept       { return erGainDb.load(std::memory_order_relaxed); }
+    float getLateGainDb() const noexcept     { return lateGainDb.load(std::memory_order_relaxed); }
     double getColorEqMagnitude(double freqHz, float hpfHz, float lpfHz,
                                float eqLowDb = 0.0f, float eqMidDb = 0.0f, float eqHighDb = 0.0f) const noexcept;
     double getSampleRate() const noexcept { return sr; }
@@ -91,7 +100,8 @@ private:
         const juce::AudioProcessorValueTreeState* boundApvts { nullptr };
         nbundle::dsp::CachedParam power, irBank, irBankB, irBlend, irAutoNorm;
         nbundle::dsp::CachedParam preDelay, preDelaySync, preDelayDiv;
-        nbundle::dsp::CachedParam irStart, irTrim, irAttack, irStretch, decay, reverse;
+        nbundle::dsp::CachedParam irStart, irTrim, irAttack, irStretch, decay, decayLow, decayHigh;
+        nbundle::dsp::CachedParam erSplitMs, erGainDb, lateGainDb, reverse;
         nbundle::dsp::CachedParam hpf, eqLowGain, eqMidGain, eqHighGain, lpf;
         nbundle::dsp::CachedParam width, tailMod, duck, extSc, mix, killDry, output;
 
@@ -122,8 +132,9 @@ private:
     void stopWorkerSafely();
     void rebuildAndLoadIr(int irBank, int irBankB, float irBlendPct, bool irAutoNorm,
                           float startPct, float trimPct, float attackMs,
-                          float stretchFactor, float decayPct, bool reverseIr,
-                          double targetSr);
+                          float stretchFactor, float decayPct, float decayLowPct, float decayHighPct,
+                          float erSplitValMs, float erGainValDb, float lateGainValDb,
+                          bool reverseIr, double targetSr);
     juce::AudioBuffer<float> generateBuiltInIr(int irBank, double sampleRate) const;
     juce::AudioBuffer<float> resampleBufferAntiAliased(const juce::AudioBuffer<float>& src,
                                                        double srcSr, double dstSr) const;
@@ -199,8 +210,16 @@ private:
     std::atomic<float>  reqIrAttack { 0.0f };
     std::atomic<float>  reqIrStretch { 1.0f };
     std::atomic<float>  reqDecay { 100.0f };
+    std::atomic<float>  reqDecayLow { 100.0f };
+    std::atomic<float>  reqDecayHigh { 100.0f };
+    std::atomic<float>  reqErSplitMs { 55.0f };
+    std::atomic<float>  reqErGainDb { 0.0f };
+    std::atomic<float>  reqLateGainDb { 0.0f };
     std::atomic<bool>   reqReverse { false };
     std::atomic<double> reqSampleRate { 48000.0 };
+    std::atomic<float>  erSplitMs { 55.0f };
+    std::atomic<float>  erGainDb { 0.0f };
+    std::atomic<float>  lateGainDb { 0.0f };
     std::atomic<bool>   irDirty { false };
     juce::WaitableEvent irWakeEvent;
     IrWorkerThread      workerThread;
@@ -215,6 +234,11 @@ private:
     float    lastIrAttack { -1.0f };
     float    lastIrStretch { -1.0f };
     float    lastDecay  { -1.0f };
+    float    lastDecayLow { -1.0f };
+    float    lastDecayHigh { -1.0f };
+    float    lastErSplitMs { -1.0f };
+    float    lastErGainDb { -999.0f };
+    float    lastLateGainDb { -999.0f };
     bool     lastReverse { false };
     bool     lastCustomActive { false };
     bool     lastCustomBActive { false };

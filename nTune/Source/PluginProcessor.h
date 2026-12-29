@@ -39,6 +39,7 @@ public:
 
     juce::AudioProcessorValueTreeState& getState() noexcept { return apvts; }
     juce::UndoManager& getUndoManager() noexcept { return undoManager; }
+    NTune::Processor& getDsp() noexcept { return dsp; }
     const NTune::Processor& getDsp() const noexcept { return dsp; }
     double getActiveSampleRate() const noexcept { return activeSampleRate; }
 

@@ -115,7 +115,7 @@ double Processor::evalTransferCurve(int modelIdx, double x, double drive01, doub
     }
 }
 
-double Processor::processShaper(BandShaper& sh, int modelIdx, double x, double drive01, double biasNorm, double sag01, double envDriveNorm, double osSr) noexcept
+double Processor::processShaper(BandShaper& sh, int modelIdx, double x, double drive01, double biasNorm, double sag01, double envDriveNorm, double osSr, double fbAmt, double scDriveBoost) noexcept
 {
     const double absX = std::abs(x);
     sh.sagEnv  += ((absX > sh.sagEnv) ? sh.sagAtt : sh.sagRel) * (absX - sh.sagEnv);
@@ -125,10 +125,16 @@ double Processor::processShaper(BandShaper& sh, int modelIdx, double x, double d
     const double xDry1 = sh.dryDelay.process(x);
     const double xDry2 = sh.dryDelay2.process(xDry1);
 
-    const double d = std::clamp(drive01, 0.0, 1.0);
+    const double d = std::clamp(drive01 + scDriveBoost, 0.0, 1.0);
     const double b = std::clamp(biasNorm, -1.0, 1.0);
     if (d <= 1.0e-5)
+    {
+        sh.fbState = 0.0;
         return x;
+    }
+
+    if (fbAmt > 1.0e-5)
+        x = std::clamp(x + fbAmt * std::tanh(sh.fbState * 1.35), -4.0, 4.0);
 
     const double s = std::clamp(sag01, 0.0, 1.0);
     double sagGain = 1.0;
@@ -291,6 +297,7 @@ double Processor::processShaper(BandShaper& sh, int modelIdx, double x, double d
             break;
         }
     }
+    sh.fbState = std::clamp(y, -2.0, 2.0);
     return y;
 }
 
@@ -440,6 +447,9 @@ void Processor::reset()
     autoInEnergy = 1.0e-6;
     autoWetEnergy = 1.0e-6;
     smoothedAutoGain = 1.0;
+    scEnvState = 0.0;
+    dynToneEnv = 0.0;
+    smoothedFbAmt = 0.0;
 
     atomInDbL.store(-60.0f, std::memory_order_relaxed);
     atomInDbR.store(-60.0f, std::memory_order_relaxed);
@@ -456,7 +466,9 @@ void Processor::reset()
     atomLiveOutPeak.store(0.0f, std::memory_order_relaxed);
 }
 
-void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorValueTreeState& state)
+void Processor::process(juce::AudioBuffer<float>& buffer,
+                        juce::AudioProcessorValueTreeState& state,
+                        const juce::AudioBuffer<float>* sidechain)
 {
     using namespace nbundle::dsp;
 
@@ -516,12 +528,38 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
     const double targetMix      = static_cast<double>(cachedParams.mix.load()) * 0.01;
     const double targetOut      = dbToLin(static_cast<double>(cachedParams.output.load()));
 
+    const double targetFbAmt    = std::clamp(static_cast<double>(feedbackSatAmt.load(std::memory_order_relaxed)), 0.0, 0.45);
+    const double scAmt          = std::clamp(static_cast<double>(extScDriveAmt.load(std::memory_order_relaxed)), 0.0, 1.0);
+    const double targetEnvTone  = std::clamp(static_cast<double>(envToToneDb.load(std::memory_order_relaxed)), -6.0, 6.0);
+
     updateOversampledState(osIdx);
 
     const int chunkLimit = std::max(1, std::min({ maxBlockSize, dryAlignedBuffer.getNumSamples(), osWorkBuf.getNumSamples() }));
+    const double scAtt = 1.0 - std::exp(-1.0 / (0.004 * baseSampleRate));
+    const double scRel = 1.0 - std::exp(-1.0 / (0.065 * baseSampleRate));
+    const bool hasSc = (sidechain != nullptr && sidechain->getNumChannels() > 0 && sidechain->getNumSamples() >= totalSamples);
+
     for (int offset = 0; offset < totalSamples; offset += chunkLimit)
     {
         const int chunkLen = std::min(chunkLimit, totalSamples - offset);
+
+        double scBoost = 0.0;
+        if (hasSc && scAmt > 1.0e-4)
+        {
+            const float* sc0 = sidechain->getReadPointer(0) + offset;
+            const float* sc1 = (sidechain->getNumChannels() > 1) ? (sidechain->getReadPointer(1) + offset) : sc0;
+            for (int k = 0; k < chunkLen; ++k)
+            {
+                const double a = std::max(std::abs(static_cast<double>(sc0[k])), std::abs(static_cast<double>(sc1[k])));
+                scEnvState += ((a > scEnvState) ? scAtt : scRel) * (a - scEnvState);
+            }
+            scBoost = std::clamp(scEnvState * 1.45 * scAmt, 0.0, 0.85);
+        }
+        else
+        {
+            scEnvState *= 0.9;
+        }
+
         float* subPtrs[2] {
             buffer.getWritePointer(0) + offset,
             numChannels >= 2 ? (buffer.getWritePointer(1) + offset) : nullptr
@@ -530,7 +568,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         processChunk(subBuffer, powerOn, mbOn, lowXo, highXo,
                      targetDrive, targetBandGain, bandSolo, bandBypass, bandModelIdx, anySolo,
                      targetBias, targetSag, targetEnvDrive, wowPct, toneDb, targetMs,
-                     preHpfHz, postLpfHz, autoGainOn, deltaOn, targetMix, targetOut);
+                     preHpfHz, postLpfHz, autoGainOn, deltaOn, targetMix, targetOut,
+                     targetFbAmt, scBoost, targetEnvTone);
     }
 }
 
@@ -545,7 +584,8 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
                              double targetBias, double targetSag, double targetEnvDrive,
                              double wowPct, double toneDb, double targetMs,
                              double preHpfHz, double postLpfHz,
-                             bool autoGainOn, bool deltaOn, double targetMix, double targetOut) noexcept
+                             bool autoGainOn, bool deltaOn, double targetMix, double targetOut,
+                             double targetFbAmt, double scDriveBoost, double targetEnvToneDb) noexcept
 {
     using namespace nbundle::dsp;
 
@@ -745,7 +785,8 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
                             by = processShaper(sh[static_cast<size_t>(ch)][static_cast<size_t>(b)],
                                                bandModelIdx[static_cast<size_t>(b)], bx,
                                                smoothedDrive[static_cast<size_t>(b)],
-                                               smoothedBias, smoothedSag, smoothedEnvDrive, activeOsSampleRate);
+                                               smoothedBias, smoothedSag, smoothedEnvDrive, activeOsSampleRate,
+                                               smoothedFbAmt, scDriveBoost);
                             if (accumulateMeters)
                             {
                                 const double diff = by - bx;
@@ -768,7 +809,8 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
                         by = processShaper(sh[static_cast<size_t>(ch)][1],
                                            bandModelIdx[1], x,
                                            smoothedDrive[1],
-                                           smoothedBias, smoothedSag, smoothedEnvDrive, activeOsSampleRate);
+                                           smoothedBias, smoothedSag, smoothedEnvDrive, activeOsSampleRate,
+                                           smoothedFbAmt, scDriveBoost);
                         if (accumulateMeters)
                         {
                             const double diff = by - x;
@@ -789,6 +831,7 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
             smoothedBias     += osSmooth * (targetBias     - smoothedBias);
             smoothedSag      += osSmooth * (targetSag      - smoothedSag);
             smoothedEnvDrive += osSmooth * (targetEnvDrive - smoothedEnvDrive);
+            smoothedFbAmt    += osSmooth * (targetFbAmt    - smoothedFbAmt);
             osMsBal          += osSmooth * (targetMs       - osMsBal);
             for (int b = 0; b < 3; ++b)
             {
@@ -856,14 +899,21 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
         processOversampledBlock(osSubBlock);
     }
 
-    // 3. Post-saturation Tilt Tone EQ & Post LPF Tone Guard (20 kHz = off)
-    if (std::abs(toneDb - cachedToneDb) > 0.01)
+    // 3. Post-saturation Tilt Tone EQ (with optional Envelope-to-Tone dynamic tilt) & Post LPF Tone Guard
+    const double peakBlock = static_cast<double>(std::max(inPkL, inPkR));
+    const double dtAlpha = 1.0 - std::exp(-static_cast<double>(numSamples) / (0.040 * baseSampleRate));
+    dynToneEnv += dtAlpha * (peakBlock - dynToneEnv);
+    const double effToneDb = (std::abs(targetEnvToneDb) > 1.0e-4)
+        ? std::clamp(toneDb + targetEnvToneDb * std::clamp(dynToneEnv * 1.8, 0.0, 1.0), -12.0, 12.0)
+        : toneDb;
+
+    if (std::abs(effToneDb - cachedToneDb) > 0.01)
     {
-        cachedToneDb = toneDb;
+        cachedToneDb = effToneDb;
         for (int ch = 0; ch < 2; ++ch)
         {
-            toneLowShelf[static_cast<size_t>(ch)].setShelf(baseSampleRate, 380.0, 0.65, -toneDb * 0.75, false);
-            toneHighShelf[static_cast<size_t>(ch)].setShelf(baseSampleRate, 2400.0, 0.65, toneDb * 0.75, true);
+            toneLowShelf[static_cast<size_t>(ch)].setShelf(baseSampleRate, 380.0, 0.65, -effToneDb * 0.75, false);
+            toneHighShelf[static_cast<size_t>(ch)].setShelf(baseSampleRate, 2400.0, 0.65, effToneDb * 0.75, true);
         }
     }
 

@@ -20,6 +20,10 @@ inline constexpr int kSpectroHistory  = 96;
 inline constexpr int kSpectroCols     = 160;
 inline constexpr int kSplHistoryPts   = 120;
 inline constexpr int kMaxTraces       = 4;
+inline constexpr int kNumIsoOctaves   = 7; // 125, 250, 500, 1000, 2000, 4000, 8000 Hz
+inline constexpr std::array<double, kNumIsoOctaves> kIsoOctaveCentersHz {
+    125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0
+};
 inline constexpr int kMaxMrStages     = 8;
 inline constexpr int kMrFftOrder      = 10;
 inline constexpr int kMrFftSize       = 1 << kMrFftOrder; // 1024
@@ -77,6 +81,12 @@ struct AnalysisSnapshot
     float edtSec          { 0.0f };
     float rt60Sec         { 0.0f };
     bool  rt60Valid       { false };
+    float c50Db           { 0.0f };
+    float c80Db           { 0.0f };
+    std::array<float, kNumIsoOctaves> rt60Octave {};
+    std::array<float, kNumIsoOctaves> c50Octave {};
+    std::array<float, kNumIsoOctaves> c80Octave {};
+    bool  micCalActive    { false };
 
     // Delay Finder telemetry
     float detectedDelayMs     { 0.0f };
@@ -91,7 +101,12 @@ struct AnalysisSnapshot
     float splFastZ  { 30.0f };
     float splLeqA   { 30.0f };
     float splLeqC   { 30.0f };
+    float splLeqA1m { 30.0f };
+    float splLeqA15m { 30.0f };
     float splPeakC  { 30.0f };
+    float splAlarmThresholdDb { 99.0f };
+    float splAlarmExposureSec { 0.0f };
+    bool  splAlarmActive { false };
     float dbfsFastA { -90.0f };
     float dbfsFastC { -90.0f };
     float dbfsFastZ { -90.0f };
@@ -151,6 +166,29 @@ public:
     AnalysisSnapshot getSnapshot() const noexcept;
     void getSpectrograph(std::array<uint8_t, kSpectroHistory * kSpectroCols>& outGrid,
                          int& outWriteRow) const noexcept;
+
+    // Measurement microphone calibration curve (.cal / .txt: "freqHz magDb [phaseDeg]")
+    bool loadMicCalibrationFile(const juce::File& file);
+    bool setMicCalibrationText(const juce::String& name, const juce::String& text);
+    void clearMicCalibration();
+    bool hasMicCalibration() const noexcept { return atomMicCalActive.load(std::memory_order_acquire); }
+    juce::String getMicCalibrationName() const;
+    std::unique_ptr<juce::XmlElement> saveMicCalibrationToXml() const;
+    bool loadMicCalibrationFromXml(const juce::XmlElement& xml);
+
+    // Smaart v9-grade Spatial Averaging (Power/Magnitude or Complex Vector average across multiple captured mics)
+    static bool computeSpatialAverage(const std::vector<const TraceSnapshot*>& inputs,
+                                      bool complexVectorMode,
+                                      TraceSnapshot& outAvg) noexcept;
+
+    // Target Curves (Flat, Harman, Live PA Tilt -6 dB, Custom)
+    enum class TargetCurve { None = 0, Flat, Harman, LivePaTilt, Custom };
+    static void buildTargetCurve(TargetCurve curve, std::array<float, kNumFreqBins>& outDb) noexcept;
+
+    // Concert SPL Logger (1m / 15m sliding LAeq, Alarm threshold & timestamped CSV log export)
+    void setSplAlarmThresholdDb(float dbA) noexcept { atomSplAlarmThresh.store(std::clamp(dbA, 60.0f, 130.0f), std::memory_order_relaxed); }
+    float getSplAlarmThresholdDb() const noexcept { return atomSplAlarmThresh.load(std::memory_order_relaxed); }
+    juce::String exportSplLogCsv() const;
 
 private:
     class Worker : public juce::Thread
@@ -297,11 +335,22 @@ private:
     std::atomic<float> atomPendingTrackMs { 0.0f };
     std::atomic<bool>  atomTrackDirty { false };
 
-    // SPL history ring (updated at 4 Hz)
+    // SPL history ring (updated at 4 Hz) + 1m/15m sliding LAeq compliance logger
     std::array<std::atomic<float>, kSplHistoryPts> atomSplHistA {};
     std::array<std::atomic<float>, kSplHistoryPts> atomSplHistC {};
     std::array<std::atomic<float>, kSplHistoryPts> atomSplHistLeq {};
     std::atomic<int> atomSplHistWrite { 0 };
+
+    static constexpr int kSplLogCapacity = 3600; // 15 minutes at 4 Hz (0.25 s stride)
+    std::vector<float> splLogPowA;
+    int splLogWrite { 0 };
+    int splLogCount { 0 };
+    double splAlarmSecAcc { 0.0 };
+    std::atomic<float> atomSplAlarmThresh { 99.0f };
+    std::atomic<float> atomSplLeq1mDb { -90.0f };
+    std::atomic<float> atomSplLeq15mDb { -90.0f };
+    std::atomic<float> atomSplAlarmSec { 0.0f };
+    std::atomic<bool>  atomSplAlarmActive { false };
 
     // Worker-only multi-resolution FFT & Live IR DSP workspace (guarded by analysisMutex)
     mutable std::mutex analysisMutex;
@@ -363,6 +412,18 @@ private:
     float curEdtSec { 0.0f };
     float curRt60Sec { 0.0f };
     bool  curRt60Valid { false };
+    float curC50Db { 0.0f };
+    float curC80Db { 0.0f };
+    std::array<float, kNumIsoOctaves> curRt60Octave {};
+    std::array<float, kNumIsoOctaves> curC50Octave {};
+    std::array<float, kNumIsoOctaves> curC80Octave {};
+
+    // Microphone calibration correction curve on the 481-bin 1/48-octave grid
+    mutable std::mutex micCalMutex;
+    std::atomic<bool> atomMicCalActive { false };
+    juce::String micCalName;
+    std::array<float, kNumFreqBins> micCalMagDb {};
+    std::array<float, kNumFreqBins> micCalPhaseDeg {};
     float curDetDelayMs { 0.0f };
     float curDetDistM { 0.0f };
     bool  curDetInvert { false };

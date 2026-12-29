@@ -53,6 +53,14 @@ public:
     int getLatencySamples() const noexcept { return latencySamples; }
     MeterSnapshot getMeterSnapshot() const noexcept;
 
+    // Stage 5 Pro DSP Controls: Audio-Rate Cutoff FM, Step Sequencer Swing, Analog Micro-Drift
+    void setAudioRateFmAmt(float amt) noexcept { audioRateFmAmt.store(std::clamp(amt, 0.0f, 1.0f), std::memory_order_relaxed); }
+    float getAudioRateFmAmt() const noexcept { return audioRateFmAmt.load(std::memory_order_relaxed); }
+    void setStepSwingPct(float pct) noexcept { stepSwingPct.store(std::clamp(pct, -50.0f, 50.0f), std::memory_order_relaxed); }
+    float getStepSwingPct() const noexcept { return stepSwingPct.load(std::memory_order_relaxed); }
+    void setAnalogDrift(float amt) noexcept { analogDriftAmt.store(std::clamp(amt, 0.0f, 1.0f), std::memory_order_relaxed); }
+    float getAnalogDrift() const noexcept { return analogDriftAmt.load(std::memory_order_relaxed); }
+
     // Evaluates theoretical magnitude response in dB at freqHz for OLED plotting
     static double evaluateResponseDb(int mode,
                                      double freqHz,
@@ -393,5 +401,14 @@ private:
     std::atomic<int>   meterStepIdx     { 0 };
     std::atomic<bool>  meterTrigActive  { false };
     std::atomic<bool>  meterPower       { true };
+
+    // Stage 5 Pro DSP controls & state
+    std::atomic<float> audioRateFmAmt { 0.0f };
+    std::atomic<float> stepSwingPct   { 0.0f };
+    std::atomic<float> analogDriftAmt { 0.0f };
+    double driftStateL { 0.0 };
+    double driftStateR { 0.0 };
+    uint32_t driftRngL { 0x51a7f3c9u };
+    uint32_t driftRngR { 0x9b3e17d5u };
 };
 } // namespace NFilter

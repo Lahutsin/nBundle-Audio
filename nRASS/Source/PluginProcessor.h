@@ -56,6 +56,15 @@ public:
     void clearTrace(int slotIndex);
     void clearAllTraces();
     const NRass::TraceSnapshot& getTrace(int slotIndex) const noexcept;
+    bool exportTraceToCsv(int slotIndex, const juce::File& file) const;
+    bool captureSpatialAverageTrace(int dstSlot, bool complexVectorMode = false);
+    bool exportSplLogToCsv(const juce::File& file) const;
+
+    // Measurement microphone calibration (.cal / .txt)
+    bool loadMicCalibrationFile(const juce::File& file) { return engine.loadMicCalibrationFile(file); }
+    void clearMicCalibration() { engine.clearMicCalibration(); }
+    bool hasMicCalibration() const noexcept { return engine.hasMicCalibration(); }
+    juce::String getMicCalibrationName() const { return engine.getMicCalibrationName(); }
 
     // Presets
     juce::String getCurrentPresetName() const;

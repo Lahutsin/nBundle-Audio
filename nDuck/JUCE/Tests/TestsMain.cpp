@@ -765,6 +765,98 @@ int main()
         }
     });
 
+    run("3-band split: independent Low/Mid/High curves and phase-coherent DELTA", [&]
+    {
+        const double inRms = 0.5 / std::sqrt(2.0);
+        DuckEngine::Settings s = dryTestSettings();
+        s.threeBandMode = true;
+        s.useBandCurves = true;
+        s.splitFreq = 200.0f;
+        s.splitHighFreq = 2500.0f;
+        s.depth = 1.0f;
+        s.midDepth = 1.0f;
+        s.highDepth = 1.0f;
+
+        auto makeThreeBandEngine = [&]
+        {
+            auto eng = prepared(openLut);
+            eng->setBandLut(0, closedLut); // Low fully ducked
+            eng->setBandLut(1, openLut);   // Mid untouched
+            DuckCurve::Lut halfLut;
+            halfLut.fill(0.5f);
+            eng->setBandLut(2, halfLut);   // High 50% ducked
+            return eng;
+        };
+
+        auto lowEng = makeThreeBandEngine();
+        const auto lowOut = renderStereo(*lowEng, s, 24000, sine(50.0), sine(50.0), {});
+        auto midEng = makeThreeBandEngine();
+        const auto midOut = renderStereo(*midEng, s, 24000, sine(800.0), sine(800.0), {});
+        auto hiEng = makeThreeBandEngine();
+        const auto hiOut = renderStereo(*hiEng, s, 24000, sine(6000.0), sine(6000.0), {});
+
+        expect(rms(lowOut.left, 9600) < inRms * 0.05, "3-band Low (50 Hz) follows closed band curve");
+        expectNear(rms(midOut.left, 9600), inRms, inRms * 0.06, "3-band Mid (800 Hz) follows open band curve");
+        expectNear(rms(hiOut.left, 9600), inRms * 0.5, inRms * 0.06, "3-band High (6 kHz) follows 50% band curve");
+
+        // DELTA mode: untouched Mid must null cleanly while ducked Low outputs full carved signal
+        s.delta = true;
+        auto deltaMidEng = makeThreeBandEngine();
+        const auto deltaMidOut = renderStereo(*deltaMidEng, s, 24000, sine(800.0), sine(800.0), {});
+        expect(rms(deltaMidOut.left, 9600) < inRms * 0.05, "3-band DELTA nulls untouched Mid band");
+    });
+
+    run("MIDI curve banks: key-switching C1/C#1 switches active pattern bank lock-free", [&]
+    {
+        auto engine = prepared(closedLut);
+        engine->setBankLut(0, closedLut);
+        engine->setBankLut(1, openLut);
+
+        DuckEngine::Settings s = dryTestSettings();
+        s.midiBankSwitch = true;
+        s.curveBank = 0;
+
+        juce::AudioBuffer<float> buf(2, 1024);
+        juce::MidiBuffer midi;
+        DuckEngine::Transport tr;
+        tr.isPlaying = true;
+        tr.hasPpq = true;
+        tr.bpm = kBpm;
+
+        // Block 1: bank 0 (closed) -> output near 0
+        for (int ch = 0; ch < 2; ++ch)
+            juce::FloatVectorOperations::fill(buf.getWritePointer(ch), 1.0f, 1024);
+        engine->process(buf, nullptr, midi, s, tr);
+        expect(buf.getSample(0, 900) < 0.05f, "bank 0 starts closed");
+
+        // Block 2: send MIDI Note 37 (C#1 -> bank 1 = open) at sample 0
+        midi.addEvent(juce::MidiMessage::noteOn(1, DuckEngine::kMidiBankBaseNote + 1, 1.0f), 0);
+        for (int ch = 0; ch < 2; ++ch)
+            juce::FloatVectorOperations::fill(buf.getWritePointer(ch), 1.0f, 1024);
+        tr.ppqPosition += 1024.0 / static_cast<double>(kSamplesPerQuarter);
+        engine->process(buf, nullptr, midi, s, tr);
+        expect(engine->getActiveBank() == 1 && buf.getSample(0, 900) > 0.95f, "MIDI note 37 switches lock-free to open bank 1");
+    });
+
+    run("MIDI lookahead: reports PDC and cubic lookahead ducks ahead of transient", [&]
+    {
+        auto engine = prepared([] { DuckCurve::Lut l; DuckCurve::fromShape(0).renderLut(l); return l; }());
+        DuckEngine::Settings s = dryTestSettings();
+        s.mode = NDuck::params::TriggerMode::midi;
+        s.lookaheadMs = 5.0f; // 240 samples @ 48 kHz
+
+        juce::AudioBuffer<float> buf(2, 1024);
+        for (int ch = 0; ch < 2; ++ch)
+            juce::FloatVectorOperations::fill(buf.getWritePointer(ch), 1.0f, 1024);
+        juce::MidiBuffer midi;
+        midi.addEvent(juce::MidiMessage::noteOn(1, 60, 1.0f), 400);
+
+        DuckEngine::Transport tr;
+        engine->process(buf, nullptr, midi, s, tr);
+        expect(engine->getLatencySamples() == 240, "MIDI mode 5 ms lookahead reports 240 samples PDC");
+        expect(buf.getSample(0, 350) > 0.95f && buf.getSample(0, 500) < 0.05f, "MIDI trigger ducks cleanly with cubic lookahead");
+    });
+
     run("performance: all tools on, 48 kHz stereo", [&]
     {
         DuckEngine::Settings s = dryTestSettings();

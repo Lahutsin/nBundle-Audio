@@ -593,6 +593,159 @@ bool gate6StateAndSafetyGuard()
               << " -> " << (ok ? "PASS" : "FAIL") << "\n";
     return ok;
 }
+
+bool gate7MstCorrelationGraphChaining()
+{
+    constexpr double sr = 48000.0;
+    constexpr int totalSmpl = 52000;
+
+    // Two completely uncorrelated broadband drum sources: srcA (kick/cymbal) and srcB (snare)
+    std::vector<float> srcA = generateLiveDrumSource(totalSmpl, sr);
+    std::vector<float> srcB(static_cast<size_t>(totalSmpl), 0.0f);
+    std::mt19937 rngB(98765);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    for (int h : { 7500, 18500, 29500, 40500 })
+    {
+        for (int i = 0; i < 4000 && (h + i) < totalSmpl; ++i)
+        {
+            const double t = static_cast<double>(i) / sr;
+            srcB[static_cast<size_t>(h + i)] += static_cast<float>(
+                (0.45 * std::sin(nbundle::dsp::kTwoPi * 240.0 * t) + 0.55 * dist(rngB)) * std::exp(-t * 25.0));
+        }
+    }
+
+    // Track 0 (OH = REF): hears ONLY srcA at 0.0 ms
+    // Track 1 (Snare Top): hears srcA at -2.50 ms AND srcB at -2.50 ms
+    // Track 2 (Snare Bottom): hears ONLY srcB at -3.70 ms, INVERTED (zero direct correlation with OH!)
+    auto track0 = srcA;
+    auto t1A = makeMicSignal(srcA, sr, -2.50, false, 0.002f);
+    auto t1B = makeMicSignal(srcB, sr, -2.50, false, 0.002f);
+    std::vector<float> track1(static_cast<size_t>(totalSmpl));
+    for (int i = 0; i < totalSmpl; ++i)
+        track1[static_cast<size_t>(i)] = 0.65f * t1A[static_cast<size_t>(i)] + 0.65f * t1B[static_cast<size_t>(i)];
+    auto track2 = makeMicSignal(srcB, sr, -3.70, true, 0.002f);
+
+    NAlignMixAudioProcessor pOh, pTop, pBot;
+    for (auto* p : { &pOh, &pTop, &pBot })
+    {
+        p->prepareToPlay(sr, 512);
+        setParam(p->getState(), NAlignMix::params::kGroup, 6.0f);     // Group G
+        setParam(p->getState(), NAlignMix::params::kAlignMode, 0.0f); // TIME ONLY
+        setParam(p->getState(), NAlignMix::params::kPdcMode, 1.0f);
+    }
+    pOh.makeThisTrackReference();
+
+    juce::AudioBuffer<float> buf(2, 512);
+    juce::MidiBuffer midi;
+    for (int pos = 0; pos + 512 <= totalSmpl; pos += 512)
+    {
+        auto feed = [&](NAlignMixAudioProcessor& p, const std::vector<float>& v)
+        {
+            for (int i = 0; i < 512; ++i) { buf.setSample(0, i, v[static_cast<size_t>(pos + i)]); buf.setSample(1, i, v[static_cast<size_t>(pos + i)]); }
+            p.processBlock(buf, midi);
+        };
+        feed(pOh, track0);
+        feed(pTop, track1);
+        feed(pBot, track2);
+    }
+
+    const bool solved = pOh.solveGroupSync();
+    pOh.applyPendingSolutionNow();
+    pTop.applyPendingSolutionNow();
+    pBot.applyPendingSolutionNow();
+
+    const double dTop = getTotalDelayMs(pTop, sr); // Expected +2.50 ms
+    const double dBot = getTotalDelayMs(pBot, sr); // Expected +3.70 ms via MST chain!
+    const auto solBot = pBot.getLatestSolutionSnapshot();
+
+    const bool ok = solved
+                 && std::abs(dTop - 2.50) < 0.15
+                 && std::abs(dBot - 3.70) < 0.15
+                 && solBot.invert
+                 && solBot.usedMstChain;
+    std::cout << "[Gate 7] Prim's MST Correlation Graph Chain (OH->Top->Bot): top="
+              << std::setprecision(2) << dTop << " ms, bot=" << dBot << " ms (exp +3.70), inv="
+              << (solBot.invert ? "1" : "0") << ", mstChain=" << (solBot.usedMstChain ? "YES" : "NO")
+              << " -> " << (ok ? "PASS" : "FAIL") << "\n";
+    return ok;
+}
+
+bool gate8TrueStereoLrSkewAlignment()
+{
+    constexpr double sr = 48000.0;
+    constexpr int totalSmpl = 52000;
+    const auto src = generateLiveDrumSource(totalSmpl, sr);
+
+    // Stereo Overheads (REF) where Right mic is +0.75 ms (36 samples) farther than Left mic
+    const auto ohL = src;
+    const auto ohR = makeMicSignal(src, sr, +0.75, false, 0.002f);
+    const auto closeMic = makeMicSignal(src, sr, -2.0, false, 0.002f);
+
+    NAlignMixAudioProcessor pOh, pClose;
+    for (auto* p : { &pOh, &pClose })
+    {
+        p->prepareToPlay(sr, 512);
+        setParam(p->getState(), NAlignMix::params::kGroup, 7.0f);     // Group H
+        setParam(p->getState(), NAlignMix::params::kAlignMode, 0.0f);
+        setParam(p->getState(), NAlignMix::params::kPdcMode, 1.0f);
+    }
+    pOh.makeThisTrackReference();
+
+    juce::AudioBuffer<float> buf(2, 512);
+    juce::MidiBuffer midi;
+    for (int pos = 0; pos + 512 <= totalSmpl; pos += 512)
+    {
+        for (int i = 0; i < 512; ++i)
+        {
+            buf.setSample(0, i, ohL[static_cast<size_t>(pos + i)]);
+            buf.setSample(1, i, ohR[static_cast<size_t>(pos + i)]);
+        }
+        pOh.processBlock(buf, midi);
+        for (int i = 0; i < 512; ++i)
+        {
+            buf.setSample(0, i, closeMic[static_cast<size_t>(pos + i)]);
+            buf.setSample(1, i, closeMic[static_cast<size_t>(pos + i)]);
+        }
+        pClose.processBlock(buf, midi);
+    }
+
+    const bool solved = pOh.solveGroupSync();
+    pOh.applyPendingSolutionNow();
+    pClose.applyPendingSolutionNow();
+
+    const double detectedSkew = pOh.getDsp().getStereoSkewSamples(); // Expected ~ +36.0 samples
+
+    // Re-run stereo OH through aligned processor and verify L vs R correlation > 0.99!
+    pOh.releaseResources();
+    pOh.prepareToPlay(sr, 512);
+    double dot = 0.0, eL = 0.0, eR = 0.0;
+    for (int pos = 0; pos + 512 <= totalSmpl; pos += 512)
+    {
+        for (int i = 0; i < 512; ++i)
+        {
+            buf.setSample(0, i, ohL[static_cast<size_t>(pos + i)]);
+            buf.setSample(1, i, ohR[static_cast<size_t>(pos + i)]);
+        }
+        pOh.processBlock(buf, midi);
+        if (pos >= 2048)
+        {
+            for (int i = 0; i < 512; ++i)
+            {
+                const double l = buf.getSample(0, i);
+                const double r = buf.getSample(1, i);
+                dot += l * r;
+                eL  += l * l;
+                eR  += r * r;
+            }
+        }
+    }
+    const double lrCorrAfter = dot / std::sqrt(std::max(1.0e-12, eL * eR));
+    const bool ok = solved && std::abs(detectedSkew - 36.0) < 1.5 && (lrCorrAfter > 0.99);
+    std::cout << "[Gate 8] True Stereo L/R Skew Alignment (+0.75 ms = 36 smp): detSkew="
+              << std::setprecision(2) << detectedSkew << " smp, L/R corrAfter="
+              << std::setprecision(4) << lrCorrAfter << " -> " << (ok ? "PASS" : "FAIL") << "\n";
+    return ok;
+}
 } // namespace
 
 int main(int argc, char* argv[])
@@ -613,7 +766,9 @@ int main(int argc, char* argv[])
     allPass &= gate4SpectralPhaseMatchBassDiAmp();
     allPass &= gate5MultiGroupIsolation();
     allPass &= gate6StateAndSafetyGuard();
+    allPass &= gate7MstCorrelationGraphChaining();
+    allPass &= gate8TrueStereoLrSkewAlignment();
 
-    std::cout << "=== OVERALL: " << (allPass ? "ALL 6 GATES PASSED" : "FAILED") << " ===\n";
+    std::cout << "=== OVERALL: " << (allPass ? "ALL 8 GATES PASSED" : "FAILED") << " ===\n";
     return allPass ? 0 : 1;
 }

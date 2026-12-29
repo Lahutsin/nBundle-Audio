@@ -89,7 +89,7 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
     addChoice(kRouteMode, "Routing",    juce::StringArray { "L=REF / R=MEAS", "EXT SC = REF", "LINK TX", "LINK RX" }, 0);
     addChoice(kLinkBus,   "Link Bus",   juce::StringArray { "BUS A", "BUS B", "BUS C", "BUS D" }, 0);
 
-    addFloat(kRefDelayMs,  "Ref Delay",    -50.0f, 200.0f,  0.01f, 1.0f, 0.0f);
+    addFloat(kRefDelayMs,  "Ref Delay",   -100.0f, 500.0f,  0.01f, 1.0f, 0.0f);
     addFloat(kFineSamples, "Fine Samples", -50.0f,  50.0f,  0.05f, 1.0f, 0.0f);
     addBool(kInvertMeas,   "Invert Meas",  false);
     addBool(kDelayTrack,   "Delay Track",  false);

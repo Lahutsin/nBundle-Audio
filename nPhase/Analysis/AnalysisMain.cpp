@@ -918,6 +918,108 @@ bool gate11UnreportedPdcRepair()
               << " (off=" << reportedWithoutFix << ") -> " << (ok ? "PASS" : "FAIL") << "\n";
     return ok;
 }
+
+class TestSidechainKeyPlugin : public juce::AudioProcessor
+{
+public:
+    TestSidechainKeyPlugin()
+        : AudioProcessor(BusesProperties()
+                             .withInput("Input", juce::AudioChannelSet::stereo(), true)
+                             .withOutput("Output", juce::AudioChannelSet::stereo(), true)
+                             .withInput("Sidechain", juce::AudioChannelSet::stereo(), true))
+    {}
+
+    const juce::String getName() const override { return "TestSCKey"; }
+    bool acceptsMidi() const override { return false; }
+    bool producesMidi() const override { return false; }
+    double getTailLengthSeconds() const override { return 0.0; }
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram(int) override {}
+    const juce::String getProgramName(int) override { return "Default"; }
+    void changeProgramName(int, const juce::String&) override {}
+    bool hasEditor() const override { return false; }
+    juce::AudioProcessorEditor* createEditor() override { return nullptr; }
+    void getStateInformation(juce::MemoryBlock&) override {}
+    void setStateInformation(const void*, int) override {}
+    void prepareToPlay(double, int) override {}
+    void releaseResources() override {}
+
+    void processBlock(juce::AudioBuffer<float>& buf, juce::MidiBuffer&) override
+    {
+        const int n = buf.getNumSamples();
+        const int nCh = buf.getNumChannels();
+        if (nCh >= 4)
+        {
+            // Output = 0.5 * Main + 0.5 * Sidechain to verify exact external SC passthrough
+            for (int i = 0; i < n; ++i)
+            {
+                buf.setSample(0, i, 0.5f * buf.getSample(0, i) + 0.5f * buf.getSample(2, i));
+                buf.setSample(1, i, 0.5f * buf.getSample(1, i) + 0.5f * buf.getSample(3, i));
+            }
+        }
+    }
+};
+
+bool gate12ExternalSidechainAndPerSlotWetMix()
+{
+    NPhaseAudioProcessor proc;
+    // Enable Main Stereo + Sidechain Stereo bus layout
+    juce::AudioProcessor::BusesLayout layout;
+    layout.inputBuses.add(juce::AudioChannelSet::stereo());
+    layout.inputBuses.add(juce::AudioChannelSet::stereo());
+    layout.outputBuses.add(juce::AudioChannelSet::stereo());
+    const bool layoutOk = proc.setBusesLayout(layout);
+    proc.prepareToPlay(48000.0, 256);
+
+    auto& st = proc.getState();
+    setParam(st, NPhase::params::kPhaseFix, 0.0f);
+    setParam(st, NPhase::params::kMix, 100.0f);
+
+    proc.getHostChain().addInternalProcessor(std::make_shared<TestSidechainKeyPlugin>(), "SC Key FX");
+
+    // 1) Full wet (1.0): Main=0.0, Sidechain=0.8 -> Hosted output = 0.4
+    // Run 12 blocks (3072 samples) to clear the 1024-sample FIR/PDC pipeline latency!
+    juce::AudioBuffer<float> buf(4, 256);
+    juce::MidiBuffer midi;
+    for (int blk = 0; blk < 12; ++blk)
+    {
+        buf.clear();
+        for (int i = 0; i < 256; ++i)
+        {
+            buf.setSample(2, i, 0.8f);
+            buf.setSample(3, i, 0.8f);
+        }
+        proc.processBlock(buf, midi);
+    }
+    const float scFullWet = buf.getSample(0, 200);
+
+    // 2) Per-slot parallel wetMix = 0.5: Main=1.0, Sidechain=0.0 -> Hosted wet = 0.5, blended = 0.5*1.0 + 0.5*0.5 = 0.75
+    proc.getHostChain().setSlotWetMix(0, 0.5f);
+    for (int blk = 0; blk < 12; ++blk)
+    {
+        buf.clear();
+        for (int i = 0; i < 256; ++i)
+        {
+            buf.setSample(0, i, 1.0f);
+            buf.setSample(1, i, 1.0f);
+        }
+        proc.processBlock(buf, midi);
+    }
+    const float parallelOut = buf.getSample(0, 200);
+    const auto infos = proc.getHostChain().getSlotUiInfo();
+    const bool wetInfoOk = (infos.size() == 1 && std::abs(infos[0].wetMix - 0.5f) < 1.0e-4f);
+
+    const bool ok = layoutOk
+                 && std::abs(scFullWet - 0.4f) < 0.02f
+                 && std::abs(parallelOut - 0.75f) < 0.02f
+                 && wetInfoOk;
+
+    std::cout << "[Gate 12] External Sidechain Bus & Per-Slot Parallel WetMix: scOut="
+              << std::fixed << std::setprecision(3) << scFullWet << " (exp 0.400), parMix50="
+              << parallelOut << " (exp 0.750) -> " << (ok ? "PASS" : "FAIL") << "\n";
+    return ok;
+}
 } // namespace
 
 int main(int argc, char* argv[])
@@ -943,7 +1045,8 @@ int main(int argc, char* argv[])
     allPass &= gate9RealMacOsAudioUnitHost();
     allPass &= gate10SlotBypassAndLargeBlock();
     allPass &= gate11UnreportedPdcRepair();
+    allPass &= gate12ExternalSidechainAndPerSlotWetMix();
 
-    std::cout << "=== OVERALL: " << (allPass ? "ALL 11 GATES PASSED" : "FAILED") << " ===\n";
+    std::cout << "=== OVERALL: " << (allPass ? "ALL 12 GATES PASSED" : "FAILED") << " ===\n";
     return allPass ? 0 : 1;
 }

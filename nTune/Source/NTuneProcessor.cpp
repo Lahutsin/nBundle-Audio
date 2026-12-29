@@ -106,6 +106,23 @@ void Processor::clearKeyHistogram() noexcept
         pitchClassHistAtomic[static_cast<size_t>(i)].store(0.0f, std::memory_order_relaxed);
 }
 
+void Processor::applyJustIntonationForKey(int rootKey) noexcept
+{
+    // Pure 5-limit Just Intonation deviations from 12-TET in cents
+    constexpr std::array<float, 12> kJiOffsets {{
+        0.0f, 11.73f, 3.91f, 15.64f, -13.69f, -1.96f, -9.78f, 1.96f, 13.69f, -15.64f, -3.91f, -11.73f
+    }};
+    const int root = ((rootKey % 12) + 12) % 12;
+    for (int deg = 0; deg < 12; ++deg)
+        pitchClassFineCents[static_cast<size_t>((root + deg) % 12)].store(kJiOffsets[static_cast<size_t>(deg)], std::memory_order_relaxed);
+}
+
+void Processor::clearPitchClassFineCents() noexcept
+{
+    for (auto& c : pitchClassFineCents)
+        c.store(0.0f, std::memory_order_relaxed);
+}
+
 bool Processor::detectKeyAndScale(int& outKey, int& outScale) const noexcept
 {
     std::array<double, 12> h {};
@@ -187,7 +204,256 @@ void Processor::bindParameters(juce::AudioProcessorValueTreeState& apvts) noexce
     cachedParams.detune.bind(apvts, params::kDetune, 0.0f);
     cachedParams.mix.bind(apvts, params::kMix, 100.0f);
     cachedParams.output.bind(apvts, params::kOutput, 0.0f);
+    cachedParams.graphMode.bind(apvts, params::kGraphMode, 0.0f);
+    cachedParams.graphCapture.bind(apvts, params::kGraphCapture, 0.0f);
+    cachedParams.justIntonation.bind(apvts, params::kJustIntonation, 0.0f);
+    cachedParams.harmonyMode.bind(apvts, params::kHarmonyMode, 0.0f);
+    cachedParams.harmonyMix.bind(apvts, params::kHarmonyMix, 0.0f);
+    cachedParams.harmonySpread.bind(apvts, params::kHarmonySpread, 75.0f);
+    cachedParams.harmonyVoice1.bind(apvts, params::kHarmonyVoice1, 4.0f);
+    cachedParams.harmonyVoice2.bind(apvts, params::kHarmonyVoice2, 7.0f);
     paramsBound = true;
+}
+
+void Processor::publishGraphBlobsLocked() noexcept
+{
+    const int curSlot = activeGraphSlot.load(std::memory_order_relaxed);
+    const int nextSlot = 1 - curSlot;
+    auto& dst = graphSlots[static_cast<size_t>(nextSlot)];
+    const int n = std::min(kMaxGraphBlobs, static_cast<int>(editableGraphBlobs.size()));
+    dst.count = n;
+    for (int i = 0; i < n; ++i)
+        dst.blobs[static_cast<size_t>(i)] = editableGraphBlobs[static_cast<size_t>(i)];
+    activeGraphSlot.store(nextSlot, std::memory_order_release);
+}
+
+int Processor::findGraphBlobAtTime(const GraphBlobSnapshot& snap, double timeSec) const noexcept
+{
+    int lo = 0;
+    int hi = snap.count - 1;
+    while (lo <= hi)
+    {
+        const int mid = (lo + hi) / 2;
+        const auto& b = snap.blobs[static_cast<size_t>(mid)];
+        if (timeSec < b.startSec)
+            hi = mid - 1;
+        else if (timeSec > b.endSec)
+            lo = mid + 1;
+        else
+            return mid;
+    }
+    return -1;
+}
+
+int Processor::segmentCapturedPitchToBlobs(float minNoteSec, float splitSemiThreshold)
+{
+    const int nPts = std::min(kMaxCapturePoints, captureWriteCount.load(std::memory_order_acquire));
+    std::vector<GraphPitchPoint> pts;
+    pts.reserve(static_cast<size_t>(nPts));
+    for (int i = 0; i < nPts && i < static_cast<int>(capturePoints.size()); ++i)
+        pts.push_back(capturePoints[static_cast<size_t>(i)]);
+
+    std::sort(pts.begin(), pts.end(), [](const GraphPitchPoint& a, const GraphPitchPoint& b)
+    {
+        return a.timeSec < b.timeSec;
+    });
+
+    const double minDur = std::max(0.02, static_cast<double>(minNoteSec));
+    const double splitSt = std::max(0.25, static_cast<double>(splitSemiThreshold));
+    constexpr double kMaxGapSec = 0.045;
+
+    std::vector<GraphNoteBlob> blobs;
+    bool inBlob = false;
+    double blobStart = 0.0;
+    double blobEnd = 0.0;
+    double midiWeightedSum = 0.0;
+    double weightSum = 0.0;
+    int jumpConfirm = 0;
+
+    auto flushBlob = [&]()
+    {
+        if (!inBlob)
+            return;
+        const double dur = blobEnd - blobStart;
+        if (dur >= minDur && weightSum > 1.0e-6)
+        {
+            GraphNoteBlob b;
+            b.startSec = blobStart;
+            b.endSec = blobEnd;
+            b.detectedMidi = static_cast<float>(midiWeightedSum / weightSum);
+            b.targetMidi = std::round(b.detectedMidi);
+            b.pitchDriftScale = 0.0f;
+            b.vibratoScale = 1.0f;
+            b.formantShiftSt = 0.0f;
+            b.gainDb = 0.0f;
+            b.muted = false;
+            blobs.push_back(b);
+        }
+        inBlob = false;
+        midiWeightedSum = 0.0;
+        weightSum = 0.0;
+        jumpConfirm = 0;
+    };
+
+    for (size_t i = 0; i < pts.size(); ++i)
+    {
+        const auto& pt = pts[i];
+        const bool voicedPt = (pt.midi > 12.0f && pt.confidence >= 0.55f);
+        if (!voicedPt)
+        {
+            if (inBlob && (pt.timeSec - blobEnd) > kMaxGapSec)
+                flushBlob();
+            continue;
+        }
+
+        if (!inBlob)
+        {
+            inBlob = true;
+            blobStart = pt.timeSec;
+            blobEnd = pt.timeSec;
+            const double w = static_cast<double>(pt.confidence);
+            midiWeightedSum = static_cast<double>(pt.midi) * w;
+            weightSum = w;
+            jumpConfirm = 0;
+            continue;
+        }
+
+        const double curMean = midiWeightedSum / std::max(1.0e-6, weightSum);
+        const bool gapSplit = (pt.timeSec - blobEnd) > kMaxGapSec;
+        const bool pitchJump = std::abs(static_cast<double>(pt.midi) - curMean) >= splitSt;
+
+        if (gapSplit)
+        {
+            flushBlob();
+            inBlob = true;
+            blobStart = pt.timeSec;
+            blobEnd = pt.timeSec;
+            const double w = static_cast<double>(pt.confidence);
+            midiWeightedSum = static_cast<double>(pt.midi) * w;
+            weightSum = w;
+        }
+        else if (pitchJump)
+        {
+            // Look ahead 1 point to confirm a genuine note change rather than a 1-frame pitch glitch
+            bool confirmed = false;
+            if (i + 1 < pts.size() && pts[i + 1].midi > 12.0f
+                && std::abs(static_cast<double>(pts[i + 1].midi) - static_cast<double>(pt.midi)) < splitSt)
+            {
+                confirmed = true;
+            }
+            if (confirmed || ++jumpConfirm >= 2)
+            {
+                flushBlob();
+                inBlob = true;
+                blobStart = pt.timeSec;
+                blobEnd = pt.timeSec;
+                const double w = static_cast<double>(pt.confidence);
+                midiWeightedSum = static_cast<double>(pt.midi) * w;
+                weightSum = w;
+            }
+        }
+        else
+        {
+            jumpConfirm = 0;
+            blobEnd = pt.timeSec;
+            const double w = static_cast<double>(pt.confidence);
+            midiWeightedSum += static_cast<double>(pt.midi) * w;
+            weightSum += w;
+        }
+    }
+    flushBlob();
+
+    setGraphBlobs(blobs);
+    return static_cast<int>(blobs.size());
+}
+
+std::vector<GraphNoteBlob> Processor::getGraphBlobs() const
+{
+    const juce::SpinLock::ScopedLockType sl(graphEditLock);
+    return editableGraphBlobs;
+}
+
+void Processor::setGraphBlobs(const std::vector<GraphNoteBlob>& blobs)
+{
+    const juce::SpinLock::ScopedLockType sl(graphEditLock);
+    editableGraphBlobs = blobs;
+    std::sort(editableGraphBlobs.begin(), editableGraphBlobs.end(), [](const GraphNoteBlob& a, const GraphNoteBlob& b)
+    {
+        return a.startSec < b.startSec;
+    });
+    if (static_cast<int>(editableGraphBlobs.size()) > kMaxGraphBlobs)
+        editableGraphBlobs.resize(static_cast<size_t>(kMaxGraphBlobs));
+    publishGraphBlobsLocked();
+}
+
+void Processor::clearGraphBlobs()
+{
+    const juce::SpinLock::ScopedLockType sl(graphEditLock);
+    editableGraphBlobs.clear();
+    publishGraphBlobsLocked();
+}
+
+bool Processor::editGraphBlob(int index,
+                              float newTargetMidi,
+                              float pitchDriftScale,
+                              float vibratoScale,
+                              float formantShiftSt,
+                              float gainDb,
+                              bool muted)
+{
+    const juce::SpinLock::ScopedLockType sl(graphEditLock);
+    if (index < 0 || index >= static_cast<int>(editableGraphBlobs.size()))
+        return false;
+    auto& b = editableGraphBlobs[static_cast<size_t>(index)];
+    b.targetMidi      = std::clamp(newTargetMidi, 24.0f, 108.0f);
+    b.pitchDriftScale = std::clamp(pitchDriftScale, 0.0f, 1.0f);
+    b.vibratoScale    = std::clamp(vibratoScale, 0.0f, 2.0f);
+    b.formantShiftSt  = std::clamp(formantShiftSt, -12.0f, 12.0f);
+    b.gainDb          = std::clamp(gainDb, -24.0f, 12.0f);
+    b.muted           = muted;
+    publishGraphBlobsLocked();
+    return true;
+}
+
+bool Processor::splitGraphBlob(int index, double splitTimeSec)
+{
+    const juce::SpinLock::ScopedLockType sl(graphEditLock);
+    if (index < 0 || index >= static_cast<int>(editableGraphBlobs.size()))
+        return false;
+    if (static_cast<int>(editableGraphBlobs.size()) >= kMaxGraphBlobs)
+        return false;
+    const auto orig = editableGraphBlobs[static_cast<size_t>(index)];
+    if (splitTimeSec <= orig.startSec + 0.015 || splitTimeSec >= orig.endSec - 0.015)
+        return false;
+
+    GraphNoteBlob right = orig;
+    editableGraphBlobs[static_cast<size_t>(index)].endSec = splitTimeSec;
+    right.startSec = splitTimeSec;
+    editableGraphBlobs.insert(editableGraphBlobs.begin() + index + 1, right);
+    publishGraphBlobsLocked();
+    return true;
+}
+
+bool Processor::joinGraphBlobs(int indexA, int indexB)
+{
+    const juce::SpinLock::ScopedLockType sl(graphEditLock);
+    const int n = static_cast<int>(editableGraphBlobs.size());
+    if (indexA < 0 || indexB < 0 || indexA >= n || indexB >= n || indexA == indexB)
+        return false;
+    const int lo = std::min(indexA, indexB);
+    const int hi = std::max(indexA, indexB);
+    if (hi != lo + 1)
+        return false;
+
+    auto& a = editableGraphBlobs[static_cast<size_t>(lo)];
+    const auto& b = editableGraphBlobs[static_cast<size_t>(hi)];
+    const double durA = std::max(1.0e-3, a.endSec - a.startSec);
+    const double durB = std::max(1.0e-3, b.endSec - b.startSec);
+    a.endSec = std::max(a.endSec, b.endSec);
+    a.detectedMidi = static_cast<float>((a.detectedMidi * durA + b.detectedMidi * durB) / (durA + durB));
+    editableGraphBlobs.erase(editableGraphBlobs.begin() + hi);
+    publishGraphBlobsLocked();
+    return true;
 }
 
 void Processor::updateLatencyMode(bool wantLiveMode) noexcept
@@ -393,6 +659,15 @@ void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
     }
     winRing.assign(kRingSize, 0.0f);
     hpHistRing.assign(kHpHistSize, 0.0f);
+    for (int hv = 0; hv < kMaxHarmonyVoices; ++hv)
+    {
+        harmOutRing[static_cast<size_t>(hv)].assign(kRingSize, 0.0f);
+        harmWinRing[static_cast<size_t>(hv)].assign(kRingSize, 0.0f);
+        harmCountdown[static_cast<size_t>(hv)] = 0.0;
+        harmRatio[static_cast<size_t>(hv)] = 1.0;
+    }
+    if (static_cast<int>(capturePoints.size()) < kMaxCapturePoints)
+        capturePoints.assign(kMaxCapturePoints, GraphPitchPoint {});
 
     activeVoiceRange = -1;
     updateVoiceRange(0);
@@ -442,6 +717,15 @@ void Processor::reset()
     }
     std::fill(winRing.begin(), winRing.end(), 0.0f);
     std::fill(hpHistRing.begin(), hpHistRing.end(), 0.0f);
+    for (int hv = 0; hv < kMaxHarmonyVoices; ++hv)
+    {
+        std::fill(harmOutRing[static_cast<size_t>(hv)].begin(), harmOutRing[static_cast<size_t>(hv)].end(), 0.0f);
+        std::fill(harmWinRing[static_cast<size_t>(hv)].begin(), harmWinRing[static_cast<size_t>(hv)].end(), 0.0f);
+        harmCountdown[static_cast<size_t>(hv)] = 0.0;
+        harmRatio[static_cast<size_t>(hv)] = 1.0;
+    }
+    smoothedHarmMix = 0.0;
+    smoothedBlobGain = 1.0;
     hpHistWritePos = 0;
     hprGain = 0.0;
     hprTargetGain = 0.0;
@@ -506,6 +790,8 @@ void Processor::reset()
     meterMidiNote.store(-1, std::memory_order_relaxed);
     meterLiveMode.store(liveModeActive, std::memory_order_relaxed);
     meterLatencySamples.store(totalLatencySamples, std::memory_order_relaxed);
+    meterGraphModeActive.store(false, std::memory_order_relaxed);
+    meterActiveGraphBlob.store(-1, std::memory_order_relaxed);
 
     envInL = envInR = envOutL = envOutR = 0.0f;
     historyHopCounter = 0;
@@ -756,7 +1042,10 @@ float Processor::readCubic(int ch, double pos) const noexcept
     return ((c3 * t + c2) * t + c1) * t + c0;
 }
 
-void Processor::process(juce::AudioBuffer<float>& buffer, const juce::MidiBuffer& midi, juce::AudioProcessorValueTreeState& apvts)
+void Processor::process(juce::AudioBuffer<float>& buffer,
+                        const juce::MidiBuffer& midi,
+                        juce::AudioProcessorValueTreeState& apvts,
+                        double playheadTimeSec)
 {
     const int numCh = std::min(2, buffer.getNumChannels());
     const int numSamples = buffer.getNumSamples();
@@ -838,6 +1127,74 @@ void Processor::process(juce::AudioBuffer<float>& buffer, const juce::MidiBuffer
     const float mixPct        = cachedParams.mix.load();
     const float outDb         = cachedParams.output.load();
 
+    // Sync newly exposed APVTS Harmony & Just Intonation controls only on value change
+    // so direct programmatic calls (setHarmonyMode / applyJustIntonationForKey) are preserved.
+    const bool apvtsGraphMode    = cachedParams.graphMode.loadBool();
+    const bool apvtsGraphCapture = cachedParams.graphCapture.loadBool();
+    if (apvtsGraphCapture && !lastApvtsGraphCapture)
+        clearGraphCapture();
+    lastApvtsGraphCapture = apvtsGraphCapture;
+
+    const int gmOv = graphModeOverride.load(std::memory_order_relaxed);
+    const int gcOv = graphCaptureOverride.load(std::memory_order_relaxed);
+    const bool graphModeActive    = (gmOv >= 0) ? (gmOv != 0) : apvtsGraphMode;
+    const bool graphCaptureActive = (gcOv >= 0) ? (gcOv != 0) : apvtsGraphCapture;
+
+    const bool apvtsJi = cachedParams.justIntonation.loadBool();
+    if (apvtsJi != lastApvtsJi || (apvtsJi && key != lastApvtsJiKey))
+    {
+        lastApvtsJi = apvtsJi;
+        lastApvtsJiKey = key;
+        if (apvtsJi)
+            applyJustIntonationForKey(key);
+        else
+            clearPitchClassFineCents();
+    }
+
+    const int apvtsHMode    = cachedParams.harmonyMode.loadInt();
+    const float apvtsHMix   = cachedParams.harmonyMix.load();
+    const float apvtsHSpr   = cachedParams.harmonySpread.load();
+    const float apvtsHV1    = cachedParams.harmonyVoice1.load();
+    const float apvtsHV2    = cachedParams.harmonyVoice2.load();
+    if (apvtsHMode != lastApvtsHarmMode)
+    {
+        lastApvtsHarmMode = apvtsHMode;
+        harmMode.store(std::clamp(apvtsHMode, 0, 2), std::memory_order_relaxed);
+        if (apvtsHMode == 1)
+        {
+            harmIntervalSt[0].store(apvtsHV1, std::memory_order_relaxed);
+            harmVoiceGain[0].store(0.75f, std::memory_order_relaxed);
+            harmIntervalSt[1].store(apvtsHV2, std::memory_order_relaxed);
+            harmVoiceGain[1].store(0.75f, std::memory_order_relaxed);
+        }
+    }
+    if (std::abs(apvtsHMix - lastApvtsHarmMix) > 0.05f)
+    {
+        lastApvtsHarmMix = apvtsHMix;
+        harmMix.store(std::clamp(apvtsHMix * 0.01f, 0.0f, 1.0f), std::memory_order_relaxed);
+    }
+    if (std::abs(apvtsHSpr - lastApvtsHarmSpread) > 0.05f)
+    {
+        lastApvtsHarmSpread = apvtsHSpr;
+        harmSpread.store(std::clamp(apvtsHSpr * 0.01f, 0.0f, 1.0f), std::memory_order_relaxed);
+    }
+    if (std::abs(apvtsHV1 - lastApvtsHarmV1) > 0.05f)
+    {
+        lastApvtsHarmV1 = apvtsHV1;
+        harmIntervalSt[0].store(apvtsHV1, std::memory_order_relaxed);
+        harmVoiceGain[0].store(0.75f, std::memory_order_relaxed);
+    }
+    if (std::abs(apvtsHV2 - lastApvtsHarmV2) > 0.05f)
+    {
+        lastApvtsHarmV2 = apvtsHV2;
+        harmIntervalSt[1].store(apvtsHV2, std::memory_order_relaxed);
+        harmVoiceGain[1].store(0.75f, std::memory_order_relaxed);
+    }
+
+    const auto& activeGraphSnap = graphSlots[static_cast<size_t>(activeGraphSlot.load(std::memory_order_acquire))];
+    const double blockStartSec = (playheadTimeSec >= 0.0) ? playheadTimeSec : (totalSamples / sr);
+    int lastActiveBlobIdx = -1;
+
     refPitchHz = std::clamp(static_cast<double>(refPitchVal), 415.0, 466.0);
     updateLatencyMode(liveMode);
     updateVoiceRange(voiceRange);
@@ -910,6 +1267,20 @@ void Processor::process(juce::AudioBuffer<float>& buffer, const juce::MidiBuffer
             {
                 yinHopCounter = 0;
                 runYinDetection();
+
+                // Lock-free pitch contour capture for Graph Mode auto-segmentation
+                if (graphCaptureActive && !capturePoints.empty())
+                {
+                    const int wp = captureWriteCount.load(std::memory_order_relaxed);
+                    if (wp < kMaxCapturePoints)
+                    {
+                        auto& pt = capturePoints[static_cast<size_t>(wp)];
+                        pt.timeSec = blockStartSec + static_cast<double>(i) * invSr;
+                        pt.midi = (isVoiced && !isUnvoiced) ? static_cast<float>(detectedMidi) : 0.0f;
+                        pt.confidence = (isVoiced && !isUnvoiced) ? static_cast<float>(pitchConfidence) : 0.0f;
+                        captureWriteCount.store(wp + 1, std::memory_order_release);
+                    }
+                }
 
                 if (frameSampleCount > 0)
                 {
@@ -1014,11 +1385,29 @@ void Processor::process(juce::AudioBuffer<float>& buffer, const juce::MidiBuffer
             resRing[1][static_cast<size_t>(ringWritePos)]   = 0.0f;
         }
 
+        // Graph Mode timeline lookup (zero-alloc, wait-free double-buffered snapshot)
+        const double sampleTimeSec = blockStartSec + static_cast<double>(i) * invSr;
+        int curBlobIdx = -1;
+        double targetBlobGain = 1.0;
+        double blobFormantOffsetSt = 0.0;
+        if (graphModeActive && activeGraphSnap.count > 0)
+        {
+            curBlobIdx = findGraphBlobAtTime(activeGraphSnap, sampleTimeSec);
+            if (curBlobIdx >= 0)
+            {
+                const auto& b = activeGraphSnap.blobs[static_cast<size_t>(curBlobIdx)];
+                targetBlobGain = b.muted ? 0.0 : nbundle::dsp::dbToLin(static_cast<double>(b.gainDb));
+                blobFormantOffsetSt = static_cast<double>(b.formantShiftSt);
+                lastActiveBlobIdx = curBlobIdx;
+            }
+        }
+        smoothedBlobGain += smoothAlpha * (targetBlobGain - smoothedBlobGain);
+
         // Smooth parameters & MIDI expression
         powerGain += smoothAlpha * (targetPower - powerGain);
         smoothedMix += smoothAlpha * (targetMix - smoothedMix);
         smoothedOutGain += smoothAlpha * (targetOutGain - smoothedOutGain);
-        smoothedFormantSt += smoothAlpha * (static_cast<double>(formantSt) - smoothedFormantSt);
+        smoothedFormantSt += smoothAlpha * (static_cast<double>(formantSt) + blobFormantOffsetSt - smoothedFormantSt);
         smoothedMidiPitchBend += smoothAlpha * (midiPitchBendSemis - smoothedMidiPitchBend);
         smoothedMidiModWheel += smoothAlpha * (midiModWheelNorm - smoothedMidiModWheel);
         smoothedVibBand += vibSmoothAlpha * (vibBandTarget - smoothedVibBand);
@@ -1042,14 +1431,48 @@ void Processor::process(juce::AudioBuffer<float>& buffer, const juce::MidiBuffer
         if (++controlCounter >= 16)
             controlCounter = 0;
 
-        // Compute pitch correction ratio (Note Transition, Soft-Knee Tolerance, Correction Amount, Humanize & Vibrato)
-        if (isVoiced && !isUnvoiced && scale != params::kScaleBypass)
+        // Compute pitch correction ratio (Graph Mode Blob OR Auto Scale / MIDI Target)
+        if (graphModeActive && isVoiced && !isUnvoiced && scale != params::kScaleBypass)
+        {
+            if (curBlobIdx >= 0)
+            {
+                const auto& b = activeGraphSnap.blobs[static_cast<size_t>(curBlobIdx)];
+                const double baseBlobMidi = static_cast<double>(b.targetMidi)
+                    + static_cast<double>(b.pitchDriftScale) * (detectedMidi - static_cast<double>(b.detectedMidi));
+                const double blobVib = static_cast<double>(b.vibratoScale) * smoothedVibBand;
+                const double expressOffset = static_cast<double>(detuneCt) * 0.01;
+                lastNoteTarget = static_cast<double>(b.targetMidi);
+                targetMidi = baseBlobMidi + expressOffset;
+                const double desiredMidi = baseBlobMidi + blobVib + expressOffset;
+                const double gRetuneAlpha = (retuneMs <= 0.5f)
+                    ? 1.0
+                    : (1.0 - std::exp(-1.0 / (sr * (static_cast<double>(retuneMs) * 0.001))));
+                correctedMidi += gRetuneAlpha * (desiredMidi - correctedMidi);
+                if (controlTick)
+                {
+                    const double semiShift = std::clamp(correctedMidi - detectedMidi, -12.0, 12.0);
+                    cachedTargetRatio = std::pow(2.0, semiShift / 12.0);
+                }
+                currentPitchRatio += ratioSmoothAlpha * (cachedTargetRatio - currentPitchRatio);
+            }
+            else
+            {
+                // Outside any Graph Mode blob: pass original pitch transparently
+                targetMidi = detectedMidi;
+                correctedMidi = detectedMidi;
+                cachedTargetRatio = 1.0;
+                currentPitchRatio += smoothAlpha * (1.0 - currentPitchRatio);
+            }
+        }
+        else if (isVoiced && !isUnvoiced && scale != params::kScaleBypass)
         {
             slowMidi += slowMidiAlpha * (detectedMidi - slowMidi);
 
-            const double baseQuantized = useMidiTarget
+            double baseQuantized = useMidiTarget
                 ? static_cast<double>(activeMidiNote)
                 : quantizeMidiNote(detectedMidi, key, scale, customMask);
+            const int qPc = ((static_cast<int>(std::lround(baseQuantized)) % 12) + 12) % 12;
+            baseQuantized += static_cast<double>(pitchClassFineCents[static_cast<size_t>(qPc)].load(std::memory_order_relaxed)) * 0.01;
 
             if (!slewInitialized)
             {
@@ -1230,6 +1653,96 @@ void Processor::process(juce::AudioBuffer<float>& buffer, const juce::MidiBuffer
             synthCountdown += pOut;
         }
 
+        // Optional 4-Voice Polyphonic Harmony TD-PSOLA Synthesis (skipped completely when harmMode == 0)
+        const int activeHarmMode = harmMode.load(std::memory_order_relaxed);
+        const double targetHarmMix = (activeHarmMode > 0 && isVoiced && !isUnvoiced)
+            ? static_cast<double>(harmMix.load(std::memory_order_relaxed))
+            : 0.0;
+        smoothedHarmMix += smoothAlpha * (targetHarmMix - smoothedHarmMix);
+
+        float harmMixL = 0.0f, harmMixR = 0.0f;
+        if (activeHarmMode > 0 || smoothedHarmMix > 1.0e-4)
+        {
+            const float spread = harmSpread.load(std::memory_order_relaxed);
+            const int readHarmIdx = (ringWritePos - outLookback) & kRingMask;
+            const double pInBase = isVoiced
+                ? std::clamp(sr / std::max(rangeMinHz, detectedHz), sr / 1250.0, sr / 50.0)
+                : (sr / 150.0);
+            const double maxHalfIn = std::max(32.0, (static_cast<double>(inLookback) - 8.0) / std::max(1.0, cachedFormantRatio));
+            const double halfW = std::clamp(pInBase, 32.0, std::min(static_cast<double>(outLookback - 16), maxHalfIn));
+            const int halfWi = static_cast<int>(std::floor(halfW));
+            const double analysisCenter = static_cast<double>(ringWritePos - inLookback)
+                + (lastEpochSample - (totalSamples - static_cast<double>(inLookback)));
+            constexpr std::array<float, kMaxHarmonyVoices> panDirs { -1.0f, 1.0f, -0.55f, 0.55f };
+
+            for (int hv = 0; hv < kMaxHarmonyVoices; ++hv)
+            {
+                const auto hs = static_cast<size_t>(hv);
+                float vGain = 0.0f;
+                double vTargetRatio = 1.0;
+
+                if (activeHarmMode == 1) // Fixed Intervals
+                {
+                    vGain = harmVoiceGain[hs].load(std::memory_order_relaxed);
+                    const float st = harmIntervalSt[hs].load(std::memory_order_relaxed);
+                    if (vGain > 1.0e-4f && std::abs(st) > 1.0e-3f)
+                    {
+                        const double hMidi = correctedMidi + static_cast<double>(st);
+                        vTargetRatio = std::pow(2.0, std::clamp(hMidi - detectedMidi, -12.0, 12.0) / 12.0);
+                    }
+                    else
+                    {
+                        vGain = 0.0f;
+                    }
+                }
+                else if (activeHarmMode == 2 && hv < heldMidiCount) // Polyphonic MIDI Chord
+                {
+                    vGain = 0.70f;
+                    const double hMidi = static_cast<double>(heldMidiNotes[hs]) + smoothedMidiPitchBend;
+                    vTargetRatio = std::pow(2.0, std::clamp(hMidi - detectedMidi, -12.0, 12.0) / 12.0);
+                }
+
+                if (vGain > 1.0e-4f)
+                {
+                    harmRatio[hs] += ratioSmoothAlpha * (vTargetRatio - harmRatio[hs]);
+                    harmCountdown[hs] -= 1.0;
+                    while (harmCountdown[hs] <= 0.0)
+                    {
+                        const double pOutH = std::clamp(pInBase / std::clamp(harmRatio[hs], 0.5, 2.0),
+                                                        16.0, static_cast<double>(outLookback - 16));
+                        const double dTheta = nbundle::dsp::kPi / halfW;
+                        const double twoCosD = 2.0 * std::cos(dTheta);
+                        double cPrev2 = std::cos(static_cast<double>(-halfWi - 2) * dTheta);
+                        double cPrev1 = std::cos(static_cast<double>(-halfWi - 1) * dTheta);
+                        for (int k = -halfWi; k <= halfWi; ++k)
+                        {
+                            const double cCurr = twoCosD * cPrev1 - cPrev2;
+                            cPrev2 = cPrev1;
+                            cPrev1 = cCurr;
+                            const float w = 0.5f * (1.0f + static_cast<float>(cCurr));
+                            const double readPos = analysisCenter + static_cast<double>(k) * cachedFormantRatio;
+                            const int outIdx = (ringWritePos + k) & kRingMask;
+                            harmWinRing[hs][static_cast<size_t>(outIdx)] += w;
+                            harmOutRing[hs][static_cast<size_t>(outIdx)] += w * readCubic(0, readPos);
+                        }
+                        harmCountdown[hs] += pOutH;
+                    }
+                }
+
+                const float wNormH = 1.0f / std::max(0.25f, harmWinRing[hs][static_cast<size_t>(readHarmIdx)]);
+                const float hSample = harmOutRing[hs][static_cast<size_t>(readHarmIdx)] * wNormH;
+                harmWinRing[hs][static_cast<size_t>(readHarmIdx)] = 0.0f;
+                harmOutRing[hs][static_cast<size_t>(readHarmIdx)] = 0.0f;
+
+                if (vGain > 1.0e-4f)
+                {
+                    const float panAngle = (0.5f + 0.5f * panDirs[hs] * spread) * static_cast<float>(nbundle::dsp::kPi * 0.5);
+                    harmMixL += hSample * vGain * std::cos(panAngle);
+                    harmMixR += hSample * vGain * std::sin(panAngle);
+                }
+            }
+        }
+
         // Read normalized wet output & phase-matched dry signal
         const int readOutIdx = (ringWritePos - outLookback) & kRingMask;
         const int readDryIdx = (ringWritePos - totalLatencySamples) & kRingMask;
@@ -1277,8 +1790,9 @@ void Processor::process(juce::AudioBuffer<float>& buffer, const juce::MidiBuffer
         const float pwrF = static_cast<float>(powerGain);
         const float shiftGainF = static_cast<float>(unvoicedShiftGain);
 
-        const float effWetL = dryL + shiftGainF * (wetL - dryL);
-        const float effWetR = dryR + shiftGainF * (wetR - dryR);
+        const float blobGainF = static_cast<float>(smoothedBlobGain);
+        const float effWetL = (dryL + shiftGainF * (wetL - dryL) + static_cast<float>(smoothedHarmMix) * harmMixL) * blobGainF;
+        const float effWetR = (dryR + shiftGainF * (wetR - dryR) + static_cast<float>(smoothedHarmMix) * harmMixR) * blobGainF;
 
         const float procL = (dryL * (1.0f - mixF) + effWetL * mixF) * outGainF;
         const float procR = (dryR * (1.0f - mixF) + effWetR * mixF) * outGainF;
@@ -1321,6 +1835,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer, const juce::MidiBuffer
     meterMidiNote.store(activeMidiNote, std::memory_order_relaxed);
     meterLiveMode.store(liveModeActive, std::memory_order_relaxed);
     meterLatencySamples.store(totalLatencySamples, std::memory_order_relaxed);
+    meterGraphModeActive.store(graphModeActive, std::memory_order_relaxed);
+    meterActiveGraphBlob.store(lastActiveBlobIdx, std::memory_order_relaxed);
 
     if (isVoiced)
     {

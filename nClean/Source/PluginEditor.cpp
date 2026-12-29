@@ -924,9 +924,10 @@ void NCleanAudioProcessorEditor::resized()
         const int wInner = cardDenoiseRect.getWidth() - 24;
         learnNoiseBtn.setBounds(x0, cardY + 32, wInner, 26);
 
-        const int mw = (wInner - 6) / 2;
-        denoiseModeBtns[0].setBounds(x0,          cardY + 64, mw, 22);
-        denoiseModeBtns[1].setBounds(x0 + mw + 6, cardY + 64, mw, 22);
+        constexpr int gap = 4;
+        const int mw = (wInner - gap * (NClean::params::kDenoiseModeCount - 1)) / NClean::params::kDenoiseModeCount;
+        for (int i = 0; i < NClean::params::kDenoiseModeCount; ++i)
+            denoiseModeBtns[static_cast<size_t>(i)].setBounds(x0 + i * (mw + gap), cardY + 64, mw, 22);
 
         // Hero Reduction knob centered in left/middle + Threshold & Smooth stacked/paired cleanly
         denoiseRedSlider.setBounds(x0 + 18, cardY + 126, 98, 98);

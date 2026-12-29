@@ -6,6 +6,10 @@
 
 ## Key Features
 
+- **Native `.nam` (Neural Amp Modeler) Engine + Pre/Post Pedalboard + Chromatic Tuner**:
+  - **Zero-Dependency Native `.nam` Loader (`NamEngine.h`)**: Loads standard **Neural Amp Modeler (`.nam`)** JSON captures supporting both **LSTM** and **WaveNet** dilated causal Conv1D architectures (`loadNamFile`, `loadNamJsonString`, wait-free audio-thread swap), routing cleanly through the interactive Tone Stack, 4096-tap Dual Cab IR, and Post-FX Pedalboard.
+  - **Pre/Post Pedalboard (APVTS)**: Pre-FX **Studio Compressor** (`compOn`, `compAmt`), **Tube Screamer Overdrive**, Post-FX **Stereo Analog Chorus** (`chorusOn`, `chorusMix`), and Post-FX **Stereo Tape Ping-Pong Delay** (`delayOn`, `delayMs`, `delayFb`, `delayMix`).
+  - **Built-In Chromatic Guitar Tuner (`getTunerReading()`)**: High-precision YIN/CMNDF autocorrelation DI tuner (`A2 = 110.000 Hz`, `0.004 ct` accuracy).
 - **Pre-FX Input Stage (Noise Gate + Tube Screamer Overdrive)**:
   - **Precision Guitar Noise Gate** (`-80..-20 dB`, 1 ms attack / 15 ms hold / 45 ms release, 4 dB hysteresis) voiced specifically for tight high-gain palm mutes (`44.15 dB` hiss suppression, `0.00 dB` pick transient loss).
   - **Tube Screamer Overdrive Pedal** (`OD ON`, `Drive`, `Tone`, `Level`): classic 720 Hz bass-tightening HPF (`16.6 dB` sub tightening) + asymmetric soft diode clipping (`AdaaTanh`) + 850 Hz mid-hump tone shaper.
@@ -16,8 +20,8 @@
   - `Boutique Vox` — Class-A EL84 top-boost chime with rich 2nd-harmonic sparkle (`17.1%` THD, `6.0%` H2).
   - `Bass SVT` — Ampeg SVT-inspired 6550 tube stack with full 60 Hz fundamental preservation (`+1.0 dB` @ 60 Hz) and Ultra-Lo/Hi character.
   - **Full Amp Controls**: `Gain`, `Bass`, `Mid`, `Treble`, `Presence`, `Depth` (NFB speaker resonance), `Master` (drives virtual **Power Amp Tube Saturation + Power Supply Sag**), and `Bright` cap switch.
-- **Zero-Latency Dual Cabinet IR Mixer + Stereo Room Mic**:
-  - **6 Procedurally Synthesized Minimum-Phase Studio Cabinet IRs** (`384` taps, zero external WAV dependencies): `4x12 V30 (SM57 + R121)`, `4x12 Greenback (57)`, `2x12 Open Twin`, `1x12 Boutique Alnico`, `8x10 Bass Fridge`, and `1x15 Vintage Bass`.
+- **4096-Tap Hybrid FFT Dual Cabinet IR Mixer + Stereo Room Mic**:
+  - **6 Procedurally Synthesized Minimum-Phase Studio Cabinet IRs** + full **4096-tap zero-latency Hybrid Direct + FFT Convolver** for long custom room/cab WAV IRs with **Stereo Spread**.
   - **Custom WAV/AIFF/FLAC User IR Loader** for both **Cab A** and **Cab B** (drag-and-drop onto OLED or `LOAD A`/`LOAD B`, persisted cleanly in DAW session & preset XML).
   - **Dual Cab Blend (`0–100%`)**, per-cab `HPF` (`40–300 Hz`), per-cab `LPF` (`3–16 kHz`), `Mic Air`, `Cab B Phase Invert (180 deg)`, `Cab On/Off` bypass (for pairing with external IRs / `nConv`), and **Stereo Studio Room Mic** (`0–100%`).
 - **16 Curated Factory Presets**:
@@ -51,11 +55,11 @@ cmake -S /Volumes/DATA/Coding/nBundle-Audio/nAmp \
 cmake --build /Volumes/DATA/Coding/nBundle-Audio/nAmp/build --config Release --target nAmp_AU nAmp_VST3 nAmpAnalysis -j 6
 ```
 
-Run the 10-gate offline DSP verification suite and render a 2× Retina UI screenshot:
+Run the 12-gate offline DSP verification suite and render a 2× Retina UI screenshot:
 
 ```bash
 ./build/nAmpAnalysis_artefacts/Release/nAmpAnalysis
 ./build/nAmpAnalysis_artefacts/Release/nAmpAnalysis --screenshot docs/Plugin.png
 ```
 
-- **Latest Verified Result (`nAmpAnalysis`)**: **10 / 10 PASS**, **`3.33%` RT CPU** (4× HQ full rig).
+- **Latest Verified Result (`nAmpAnalysis`)**: **12 / 12 PASS**, **`2.93%` RT CPU** (4× HQ full rig + `.nam` LSTM/WaveNet + 4096-tap Hybrid FFT Cab IR + Pedalboard + Chromatic Tuner).

@@ -105,7 +105,7 @@ int main()
 {
     juce::ScopedJuceInitialiser_GUI juceInit;
     int passed = 0;
-    constexpr int kTotalGates = 10;
+    constexpr int kTotalGates = 11;
 
     auto report = [&](int num, const char* name, bool ok, const std::string& detail)
     {
@@ -641,6 +641,142 @@ int main()
            << ", NaN/InfGuard=" << (finiteOk ? "OK" : "FAIL")
            << ", CPU=" << std::fixed << std::setprecision(2) << cpuPct << "% RT";
         report(10, "State Round-Trip + SafetyGuard + CPU Headroom", ok, os.str());
+    }
+
+    //--------------------------------------------------------------------------
+    // Gate 11: RX/Clarity Breakthrough — De-Clip + De-Plosive + Neural Voice + 5-Band Curve
+    //--------------------------------------------------------------------------
+    {
+        // A) Cubic Hermite De-Clip: restore hard-clipped 440 Hz sine (0.85 clipped at +-0.45)
+        NCleanAudioProcessor procClip;
+        procClip.prepareToPlay(kSr, kBlock);
+        setInitNeutral(procClip);
+        nbundle::dsp::setParamPlain(procClip.getState(), NClean::params::kDeClipAmount, 100.0f);
+        nbundle::dsp::setParamPlain(procClip.getState(), NClean::params::kDeClipThresh, -7.0f); // ~0.447
+
+        const int clipLen = 24000;
+        juce::AudioBuffer<float> clipIn(2, clipLen);
+        clipIn.clear();
+        for (int i = 0; i < clipLen; ++i)
+        {
+            const float raw = static_cast<float>(0.85 * std::sin(2.0 * nbundle::dsp::kPi * 440.0 * i / kSr));
+            const float c = std::clamp(raw, -0.45f, 0.45f);
+            clipIn.setSample(0, i, c);
+            clipIn.setSample(1, i, c);
+        }
+        auto clipOut = runProcessor(procClip, clipIn);
+        const int pdc = procClip.getLatencySamples();
+
+        auto measureThd440 = [](const juce::AudioBuffer<float>& b, int start, int count)
+        {
+            const double f1 = goertzelAmp(b, 0, start, count, 440.0, kSr);
+            double hSq = 0.0;
+            for (int h = 2; h <= 7; ++h)
+            {
+                const double ha = goertzelAmp(b, 0, start, count, 440.0 * h, kSr);
+                hSq += ha * ha;
+            }
+            return (std::sqrt(hSq) / std::max(1e-7, f1)) * 100.0;
+        };
+        const double thdIn  = measureThd440(clipIn,  4000, 12000);
+        const double thdOut = measureThd440(clipOut, 4000 + pdc, 12000);
+        float clipOutPeak = 0.0f;
+        for (int i = 4000 + pdc; i < 16000 + pdc; ++i)
+            clipOutPeak = std::max(clipOutPeak, std::abs(clipOut.getSample(0, i)));
+        const bool deClipOk = (clipOutPeak > 0.62f) && (thdOut < thdIn * 0.55);
+
+        // B) Dynamic De-Plosive: 55 Hz air-blast bursts over 800 Hz vocal tone
+        NCleanAudioProcessor procPlos;
+        procPlos.prepareToPlay(kSr, kBlock);
+        setInitNeutral(procPlos);
+        nbundle::dsp::setParamPlain(procPlos.getState(), NClean::params::kDePlosiveAmount, 100.0f);
+
+        const int plosLen = 48000;
+        juce::AudioBuffer<float> plosIn(2, plosLen);
+        plosIn.clear();
+        fillStereoSine(plosIn, 800.0, 0.20, kSr);
+        const int burstStart = 20000;
+        const int burstCount = 2400; // 50 ms plosive air-blast
+        for (int i = 0; i < burstCount; ++i)
+        {
+            const double env = std::sin(nbundle::dsp::kPi * static_cast<double>(i) / static_cast<double>(burstCount));
+            const float p = static_cast<float>(0.65 * env * std::sin(2.0 * nbundle::dsp::kPi * 55.0 * i / kSr));
+            plosIn.addSample(0, burstStart + i, p);
+            plosIn.addSample(1, burstStart + i, p);
+        }
+        auto plosOut = runProcessor(procPlos, plosIn);
+        const double plos55In  = goertzelAmp(plosIn,  0, burstStart, burstCount, 55.0, kSr);
+        const double plos55Out = goertzelAmp(plosOut, 0, burstStart + pdc, burstCount, 55.0, kSr);
+        const double plosRedDb = 20.0 * std::log10(std::max(1e-7, plos55In) / std::max(1e-7, plos55Out));
+        const double voc800Out = goertzelAmp(plosOut, 0, 8000 + pdc, 9600, 800.0, kSr);
+        const double voc800LossDb = std::abs(20.0 * std::log10(std::max(1e-7, voc800Out) / 0.20));
+        const bool dePlosiveOk = (plosRedDb > 7.5) && (voc800LossDb < 1.0);
+
+        // C) Neural Voice Mode (DENOISE MODE = 2) vs Non-Stationary Noise Bursts + 5-Band Threshold Curve
+        NCleanAudioProcessor procNeural;
+        procNeural.prepareToPlay(kSr, kBlock);
+        setInitNeutral(procNeural);
+        nbundle::dsp::setParamPlain(procNeural.getState(), NClean::params::kDenoiseMode, 2.0f); // NEURAL
+        nbundle::dsp::setParamPlain(procNeural.getState(), NClean::params::kDenoiseReduction, 28.0f);
+        nbundle::dsp::setParamPlain(procNeural.getState(), NClean::params::kDenoiseThresh, 0.0f);
+        nbundle::dsp::setParamPlain(procNeural.getState(), NClean::params::kSmoothness, 40.0f);
+
+        const int nLen = 48000 * 2; // 2.0s
+        juce::AudioBuffer<float> nIn(2, nLen);
+        nIn.clear();
+        // Segment 1 (0.15..0.75s): Harmonic voiced phrase (F0=180 Hz + 6 harmonics)
+        for (int h = 1; h <= 6; ++h)
+            fillStereoSine(nIn, 180.0 * h, 0.16 / std::sqrt(static_cast<double>(h)), kSr, 7200, 28800);
+        // Segment 2 (1.05..1.65s): Sudden non-stationary broadband noise burst during pause!
+        {
+            std::mt19937 rng(31415);
+            std::normal_distribution<double> dist(0.0, 0.08);
+            for (int i = 50400; i < 79200; ++i)
+            {
+                const float w = static_cast<float>(dist(rng));
+                nIn.setSample(0, i, w);
+                nIn.setSample(1, i, w);
+            }
+        }
+        auto nOut = runProcessor(procNeural, nIn);
+        const double voiceInRms  = rmsRange(nIn,  0, 12000, 20000);
+        const double voiceOutRms = rmsRange(nOut, 0, 12000 + pdc, 20000);
+        const double voiceLossDb = std::abs(20.0 * std::log10(std::max(1e-7, voiceOutRms) / std::max(1e-7, voiceInRms)));
+
+        const double burstInRms  = rmsRange(nIn,  0, 56000, 20000);
+        const double burstOutRms = rmsRange(nOut, 0, 56000 + pdc, 20000);
+        const double burstRedDb  = 20.0 * std::log10(std::max(1e-7, burstInRms) / std::max(1e-7, burstOutRms));
+        const bool neuralOk = (burstRedDb > 14.0) && (voiceLossDb < 2.5);
+
+        // D) 5-Band Spectral Threshold Shaping: boosting band 3 (4 kHz) increases 4 kHz attenuation
+        auto runBandCurve = [](float band3OffsetDb)
+        {
+            NCleanAudioProcessor p;
+            p.prepareToPlay(kSr, kBlock);
+            setInitNeutral(p);
+            nbundle::dsp::setParamPlain(p.getState(), NClean::params::kDenoiseMode, 0.0f);
+            nbundle::dsp::setParamPlain(p.getState(), NClean::params::kDenoiseReduction, 24.0f);
+            p.getDsp().setBandThresholdOffsetDb(3, band3OffsetDb);
+            juce::AudioBuffer<float> buf(2, 48000);
+            buf.clear();
+            fillNoise(buf, 0.04, 505, false);
+            fillStereoSine(buf, 4000.0, 0.012, kSr, 24000, 20000);
+            auto out = runProcessor(p, buf);
+            return goertzelAmp(out, 0, 30000 + p.getLatencySamples(), 12000, 4000.0, kSr);
+        };
+        const double a4kLoose = runBandCurve(-10.0f);
+        const double a4kTight = runBandCurve(14.0f);
+        const double bandCurveDeltaDb = 20.0 * std::log10(std::max(1e-7, a4kLoose) / std::max(1e-7, a4kTight));
+        const bool bandCurveOk = (bandCurveDeltaDb > 3.0);
+
+        const bool ok = deClipOk && dePlosiveOk && neuralOk && bandCurveOk;
+        std::ostringstream os;
+        os << std::fixed << std::setprecision(2)
+           << "DeClip(pk=" << clipOutPeak << ", THD " << thdIn << "%->" << thdOut << "%), "
+           << "DePlos(55Hz=-" << plosRedDb << "dB, 800HzLoss=" << voc800LossDb << "dB), "
+           << "Neural(burst=-" << burstRedDb << "dB, voiceLoss=" << voiceLossDb << "dB), "
+           << "5Band4kDelta=" << bandCurveDeltaDb << "dB";
+        report(11, "De-Clip + De-Plosive + Neural Voice + 5-Band Threshold", ok, os.str());
     }
 
     std::cout << "\n=== nClean Verification Summary: " << passed << " / " << kTotalGates << " PASS ===\n";

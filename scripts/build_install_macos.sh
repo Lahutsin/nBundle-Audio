@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# nBundle-Audio — macOS Full Suite Build, Install & Validation Script (all 31 plugins)
+# nBundle-Audio — macOS Full Suite Build, Install & Validation Script (all 34 plugins)
 # Usage:
 #   ./scripts/build_install_macos.sh                  # Build Release AU+VST3 and install to ~/Library/Audio/Plug-Ins
 #   ./scripts/build_install_macos.sh --system         # Install system-wide to /Library/Audio/Plug-Ins (uses sudo)

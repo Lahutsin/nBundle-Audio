@@ -126,6 +126,14 @@ public:
                          std::array<float, kWaveHistorySize>& dstWet) const noexcept;
     void copyOverdubMask(std::array<uint8_t, kOverdubSteps>& dst) const noexcept;
 
+    // Stage 6 Pro DSP Controls: DJ Send/Return Kill-Dry, Rhythmic Stutter Swing, & Riser Sub-Drop Boost
+    void setKillDry(bool on) noexcept { killDryMode.store(on, std::memory_order_relaxed); }
+    bool isKillDry() const noexcept { return killDryMode.load(std::memory_order_relaxed); }
+    void setStutterSwingPct(float pct) noexcept { stutterSwingPct.store(std::clamp(pct, -50.0f, 50.0f), std::memory_order_relaxed); }
+    float getStutterSwingPct() const noexcept { return stutterSwingPct.load(std::memory_order_relaxed); }
+    void setRiserSubBoost(float amt01) noexcept { riserSubBoostAmt.store(std::clamp(amt01, 0.0f, 1.0f), std::memory_order_relaxed); }
+    float getRiserSubBoost() const noexcept { return riserSubBoostAmt.load(std::memory_order_relaxed); }
+
 private:
     struct OnePoleSmoother
     {
@@ -485,5 +493,12 @@ private:
     int waveDecimCounter { 0 };
     float waveAccDry { 0.0f }, waveAccWet { 0.0f };
     std::array<std::atomic<uint8_t>, kOverdubSteps> overdubMaskAtomic {};
+
+    // Stage 6 Pro DSP controls & state
+    std::atomic<bool>  killDryMode { false };
+    std::atomic<float> stutterSwingPct { 0.0f };
+    std::atomic<float> riserSubBoostAmt { 0.0f };
+    double riserSubPhase { 0.0 };
+    double riserSubEnv { 0.0 };
 };
 } // namespace NStageFX

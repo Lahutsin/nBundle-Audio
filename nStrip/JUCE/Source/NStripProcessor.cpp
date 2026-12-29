@@ -804,13 +804,17 @@ double Processor::processPreampSample(int ch, double x, int model, bool isLine,
     const double s1In = driven * s1Gain;
     double s1Out = p.stage1Adaa.process(s1In, effBias) / s1Gain;
 
-    // Extra quadratic H2 warmth when morphed toward -100% (or in CLASS-A / WIDE-90 even mode)
+    // Extra quadratic H2 warmth via closed-form ADAA1 when morphed toward -100% (or in CLASS-A even mode)
     if (harmMorphNorm < -0.05 || model == params::preClassA)
     {
         const double h2Push = (model == params::preClassA ? 0.09 : 0.0)
                             + std::max(0.0, -harmMorphNorm) * 0.16;
         const double clamped = std::clamp(s1Out, -2.0, 2.0);
-        s1Out += h2Push * (clamped * clamped);
+        s1Out += h2Push * p.h2QuadAdaa.process(clamped);
+    }
+    else
+    {
+        p.h2QuadAdaa.process(std::clamp(s1Out, -2.0, 2.0));
     }
 
     // 4. Secondary symmetric odd-harmonic stage (scaled by oddWeight for H3 grit)
@@ -822,14 +826,15 @@ double Processor::processPreampSample(int ch, double x, int model, bool isLine,
         s2Out = p.stage2Adaa.process(s1Out * k2, 0.0) / k2;
     }
 
-    // 5. Frequency-dependent magnetic core flux saturation (B ~ V / f)
+    // 5. Frequency-dependent magnetic core flux saturation (B ~ V / f), phase-aligned 0.5-sample ADAA residual
     double afterFlux = s2Out;
     if (fluxAmount > 1.0e-5)
     {
         const double lf = p.lfFluxIntegrator.process(driven);
+        const double lfAligned = p.lfFluxDelay.process(lf);
         const double kFlux = 1.15 + fluxAmount * 2.2;
         const double lfSat = p.lfFluxAdaa.process(lf * kFlux, 0.0) / kFlux;
-        afterFlux = s2Out + (lfSat - lf) * (fluxAmount * 0.55);
+        afterFlux = s2Out + (lfSat - lfAligned) * (fluxAmount * 0.55);
     }
 
     // 6. Ultrasonic transformer winding roll-off + precision DC blocker

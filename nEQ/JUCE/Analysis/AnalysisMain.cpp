@@ -589,6 +589,176 @@ int main(int argc, char* argv[])
         if (!ok) ++failures;
     }
 
+    // 12. Spectrum EQ Match & Linear-Phase External Sidechain Alignment
+    {
+        DummyAudioProcessor host;
+        NEQ::Processor dsp;
+        constexpr double sr = 48000.0;
+        constexpr int N = 4096;
+        std::vector<float> refSig(N, 0.0f), srcSig(N, 0.0f);
+        for (int i = 0; i < N; ++i)
+        {
+            const double t = static_cast<double>(i) / sr;
+            const double lo = std::sin(2.0 * juce::MathConstants<double>::pi * 90.0 * t);
+            const double hi = std::sin(2.0 * juce::MathConstants<double>::pi * 7500.0 * t);
+            srcSig[static_cast<size_t>(i)] = static_cast<float>(0.5 * lo + 0.1 * hi); // Bass heavy, dull highs
+            refSig[static_cast<size_t>(i)] = static_cast<float>(0.1 * lo + 0.5 * hi); // Bright target
+        }
+        dsp.captureMatchReference(refSig.data(), N, sr);
+        dsp.captureMatchSource(srcSig.data(), N, sr);
+        const bool matchSolved = dsp.solveEqMatch(host.apvts, 100.0f);
+        const float lfG = host.apvts.getRawParameterValue("lfGain")->load();
+        const float hfG = host.apvts.getRawParameterValue("hfGain")->load();
+
+        // Linear-Phase + External Sidechain Dynamic EQ timing test
+        DummyAudioProcessor scHost;
+        NEQ::Processor scDsp;
+        setParam(scHost.apvts, NEQ::params::phaseMode, static_cast<float>(NEQ::params::phaseLinear));
+        setParam(scHost.apvts, NEQ::params::linPhaseRes, static_cast<float>(NEQ::params::linResLow)); // 1536 smp lat
+        setParam(scHost.apvts, NEQ::params::extSc, 1.0f);
+        setParam(scHost.apvts, "lmfFreq", 1000.0f);
+        setParam(scHost.apvts, "lmfDynThresh", -30.0f);
+        setParam(scHost.apvts, "lmfDynRange", -10.0f);
+        scDsp.setDynSpeedScale(0.5f);
+        scDsp.prepare({ sr, 512, 2 });
+        juce::AudioBuffer<float> mainB(2, 512), scB(2, 512);
+        double ph = 0.0;
+        const double inc = 2.0 * juce::MathConstants<double>::pi * 1000.0 / sr;
+        for (int blk = 0; blk < 20; ++blk)
+        {
+            for (int i = 0; i < 512; ++i)
+            {
+                const float s = static_cast<float>(0.4 * std::sin(ph));
+                mainB.setSample(0, i, s); mainB.setSample(1, i, s);
+                scB.setSample(0, i, s);   scB.setSample(1, i, s);
+                ph += inc;
+            }
+            scDsp.process(mainB, scHost.apvts, &scB, true);
+        }
+        const float dynCut = scDsp.getMeterSnapshot().dynGainDb[0][1];
+        const bool ok = matchSolved && (lfG < -3.0f) && (hfG > 3.0f) && (dynCut < -3.0f);
+        std::cout << "[EQ Match & LIN Ext-SC DynEQ] Match(LF=" << lfG << "dB, HF=" << hfG
+                  << "dB), LinPhaseExtSC=" << dynCut << "dB -> " << (ok ? "PASS" : "FAIL") << "\n";
+        if (!ok) ++failures;
+    }
+
+    // 13. Pro-Q 4 Breakthrough: Spectral Dynamics, 20-Band Extra Bank & Cross-Instance Collision Hub
+    {
+        constexpr double sr = 48000.0;
+        // 13a: Spectral Dynamics selectively tames harsh 3 kHz resonance while preserving 500 Hz broadband
+        auto measureSpecTone = [&](float depthDb, double probeHz) -> double
+        {
+            DummyAudioProcessor host;
+            NEQ::Processor dsp;
+            setParam(host.apvts, NEQ::params::oversampling, 0.0f);
+            setParam(host.apvts, NEQ::params::spectralDynDepth, depthDb);
+            setParam(host.apvts, NEQ::params::spectralDynThresh, -30.0f);
+            setParam(host.apvts, NEQ::params::spectralDynLowHz, 200.0f);
+            setParam(host.apvts, NEQ::params::spectralDynHighHz, 10000.0f);
+            dsp.prepare({ sr, 512, 2 });
+
+            juce::AudioBuffer<float> buf(2, 512);
+            uint32_t rng = 0x12345678u;
+            double ph = 0.0;
+            double corrCos = 0.0, corrSin = 0.0;
+            int cnt = 0;
+            for (int blk = 0; blk < 30; ++blk)
+            {
+                for (int i = 0; i < 512; ++i)
+                {
+                    rng = rng * 1664525u + 1013904223u;
+                    const float noise = (static_cast<float>(rng >> 16) / 32768.0f - 1.0f) * 0.08f;
+                    const float res = static_cast<float>(0.35 * std::sin(2.0 * juce::MathConstants<double>::pi * 3000.0 * ph / sr));
+                    const float s = noise + res;
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                    ph += 1.0;
+                }
+                dsp.process(buf, host.apvts);
+                if (blk >= 16)
+                {
+                    for (int i = 0; i < 512; ++i)
+                    {
+                        const double t = static_cast<double>(cnt) / sr;
+                        const double y = static_cast<double>(buf.getSample(0, i));
+                        corrCos += y * std::cos(2.0 * juce::MathConstants<double>::pi * probeHz * t);
+                        corrSin += y * std::sin(2.0 * juce::MathConstants<double>::pi * probeHz * t);
+                        ++cnt;
+                    }
+                }
+            }
+            const double amp = 2.0 * std::hypot(corrCos, corrSin) / std::max(1, cnt);
+            return 20.0 * std::log10(std::max(1.0e-7, amp));
+        };
+
+        const double resOff = measureSpecTone(0.0f, 3000.0);
+        const double resOn  = measureSpecTone(12.0f, 3000.0);
+        const double specCutDb = resOn - resOff;
+
+        // 13b: 20-Band Precision Bank (extra band #12 = -12 dB Bell @ 1.5 kHz)
+        DummyAudioProcessor ebHost;
+        NEQ::Processor ebDsp;
+        setParam(ebHost.apvts, NEQ::params::oversampling, 0.0f);
+        ebDsp.prepare({ sr, 512, 2 });
+        NEQ::ExtraBandSpec ebSpec;
+        ebSpec.enabled = true;
+        ebSpec.type = NEQ::ExtraBandType::Bell;
+        ebSpec.freqHz = 1500.0f;
+        ebSpec.gainDb = -12.0f;
+        ebSpec.q = 2.0f;
+        ebDsp.setExtraBand(12, ebSpec);
+        juce::AudioBuffer<float> ebBuf(2, 512);
+        double ebPh = 0.0, ebOutSq = 0.0, ebInSq = 0.0;
+        for (int blk = 0; blk < 12; ++blk)
+        {
+            for (int i = 0; i < 512; ++i)
+            {
+                const float s = static_cast<float>(0.4 * std::sin(2.0 * juce::MathConstants<double>::pi * 1500.0 * (ebPh++) / sr));
+                ebBuf.setSample(0, i, s); ebBuf.setSample(1, i, s);
+                if (blk >= 6) ebInSq += s * s;
+            }
+            ebDsp.process(ebBuf, ebHost.apvts);
+            if (blk >= 6)
+                for (int i = 0; i < 512; ++i) ebOutSq += ebBuf.getSample(0, i) * ebBuf.getSample(0, i);
+        }
+        const double ebGainDb = 10.0 * std::log10(std::max(1e-12, ebOutSq) / std::max(1e-12, ebInSq));
+
+        // 13c: Cross-Instance Collision Hub (2 instances sharing 1 kHz energy)
+        DummyAudioProcessor hA, hB;
+        NEQ::Processor pA, pB;
+        pA.setInstanceName("Lead Vocal");
+        pB.setInstanceName("Rhythm Guitar");
+        pA.prepare({ sr, 512, 2 });
+        pB.prepare({ sr, 512, 2 });
+        juce::AudioBuffer<float> bA(2, 512), bB(2, 512);
+        double p1 = 0.0;
+        for (int blk = 0; blk < 8; ++blk)
+        {
+            for (int i = 0; i < 512; ++i)
+            {
+                const float s = static_cast<float>(0.5 * std::sin(2.0 * juce::MathConstants<double>::pi * 1000.0 * (p1++) / sr));
+                bA.setSample(0, i, s); bA.setSample(1, i, s);
+                bB.setSample(0, i, s); bB.setSample(1, i, s);
+            }
+            pA.process(bA, hA.apvts);
+            pB.process(bB, hB.apvts);
+        }
+        pA.publishInstanceSpectrumNow();
+        pB.publishInstanceSpectrumNow();
+        std::array<float, NEQ::kHubSpecBands> coll {};
+        pA.computeCollisions(coll, pB.getInstanceSlotId());
+        float maxColl = 0.0f;
+        for (float c : coll) maxColl = std::max(maxColl, c);
+        const auto instList = pA.getActiveInstances();
+
+        const bool ok = (specCutDb < -4.0) && (std::abs(ebGainDb - (-12.0)) < 0.8)
+                     && (instList.size() >= 2) && (maxColl > 0.5f);
+        std::cout << "[Pro-Q 4: SpectralDyn + 20-Band + Hub] SpecCut3k=" << specCutDb
+                  << "dB, ExtraBand12=" << ebGainDb << "dB, HubInst=" << instList.size()
+                  << ", MaxColl=" << maxColl << " -> " << (ok ? "PASS" : "FAIL") << "\n";
+        if (!ok) ++failures;
+    }
+
     std::cout << "\nTotal failures: " << failures << "\n";
     return failures == 0 ? 0 : 1;
 }

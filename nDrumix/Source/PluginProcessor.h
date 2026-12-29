@@ -18,6 +18,17 @@ struct Sample {
 };
 using Sound=std::shared_ptr<const Sample>;
 using Kit=std::array<Sound,count>;
+enum class LayerMode { Single = 0, RoundRobin = 1, Velocity = 2 };
+struct PadLayer {
+    Sound sample;
+    float velMin = 0.0f;
+    float velMax = 1.0f;
+};
+struct PadLayerSet {
+    LayerMode mode = LayerMode::Single;
+    std::vector<PadLayer> layers;
+};
+using LayerBank = std::array<PadLayerSet, count>;
 const Kit& factoryKit();
 struct Pad {
     AudioParameterFloat *gain, *pan, *pitch, *decay, *start, *end;
@@ -26,24 +37,35 @@ struct Pad {
     Envelope envelope(double rate,int length) const;
     AudioParameterBool *mute, *solo, *reverse;
     AudioParameterInt *output, *choke;
+    // Lock-free per-pad 64-bit TPT SVF Filter & ADAA1 Punch Drive (appended without altering NDK1/NDK2 param indices)
+    std::atomic<int>   filterMode{0};        // 0=Off, 1=LP12, 2=HP12, 3=BP12
+    std::atomic<float> filterCutoffHz{18000.f};
+    std::atomic<float> filterRes{0.15f};     // 0..0.92
+    std::atomic<float> velToFilter{0.0f};    // 0..1 (higher velocity opens LP cutoff)
+    std::atomic<float> drivePct{0.0f};       // 0..100 % ADAA1 analog punch saturation
     std::atomic<int> flash{0};
     std::atomic<float> playhead{-1},gateOff{1};
     int latest=-1;
+    int rrCursor=0;
     struct Voice {
+        const Sample* sample=nullptr;
         double pos=0, step=1;
         int left=0, length=0, release=0, releaseTotal=48, endFade=32;
         Envelope env;
         int key=-1;
-        float level=0, multiplier=1;
+        float level=0, velocity=1, multiplier=1;
         float aaL=0, aaR=0, aaAlpha=1;
         bool useAa=false;
     };
     std::array<Voice,polyphony> voices{};
+    nbundle::dsp::TptSvf64 svfL, svfR;
+    nbundle::dsp::AdaaTanh punchL, punchR;
+    float lastVoiceVelocity=1.f;
     float smGl=0.5f, smGr=0.5f, smCoeff=0.995f;
     bool smInit=false;
     double padRate=44100;
     void prepare(double sr);
-    void silence() { voices={}; latest=-1; playhead=-1; gateOff=1; smInit=false; }
+    void silence() { voices={}; latest=-1; playhead=-1; gateOff=1; smInit=false; svfL.reset(); svfR.reset(); punchL.reset(); punchR.reset(); }
     void fade(double sr);
     void trigger(const Sample&,float velocity,double rate,int key);
     void render(const Sample&,AudioBuffer<float>&,int offset,int frames);
@@ -71,6 +93,8 @@ public:
     std::atomic<float> listenPosition{-1};
     Sound sound(int);
     void replace(int,Sound);
+    void setPadLayers(int padIndex, std::vector<PadLayer> layers, LayerMode mode);
+    void clearPadLayers(int padIndex);
     void resetKit(bool factory);
     static Sound readSample(const File&);
     bool restore(const void*,int);
@@ -98,28 +122,33 @@ private:
     static BusesProperties outputs();
     // Lock-free atomic snapshot swap for Kit & Preview Sample (zero SpinLock / zero audio-thread deallocation)
     struct RetiredKit { std::shared_ptr<const Kit> kit; uint64_t retiredEpoch=0; };
+    struct RetiredLayers { std::shared_ptr<const LayerBank> bank; uint64_t retiredEpoch=0; };
     struct RetiredSound { Sound sound; uint64_t retiredEpoch=0; };
     mutable std::mutex stateMutex; // Message/GUI thread ONLY — never acquired on the audio thread
     std::shared_ptr<const Kit> ownedKit;
+    std::shared_ptr<const LayerBank> ownedLayers;
     std::vector<RetiredKit> retiredKits;
+    std::vector<RetiredLayers> retiredLayers;
+    std::vector<RetiredSound> retiredListens;
     std::atomic<const Kit*> activeKitPtr{nullptr};
+    std::atomic<const LayerBank*> activeLayersPtr{nullptr};
     std::atomic<uint64_t> audioEpoch{0};
     std::atomic<uint32_t> pendingPadSilenceMask{0};
     std::atomic<bool> pendingFullReset{false};
 
     Sound ownedListen;
-    std::vector<RetiredSound> retiredListens;
     std::atomic<const Sample*> activeListenPtr{nullptr};
     std::atomic<uint64_t> listenGen{0};
     uint64_t audioListenGen{0};
     double listenCursor=0;
     SmoothedValue<float> previewGain;
     void publishKitLocked(std::shared_ptr<const Kit> next);
+    void publishLayersLocked(std::shared_ptr<const LayerBank> next);
     void pruneRetiredLocked();
     void mixListen(AudioBuffer<float>&);
     double rate=44100;
     std::array<nbundle::dsp::OutputSafetyGuard,count> guards;
-    void hit(const Kit&,int,float,int key=-1);
+    void hit(const Kit&,const LayerBank*,int,float,int key=-1);
     void releaseKey(int key);
     void mix(const Kit&,AudioBuffer<float>&,int,int,bool);
 };

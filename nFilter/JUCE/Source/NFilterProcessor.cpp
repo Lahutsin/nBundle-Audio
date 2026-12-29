@@ -98,6 +98,8 @@ void Processor::reset()
     trigWasAbove = false;
     trigHoldoff = 0;
     trigFlashSamples = 0;
+    driftStateL = 0.0;
+    driftStateR = 0.0;
 }
 
 Processor::FormantParams Processor::computeFormantParams(double cutoffHz, double res01) noexcept
@@ -536,6 +538,11 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
     const double maxFreq   = std::min(20000.0, sr * 0.45);
     const double maxFreqOs = std::min(20000.0, srOs * 0.45);
 
+    const double fmAmt       = std::clamp(static_cast<double>(audioRateFmAmt.load(std::memory_order_relaxed)), 0.0, 1.0);
+    const double swingNorm   = std::clamp(static_cast<double>(stepSwingPct.load(std::memory_order_relaxed)) / 50.0, -1.0, 1.0);
+    const double driftAmt    = std::clamp(static_cast<double>(analogDriftAmt.load(std::memory_order_relaxed)), 0.0, 1.0);
+    const double driftAlpha  = 1.0 - std::exp(-nbundle::dsp::kTwoPi * 0.35 / sr);
+
     float* chL = buffer.getWritePointer(0) + sampleOffset;
     float* chR = (numChannels > 1) ? (buffer.getWritePointer(1) + sampleOffset) : nullptr;
 
@@ -732,15 +739,37 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
         if (lfoPhase >= 1.0)
             lfoPhase -= std::floor(lfoPhase);
 
-        // 3. Polymetric Step Sequencer (2..8 steps + variable glide/smooth)
+        // 3. Polymetric Step Sequencer (2..8 steps + swing + variable glide/smooth)
         if (stepPhase >= stepLenD)
             stepPhase -= stepLenD * std::floor(stepPhase / stepLenD);
-        const int curStep = std::clamp(static_cast<int>(std::floor(stepPhase)), 0, stepLen - 1);
+        double effStepPos = stepPhase;
+        if (std::abs(swingNorm) > 1.0e-4 && stepLen >= 2)
+        {
+            const double pairIdx = std::floor(stepPhase * 0.5);
+            const double pairFrac = stepPhase - pairIdx * 2.0; // in [0, 2)
+            const double split = 1.0 + swingNorm * 0.33;       // 0.67 .. 1.33
+            effStepPos = pairIdx * 2.0 + ((pairFrac < split) ? (pairFrac / split) : (1.0 + (pairFrac - split) / (2.0 - split)));
+        }
+        const int curStep = std::clamp(static_cast<int>(std::floor(effStepPos)), 0, stepLen - 1);
         const double tgtStep = stepLevels[static_cast<size_t>(curStep)];
         smStepVal += (tgtStep - smStepVal) * stepSlewAlpha;
         stepPhase += stepInc;
         if (stepPhase >= stepLenD)
             stepPhase -= stepLenD * std::floor(stepPhase / stepLenD);
+
+        // Optional vintage analog per-channel component micro-drift (+/-18 cents)
+        double driftOctL = 0.0, driftOctR = 0.0;
+        if (driftAmt > 1.0e-4)
+        {
+            driftRngL = driftRngL * 1664525u + 1013904223u;
+            driftRngR = driftRngR * 1664525u + 1013904223u;
+            const double nL = (static_cast<double>(driftRngL >> 16) / 32767.5) - 1.0;
+            const double nR = (static_cast<double>(driftRngR >> 16) / 32767.5) - 1.0;
+            driftStateL += driftAlpha * (nL - driftStateL);
+            driftStateR += driftAlpha * (nR - driftStateR);
+            driftOctL = std::clamp(driftStateL * 12.0, -1.0, 1.0) * driftAmt * 0.015;
+            driftOctR = std::clamp(driftStateR * 12.0, -1.0, 1.0) * driftAmt * 0.015;
+        }
 
         // Sum modulation in octaves
         constexpr double kModOctRange = 3.8;
@@ -751,8 +780,8 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
         const double lfoOctR = lfoR      * lfoDepth  * kModOctRange;
         const double sprOct  = smSpread  * 1.25;
 
-        const double fcL = std::clamp(smCutoff * std::pow(2.0, lfoOctL + envOct + stepOct + smMidiOct + smMidiVelOct - sprOct), 20.0, maxFreq);
-        const double fcR = std::clamp(smCutoff * std::pow(2.0, lfoOctR + envOct + stepOct + smMidiOct + smMidiVelOct + sprOct), 20.0, maxFreq);
+        const double fcL = std::clamp(smCutoff * std::pow(2.0, lfoOctL + envOct + stepOct + smMidiOct + smMidiVelOct - sprOct + driftOctL), 20.0, maxFreq);
+        const double fcR = std::clamp(smCutoff * std::pow(2.0, lfoOctR + envOct + stepOct + smMidiOct + smMidiVelOct + sprOct + driftOctR), 20.0, maxFreq);
         const double morphRatio = std::pow(2.0, smBMorph / 12.0);
         const double fcBL = std::clamp(fcL * morphRatio, 20.0, maxFreq);
         const double fcBR = std::clamp(fcR * morphRatio, 20.0, maxFreq);
@@ -817,24 +846,36 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
             const double outGain = modOutGain[i];
             const double kSvf    = std::max(0.010, 2.0 * (1.0 - res * 0.995));
 
-            const double fcL  = modFcL[i];
-            const double fcBL = modFcBL[i];
+            const double dry2L = osL[j];
+            double fcL  = modFcL[i];
+            double fcBL = modFcBL[i];
+            if (fmAmt > 1.0e-5)
+            {
+                const double fmMul = std::pow(2.0, std::clamp(dry2L, -1.5, 1.5) * fmAmt * 2.2);
+                fcL  = std::clamp(fcL  * fmMul, 20.0, maxFreqOs);
+                fcBL = std::clamp(fcBL * fmMul, 20.0, maxFreqOs);
+            }
             const double gL   = std::tan(nbundle::dsp::kPi * fcL  / srOs);
             const double gBL  = std::tan(nbundle::dsp::kPi * fcBL / srOs);
 
-            const double dry2L = osL[j];
             const double wet2L = processRouted(0, dry2L, gL, fcL, gBL, fcBL, kSvf, drive, res);
             const double out2L = (dry2L * (1.0 - mix) + wet2L * mix) * outGain;
             osL[j] = dry2L * (1.0 - pw) + out2L * pw;
 
             if (isStereo)
             {
-                const double fcR  = modFcR[i];
-                const double fcBR = modFcBR[i];
+                const double dry2R = osR[j];
+                double fcR  = modFcR[i];
+                double fcBR = modFcBR[i];
+                if (fmAmt > 1.0e-5)
+                {
+                    const double fmMul = std::pow(2.0, std::clamp(dry2R, -1.5, 1.5) * fmAmt * 2.2);
+                    fcR  = std::clamp(fcR  * fmMul, 20.0, maxFreqOs);
+                    fcBR = std::clamp(fcBR * fmMul, 20.0, maxFreqOs);
+                }
                 const double gR   = std::tan(nbundle::dsp::kPi * fcR  / srOs);
                 const double gBR  = std::tan(nbundle::dsp::kPi * fcBR / srOs);
 
-                const double dry2R = osR[j];
                 const double wet2R = processRouted(1, dry2R, gR, fcR, gBR, fcBR, kSvf, drive, res);
                 const double out2R = (dry2R * (1.0 - mix) + wet2R * mix) * outGain;
                 osR[j] = dry2R * (1.0 - pw) + out2R * pw;

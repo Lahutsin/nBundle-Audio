@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# nBundle-Audio — Linux Full Suite Build & Install Script (all 31 plugins: VST3 + optional CLAP)
+# nBundle-Audio — Linux Full Suite Build & Install Script (all 34 plugins: VST3 + optional CLAP)
 # Requirements (Ubuntu/Debian):
 #   sudo apt install build-essential cmake ninja-build pkg-config git \
 #     libasound2-dev libfreetype6-dev libfontconfig1-dev libx11-dev libxrandr-dev \
@@ -49,7 +49,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Auto-discover cached JUCE checkout to avoid re-cloning 31 times
+# Auto-discover cached JUCE checkout to avoid re-cloning 34 times
 if [[ -z "${JUCE_DIR}" ]]; then
   for candidate in \
     "${ROOT_DIR}/nPhase/build/_deps/juce-src" \

@@ -470,6 +470,22 @@ public:
     // Zero-crossing snap helper for UI Trim handles
     float snapTrimToZeroCrossing(float normPos) const noexcept;
 
+    // Rhythmic Tap Swing (-50..+50%) & Programmable 8-Tap Custom Pattern (lock-free)
+    static constexpr int kMaxCustomTaps = 8;
+    void setTapSwingPct(float pct) noexcept { tapSwingPct.store(std::clamp(pct, -50.0f, 50.0f), std::memory_order_relaxed); }
+    float getTapSwingPct() const noexcept { return tapSwingPct.load(std::memory_order_relaxed); }
+    void setCustomTap(int index, float ratio01, float gain01, float panM1P1) noexcept
+    {
+        if (index >= 0 && index < kMaxCustomTaps)
+        {
+            customTapRatio[static_cast<size_t>(index)].store(std::clamp(ratio01, 0.05f, 1.0f), std::memory_order_relaxed);
+            customTapGain[static_cast<size_t>(index)].store(std::clamp(gain01, 0.0f, 1.0f), std::memory_order_relaxed);
+            customTapPan[static_cast<size_t>(index)].store(std::clamp(panM1P1, -1.0f, 1.0f), std::memory_order_relaxed);
+        }
+    }
+    void setCustomTapCount(int count) noexcept { customTapCount.store(std::clamp(count, 0, kMaxCustomTaps), std::memory_order_release); }
+    int  getCustomTapCount() const noexcept { return customTapCount.load(std::memory_order_acquire); }
+
 private:
     struct CachedParams
     {
@@ -515,6 +531,13 @@ private:
 
     FractionalDelayLine delayL;
     FractionalDelayLine delayR;
+
+    // Rhythmic Tap Swing & Programmable Custom Tap Table (lock-free atomics)
+    std::atomic<float> tapSwingPct { 0.0f };
+    std::atomic<int>   customTapCount { 0 };
+    std::array<std::atomic<float>, kMaxCustomTaps> customTapRatio {};
+    std::array<std::atomic<float>, kMaxCustomTaps> customTapGain {};
+    std::array<std::atomic<float>, kMaxCustomTaps> customTapPan {};
 
     // Feedback tone filters
     TptSvf hpfL, hpfR;

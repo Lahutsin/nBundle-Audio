@@ -335,11 +335,13 @@ void DspProcessor::process(juce::AudioBuffer<float>& buffer,
     const double targetPower = powerOn ? 1.0 : 0.0;
     const double targetPhaseDeg = useAllPass ? static_cast<double>(phaseDeg) : 0.0;
     const double targetPhaseFreq = static_cast<double>(phaseFreq);
+    const double targetSkew = (numCh > 1) ? targetStereoSkewSamples.load(std::memory_order_relaxed) : 0.0;
 
     if (firstBlockAfterReset)
     {
         firstBlockAfterReset = false;
         smoothedDelaySamples = targetWetDelay;
+        smoothedStereoSkew   = targetSkew;
         smoothedPolarity     = targetPol;
         smoothedMix          = targetMix;
         smoothedTrim         = targetTrim;
@@ -357,10 +359,11 @@ void DspProcessor::process(juce::AudioBuffer<float>& buffer,
     {
         const int chunk = std::min(maxChunk, numSamples - offset);
 
-        // Pass 1: Fractional delay + Dry PDC alignment + 2nd-order TPT All-Pass + Polarity
+        // Pass 1: Fractional delay + Stereo L/R skew + Dry PDC alignment + 2nd-order TPT All-Pass + Polarity
         for (int i = 0; i < chunk; ++i)
         {
             smoothedDelaySamples += delaySmoothCoeff * (targetWetDelay - smoothedDelaySamples);
+            smoothedStereoSkew   += delaySmoothCoeff * (targetSkew     - smoothedStereoSkew);
             smoothedPolarity     += paramSmoothCoeff * (targetPol      - smoothedPolarity);
             smoothedPhaseDeg     += paramSmoothCoeff * (targetPhaseDeg - smoothedPhaseDeg);
             smoothedPhaseFreq    += paramSmoothCoeff * (targetPhaseFreq - smoothedPhaseFreq);
@@ -379,8 +382,16 @@ void DspProcessor::process(juce::AudioBuffer<float>& buffer,
             wetDelay[0].push(inL);
             wetDelay[1].push(inR);
 
-            double wL = wetDelay[0].readFractional(smoothedDelaySamples) * smoothedPolarity;
-            double wR = wetDelay[1].readFractional(smoothedDelaySamples) * smoothedPolarity;
+            double delayL = smoothedDelaySamples + 0.5 * smoothedStereoSkew;
+            double delayR = smoothedDelaySamples - 0.5 * smoothedStereoSkew;
+            const double minLR = std::min(delayL, delayR);
+            if (minLR < 0.0)
+            {
+                delayL -= minLR;
+                delayR -= minLR;
+            }
+            double wL = wetDelay[0].readFractional(delayL) * smoothedPolarity;
+            double wR = wetDelay[1].readFractional(delayR) * smoothedPolarity;
 
             // Pure all-pass output (zero dry/wet comb-filter notch); keep filter state warm when at 0 deg
             const double apL = allPass[0][1].process(allPass[0][0].process(wL));

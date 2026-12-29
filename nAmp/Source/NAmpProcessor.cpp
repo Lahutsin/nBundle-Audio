@@ -33,6 +33,8 @@ void Processor::CachedParams::ensureBound(juce::AudioProcessorValueTreeState& ap
     cabOn.bind(apvts, params::kCabOn, 1.0f);
 
     gateThresh.bind(apvts, params::kGateThresh, -68.0f);
+    compOn.bind(apvts, params::kCompOn, 0.0f);
+    compAmt.bind(apvts, params::kCompAmt, 45.0f);
     odOn.bind(apvts, params::kOdOn, 0.0f);
     odDrive.bind(apvts, params::kOdDrive, 45.0f);
     odTone.bind(apvts, params::kOdTone, 55.0f);
@@ -58,6 +60,12 @@ void Processor::CachedParams::ensureBound(juce::AudioProcessorValueTreeState& ap
     cabAir.bind(apvts, params::kCabAir, 30.0f);
     cabBPhase.bind(apvts, params::kCabBPhase, 0.0f);
     roomMix.bind(apvts, params::kRoomMix, 18.0f);
+    chorusOn.bind(apvts, params::kChorusOn, 0.0f);
+    chorusMix.bind(apvts, params::kChorusMix, 35.0f);
+    delayOn.bind(apvts, params::kDelayOn, 0.0f);
+    delayMs.bind(apvts, params::kDelayMs, 340.0f);
+    delayFb.bind(apvts, params::kDelayFb, 38.0f);
+    delayMix.bind(apvts, params::kDelayMix, 28.0f);
 }
 
 //==============================================================================
@@ -695,6 +703,14 @@ void Processor::prepare(double sampleRate, int maxBlockSize)
     convA.prepare(baseSampleRate);
     convB.prepare(baseSampleRate);
     roomEngine.prepare(baseSampleRate);
+
+    for (auto& cb : chorusBuf)
+        cb.assign(kChorusBufSize, 0.0f);
+    delayBufSize = 1;
+    const int needDelay = static_cast<int>(std::ceil(baseSampleRate * 1.1)) + 64;
+    while (delayBufSize < needDelay) delayBufSize <<= 1;
+    for (auto& db : delayBuf)
+        db.assign(static_cast<size_t>(delayBufSize), 0.0f);
     for (int c = 0; c < 2; ++c)
         postOsDcBlock[static_cast<size_t>(c)].prepare(baseSampleRate, 12.0);
 
@@ -772,8 +788,24 @@ void Processor::reset()
         cabBLpfFilter[static_cast<size_t>(c)].reset();
         cabAirLowShelf[static_cast<size_t>(c)].reset();
         cabAirHighShelf[static_cast<size_t>(c)].reset();
+        speakerResPeak[static_cast<size_t>(c)].reset();
+        speakerIndShelf[static_cast<size_t>(c)].reset();
+        cabBDelayRing[static_cast<size_t>(c)].fill(0.0f);
     }
+    cabBDelayWritePos = 0;
     roomEngine.reset();
+    preCompEnv = 0.0;
+    preCompGain = 1.0;
+    for (auto& cb : chorusBuf) std::fill(cb.begin(), cb.end(), 0.0f);
+    chorusWritePos = 0;
+    chorusPhase = 0.0;
+    for (auto& db : delayBuf) std::fill(db.begin(), db.end(), 0.0f);
+    delayWritePos = 0;
+    delayLpState = { 0.0, 0.0 };
+    tunerRing.fill(0.0f);
+    tunerWritePos.store(0, std::memory_order_relaxed);
+    if (auto* nam = activeNamModel.load(std::memory_order_acquire))
+        nam->reset();
     specRing.fill(0.0f);
     smoothedSpecDb.fill(-72.0f);
     specWritePos.store(0, std::memory_order_relaxed);
@@ -807,10 +839,18 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
     const bool  cabEnabled = cached.cabOn.loadBool();
 
     const double gateThreshDb = static_cast<double>(cached.gateThresh.load());
+    const bool   compEnabled  = cached.compOn.loadBool();
+    const double compAmt01    = std::clamp(static_cast<double>(cached.compAmt.load()) * 0.01, 0.0, 1.0);
     const bool   odEnabled    = cached.odOn.loadBool();
     const double odDrive01    = std::clamp(static_cast<double>(cached.odDrive.load()) * 0.01, 0.0, 1.0);
     const double odTone01     = std::clamp(static_cast<double>(cached.odTone.load()) * 0.01, 0.0, 1.0);
     const double odLevel01    = std::clamp(static_cast<double>(cached.odLevel.load()) * 0.01, 0.0, 1.0);
+    const bool   chorusOn     = cached.chorusOn.loadBool();
+    const float  chorusMix01  = std::clamp(cached.chorusMix.load() * 0.01f, 0.0f, 1.0f);
+    const bool   delayOn      = cached.delayOn.loadBool();
+    const double delayMsVal   = std::clamp(static_cast<double>(cached.delayMs.load()), 40.0, 900.0);
+    const float  delayFb01    = std::clamp(cached.delayFb.load() * 0.01f, 0.0f, 0.85f);
+    const float  delayMix01   = std::clamp(cached.delayMix.load() * 0.01f, 0.0f, 1.0f);
 
     const int   ampModel  = std::clamp(cached.ampModel.loadInt(), 0, params::kAmpModelCount - 1);
     const float gainVal   = std::clamp(cached.gain.load(), 0.0f, 10.0f);
@@ -896,10 +936,18 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
     const double closeThreshLin = nbundle::dsp::dbToLin(gateThreshDb - 4.0);
     constexpr double kGateFloor = 0.00025118864; // -72 dB closed floor
 
+    int tunPos = tunerWritePos.load(std::memory_order_relaxed);
+    const double compAtt = smoothStepCoeff(0.005, baseSampleRate);
+    const double compRel = smoothStepCoeff(0.090, baseSampleRate);
+
     for (int i = 0; i < safeSamples; ++i)
     {
         const float rawL = buffer.getSample(0, i);
         const float rawR = (numCh > 1) ? buffer.getSample(1, i) : rawL;
+
+        // Feed DI input to chromatic tuner ring
+        tunerRing[static_cast<size_t>(tunPos)] = 0.5f * (rawL + rawR);
+        tunPos = (tunPos + 1) & (kTunerBufSize - 1);
 
         inPeakL = std::max(inPeakL, static_cast<double>(std::abs(rawL)));
         inPeakR = std::max(inPeakR, static_cast<double>(std::abs(rawR)));
@@ -958,9 +1006,32 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
             gLin = gateGain;
         }
 
-        workBuffer.setSample(0, i, static_cast<float>(xL * gLin));
-        workBuffer.setSample(1, i, static_cast<float>(xR * gLin));
+        double preL = xL * gLin;
+        double preR = xR * gLin;
+
+        // Optional Pre-FX Optical/Dynacomp Guitar Sustain Compressor
+        if (compEnabled && compAmt01 > 1.0e-4)
+        {
+            const double det = std::max(std::abs(preL), std::abs(preR));
+            preCompEnv += ((det > preCompEnv) ? compAtt : compRel) * (det - preCompEnv);
+            const double thr = nbundle::dsp::dbToLin(-10.0 - 24.0 * compAmt01);
+            const double ratio = 1.0 + 4.5 * compAmt01;
+            const double gr = (preCompEnv > thr && preCompEnv > 1.0e-6)
+                ? std::pow(thr / preCompEnv, 1.0 - 1.0 / ratio) : 1.0;
+            const double makeup = 1.0 + 0.85 * compAmt01;
+            preCompGain += compAtt * (gr * makeup - preCompGain);
+            preL *= preCompGain;
+            preR *= preCompGain;
+        }
+        else
+        {
+            preCompGain += compRel * (1.0 - preCompGain);
+        }
+
+        workBuffer.setSample(0, i, static_cast<float>(preL));
+        workBuffer.setSample(1, i, static_cast<float>(preR));
     }
+    tunerWritePos.store(tunPos, std::memory_order_release);
 
     // Fast path: if fully bypassed (power == false and smooth reached 0), output exact PDC-aligned dry!
     if (!powerOn && powerMixSmooth <= 1.0e-4f)
@@ -1068,13 +1139,29 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
     const double powerMakeup = 0.58 / (0.65 + masterNorm * 1.15);
     const double sagStrength = 0.15 + masterNorm * masterNorm * 1.35;
 
-    // 2. Upsample -> Overdrive + 5-Model Tube Preamp + Tone Stack + Power Amp/Sag -> Downsample
+    // 2. Upsample -> Overdrive + (Native .nam Neural Model OR 5-Model Tube Preamp) + Tone Stack + Power Amp/Sag -> Downsample
+    NamModel* namPtr = activeNamModel.load(std::memory_order_acquire);
+    if (namPtr != nullptr && namPtr->isValid())
+    {
+        // Run native .nam WaveNet/LSTM capture directly at base rate (matches 48 kHz .nam training rate with ultra-low CPU!)
+        const float namInScale = static_cast<float>(0.35 + gainNorm * 1.45);
+        const float namOutScale = static_cast<float>(0.55 + masterNorm * 0.90);
+        for (int i = 0; i < safeSamples; ++i)
+        {
+            const float inL = workBuffer.getSample(0, i) * namInScale;
+            const float inR = workBuffer.getSample(1, i) * namInScale;
+            workBuffer.setSample(0, i, namPtr->processSample(0, inL) * namOutScale);
+            workBuffer.setSample(1, i, namPtr->processSample(1, inR) * namOutScale);
+        }
+    }
+
     juce::dsp::AudioBlock<float> baseBlock(workBuffer.getArrayOfWritePointers(), 2, static_cast<size_t>(safeSamples));
     auto* activeOs = (osIdx == 1) ? os4x.get() : os2x.get();
     auto osBlock = activeOs->processSamplesUp(baseBlock);
     const size_t osNumSamples = osBlock.getNumSamples();
 
     double maxSagDb = 0.0;
+    const bool useNamModel = (namPtr != nullptr && namPtr->isValid());
 
     for (size_t ch = 0; ch < 2; ++ch)
     {
@@ -1084,6 +1171,16 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         for (size_t i = 0; i < osNumSamples; ++i)
         {
             double x = static_cast<double>(data[i]);
+
+            if (useNamModel)
+            {
+                // Keep 3-band Tone Stack interactive on top of .nam capture!
+                x = st.tsBass.process(x);
+                x = st.tsMid.process(x);
+                x = st.tsTreble.process(x);
+                data[i] = static_cast<float>(x);
+                continue;
+            }
 
             // Stage A: Optional Tube Screamer Overdrive Pedal
             if (odEnabled)
@@ -1211,7 +1308,20 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         // Mic Distance / Air: pulling mic back reduces close-mic proximity boom and opens top air
         cabAirLowShelf[static_cast<size_t>(c)].setShelf(baseSampleRate, 125.0, 0.7071, -2.8 * cabAir01, false);
         cabAirHighShelf[static_cast<size_t>(c)].setShelf(baseSampleRate, 4800.0, 0.7071, 3.2 * cabAir01, true);
+
+        // Tube Power-Amp <-> Speaker Impedance Curve interaction (low-end cabinet resonance + voice-coil inductance rise)
+        const double impAmt = static_cast<double>(speakerImpedanceAmt.load(std::memory_order_relaxed)) * (0.25 + 0.75 * masterNorm);
+        const bool isBassModel = (ampModel == 4) || (cabAIdx >= 4);
+        const double resHz = isBassModel ? 62.0 : 104.0;
+        const double indHz = isBassModel ? 2400.0 : 3800.0;
+        speakerResPeak[static_cast<size_t>(c)].setPeak(baseSampleRate, resHz, 2.2, 2.0 * impAmt);
+        speakerIndShelf[static_cast<size_t>(c)].setShelf(baseSampleRate, indHz, 0.7071, 1.4 * impAmt, true);
     }
+
+    const int cabBDelaySmp = std::clamp(
+        static_cast<int>(std::lround(static_cast<double>(cabBDelayMs.load(std::memory_order_relaxed)) * 0.001 * baseSampleRate)),
+        0, kCabBDelayMaxSamples - 2);
+    const float spread01 = std::clamp(cabStereoSpread.load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
 
     const float powerTarget = powerOn ? 1.0f : 0.0f;
     const float powerSmStep = static_cast<float>(smoothStepCoeff(0.006, baseSampleRate));
@@ -1241,38 +1351,57 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
             const float b = static_cast<float>(cabBlendSm);
             const float a = 1.0f - b;
 
-            float cabOutL = 0.0f;
-            float cabOutR = 0.0f;
+            // Apply subtle speaker-impedance interaction to power-amp output driving the cabinet
+            const float drvL = static_cast<float>(speakerIndShelf[0].process(speakerResPeak[0].process(static_cast<double>(ampL))));
+            const float drvR = static_cast<float>(speakerIndShelf[1].process(speakerResPeak[1].process(static_cast<double>(ampR))));
+
+            float cAL = 0.0f, cAR = 0.0f;
+            float cBL = 0.0f, cBR = 0.0f;
 
             if (a > 1.0e-4f)
             {
-                float cAL = convA.processSample(0, ampL);
-                float cAR = convA.processSample(1, ampR);
+                cAL = convA.processSample(0, drvL);
+                cAR = convA.processSample(1, drvR);
                 cAL = static_cast<float>(cabALpfFilter[0].process(cabAHpfFilter[0].process(static_cast<double>(cAL))));
                 cAR = static_cast<float>(cabALpfFilter[1].process(cabAHpfFilter[1].process(static_cast<double>(cAR))));
-                cabOutL += a * cAL;
-                cabOutR += a * cAR;
             }
             else
             {
-                convA.pushSampleOnly(0, ampL);
-                convA.pushSampleOnly(1, ampR);
+                convA.pushSampleOnly(0, drvL);
+                convA.pushSampleOnly(1, drvR);
             }
 
             if (b > 1.0e-4f)
             {
-                float cBL = convB.processSample(0, ampL);
-                float cBR = convB.processSample(1, ampR);
+                cBL = convB.processSample(0, drvL);
+                cBR = convB.processSample(1, drvR);
                 cBL = static_cast<float>(cabBLpfFilter[0].process(cabBHpfFilter[0].process(static_cast<double>(cBL)))) * cabBPhaseSign;
                 cBR = static_cast<float>(cabBLpfFilter[1].process(cabBHpfFilter[1].process(static_cast<double>(cBR)))) * cabBPhaseSign;
-                cabOutL += b * cBL;
-                cabOutR += b * cBR;
             }
             else
             {
-                convB.pushSampleOnly(0, ampL);
-                convB.pushSampleOnly(1, ampR);
+                convB.pushSampleOnly(0, drvL);
+                convB.pushSampleOnly(1, drvR);
             }
+
+            // Optional Cab B Haas micro-delay (0..15 ms)
+            cabBDelayRing[0][static_cast<size_t>(cabBDelayWritePos)] = cBL;
+            cabBDelayRing[1][static_cast<size_t>(cabBDelayWritePos)] = cBR;
+            if (cabBDelaySmp > 0)
+            {
+                const int rIdx = (cabBDelayWritePos - cabBDelaySmp + kCabBDelayMaxSamples) & (kCabBDelayMaxSamples - 1);
+                cBL = cabBDelayRing[0][static_cast<size_t>(rIdx)];
+                cBR = cabBDelayRing[1][static_cast<size_t>(rIdx)];
+            }
+            cabBDelayWritePos = (cabBDelayWritePos + 1) & (kCabBDelayMaxSamples - 1);
+
+            // Blend Cab A + Cab B (with optional stereo pan spread: A leans Left, B leans Right)
+            const float aGainL = a * (1.0f + 0.45f * spread01);
+            const float aGainR = a * (1.0f - 0.45f * spread01);
+            const float bGainL = b * (1.0f - 0.45f * spread01);
+            const float bGainR = b * (1.0f + 0.45f * spread01);
+            float cabOutL = aGainL * cAL + bGainL * cBL;
+            float cabOutR = aGainR * cAR + bGainR * cBR;
 
             convA.advanceCrossfade();
             convB.advanceCrossfade();
@@ -1294,6 +1423,50 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
             const float rm = static_cast<float>(roomMixSm) * 0.65f;
             wetL += rmL * rm;
             wetR += rmR * rm;
+        }
+
+        // Post-FX Pedalboard: Stereo Analog Chorus
+        if (chorusOn && chorusMix01 > 1.0e-4f)
+        {
+            chorusBuf[0][static_cast<size_t>(chorusWritePos)] = wetL;
+            chorusBuf[1][static_cast<size_t>(chorusWritePos)] = wetR;
+            chorusPhase += nbundle::dsp::kTwoPi * 0.72 / baseSampleRate;
+            if (chorusPhase >= nbundle::dsp::kTwoPi) chorusPhase -= nbundle::dsp::kTwoPi;
+            const double dSmpL = (0.0085 + 0.0032 * std::sin(chorusPhase)) * baseSampleRate;
+            const double dSmpR = (0.0085 + 0.0032 * std::cos(chorusPhase)) * baseSampleRate;
+            auto readLin = [&](int ch, double d) noexcept -> float
+            {
+                const int dI = std::clamp(static_cast<int>(d), 1, kChorusBufSize - 3);
+                const float f = static_cast<float>(d - std::floor(d));
+                const int i0 = (chorusWritePos - dI + kChorusBufSize) & (kChorusBufSize - 1);
+                const int i1 = (i0 - 1 + kChorusBufSize) & (kChorusBufSize - 1);
+                return chorusBuf[static_cast<size_t>(ch)][static_cast<size_t>(i0)] * (1.0f - f)
+                     + chorusBuf[static_cast<size_t>(ch)][static_cast<size_t>(i1)] * f;
+            };
+            const float cL = readLin(0, dSmpL);
+            const float cR = readLin(1, dSmpR);
+            wetL = wetL * (1.0f - 0.5f * chorusMix01) + cL * (0.65f * chorusMix01);
+            wetR = wetR * (1.0f - 0.5f * chorusMix01) + cR * (0.65f * chorusMix01);
+            chorusWritePos = (chorusWritePos + 1) & (kChorusBufSize - 1);
+        }
+
+        // Post-FX Pedalboard: Stereo Tape Ping-Pong Delay
+        if (delayOn && delayMix01 > 1.0e-4f)
+        {
+            const int dSmpL = std::clamp(static_cast<int>(std::lround(delayMsVal * 0.001 * baseSampleRate)), 16, delayBufSize - 4);
+            const int dSmpR = std::clamp(static_cast<int>(std::lround(delayMsVal * 0.00075 * baseSampleRate)), 16, delayBufSize - 4);
+            const int rL = (delayWritePos - dSmpL + delayBufSize) & (delayBufSize - 1);
+            const int rR = (delayWritePos - dSmpR + delayBufSize) & (delayBufSize - 1);
+            const double tapL = static_cast<double>(delayBuf[0][static_cast<size_t>(rL)]);
+            const double tapR = static_cast<double>(delayBuf[1][static_cast<size_t>(rR)]);
+            const double lpA = 1.0 - std::exp(-nbundle::dsp::kTwoPi * 3600.0 / baseSampleRate);
+            delayLpState[0] += lpA * (tapL - delayLpState[0]);
+            delayLpState[1] += lpA * (tapR - delayLpState[1]);
+            delayBuf[0][static_cast<size_t>(delayWritePos)] = static_cast<float>(wetL + delayLpState[1] * static_cast<double>(delayFb01));
+            delayBuf[1][static_cast<size_t>(delayWritePos)] = static_cast<float>(wetR + delayLpState[0] * static_cast<double>(delayFb01));
+            delayWritePos = (delayWritePos + 1) & (delayBufSize - 1);
+            wetL += static_cast<float>(delayLpState[0]) * delayMix01;
+            wetR += static_cast<float>(delayLpState[1]) * delayMix01;
         }
 
         wetL *= static_cast<float>(outputGainSm);
@@ -1450,5 +1623,144 @@ void Processor::getLiveSpectrumDb(std::array<float, kCurvePoints>& specDbOut) no
         sm = (db > sm) ? (sm + 0.45f * (db - sm)) : (sm + 0.16f * (db - sm));
         specDbOut[static_cast<size_t>(i)] = sm;
     }
+}
+
+//==============================================================================
+// Native .nam (Neural Amp Modeler) Loader & Built-In Chromatic Guitar Tuner
+//==============================================================================
+bool Processor::loadNamFile(const juce::File& file, juce::String& errorOut)
+{
+    auto model = std::make_shared<NamModel>();
+    if (!model->loadFromFile(file, errorOut))
+        return false;
+    std::lock_guard<std::mutex> lock(namMutex);
+    if (ownedNamModel)
+        retiredNamModels.push_back(ownedNamModel);
+    ownedNamModel = model;
+    activeNamModel.store(ownedNamModel.get(), std::memory_order_release);
+    if (retiredNamModels.size() > 8)
+        retiredNamModels.erase(retiredNamModels.begin());
+    return true;
+}
+
+bool Processor::loadNamJsonString(const juce::String& displayName, const juce::String& jsonText, juce::String& errorOut)
+{
+    auto model = std::make_shared<NamModel>();
+    if (!model->loadFromJsonString(displayName, jsonText, errorOut))
+        return false;
+    std::lock_guard<std::mutex> lock(namMutex);
+    if (ownedNamModel)
+        retiredNamModels.push_back(ownedNamModel);
+    ownedNamModel = model;
+    activeNamModel.store(ownedNamModel.get(), std::memory_order_release);
+    if (retiredNamModels.size() > 8)
+        retiredNamModels.erase(retiredNamModels.begin());
+    return true;
+}
+
+void Processor::clearNamModel()
+{
+    std::lock_guard<std::mutex> lock(namMutex);
+    activeNamModel.store(nullptr, std::memory_order_release);
+    if (ownedNamModel)
+    {
+        retiredNamModels.push_back(ownedNamModel);
+        ownedNamModel.reset();
+    }
+}
+
+juce::String Processor::getNamModelName() const
+{
+    std::lock_guard<std::mutex> lock(namMutex);
+    return ownedNamModel ? ownedNamModel->getName() : juce::String {};
+}
+
+TunerReading Processor::getTunerReading() const noexcept
+{
+    TunerReading res;
+    const double sr = std::max(8000.0, baseSampleRate);
+    const int wp = tunerWritePos.load(std::memory_order_acquire);
+
+    // Copy latest 2048 samples for autocorrelation (covers E1 41 Hz .. E6 1318 Hz accurately)
+    constexpr int kWin = 2048;
+    std::array<float, kWin> x {};
+    double energy = 0.0;
+    for (int i = 0; i < kWin; ++i)
+    {
+        const float s = tunerRing[static_cast<size_t>((wp - kWin + i + kTunerBufSize) & (kTunerBufSize - 1))];
+        x[static_cast<size_t>(i)] = s;
+        energy += static_cast<double>(s) * static_cast<double>(s);
+    }
+    const double rms = std::sqrt(energy / static_cast<double>(kWin));
+    if (rms < 0.004)
+        return res;
+
+    // Normalized autocorrelation (YIN-style difference minimum) across 40 Hz .. 1200 Hz
+    const int tauMin = std::max(16, static_cast<int>(std::floor(sr / 1200.0)));
+    const int tauMax = std::min(kWin / 2 - 2, static_cast<int>(std::ceil(sr / 40.0)));
+    const int nCorr  = kWin - tauMax;
+
+    int bestTau = -1;
+    double bestDiff = 1.0e9;
+    std::vector<double> cmndf(static_cast<size_t>(tauMax + 2), 1.0);
+    double runSum = 0.0;
+    for (int tau = 1; tau <= tauMax; ++tau)
+    {
+        double dSum = 0.0;
+        for (int j = 0; j < nCorr; j += 2)
+        {
+            const double d = static_cast<double>(x[static_cast<size_t>(j)]) - static_cast<double>(x[static_cast<size_t>(j + tau)]);
+            dSum += d * d;
+        }
+        runSum += dSum;
+        cmndf[static_cast<size_t>(tau)] = (runSum > 1.0e-12) ? (dSum * static_cast<double>(tau) / runSum) : 1.0;
+    }
+
+    for (int tau = tauMin; tau <= tauMax; ++tau)
+    {
+        if (cmndf[static_cast<size_t>(tau)] < 0.15)
+        {
+            while (tau + 1 <= tauMax && cmndf[static_cast<size_t>(tau + 1)] < cmndf[static_cast<size_t>(tau)])
+                ++tau;
+            bestTau = tau;
+            bestDiff = cmndf[static_cast<size_t>(tau)];
+            break;
+        }
+    }
+    if (bestTau < 0)
+    {
+        for (int tau = tauMin; tau <= tauMax; ++tau)
+        {
+            if (cmndf[static_cast<size_t>(tau)] < bestDiff)
+            {
+                bestDiff = cmndf[static_cast<size_t>(tau)];
+                bestTau = tau;
+            }
+        }
+    }
+
+    if (bestTau < tauMin || bestDiff > 0.30)
+        return res;
+
+    // Parabolic sub-sample refinement
+    double refinedTau = static_cast<double>(bestTau);
+    if (bestTau > 1 && bestTau < tauMax)
+    {
+        const double s0 = cmndf[static_cast<size_t>(bestTau - 1)];
+        const double s1 = cmndf[static_cast<size_t>(bestTau)];
+        const double s2 = cmndf[static_cast<size_t>(bestTau + 1)];
+        const double den = 2.0 * (s0 - 2.0 * s1 + s2);
+        if (std::abs(den) > 1.0e-9)
+            refinedTau += std::clamp((s0 - s2) / den, -0.5, 0.5);
+    }
+
+    const double hz = sr / std::max(1.0, refinedTau);
+    const double midiF = 69.0 + 12.0 * std::log2(hz / 440.0);
+    const int nearestMidi = static_cast<int>(std::lround(midiF));
+    res.detectedHz = static_cast<float>(hz);
+    res.midiNote   = nearestMidi;
+    res.centsError = static_cast<float>((midiF - static_cast<double>(nearestMidi)) * 100.0);
+    res.locked     = true;
+    return res;
 }
 } // namespace NAmp

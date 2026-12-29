@@ -140,6 +140,37 @@ public:
     void setRefLoopRegion(float startNorm, float endNorm, bool active) noexcept;
     void clearRefLoopRegion() noexcept;
 
+    enum class LoudnessTarget
+    {
+        Custom = 0,
+        Spotify,     // -14.0 LUFS, -1.0 dBTP
+        AppleMusic,  // -16.0 LUFS, -1.0 dBTP
+        YouTube,     // -14.0 LUFS, -1.0 dBTP
+        Tidal,       // -14.0 LUFS, -1.0 dBTP
+        Club,        //  -8.0 LUFS, -0.3 dBTP
+        EbuR128,     // -23.0 LUFS, -1.0 dBTP
+        AtscA85      // -24.0 LUFS, -2.0 dBTP
+    };
+
+    struct ComplianceReport
+    {
+        float targetLufs { -14.0f };
+        float targetTruePeakDb { -1.0f };
+        float measuredLufs { -70.0f };
+        float measuredTruePeakDb { -60.0f };
+        float loudnessDeltaDb { 0.0f };    // measured - target (positive = louder than target)
+        float platformTurnDownDb { 0.0f }; // <= 0 dB gain reduction platform will apply
+        bool  lufsPass { false };
+        bool  truePeakPass { true };
+    };
+
+    ComplianceReport evaluateCompliance(LoudnessTarget target,
+                                        float customLufs = -14.0f,
+                                        float customTpDb = -1.0f) const noexcept;
+
+    // Export the lock-free 100 ms loudness/true-peak session history as RFC-4180 CSV
+    juce::String exportHistoryCsv() const;
+
     double getSampleRate() const noexcept { return sampleRate; }
 
 private:

@@ -1,6 +1,6 @@
 # nDuck
 
-A tempo-synced volume ducker with kick/bass phase alignment, built with JUCE (`VST3` / `AU` / optional `CLAP`) for the **nBundle Audio** suite.
+A tempo-synced volume ducker with kick/bass phase alignment, built with JUCE (`VST3` / `AU` / optional `CLAP`) for the **nBundle Audio** suite. For full 3-band independent multiband ducking with per-band curves, polyrhythmic rates, and Trackspacer-style 3-band `ENV FOLLOW` sidechain, see companion plugin **[nMBDuck](../nMBDuck/)**.
 
 ![nDuck plugin UI](docs/Plugin.png)
 

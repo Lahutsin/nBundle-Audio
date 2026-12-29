@@ -23,6 +23,10 @@ static constexpr auto softClip = "softClip";
 static constexpr auto soloBand = "soloBand";
 static constexpr auto extSc = "extSc";
 static constexpr auto linPhaseRes = "linPhaseRes";
+static constexpr auto spectralDynDepth = "spectralDynDepth";
+static constexpr auto spectralDynThresh = "spectralDynThresh";
+static constexpr auto spectralDynLowHz = "spectralDynLowHz";
+static constexpr auto spectralDynHighHz = "spectralDynHighHz";
 
 // Per-path parameter base IDs (Path 0 = base, Path 1 = base + "B")
 static constexpr auto blackModeBase = "blackMode";
@@ -307,6 +311,22 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     parameters.emplace_back(std::make_unique<AudioParameterChoice>(
         ParameterID{ linPhaseRes, 1 }, "Linear Phase Resolution",
         StringArray{ "LOW", "MED", "HIGH" }, linResMed));
+    parameters.emplace_back(std::make_unique<AudioParameterFloat>(
+        ParameterID{ spectralDynDepth, 1 }, "Spectral Dyn Depth",
+        NormalisableRange<float>{ 0.0f, 18.0f, 0.1f }, 0.0f,
+        AudioParameterFloatAttributes{}.withLabel("dB")));
+    parameters.emplace_back(std::make_unique<AudioParameterFloat>(
+        ParameterID{ spectralDynThresh, 1 }, "Spectral Dyn Thresh",
+        NormalisableRange<float>{ -36.0f, 0.0f, 0.1f }, -18.0f,
+        AudioParameterFloatAttributes{}.withLabel("dB")));
+    parameters.emplace_back(std::make_unique<AudioParameterFloat>(
+        ParameterID{ spectralDynLowHz, 1 }, "Spectral Dyn Low Hz",
+        makeLogRange(60.0f, 8000.0f), 250.0f,
+        AudioParameterFloatAttributes{}.withLabel("Hz")));
+    parameters.emplace_back(std::make_unique<AudioParameterFloat>(
+        ParameterID{ spectralDynHighHz, 1 }, "Spectral Dyn High Hz",
+        makeLogRange(400.0f, 18000.0f), 8000.0f,
+        AudioParameterFloatAttributes{}.withLabel("Hz")));
 
     const StringArray slopeChoices{ "6 dB", "12 dB", "18 dB", "24 dB" };
     const StringArray placeChoices{ "ST", "M", "S" };

@@ -1277,19 +1277,46 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         if (phaseInvIdx == params::kPhaseInvL) tapL = -tapL;
         if (phaseInvIdx == params::kPhaseInvR) tapR = -tapR;
 
-        // Multi-Tap Rhythmic Pattern Engine
+        // Multi-Tap Rhythmic Pattern Engine (supports Groove Swing & Programmable 8-Tap Custom Table)
         float mtWetL = 0.0f;
         float mtWetR = 0.0f;
-        if (useMultiTap)
+        const int userTapCnt = customTapCount.load(std::memory_order_acquire);
+        const float swingNorm = tapSwingPct.load(std::memory_order_relaxed) * 0.01f; // -0.5 .. +0.5
+        if (userTapCnt > 0)
+        {
+            const float baseL = static_cast<float>(smoothDelaySamplesL);
+            const float baseR = static_cast<float>(smoothDelaySamplesR);
+            const float normG = 1.0f / std::sqrt(static_cast<float>(userTapCnt));
+            for (int t = 0; t < userTapCnt; ++t)
+            {
+                const auto ts = static_cast<size_t>(t);
+                float ratio = customTapRatio[ts].load(std::memory_order_relaxed);
+                if ((t & 1) != 0 && std::abs(swingNorm) > 1.0e-3f)
+                    ratio = juce::jlimit(0.05f, 1.0f, ratio * (1.0f + 0.33f * swingNorm));
+                const float g = customTapGain[ts].load(std::memory_order_relaxed) * normG;
+                const float pan = customTapPan[ts].load(std::memory_order_relaxed);
+                const float angle = (pan * 0.5f + 0.5f) * juce::MathConstants<float>::halfPi;
+                const float dL = juce::jlimit(2.0f, maxDelaySmp, baseL * ratio + modSmpL);
+                const float dR = juce::jlimit(2.0f, maxDelaySmp, baseR * ratio + modSmpR);
+                const float monoTap = 0.5f * (delayL.read(dL) + delayR.read(dR));
+                mtWetL += monoTap * g * std::cos(angle) * 1.41421356f;
+                mtWetR += monoTap * g * std::sin(angle) * 1.41421356f;
+            }
+            tapL = mtWetL;
+            tapR = mtWetR;
+        }
+        else if (useMultiTap)
         {
             const float baseL = static_cast<float>(smoothDelaySamplesL);
             const float baseR = static_cast<float>(smoothDelaySamplesR);
             for (int t = 0; t < tapSpec.count; ++t)
             {
                 const auto& td = tapSpec.taps[static_cast<size_t>(t)];
-                const float warpedRatio = (std::abs(tapWarpPct) > 0.5f)
-                                        ? std::pow(juce::jlimit(0.05f, 1.0f, td.ratio), warpExp)
-                                        : td.ratio;
+                float warpedRatio = (std::abs(tapWarpPct) > 0.5f)
+                                  ? std::pow(juce::jlimit(0.05f, 1.0f, td.ratio), warpExp)
+                                  : td.ratio;
+                if ((t & 1) != 0 && std::abs(swingNorm) > 1.0e-3f)
+                    warpedRatio = juce::jlimit(0.05f, 1.0f, warpedRatio * (1.0f + 0.33f * swingNorm));
                 const float dL = juce::jlimit(2.0f, maxDelaySmp, baseL * warpedRatio + modSmpL);
                 const float dR = juce::jlimit(2.0f, maxDelaySmp, baseR * warpedRatio + modSmpR);
                 const float sL = delayL.read(dL);

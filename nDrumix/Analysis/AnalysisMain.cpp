@@ -233,5 +233,73 @@ int main(int argc,char** argv) {
     CHECK(p.restore(old.getData(),int(old.getSize())));
     CHECK(!drum.ampEnabled->get() && !drum.gate->get());
     std::cout<<"AHDSR stages, early MIDI release, short samples and both kit versions passed\n";
+
+    // Per-Pad TPT SVF Filter, ADAA1 Punch Drive, Round-Robin & Velocity Layers
+    p.resetKit(true);
+    p.prepareToPlay(48000,256);
+    auto makeTone=[](double hz, float amp) {
+        auto s=std::make_shared<Sample>();
+        s->rate=48000;
+        s->data.setSize(1,4800);
+        for(int i=0;i<4800;++i)
+            s->data.setSample(0,i,amp*std::sin(float(nbundle::dsp::kTwoPi*hz*i/48000.0)));
+        return s;
+    };
+    auto hiTone=makeTone(8000.0,0.8f);
+    auto loTone=makeTone(120.0,0.8f);
+    p.replace(0,hiTone);
+    *p.pads[0].gain=0.f;
+    // 1) TPT SVF LP @ 400 Hz attenuates 8 kHz tone strongly
+    p.pads[0].filterMode.store(1); // LP12
+    p.pads[0].filterCutoffHz.store(400.f);
+    p.pads[0].filterRes.store(0.1f);
+    p.pads[0].drivePct.store(0.f);
+    note(0);
+    p.processBlock(block,midi);
+    const float filteredMag=block.getMagnitude(0,64,192);
+    p.pads[0].filterMode.store(0); // Off
+    p.reset();
+    note(0);
+    p.processBlock(block,midi);
+    const float unfilteredMag=block.getMagnitude(0,64,192);
+    CHECK(unfilteredMag>0.6f && filteredMag<unfilteredMag*0.08f);
+
+    // 2) ADAA1 Analog Punch Drive stays finite and boosts RMS density
+    p.pads[0].drivePct.store(80.f);
+    p.reset();
+    note(0);
+    p.processBlock(block,midi);
+    CHECK(std::isfinite(block.getSample(0,128)) && block.getMagnitude(0,0,256)>0.2f);
+    p.pads[0].drivePct.store(0.f);
+
+    // 3) Round-Robin alternating layers (layer A = +0.25 DC, layer B = +0.75 DC)
+    auto makeConst=[](float v) {
+        auto s=std::make_shared<Sample>();
+        s->rate=48000; s->data.setSize(1,1024);
+        for(int i=0;i<1024;++i) s->data.setSample(0,i,v);
+        return s;
+    };
+    auto layerA=makeConst(0.25f);
+    auto layerB=makeConst(0.75f);
+    p.setPadLayers(0, { { layerA, 0.0f, 0.5f }, { layerB, 0.5f, 1.0f } }, LayerMode::RoundRobin);
+    p.reset();
+    note(0,0,1.0f); p.processBlock(block,midi);
+    const float rr1=block.getSample(0,10);
+    p.reset();
+    note(0,0,1.0f); p.processBlock(block,midi);
+    const float rr2=block.getSample(0,10);
+    CHECK(rr2 > rr1 * 2.2f);
+
+    // 4) Velocity Layers (soft vel 0.25 -> layerA, hard vel 0.90 -> layerB)
+    p.setPadLayers(0, { { layerA, 0.0f, 0.5f }, { layerB, 0.5f, 1.0f } }, LayerMode::Velocity);
+    p.reset();
+    note(0,0,0.25f); p.processBlock(block,midi);
+    const float velSoft=block.getSample(0,10);
+    p.reset();
+    note(0,0,0.90f); p.processBlock(block,midi);
+    const float velHard=block.getSample(0,10);
+    CHECK(velHard > velSoft * 8.0f); // 3x layer gain * 3.6x velocity
+    p.clearPadLayers(0);
+    std::cout<<"Per-pad TPT SVF filter, ADAA1 punch drive, Round-Robin & Velocity Layers passed\n";
     return 0;
 }

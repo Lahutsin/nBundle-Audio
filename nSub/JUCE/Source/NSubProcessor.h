@@ -34,7 +34,15 @@ public:
     void bindParameters(juce::AudioProcessorValueTreeState& state) noexcept;
     void prepare(const juce::dsp::ProcessSpec& spec);
     void reset();
-    void process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorValueTreeState& state);
+    void process(juce::AudioBuffer<float>& buffer,
+                 juce::AudioProcessorValueTreeState& state,
+                 const juce::AudioBuffer<float>* sidechain = nullptr);
+
+    // Stage 5 Pro DSP Controls: External Sidechain Sub Ducking & Sub-Fifth Harmonic Voicing
+    void setExtScDuckAmt(float amt) noexcept { extScDuckAmt.store(std::clamp(amt, 0.0f, 1.0f), std::memory_order_relaxed); }
+    float getExtScDuckAmt() const noexcept { return extScDuckAmt.load(std::memory_order_relaxed); }
+    void setSubFifthBlend(float amt) noexcept { subFifthBlend.store(std::clamp(amt, 0.0f, 1.0f), std::memory_order_relaxed); }
+    float getSubFifthBlend() const noexcept { return subFifthBlend.load(std::memory_order_relaxed); }
 
     MeterSnapshot getMeterSnapshot() const noexcept;
     void copySpectrumBuffers(std::array<float, kFftSize>& preOut,
@@ -177,5 +185,12 @@ private:
     std::atomic<float> mPhaseCorr { 0.0f };
     std::atomic<float> mOptimalPhaseDeg { 0.0f };
     std::atomic<float> mSubLimGrDb { 0.0f };
+
+    // Stage 5 Pro DSP state
+    std::atomic<float> extScDuckAmt { 0.0f };
+    std::atomic<float> subFifthBlend { 0.0f };
+    double scDuckEnv { 0.0 };
+    double smSubFifth { 0.0 };
+    double pllFifthPhase { 0.0 };
 };
 } // namespace NSub

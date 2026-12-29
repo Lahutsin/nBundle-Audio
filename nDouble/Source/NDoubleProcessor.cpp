@@ -445,7 +445,8 @@ void Processor::computeDiatonicCents(int harmonyMode, int harmKey, int harmScale
 
 void Processor::process(juce::AudioBuffer<float>& buffer,
                         juce::AudioProcessorValueTreeState& apvts,
-                        double hostBpm) noexcept
+                        double hostBpm,
+                        const juce::AudioBuffer<float>* sidechain) noexcept
 {
     const int numCh = buffer.getNumChannels();
     const int numSamples = buffer.getNumSamples();
@@ -718,7 +719,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                 ? kVoiceDelayMult4V[static_cast<size_t>(v)]
                 : kVoiceDelayMult2V[static_cast<size_t>(v)];
 
-            // Control-rate LFO update (every 16 samples -> 3 kHz at 48 kHz)
+            // Control-rate LFO + organic random-walk Humanize Drift (every 16 samples -> 3 kHz at 48 kHz)
             if (controlTick)
             {
                 ve.lfoPhase += ve.lfoRateHz * lfoControlScale;
@@ -726,15 +727,31 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                     ve.lfoPhase -= 1.0;
                 ve.cachedLfo = 0.72 * std::sin(nbundle::dsp::kTwoPi * ve.lfoPhase)
                              + 0.28 * std::sin(nbundle::dsp::kTwoPi * (2.0 * ve.lfoPhase + 0.19));
+
+                const double hDrift = static_cast<double>(humanizeDriftAmt.load(std::memory_order_relaxed));
+                if (hDrift > 1.0e-4)
+                {
+                    auto nextRand = [](uint32_t& st) noexcept -> double
+                    {
+                        st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+                        return (static_cast<double>(st & 0xFFFFu) / 32767.5) - 1.0;
+                    };
+                    const auto vs = static_cast<size_t>(v);
+                    const double rPitch = nextRand(driftRng[vs]);
+                    const double rDelay = nextRand(driftRng[vs]);
+                    driftPitchState[vs] = 0.992 * driftPitchState[vs] + 0.008 * rPitch;
+                    driftDelayState[vs] = 0.994 * driftDelayState[vs] + 0.006 * rDelay;
+                }
             }
             const double lfo = ve.cachedLfo;
+            const double hDrift = static_cast<double>(humanizeDriftAmt.load(std::memory_order_relaxed));
 
-            const double modDriftMs = modNorm * 0.55 * lfo;
+            const double modDriftMs = modNorm * 0.55 * lfo + hDrift * 1.8 * driftDelayState[static_cast<size_t>(v)];
             const double targetDelayMs = std::max(0.1, delaySpreadMs * delayMult + modDriftMs);
             const double targetDelaySamples = std::max(2.0, targetDelayMs * 0.001 * sr);
             ve.smoothedDelaySamples += smoothSlow * (targetDelaySamples - ve.smoothedDelaySamples);
 
-            const double modCents = modNorm * 10.5 * lfo;
+            const double modCents = modNorm * 10.5 * lfo + hDrift * 12.0 * driftPitchState[static_cast<size_t>(v)];
             // In 4 VOICES: voices 2 & 3 (L2, R2) carry harmony while L1/R1 stay unison.
             // In 2 VOICES: active voices 0 & 1 (L1, R1) carry harmony cleanly.
             double harmonyCents = 0.0;
@@ -852,10 +869,16 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             }
         }
 
-        // Time-aligned dry-triggered wet ducking (up to 12 dB GR)
-        const double dryAbs = std::max(std::abs(dryL), std::abs(dryR));
-        const double dCoeff = (dryAbs > duckEnv) ? duckAttack : duckRelease;
-        duckEnv += dCoeff * (dryAbs - duckEnv);
+        // Time-aligned dry-triggered (or external sidechain) wet ducking (up to 12 dB GR)
+        double duckDetAbs = std::max(std::abs(dryL), std::abs(dryR));
+        if (sidechain != nullptr && sidechain->getNumChannels() > 0 && sidechain->getNumSamples() > i)
+        {
+            const double scL = std::abs(static_cast<double>(sidechain->getSample(0, i)));
+            const double scR = (sidechain->getNumChannels() > 1) ? std::abs(static_cast<double>(sidechain->getSample(1, i))) : scL;
+            duckDetAbs = std::max(scL, scR);
+        }
+        const double dCoeff = (duckDetAbs > duckEnv) ? duckAttack : duckRelease;
+        duckEnv += dCoeff * (duckDetAbs - duckEnv);
         if (smoothedDuckNorm > 1.0e-4)
         {
             const double dryEnvDb = nbundle::dsp::linToDb(duckEnv);

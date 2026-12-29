@@ -17,6 +17,8 @@ inline constexpr int kNumBins       = kFftSize / 2 + 1; // 513
 inline constexpr int kPdcSamples    = kFftSize;       // Exact 1024-sample PDC
 inline constexpr int kMaxHarmonics  = 8;
 inline constexpr int kSpecPoints    = 96;             // Log-spaced OLED display bins
+inline constexpr int kThreshBands   = 5;              // 5-node multi-band spectral threshold curve (RX Voice De-noise)
+inline constexpr int kNeuralBands   = 22;             // 22-band ERB recurrent speech-presence network (Clarity Vx / RNNoise style)
 
 struct MeterSnapshot
 {
@@ -59,6 +61,11 @@ public:
     void clearLearnedNoiseProfile() noexcept;
     bool hasLearnedNoiseProfile() const noexcept { return hasLearnedProfile.load(std::memory_order_acquire); }
 
+    // 5-Node Multi-Band Spectral Threshold Shaping (120 Hz, 500 Hz, 1.5 kHz, 4 kHz, 10 kHz, -18..+18 dB)
+    void setBandThresholdOffsetDb(int bandIndex, float offsetDb) noexcept;
+    float getBandThresholdOffsetDb(int bandIndex) const noexcept;
+    void resetBandThresholdOffsets() noexcept;
+
 private:
     static constexpr int kOlaMask       = (kFftSize * 2) - 1; // 2047
     static constexpr int kInMask        = kFftSize - 1;       // 1023
@@ -66,7 +73,8 @@ private:
     static constexpr int kDelayMask     = kDelayBufSize - 1;
     static constexpr int kMinSubWindows = 4;
     static constexpr int kMinSubWinLen  = 24;                 // ~0.13s per sub-window
-    static constexpr int kEarlyHops     = 4;                  // ~21 ms direct/early guard
+    static constexpr int kMaxEarlyHops  = 16;                 // supports ~21 ms direct/early guard up to 192 kHz
+    static constexpr int kGainIrHalfLen = 256;                // 513-tap zero-phase Tukey IR window against circular time-aliasing
 
     struct DeClickChannel
     {
@@ -93,10 +101,15 @@ private:
     };
 
     void updateStage1Filters(float rumbleHz, int deHumMode, float deHumAmtPct, int harmonics) noexcept;
+    void windowSpectralGainMask(std::array<float, kNumBins>& gains) noexcept;
     double processDeClickSample(int ch, double x, float amount, float sens, bool& clickedOut) noexcept;
+    void processDeClipFrame(float* frame, int len, float amountPct, float threshDb) noexcept;
+    void computeNeuralVoiceMask(float denoiseThreshDb, float gMinDn, std::array<float, kNumBins>& outGains) noexcept;
     void processSpectralFrame(int activeChannels,
                               int denoiseMode,
                               bool learnNow,
+                              float deClipAmtPct,
+                              float deClipThreshDb,
                               float denoiseRedDb,
                               float denoiseThreshDb,
                               float smoothnessPct,
@@ -122,6 +135,9 @@ private:
     nbundle::dsp::CachedParam pDeHumHarmonics;
     nbundle::dsp::CachedParam pDeClickAmount;
     nbundle::dsp::CachedParam pDeClickSens;
+    nbundle::dsp::CachedParam pDeClipAmount;
+    nbundle::dsp::CachedParam pDeClipThresh;
+    nbundle::dsp::CachedParam pDePlosiveAmount;
     nbundle::dsp::CachedParam pDenoiseMode;
     nbundle::dsp::CachedParam pLearnNoise;
     nbundle::dsp::CachedParam pDenoiseReduction;
@@ -153,6 +169,30 @@ private:
     uint32_t clickCounterAccum { 0 };
     int clickCounterDecaySamples { 0 };
 
+    // Stage 2b: Zero-Latency Dynamic De-Plosive (20-165 Hz sub-burst detector + TPT SVF dynamic low-shelf)
+    std::array<nbundle::dsp::TptSvf64, 2> plosiveLowLp {};
+    std::array<nbundle::dsp::TptSvf64, 2> plosiveMidBp {};
+    std::array<nbundle::dsp::TptSvf64, 2> plosiveShelf {};
+    double plosiveEnvLowFast { 0.0 };
+    double plosiveEnvLowSlow { 1.0e-4 };
+    double plosiveEnvMid { 1.0e-4 };
+    double plosiveGainDbSmooth { 0.0 };
+    double plosiveAtkFast { 0.01 };
+    double plosiveRelFast { 0.001 };
+    double plosiveSlowCoeff { 0.0001 };
+    double plosiveMidCoeff { 0.002 };
+
+    // 5-Node Multi-Band Spectral Threshold Shaping (lock-free atomic dB offsets)
+    std::array<std::atomic<float>, kThreshBands> bandThreshOffsetDb {};
+    std::array<float, kNumBins> bandThreshDbPerBin {};
+
+    // Neural-Style 22-Band ERB Recurrent Voice Isolator State (zero-alloc, RT-safe)
+    std::array<int, kNeuralBands + 1> neuralBandEdges {};
+    std::array<float, kNeuralBands> neuralGruH {};
+    std::array<float, kNeuralBands> neuralBandPrevLog {};
+    std::array<float, kNumBins> curMag {};
+    float neuralVoiceGruH { 0.0f };
+
     // Stage 3: STFT 1024-pt Hann OLA (75% overlap, exact 1024-smp latency)
     juce::dsp::FFT fft { kFftOrder };
     std::array<float, kFftSize> analysisWin {};
@@ -168,6 +208,8 @@ private:
 
     // Scratch FFT buffers (audio-thread owned, zero allocation)
     std::array<std::array<float, kFftSize * 2>, 2> fftWork {};
+    std::array<float, kFftSize * 2> gainMaskWork {};
+    std::array<float, kGainIrHalfLen + 1> gainIrWindow {};
     std::array<float, kNumBins> curPower {};
     std::array<float, kNumBins> smoothedPower {};
     std::array<float, kNumBins> prevCleanPsd {};
@@ -192,7 +234,8 @@ private:
     double learnedProfileSr { 48000.0 };
 
     // De-reverb per-bin late tail estimator
-    std::array<std::array<float, kNumBins>, kEarlyHops> earlyPowerHist {};
+    std::array<std::array<float, kNumBins>, kMaxEarlyHops> earlyPowerHist {};
+    int earlyHops { 4 };
     int earlyHistPos { 0 };
     std::array<float, kNumBins> lateReverbPsd {};
 

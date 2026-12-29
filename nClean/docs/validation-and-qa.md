@@ -10,7 +10,7 @@ cmake --build nClean/build --target nCleanAnalysis -j 6
 ./nClean/build/nCleanAnalysis_artefacts/Release/nCleanAnalysis
 ```
 
-## Automated Acceptance Gates (10 / 10 Passing)
+## Automated Acceptance Gates (11 / 11 Passing)
 
 | Gate | Scenario | Measured Result | Threshold | Status |
 | :--- | :--- | :--- | :--- | :---: |
@@ -23,7 +23,8 @@ cmake --build nClean/build --target nCleanAnalysis -j 6
 | **Gate 7** | Spectral De-Reverb (20 ms direct burst + `500 ms` RT60 diffuse tail) | `tailRed = 11.88 dB`, `directBurstLoss = 0.79 dB` | `> 8 dB`, `< 1.5 dB` | PASS |
 | **Gate 8** | `DIFF` (Delta) Audition Exactness (`dryAligned - clean`) | `maxErr = 0.00000`, `diffRms = 0.1678` | `< 1e-3`, non-zero | PASS |
 | **Gate 9** | `Mono -> Stereo` Bus Handling & Oversized `2048`-smp Block (prepared for `512`) | `layoutOK = YES`, `oversized2048 = OK`, `maxLRDiff = 0.000000e+00`, `ch1Rms = 0.244` | Supported, L=R, finite | PASS |
-| **Gate 10** | State Round-Trip (`learnedNoiseB64`), NaN/Inf `OutputSafetyGuard`, CPU Headroom | `stateOK = YES`, `profileErr = 0.000000e+00`, `NaN/InfGuard = OK`, `CPU = 0.66% RT` | Exact recall, finite, `< 4% RT` | PASS |
+| **Gate 10** | State Round-Trip (`learnedNoiseB64`), NaN/Inf `OutputSafetyGuard`, CPU Headroom | `stateOK = YES`, `profileErr = 0.000000e+00`, `NaN/InfGuard = OK`, `CPU = 0.68% RT` | Exact recall, finite, `< 4% RT` | PASS |
+| **Gate 11** | De-Clip + De-Plosive + `NEURAL` 22-Band ERB GRU Voice Isolator + 5-Band Threshold Curve | `DeClip(pk=0.81, THD 21.76%->1.63%)`, `DePlos(55Hz=-11.70 dB, 800Hz=0.00 dB)`, `Neural(burst=-26.01 dB, voiceLoss=0.24 dB)`, `5Band4kDelta=22.45 dB` | Crest restore, plosive cut, non-stationary burst cut `> 14 dB` | PASS |
 
 ## Real-Time & Engineering Guarantees
 

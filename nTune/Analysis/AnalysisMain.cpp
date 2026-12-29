@@ -1022,6 +1022,203 @@ int main(int argc, char* argv[])
                   << " | minSwitchRms=" << minBlockRmsAfterSwitch << "\n";
     }
 
+    // Gate 18: 4-Voice Polyphonic Harmony Engine & Just Intonation Microtonal Fine Cents
+    {
+        NTuneAudioProcessor proc;
+        proc.prepareToPlay(sr, blockSize);
+        setParam(proc.getState(), NTune::params::kPower, 1.0f);
+        setParam(proc.getState(), NTune::params::kKey, 0.0f);   // C
+        setParam(proc.getState(), NTune::params::kScale, 1.0f); // Major
+        setParam(proc.getState(), NTune::params::kRetuneSpeed, 0.0f);
+        setParam(proc.getState(), NTune::params::kHumanize, 0.0f);
+        setParam(proc.getState(), NTune::params::kVibrato, 0.0f);
+        setParam(proc.getState(), NTune::params::kMix, 100.0f);
+
+        // (a) Just Intonation: E4 (MIDI 64, major 3rd in C Major) shifts by -13.69 ct (~327.0 Hz vs 329.63 Hz)
+        proc.getDsp().applyJustIntonationForKey(0);
+        juce::AudioBuffer<float> buf(2, blockSize);
+        juce::MidiBuffer midi;
+        double ph = 0.0;
+        for (int blk = 0; blk < 30; ++blk)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float s = 0.5f * static_cast<float>(std::sin(ph));
+                ph += 2.0 * juce::MathConstants<double>::pi * 329.63 / sr;
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            proc.processBlock(buf, midi);
+        }
+        const double jiTargetHz = proc.getDsp().getMeterSnapshot().targetHz;
+        const bool jiOk = std::abs(jiTargetHz - 327.03) < 1.2;
+
+        // (b) 4-Voice Stereo Harmony (+4 st & +7 st panned L/R) adds stereo spread & energy cleanly
+        proc.getDsp().clearPitchClassFineCents();
+        proc.getDsp().setHarmonyMode(1); // Intervals
+        proc.getDsp().setHarmonyMix(0.8f);
+        proc.getDsp().setHarmonySpread(1.0f);
+        proc.getDsp().setHarmonyVoiceInterval(0, 4.0f, 0.8f); // Left +4 st
+        proc.getDsp().setHarmonyVoiceInterval(1, 7.0f, 0.8f); // Right +7 st
+        double stereoDiff = 0.0;
+        for (int blk = 0; blk < 30; ++blk)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const float s = 0.4f * static_cast<float>(std::sin(ph));
+                ph += 2.0 * juce::MathConstants<double>::pi * 261.63 / sr; // C4
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            proc.processBlock(buf, midi);
+            if (blk == 29)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                    stereoDiff += std::abs(buf.getSample(0, i) - buf.getSample(1, i));
+            }
+        }
+        const bool harmOk = checkFinite(buf) && (stereoDiff > 1.5);
+        const bool pass18 = jiOk && harmOk;
+        allPassed &= pass18;
+        std::cout << "[Gate 18] 4-Voice Harmony & Just Intonation: " << (pass18 ? "PASS" : "FAIL")
+                  << " | JI_E4=" << std::setprecision(2) << jiTargetHz << "Hz (exp 327.03)"
+                  << " | harmStereoDiff=" << stereoDiff << "\n";
+    }
+
+    // Gate 19: Melodyne-Style Graph Mode (Capture -> Auto-Segment -> Edit +2st/Split/Gain -> Timeline Playback -> State Round-Trip + APVTS Harmony/JI)
+    {
+        NTuneAudioProcessor proc;
+        proc.prepareToPlay(sr, blockSize);
+        setParam(proc.getState(), NTune::params::kPower, 1.0f);
+        setParam(proc.getState(), NTune::params::kRetuneSpeed, 0.0f);
+        setParam(proc.getState(), NTune::params::kMix, 100.0f);
+        setParam(proc.getState(), NTune::params::kGraphCapture, 1.0f);
+
+        // Phase A: Capture a 2-note phrase (0.0..0.35s = C4 261.63 Hz, 0.42..0.80s = E4 329.63 Hz)
+        const int totalBlocks = 80; // ~0.85 s
+        juce::AudioBuffer<float> buf(2, blockSize);
+        juce::MidiBuffer midi;
+        double ph = 0.0;
+        for (int blk = 0; blk < totalBlocks; ++blk)
+        {
+            const double t0 = static_cast<double>(blk * blockSize) / sr;
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const double t = t0 + static_cast<double>(i) / sr;
+                double s = 0.0;
+                if (t >= 0.02 && t <= 0.35)
+                {
+                    ph += 2.0 * juce::MathConstants<double>::pi * 261.63 / sr;
+                    s = 0.45 * std::sin(ph);
+                }
+                else if (t >= 0.42 && t <= 0.80)
+                {
+                    ph += 2.0 * juce::MathConstants<double>::pi * 329.63 / sr;
+                    s = 0.45 * std::sin(ph);
+                }
+                buf.setSample(0, i, static_cast<float>(s));
+                buf.setSample(1, i, static_cast<float>(s));
+            }
+            proc.getDsp().process(buf, midi, proc.getState(), t0);
+        }
+
+        setParam(proc.getState(), NTune::params::kGraphCapture, 0.0f);
+        const int numBlobs = proc.getDsp().segmentCapturedPitchToBlobs(0.055f, 0.65f);
+        auto blobs = proc.getDsp().getGraphBlobs();
+
+        bool segOk = (numBlobs == 2)
+                  && (std::abs(blobs[0].detectedMidi - 60.0f) < 0.5f)
+                  && (std::abs(blobs[1].detectedMidi - 64.0f) < 0.5f);
+
+        // Phase B: Edit Blob 0 up by +2 semitones (C4 -> D4 = 293.66 Hz) & -6 dB gain, and split Blob 1 into 2 halves
+        bool editOk = false;
+        double playbackD4Hz = 0.0;
+        double playbackD4Rms = 0.0;
+        bool stateBlobRoundTripOk = false;
+        if (segOk)
+        {
+            const bool ed0 = proc.getDsp().editGraphBlob(0, 62.0f, 0.0f, 0.0f, 0.0f, -6.0f, false);
+            const double mid1 = 0.5 * (blobs[1].startSec + blobs[1].endSec);
+            const bool sp1 = proc.getDsp().splitGraphBlob(1, mid1);
+            const auto afterSplit = proc.getDsp().getGraphBlobs();
+            editOk = ed0 && sp1 && (afterSplit.size() == 3);
+
+            // Persist & restore into a fresh processor to verify XML round-trip!
+            juce::MemoryBlock stateBlob;
+            proc.getStateInformation(stateBlob);
+            NTuneAudioProcessor procRest;
+            procRest.prepareToPlay(sr, blockSize);
+            procRest.setStateInformation(stateBlob.getData(), static_cast<int>(stateBlob.getSize()));
+            const auto restBlobs = procRest.getDsp().getGraphBlobs();
+            stateBlobRoundTripOk = (restBlobs.size() == 3) && (std::abs(restBlobs[0].targetMidi - 62.0f) < 0.01f);
+
+            // Playback on restored processor in Graph Mode at Blob 0 timeline (0.05..0.32s)
+            setParam(procRest.getState(), NTune::params::kGraphMode, 1.0f);
+            setParam(procRest.getState(), NTune::params::kRetuneSpeed, 0.0f);
+            setParam(procRest.getState(), NTune::params::kMix, 100.0f);
+            juce::AudioBuffer<float> cap(2, blockSize * 8);
+            double ph2 = 0.0;
+            for (int blk = 0; blk < 30; ++blk)
+            {
+                const double t0 = 0.04 + static_cast<double>(blk * blockSize) / sr;
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    ph2 += 2.0 * juce::MathConstants<double>::pi * 261.63 / sr;
+                    const float s = static_cast<float>(0.45 * std::sin(ph2));
+                    buf.setSample(0, i, s);
+                    buf.setSample(1, i, s);
+                }
+                procRest.getDsp().process(buf, midi, procRest.getState(), t0);
+                if (blk >= 20 && blk < 28)
+                {
+                    const int off = (blk - 20) * blockSize;
+                    cap.copyFrom(0, off, buf, 0, 0, blockSize);
+                    cap.copyFrom(1, off, buf, 1, 0, blockSize);
+                }
+            }
+            playbackD4Hz = estimateDominantFreq(cap, sr);
+            playbackD4Rms = bufferRms(cap);
+        }
+
+        // Phase C: Verify APVTS-exposed Just Intonation & Harmony Mode controls
+        NTuneAudioProcessor procApvts;
+        procApvts.prepareToPlay(sr, blockSize);
+        setParam(procApvts.getState(), NTune::params::kPower, 1.0f);
+        setParam(procApvts.getState(), NTune::params::kKey, 0.0f);
+        setParam(procApvts.getState(), NTune::params::kScale, 1.0f);
+        setParam(procApvts.getState(), NTune::params::kRetuneSpeed, 0.0f);
+        setParam(procApvts.getState(), NTune::params::kJustIntonation, 1.0f);
+        setParam(procApvts.getState(), NTune::params::kHarmonyMode, 1.0f);
+        setParam(procApvts.getState(), NTune::params::kHarmonyMix, 80.0f);
+        double ph3 = 0.0;
+        double apvtsStereoDiff = 0.0;
+        for (int blk = 0; blk < 28; ++blk)
+        {
+            for (int i = 0; i < blockSize; ++i)
+            {
+                ph3 += 2.0 * juce::MathConstants<double>::pi * 329.63 / sr;
+                const float s = static_cast<float>(0.40 * std::sin(ph3));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            procApvts.processBlock(buf, midi);
+            if (blk == 27)
+                for (int i = 0; i < blockSize; ++i)
+                    apvtsStereoDiff += std::abs(buf.getSample(0, i) - buf.getSample(1, i));
+        }
+        const double apvtsJiHz = procApvts.getDsp().getMeterSnapshot().targetHz;
+        const bool apvtsOk = (std::abs(apvtsJiHz - 327.03) < 1.5) && (apvtsStereoDiff > 1.2);
+
+        const bool playOk = (std::abs(playbackD4Hz - 293.66) < 8.0) && (playbackD4Rms < 0.22);
+        const bool pass19 = segOk && editOk && stateBlobRoundTripOk && playOk && apvtsOk;
+        allPassed &= pass19;
+        std::cout << "[Gate 19] Graph Mode + Note Blobs + APVTS Harmony/JI: " << (pass19 ? "PASS" : "FAIL")
+                  << " | blobs=" << numBlobs << "->split3=" << (editOk ? "OK" : "NO")
+                  << ", xmlRT=" << (stateBlobRoundTripOk ? "YES" : "NO")
+                  << ", blob0(C4->D4)=" << std::setprecision(2) << playbackD4Hz << "Hz (rms=" << playbackD4Rms << ")"
+                  << ", APVTS_JI=" << apvtsJiHz << "Hz, HarmDiff=" << apvtsStereoDiff << "\n";
+    }
+
     std::cout << "======================================\n";
     std::cout << "OVERALL: " << (allPassed ? "ALL GATES PASSED" : "FAILED") << "\n";
     return allPassed ? 0 : 1;

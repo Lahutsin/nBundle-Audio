@@ -272,6 +272,48 @@ public:
             expect (! WaveBank::isValidValueTree (malformed, &error));
             expect (error.isNotEmpty());
         }
+
+        beginTest ("Serum/Vital multi-frame WAV wavetable import & FFT spectral morphing");
+        {
+            auto file = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                            .getNonexistentChildFile ("nsynth_multiframe", ".wav");
+            constexpr int frameSamples = 2048;
+            constexpr int numFrames = 8;
+            juce::AudioBuffer<float> wt (1, frameSamples * numFrames);
+            for (int f = 0; f < numFrames; ++f)
+            {
+                const int harm = f + 1;
+                for (int i = 0; i < frameSamples; ++i)
+                {
+                    const float s = std::sin (juce::MathConstants<float>::twoPi * (float) harm * (float) i / (float) frameSamples);
+                    wt.setSample (0, f * frameSamples + i, s);
+                }
+            }
+            juce::WavAudioFormat wav;
+            std::unique_ptr<juce::OutputStream> out = file.createOutputStream();
+            if (out != nullptr)
+            {
+                if (auto writer = wav.createWriterFor (out, juce::AudioFormatWriterOptions{}
+                        .withSampleRate (48000.0).withNumChannels (1).withBitsPerSample (24)))
+                    writer->writeFromAudioSampleBuffer (wt, 0, wt.getNumSamples());
+            }
+
+            WaveBank mb;
+            juce::String err;
+            const int loaded = mb.importMultiFrameWavetable (file, 0, frameSamples, 8, &err);
+            expectEquals (loaded, 8, err);
+            expectEquals (highestSignificantHarmonic (levelAsVector (mb.alt (0), 0)), 1);
+            expectEquals (highestSignificantHarmonic (levelAsVector (mb.alt (7), 0)), 8);
+            file.deleteFile();
+
+            // FFT Spectral morph across 8 frames from sine (h=1) to saw-like harmonic stack (h=1..16)
+            auto cycA = WaveBank::makeClassicCycle (0);
+            auto cycB = WaveBank::makeClassicCycle (1);
+            expect (mb.buildSpectralMorphFrames (8, 8, cycA, cycB));
+            expectEquals (highestSignificantHarmonic (levelAsVector (mb.alt (8), 0)), 1);
+            expectGreaterThan (highestSignificantHarmonic (levelAsVector (mb.alt (11), 0)), 4);
+            expectGreaterThan (highestSignificantHarmonic (levelAsVector (mb.alt (15), 0)), 20);
+        }
     }
 };
 

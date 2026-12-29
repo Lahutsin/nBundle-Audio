@@ -152,6 +152,9 @@ void Processor::reset()
     kwDryPower = 1.0e-5;
     kwWetPower = 1.0e-5;
     smoothAutoGain = 1.0;
+    scDuckEnv = 0.0;
+    smSubFifth = 0.0;
+    pllFifthPhase = 0.0;
 
     preRing.fill(0.0f);
     postRing.fill(0.0f);
@@ -343,7 +346,9 @@ void Processor::updateYinPitch(double maxSubLpHz)
     pllTargetFreqHz = std::clamp(0.5 * medFundHz, 15.0, std::max(38.0, maxSubLpHz * 1.15));
 }
 
-void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorValueTreeState& state)
+void Processor::process(juce::AudioBuffer<float>& buffer,
+                        juce::AudioProcessorValueTreeState& state,
+                        const juce::AudioBuffer<float>* sidechain)
 {
     using namespace nbundle::dsp;
 
@@ -379,6 +384,14 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
     const bool deltaMode = cachedParams.delta.loadBool();
     const double mixT    = std::clamp(static_cast<double>(cachedParams.mix.load()) * 0.01, 0.0, 1.0);
     const double outGainT = dbToLin(std::clamp(static_cast<double>(cachedParams.output.load()), -12.0, 12.0));
+    const double scDuckT  = std::clamp(static_cast<double>(extScDuckAmt.load(std::memory_order_relaxed)), 0.0, 1.0);
+    const double subFifthT = std::clamp(static_cast<double>(subFifthBlend.load(std::memory_order_relaxed)), 0.0, 1.0);
+
+    const bool hasSc = (sidechain != nullptr && sidechain->getNumChannels() > 0 && sidechain->getNumSamples() >= numSamples);
+    const float* scPtrL = hasSc ? sidechain->getReadPointer(0) : nullptr;
+    const float* scPtrR = (hasSc && sidechain->getNumChannels() > 1) ? sidechain->getReadPointer(1) : scPtrL;
+    const double scDuckAtt = 1.0 - std::exp(-1.0 / (0.0015 * sampleRate));
+    const double scDuckRel = 1.0 - std::exp(-1.0 / (0.085  * sampleRate));
 
     updateFilters(xoverHz, subLpHz, harmCut, hpfHz);
 
@@ -453,6 +466,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         smOrigBassGain += (origBassGainT - smOrigBassGain) * smoothCoeff;
         smMix          += (mixT          - smMix)          * smoothCoeff;
         smOutGain      += (outGainT      - smOutGain)      * smoothCoeff;
+        smSubFifth     += (subFifthT     - smSubFifth)     * smoothCoeff;
 
         // 1. Phase-coherent LR4 2-band split
         double lowL  = xoverLp2[0].process(xoverLp1[0].process(dryL));
@@ -538,6 +552,12 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         else if (pllPhase < 0.0)
             pllPhase += kTwoPi;
 
+        pllFifthPhase += kTwoPi * 1.5 * (pllFreqHz + pllFreqCorr) / sampleRate;
+        if (pllFifthPhase >= kTwoPi)
+            pllFifthPhase -= kTwoPi * std::floor(pllFifthPhase / kTwoPi);
+        else if (pllFifthPhase < 0.0)
+            pllFifthPhase += kTwoPi;
+
         // Punch tightens the sub release envelope (150 ms -> 38 ms) — exact 2nd-order Taylor, zero std::exp per sample
         const double subRelSec = 0.150 - smPunch * 0.112;
         const double invSubTau = 1.0 / (std::max(0.025, subRelSec) * sampleRate);
@@ -556,8 +576,9 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         }
         else if (subMode == 1)
         {
-            // PLL SYNTH: phase-locked pitch-tracked clean sine sub-octave oscillator
-            const double rawSub = std::sin(pllPhase) * subEnv * 1.35;
+            // PLL SYNTH: phase-locked pitch-tracked clean sine sub-octave oscillator (+ optional Perfect 5th voicing)
+            const double fifthOsc = (smSubFifth > 1.0e-4) ? (std::sin(pllFifthPhase) * smSubFifth * 0.55) : 0.0;
+            const double rawSub = (std::sin(pllPhase) + fifthOsc) * subEnv * 1.35;
             subUnit = subSmoothLp2.process(subSmoothLp1.process(rawSub));
         }
         else
@@ -566,6 +587,9 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
             (void) subSmoothLp2.process(subSmoothLp1.process(0.0));
             subUnit = resSample * 1.75;
         }
+
+        if (smSubFifth > 1.0e-4 && subMode != 1)
+            subUnit += std::sin(pllFifthPhase) * subEnv * smSubFifth * 0.45;
 
         subUnit = subDc.process(subUnit);
         const double subPrePhase = 0.85 * subLimiter.process(subUnit * 1.35);
@@ -766,6 +790,20 @@ void Processor::process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorVa
         else
         {
             subLimGrDb = 0.0;
+        }
+
+        // 6c. External Sidechain Sub Ducking (ducks sub/low band cleanly on kick while keeping highs intact)
+        if (hasSc && scDuckT > 1.0e-4)
+        {
+            const double scAbs = std::max(std::abs(static_cast<double>(scPtrL[i])), std::abs(static_cast<double>(scPtrR[i])));
+            scDuckEnv += ((scAbs > scDuckEnv) ? scDuckAtt : scDuckRel) * (scAbs - scDuckEnv);
+            const double scGain = 1.0 / (1.0 + scDuckT * 8.0 * scDuckEnv);
+            lowOutL *= scGain;
+            lowOutR *= scGain;
+        }
+        else if (scDuckEnv > 1.0e-5)
+        {
+            scDuckEnv *= (1.0 - scDuckRel);
         }
 
         double wetL = 0.0;

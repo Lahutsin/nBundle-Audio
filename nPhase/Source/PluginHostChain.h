@@ -113,6 +113,9 @@ public:
     bool isBypassed() const noexcept { return bypassed.load(std::memory_order_relaxed); }
     void setBypassed(bool shouldBypass) noexcept { bypassed.store(shouldBypass, std::memory_order_relaxed); }
 
+    float getWetMix() const noexcept { return wetMix.load(std::memory_order_relaxed); }
+    void setWetMix(float mix01) noexcept { wetMix.store(std::clamp(mix01, 0.0f, 1.0f), std::memory_order_relaxed); }
+
     int getReportedLatency() const noexcept { return reportedLatency.load(std::memory_order_relaxed); }
     void updateReportedLatency() noexcept;
 
@@ -129,6 +132,7 @@ private:
     juce::PluginDescription description;
     std::atomic<uint64_t>& paramRevisionRef;
     std::atomic<bool> bypassed { false };
+    std::atomic<float> wetMix { 1.0f };
     std::atomic<int> reportedLatency { 0 };
     std::unique_ptr<HostedEditorWindow> editorWindow;
 
@@ -141,6 +145,7 @@ struct SlotUiInfo
     juce::String manufacturer;
     juce::String formatTag;
     bool bypassed { false };
+    float wetMix { 1.0f };
     bool editorOpen { false };
     int latencySamples { 0 };
 };
@@ -160,10 +165,11 @@ public:
     void prepare(double sampleRate, int maxBlockSize);
     void reset();
 
-    // RT-safe audio processing of the entire hosted chain (multi-bus & arbitrary block-size safe).
+    // RT-safe audio processing of the entire hosted chain (multi-bus, external sidechain & arbitrary block-size safe).
     void process(juce::AudioBuffer<float>& buffer,
                  juce::MidiBuffer& midi,
-                 juce::AudioPlayHead* playHead) noexcept;
+                 juce::AudioPlayHead* playHead,
+                 const juce::AudioBuffer<float>* sidechainBuffer = nullptr) noexcept;
 
     // Message-thread rack management
     bool addPlugin(const juce::PluginDescription& desc, juce::String& errorOut);
@@ -175,6 +181,7 @@ public:
     bool removeSlot(int index);
     bool moveSlot(int fromIndex, int toIndex);
     void setSlotBypassed(int index, bool bypassed);
+    void setSlotWetMix(int index, float mix01);
     void setAllBypassed(bool bypassed);
     void toggleSlotEditor(int index, juce::Rectangle<int> anchorScreenBounds);
     void closeAllEditors();

@@ -35,8 +35,15 @@ void Processor::prepare(double sampleRate, int /*maxBlockSize*/)
     stereoizeAp[3].set(sr, 4800.0, 0.70710678);
 
     haasDelaySamples = std::clamp(static_cast<int>(std::lround(sr * 0.0042)), 8, 2048);
-    haasDelayBuf.assign(static_cast<size_t>(haasDelaySamples + 16), 0.0);
+    const int maxHaasBuf = std::max(2048, static_cast<int>(std::ceil(sr * 0.030)) + 16);
+    haasDelayBuf.assign(static_cast<size_t>(maxHaasBuf), 0.0);
     haasWritePos = 0;
+    smHaasDelaySmp.reset(sr, 0.025);
+    smHaasDelaySmp.setCurrentAndTargetValue(static_cast<float>(haasDelaySamples));
+
+    sideTiltLowShelf.setShelf(sr, 300.0, 0.70710678, 0.0, false);
+    sideTiltHighShelf.setShelf(sr, 2200.0, 0.70710678, 0.0, true);
+    lastSideTiltDb = 0.0;
 
     lastXoverLow = -1.0;
     lastXoverHigh = -1.0;
@@ -105,6 +112,8 @@ void Processor::reset() noexcept
         ap.reset();
     std::fill(haasDelayBuf.begin(), haasDelayBuf.end(), 0.0);
     haasWritePos = 0;
+    sideTiltLowShelf.reset();
+    sideTiltHighShelf.reset();
 
     xoverL.reset();
     xoverR.reset();
@@ -205,6 +214,17 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     const float outDb = nbundle::dsp::loadFloat(apvts, params::kOutput, 0.0f);
     const float outLin = static_cast<float>(nbundle::dsp::dbToLin(static_cast<double>(outDb)));
 
+    const double targetHaasMs = std::clamp(static_cast<double>(stereoizeDelayMs.load(std::memory_order_relaxed)), 0.5, 25.0);
+    const float targetHaasSmp = static_cast<float>(std::clamp(targetHaasMs * 0.001 * sr, 2.0, static_cast<double>(haasDelayBuf.size()) - 6.0));
+    const double curSideTiltDb = std::clamp(static_cast<double>(sideTiltDb.load(std::memory_order_relaxed)), -6.0, 6.0);
+    const bool sideTiltActive = std::abs(curSideTiltDb) > 0.01;
+    if (std::abs(curSideTiltDb - lastSideTiltDb) > 0.01)
+    {
+        lastSideTiltDb = curSideTiltDb;
+        sideTiltLowShelf.setShelf(sr, 300.0, 0.70710678, -curSideTiltDb * 0.65, false);
+        sideTiltHighShelf.setShelf(sr, 2200.0, 0.70710678, curSideTiltDb * 0.65, true);
+    }
+
     if (std::abs(xoverLowHz - lastXoverLow) > 0.1 || std::abs(xoverHighHz - lastXoverHigh) > 0.1)
     {
         lastXoverLow = xoverLowHz;
@@ -270,6 +290,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         smMonLR.setCurrentAndTargetValue(tLR);
         smMonRL.setCurrentAndTargetValue(tRL);
         smMonRR.setCurrentAndTargetValue(tRR);
+        smHaasDelaySmp.setCurrentAndTargetValue(targetHaasSmp);
     }
     else
     {
@@ -292,6 +313,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         smMonLR.setTargetValue(tLR);
         smMonRL.setTargetValue(tRL);
         smMonRR.setTargetValue(tRR);
+        smHaasDelaySmp.setTargetValue(targetHaasSmp);
     }
 
     float* chL = buffer.getWritePointer(0);
@@ -340,8 +362,13 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         for (auto& stage : stereoizeAp)
             ap = stage.process(ap);
 
-        const int readPos = (haasWritePos - haasDelaySamples + haasBufSize) % haasBufSize;
-        const double delayed = haasDelayBuf[static_cast<size_t>(readPos)];
+        const double haasDelF = static_cast<double>(smHaasDelaySmp.getNextValue());
+        const int hInt = static_cast<int>(haasDelF);
+        const double hFrac = haasDelF - static_cast<double>(hInt);
+        const int readPos0 = (haasWritePos - hInt + haasBufSize) % haasBufSize;
+        const int readPos1 = (haasWritePos - (hInt + 1) + haasBufSize) % haasBufSize;
+        const double delayed = haasDelayBuf[static_cast<size_t>(readPos0)] * (1.0 - hFrac)
+                             + haasDelayBuf[static_cast<size_t>(readPos1)] * hFrac;
         haasDelayBuf[static_cast<size_t>(haasWritePos)] = hpMid;
         haasWritePos = (haasWritePos + 1) % haasBufSize;
 
@@ -455,6 +482,15 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
 
             sumL += bl * solos[b];
             sumR += br * solos[b];
+        }
+
+        // 2b. Side-Channel Tilt EQ (sculpts stereo air vs low-mid sides cleanly without altering Mid)
+        if (sideTiltActive)
+        {
+            const double sumM = 0.5 * (sumL + sumR);
+            const double sumS = sideTiltHighShelf.process(sideTiltLowShelf.process(0.5 * (sumL - sumR)));
+            sumL = sumM + sumS;
+            sumR = sumM - sumS;
         }
 
         // 3. Dedicated Mono Maker (TPT SVF LR4 sub-bass collapse, always kept warm + smooth crossfade)

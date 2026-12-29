@@ -472,6 +472,24 @@ void PluginHostChain::configureProcessorBuses(juce::AudioProcessor& proc) const
     // 1) Try clean Stereo Main + disabled aux/sidechain buses
     juce::AudioProcessor::BusesLayout stereoOnly;
     stereoOnly.inputBuses.add(juce::AudioChannelSet::stereo());
+    // 1) If the hosted plugin offers an auxiliary/sidechain input bus, prefer Stereo Main + Stereo Sidechain
+    // so hosted compressors/dynamic EQs receive nPhase's DAW external sidechain cleanly.
+    if (numInBuses >= 2)
+    {
+        juce::AudioProcessor::BusesLayout stereoWithSc;
+        stereoWithSc.inputBuses.add(juce::AudioChannelSet::stereo());
+        stereoWithSc.inputBuses.add(juce::AudioChannelSet::stereo());
+        for (int i = 2; i < numInBuses; ++i)
+            stereoWithSc.inputBuses.add(juce::AudioChannelSet::disabled());
+        stereoWithSc.outputBuses.add(juce::AudioChannelSet::stereo());
+        for (int i = 1; i < numOutBuses; ++i)
+            stereoWithSc.outputBuses.add(juce::AudioChannelSet::disabled());
+
+        if (proc.checkBusesLayoutSupported(stereoWithSc) && proc.setBusesLayout(stereoWithSc))
+            return;
+    }
+
+    // 2) Try standard Stereo-Only main bus with extra buses disabled
     stereoOnly.outputBuses.add(juce::AudioChannelSet::stereo());
     for (int i = 1; i < numInBuses; ++i)
         stereoOnly.inputBuses.add(juce::AudioChannelSet::disabled());
@@ -579,7 +597,8 @@ void PluginHostChain::collectGarbage()
 
 void PluginHostChain::process(juce::AudioBuffer<float>& buffer,
                               juce::MidiBuffer& midi,
-                              juce::AudioPlayHead* playHead) noexcept
+                              juce::AudioPlayHead* playHead,
+                              const juce::AudioBuffer<float>* sidechainBuffer) noexcept
 {
     // Lock-free Dekker handshake: if message thread is calling AudioUnitUninitialize/prepareToPlay, pass through cleanly
     inAudioProcess.store(true, std::memory_order_seq_cst);
@@ -630,11 +649,28 @@ void PluginHostChain::process(juce::AudioBuffer<float>& buffer,
             const int reqOut = std::max(0, proc->getTotalNumOutputChannels());
             const int neededCh = std::clamp(std::max({ 2, reqIn, reqOut }), 1, kMaxHostedChannels);
 
-            // Copy stereo/mono main signal into channels 0..1 of slotScratch, zero any aux/sidechain channels 2..N-1!
+            // Copy stereo/mono main signal into channels 0..1 of slotScratch, forward DAW external sidechain
+            // into channels 2..3 when available, and zero remaining aux channels!
             slotScratch.copyFrom(0, 0, buffer, 0, offset, chunk);
             slotScratch.copyFrom(1, 0, buffer, numCh > 1 ? 1 : 0, offset, chunk);
-            for (int ch = 2; ch < neededCh; ++ch)
-                slotScratch.clear(ch, 0, chunk);
+            const bool canFeedSc = (sidechainBuffer != nullptr)
+                                && (sidechainBuffer->getNumChannels() > 0)
+                                && (sidechainBuffer->getNumSamples() >= offset + chunk)
+                                && (neededCh >= 3);
+            if (canFeedSc)
+            {
+                const int scCh = sidechainBuffer->getNumChannels();
+                slotScratch.copyFrom(2, 0, *sidechainBuffer, 0, offset, chunk);
+                if (neededCh >= 4)
+                    slotScratch.copyFrom(3, 0, *sidechainBuffer, scCh > 1 ? 1 : 0, offset, chunk);
+                for (int ch = 4; ch < neededCh; ++ch)
+                    slotScratch.clear(ch, 0, chunk);
+            }
+            else
+            {
+                for (int ch = 2; ch < neededCh; ++ch)
+                    slotScratch.clear(ch, 0, chunk);
+            }
 
             scratchMidi.clear();
             scratchMidi.addEvents(midi, offset, chunk, -offset);
@@ -642,12 +678,29 @@ void PluginHostChain::process(juce::AudioBuffer<float>& buffer,
             juce::AudioBuffer<float> slotView(slotScratch.getArrayOfWritePointers(), neededCh, chunk);
             proc->processBlock(slotView, scratchMidi);
 
-            // Copy processed stereo/mono output back into buffer
-            buffer.copyFrom(0, offset, slotScratch, 0, 0, chunk);
-            if (numCh > 1)
+            // Copy processed stereo/mono output back into buffer with per-slot parallel Dry/Wet mix
+            const float mix = slot->getWetMix();
+            const int srcR = (reqOut == 1) ? 0 : 1;
+            if (mix >= 0.9999f)
             {
-                const int srcR = (reqOut == 1) ? 0 : 1;
-                buffer.copyFrom(1, offset, slotScratch, srcR, 0, chunk);
+                buffer.copyFrom(0, offset, slotScratch, 0, 0, chunk);
+                if (numCh > 1)
+                    buffer.copyFrom(1, offset, slotScratch, srcR, 0, chunk);
+            }
+            else if (mix > 1.0e-5f)
+            {
+                const float dryW = 1.0f - mix;
+                float* dstL = buffer.getWritePointer(0, offset);
+                const float* wetL = slotScratch.getReadPointer(0);
+                for (int s = 0; s < chunk; ++s)
+                    dstL[s] = dstL[s] * dryW + wetL[s] * mix;
+                if (numCh > 1)
+                {
+                    float* dstR = buffer.getWritePointer(1, offset);
+                    const float* wetR = slotScratch.getReadPointer(srcR);
+                    for (int s = 0; s < chunk; ++s)
+                        dstR[s] = dstR[s] * dryW + wetR[s] * mix;
+                }
             }
 
             const int lat = std::max(0, proc->getLatencySamples());
@@ -783,6 +836,16 @@ bool PluginHostChain::moveSlot(int fromIndex, int toIndex)
     return true;
 }
 
+void PluginHostChain::setSlotWetMix(int index, float mix01)
+{
+    const juce::ScopedLock sl(editLock);
+    if (index < 0 || index >= static_cast<int>(editSlots.size()))
+        return;
+
+    editSlots[static_cast<size_t>(index)]->setWetMix(mix01);
+    paramRevision.fetch_add(1, std::memory_order_release);
+}
+
 void PluginHostChain::setSlotBypassed(int index, bool bypassed)
 {
     const juce::ScopedLock sl(editLock);
@@ -895,6 +958,7 @@ std::vector<SlotUiInfo> PluginHostChain::getSlotUiInfo() const
         info.manufacturer = slot->getDescription().manufacturerName;
         info.formatTag = slot->getFormatTag();
         info.bypassed = slot->isBypassed();
+        info.wetMix = slot->getWetMix();
         info.editorOpen = slot->hasOpenEditor();
         info.latencySamples = slot->getReportedLatency();
         out.push_back(std::move(info));
@@ -911,6 +975,7 @@ std::unique_ptr<juce::XmlElement> PluginHostChain::saveToXml() const
     {
         auto* slotEl = root->createNewChildElement("SLOT");
         slotEl->setAttribute("bypassed", slot->isBypassed());
+        slotEl->setAttribute("wetMix", static_cast<double>(slot->getWetMix()));
 
         if (auto descXml = slot->getDescription().createXml())
             slotEl->addChildElement(descXml.release());
@@ -934,6 +999,7 @@ void PluginHostChain::loadFromXml(const juce::XmlElement& xml)
     for (auto* slotEl : xml.getChildWithTagNameIterator("SLOT"))
     {
         const bool bypassed = slotEl->getBoolAttribute("bypassed", false);
+        const float wetMix = static_cast<float>(slotEl->getDoubleAttribute("wetMix", 1.0));
         auto* descXml = slotEl->getChildByName("PLUGIN");
         if (descXml == nullptr)
             continue;
@@ -950,6 +1016,7 @@ void PluginHostChain::loadFromXml(const juce::XmlElement& xml)
             {
                 auto& slot = editSlots.back();
                 slot->setBypassed(bypassed);
+                slot->setWetMix(wetMix);
                 const auto b64 = slotEl->getStringAttribute("stateBase64");
                 if (b64.isNotEmpty())
                 {

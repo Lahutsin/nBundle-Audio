@@ -11,9 +11,17 @@
 #include <juce_dsp/juce_dsp.h>
 #include "NBundleDsp.h"
 #include "Parameters.h"
+#include "NamEngine.h"
 
 namespace NAmp
 {
+struct TunerReading
+{
+    float detectedHz { 0.0f };
+    int   midiNote   { 0 };
+    float centsError { 0.0f };
+    bool  locked     { false };
+};
 struct MeterSnapshot
 {
     float inDbL   { -60.0f };
@@ -30,7 +38,7 @@ struct MeterSnapshot
 class Processor
 {
 public:
-    static constexpr int kMaxIrTaps   = 1024;
+    static constexpr int kMaxIrTaps   = 4096; // ~85 ms @ 48 kHz via Zero-Latency Hybrid Partitioned FFT!
     static constexpr int kBuiltInTaps = 384;
     static constexpr int kCurvePoints = 128;
     static constexpr int kSpecFftOrder = 10;
@@ -82,6 +90,23 @@ public:
     double getSampleRate() const noexcept { return baseSampleRate; }
     MeterSnapshot getMeterSnapshot() const noexcept;
 
+    // Dual-Cab Stereo Micro-Delay (Cab B 0..15 ms Haas offset) & Stereo Pan Spread (0..100%)
+    void setCabBDelayMs(float ms) noexcept { cabBDelayMs.store(std::clamp(ms, 0.0f, 15.0f), std::memory_order_relaxed); }
+    float getCabBDelayMs() const noexcept { return cabBDelayMs.load(std::memory_order_relaxed); }
+    void setCabStereoSpread(float pct) noexcept { cabStereoSpread.store(std::clamp(pct, 0.0f, 100.0f), std::memory_order_relaxed); }
+    float getCabStereoSpread() const noexcept { return cabStereoSpread.load(std::memory_order_relaxed); }
+    void setSpeakerImpedanceAmt(float amt01) noexcept { speakerImpedanceAmt.store(std::clamp(amt01, 0.0f, 1.0f), std::memory_order_relaxed); }
+
+    // Native .nam (Neural Amp Modeler) WaveNet & LSTM Profile Loader (wait-free audio thread swap)
+    bool loadNamFile(const juce::File& file, juce::String& errorOut);
+    bool loadNamJsonString(const juce::String& displayName, const juce::String& jsonText, juce::String& errorOut);
+    void clearNamModel();
+    bool isNamActive() const noexcept { return activeNamModel.load(std::memory_order_acquire) != nullptr; }
+    juce::String getNamModelName() const;
+
+    // Built-in Chromatic Guitar/Bass Tuner (reads DI input ring, call from UI/analysis thread)
+    TunerReading getTunerReading() const noexcept;
+
     // UI visualization helpers (safe to call from message thread)
     void computeCombinedResponseCurve(const CurveParams& p,
                                       std::array<float, kCurvePoints>& toneDbOut,
@@ -95,9 +120,10 @@ private:
     {
         const juce::AudioProcessorValueTreeState* boundApvts { nullptr };
         nbundle::dsp::CachedParam power, input, output, oversampling, cabOn;
-        nbundle::dsp::CachedParam gateThresh, odOn, odDrive, odTone, odLevel;
+        nbundle::dsp::CachedParam gateThresh, compOn, compAmt, odOn, odDrive, odTone, odLevel;
         nbundle::dsp::CachedParam ampModel, gain, bass, mid, treble, presence, depth, master, bright;
         nbundle::dsp::CachedParam cabA, cabB, cabBlend, cabAHpf, cabALpf, cabBHpf, cabBLpf, cabAir, cabBPhase, roomMix;
+        nbundle::dsp::CachedParam chorusOn, chorusMix, delayOn, delayMs, delayFb, delayMix;
 
         void ensureBound(juce::AudioProcessorValueTreeState& apvts) noexcept;
     };
@@ -112,19 +138,46 @@ private:
         juce::String path;
     };
 
-    // Zero-latency direct FIR convolver with doubled history buffer (branchless SIMD dot product)
-    // and click-free crossfade on IR swap.
+    // Zero-Latency Hybrid Uniform Partitioned FFT Convolver (up to 4096 taps / ~85 ms @ 48 kHz):
+    // Partition 0 (128 taps) = direct SIMD dot product for EXACT 0-sample latency;
+    // Partitions 1..31 (3968 taps) = 256-pt Overlap-Save FFT FDL with click-free 12 ms IR swap crossfade.
     struct DirectCabConvolver
     {
-        std::array<float, kMaxIrTaps> activeTaps {};
-        std::array<float, kMaxIrTaps> prevTaps {};
-        int activeLen { kBuiltInTaps };
-        int prevLen   { kBuiltInTaps };
+        static constexpr int kPartOrder    = 8;
+        static constexpr int kFftSize      = 1 << kPartOrder; // 256
+        static constexpr int kBlockSize    = kFftSize / 2;    // 128
+        static constexpr int kMaxParts     = kMaxIrTaps / kBlockSize; // 32
+        static constexpr int kMaxTailParts = kMaxParts - 1;           // 31
+
+        struct Kernel
+        {
+            std::array<float, kBlockSize> head {};
+            int headLen { 0 };
+            int numTailParts { 0 }; // 0..kMaxTailParts
+            std::array<std::array<std::complex<float>, kFftSize>, kMaxTailParts> tailSpec {};
+        };
+
+        juce::dsp::FFT fft { kPartOrder };
+        Kernel active {};
+        Kernel prev {};
         int xfadeRemaining { 0 };
         int xfadeTotal     { 512 };
 
-        std::array<std::array<float, kMaxIrTaps * 2>, 2> hist {};
-        std::array<int, 2> writePos { 0, 0 };
+        // Per-channel direct ring (2 * kBlockSize) + Overlap-Save FDL state
+        std::array<std::array<float, kBlockSize * 2>, 2> directHist {};
+        std::array<int, 2> directWritePos { 0, 0 };
+
+        std::array<std::array<float, kBlockSize>, 2> prevInBlock {};
+        std::array<std::array<float, kBlockSize>, 2> curInBlock {};
+        std::array<std::array<float, kBlockSize>, 2> tailOutActive {};
+        std::array<std::array<float, kBlockSize>, 2> tailOutPrev {};
+        std::array<int, 2> accumPos { 0, 0 };
+        std::array<int, 2> fdlWriteIdx { 0, 0 };
+        std::array<std::array<std::array<std::complex<float>, kFftSize>, kMaxTailParts>, 2> fdl {};
+
+        std::array<std::complex<float>, kFftSize> workIn {};
+        std::array<std::complex<float>, kFftSize> workSpec {};
+        std::array<std::complex<float>, kFftSize> workOut {};
 
         void prepare(double sr) noexcept
         {
@@ -134,45 +187,101 @@ private:
 
         void reset() noexcept
         {
-            for (auto& h : hist)
-                h.fill(0.0f);
-            writePos = { 0, 0 };
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                const auto c = static_cast<size_t>(ch);
+                directHist[c].fill(0.0f);
+                directWritePos[c] = 0;
+                prevInBlock[c].fill(0.0f);
+                curInBlock[c].fill(0.0f);
+                tailOutActive[c].fill(0.0f);
+                tailOutPrev[c].fill(0.0f);
+                accumPos[c] = 0;
+                fdlWriteIdx[c] = 0;
+                for (int p = 0; p < kMaxTailParts; ++p)
+                    fdl[c][static_cast<size_t>(p)].fill({ 0.0f, 0.0f });
+            }
             xfadeRemaining = 0;
+        }
+
+        void buildKernel(Kernel& k, const float* src, int len) noexcept
+        {
+            const int clampedLen = std::clamp(len, 1, kMaxIrTaps);
+            k.headLen = std::min(clampedLen, kBlockSize);
+            k.head.fill(0.0f);
+            std::copy(src, src + k.headLen, k.head.begin());
+
+            const int rem = std::max(0, clampedLen - kBlockSize);
+            k.numTailParts = (rem + kBlockSize - 1) / kBlockSize;
+            for (int tp = 0; tp < k.numTailParts; ++tp)
+            {
+                workIn.fill({ 0.0f, 0.0f });
+                const int base = (tp + 1) * kBlockSize;
+                const int cnt = std::min(kBlockSize, clampedLen - base);
+                for (int i = 0; i < cnt; ++i)
+                    workIn[static_cast<size_t>(i)] = { src[base + i], 0.0f };
+                fft.perform(workIn.data(), k.tailSpec[static_cast<size_t>(tp)].data(), false);
+            }
         }
 
         void loadTaps(const float* src, int len, bool immediate = false) noexcept
         {
-            const int clampedLen = std::clamp(len, 1, kMaxIrTaps);
             if (!immediate)
             {
-                prevTaps = activeTaps;
-                prevLen = activeLen;
+                prev = active;
+                tailOutPrev = tailOutActive;
                 xfadeRemaining = xfadeTotal;
             }
             else
             {
                 xfadeRemaining = 0;
             }
-            std::copy(src, src + clampedLen, activeTaps.begin());
-            if (clampedLen < kMaxIrTaps)
-                std::fill(activeTaps.begin() + clampedLen, activeTaps.end(), 0.0f);
-            activeLen = clampedLen;
+            buildKernel(active, src, len);
         }
 
-        inline float processSample(int ch, float x) noexcept
+        inline void computeTailBlock(size_t c, bool computePrev) noexcept
         {
-            auto& h = hist[static_cast<size_t>(ch)];
-            int pos = writePos[static_cast<size_t>(ch)];
-            if (--pos < 0)
-                pos += kMaxIrTaps;
-            h[static_cast<size_t>(pos)] = x;
-            h[static_cast<size_t>(pos + kMaxIrTaps)] = x;
-            writePos[static_cast<size_t>(ch)] = pos;
+            fdlWriteIdx[c] = (fdlWriteIdx[c] + 1) % kMaxTailParts;
+            const int wSlot = fdlWriteIdx[c];
+            for (int n = 0; n < kBlockSize; ++n)
+            {
+                workIn[static_cast<size_t>(n)]              = { prevInBlock[c][static_cast<size_t>(n)], 0.0f };
+                workIn[static_cast<size_t>(kBlockSize + n)] = { curInBlock[c][static_cast<size_t>(n)],  0.0f };
+            }
+            fft.perform(workIn.data(), fdl[c][static_cast<size_t>(wSlot)].data(), false);
 
-            const float* __restrict hPtr = h.data() + pos;
-            const float* __restrict kPtr = activeTaps.data();
+            auto evalTail = [&](const Kernel& k, std::array<float, kBlockSize>& dst) noexcept
+            {
+                if (k.numTailParts <= 0)
+                {
+                    dst.fill(0.0f);
+                    return;
+                }
+                workSpec.fill({ 0.0f, 0.0f });
+                for (int tp = 0; tp < k.numTailParts; ++tp)
+                {
+                    const int fIdx = (wSlot - tp + kMaxTailParts) % kMaxTailParts;
+                    const auto& xS = fdl[c][static_cast<size_t>(fIdx)];
+                    const auto& hS = k.tailSpec[static_cast<size_t>(tp)];
+                    for (int b = 0; b < kFftSize; ++b)
+                        workSpec[static_cast<size_t>(b)] += xS[static_cast<size_t>(b)] * hS[static_cast<size_t>(b)];
+                }
+                fft.perform(workSpec.data(), workOut.data(), true);
+                for (int n = 0; n < kBlockSize; ++n)
+                    dst[static_cast<size_t>(n)] = workOut[static_cast<size_t>(kBlockSize + n)].real();
+            };
+
+            evalTail(active, tailOutActive[c]);
+            if (computePrev)
+                evalTail(prev, tailOutPrev[c]);
+            prevInBlock[c] = curInBlock[c];
+        }
+
+        inline float evalDirectHead(const Kernel& k, const float* __restrict hPtr) const noexcept
+        {
+            const float* __restrict kPtr = k.head.data();
             float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-            const int n = activeLen;
+            const int n = k.headLen;
             int i = 0;
             for (; i + 3 < n; i += 4)
             {
@@ -184,30 +293,58 @@ private:
             float acc = (acc0 + acc1) + (acc2 + acc3);
             for (; i < n; ++i)
                 acc += kPtr[i] * hPtr[i];
+            return acc;
+        }
+
+        inline float processSample(int ch, float x) noexcept
+        {
+            const auto c = static_cast<size_t>(ch);
+            auto& h = directHist[c];
+            int pos = directWritePos[c];
+            if (--pos < 0)
+                pos += kBlockSize;
+            h[static_cast<size_t>(pos)] = x;
+            h[static_cast<size_t>(pos + kBlockSize)] = x;
+            directWritePos[c] = pos;
+
+            const int aPos = accumPos[c];
+            curInBlock[c][static_cast<size_t>(aPos)] = x;
+
+            const float* __restrict hPtr = h.data() + pos;
+            float acc = evalDirectHead(active, hPtr) + tailOutActive[c][static_cast<size_t>(aPos)];
 
             if (xfadeRemaining > 0)
             {
-                const float* __restrict pPtr = prevTaps.data();
-                float accPrev = 0.0f;
-                const int pn = prevLen;
-                for (int i = 0; i < pn; ++i)
-                    accPrev += pPtr[i] * hPtr[i];
-
+                const float accPrev = evalDirectHead(prev, hPtr) + tailOutPrev[c][static_cast<size_t>(aPos)];
                 const float alpha = 1.0f - static_cast<float>(xfadeRemaining) / static_cast<float>(xfadeTotal);
                 acc = accPrev * (1.0f - alpha) + acc * alpha;
+            }
+
+            if (++accumPos[c] >= kBlockSize)
+            {
+                computeTailBlock(c, xfadeRemaining > 0);
+                accumPos[c] = 0;
             }
             return acc;
         }
 
         inline void pushSampleOnly(int ch, float x) noexcept
         {
-            auto& h = hist[static_cast<size_t>(ch)];
-            int pos = writePos[static_cast<size_t>(ch)];
+            const auto c = static_cast<size_t>(ch);
+            auto& h = directHist[c];
+            int pos = directWritePos[c];
             if (--pos < 0)
-                pos += kMaxIrTaps;
+                pos += kBlockSize;
             h[static_cast<size_t>(pos)] = x;
-            h[static_cast<size_t>(pos + kMaxIrTaps)] = x;
-            writePos[static_cast<size_t>(ch)] = pos;
+            h[static_cast<size_t>(pos + kBlockSize)] = x;
+            directWritePos[c] = pos;
+
+            curInBlock[c][static_cast<size_t>(accumPos[c])] = x;
+            if (++accumPos[c] >= kBlockSize)
+            {
+                computeTailBlock(c, xfadeRemaining > 0);
+                accumPos[c] = 0;
+            }
         }
 
         inline void advanceCrossfade() noexcept
@@ -429,8 +566,42 @@ private:
     std::array<nbundle::dsp::TptSvf64, 2> cabAHpfFilter, cabALpfFilter;
     std::array<nbundle::dsp::TptSvf64, 2> cabBHpfFilter, cabBLpfFilter;
     std::array<nbundle::dsp::TptSvf64, 2> cabAirLowShelf, cabAirHighShelf;
+    std::array<nbundle::dsp::TptSvf64, 2> speakerResPeak, speakerIndShelf;
+
+    // Dual-Cab stereo micro-delay & speaker impedance controls
+    std::atomic<float> cabBDelayMs { 0.0f };
+    std::atomic<float> cabStereoSpread { 0.0f };
+    std::atomic<float> speakerImpedanceAmt { 0.65f };
+    static constexpr int kCabBDelayMaxSamples = 4096;
+    std::array<std::array<float, kCabBDelayMaxSamples>, 2> cabBDelayRing {};
+    int cabBDelayWritePos { 0 };
 
     StereoRoomEngine roomEngine;
+
+    // Native .nam Neural Amp Engine (wait-free pointer swap + deferred safe reclamation)
+    mutable std::mutex namMutex;
+    std::shared_ptr<NamModel> ownedNamModel;
+    std::vector<std::shared_ptr<NamModel>> retiredNamModels;
+    std::atomic<NamModel*> activeNamModel { nullptr };
+
+    // Pre-FX Compressor + Post-FX Stereo Chorus & Stereo Tape Delay pedalboard state
+    double preCompEnv { 0.0 };
+    double preCompGain { 1.0 };
+
+    static constexpr int kChorusBufSize = 4096;
+    std::array<std::vector<float>, 2> chorusBuf;
+    int chorusWritePos { 0 };
+    double chorusPhase { 0.0 };
+
+    std::array<std::vector<float>, 2> delayBuf;
+    int delayBufSize { 65536 };
+    int delayWritePos { 0 };
+    std::array<double, 2> delayLpState { 0.0, 0.0 };
+
+    // Chromatic Tuner DI ring buffer (4096 samples @ base SR -> down to ~35 Hz B0 bass!)
+    static constexpr int kTunerBufSize = 4096;
+    std::array<float, kTunerBufSize> tunerRing {};
+    std::atomic<int> tunerWritePos { 0 };
 
     // Lock-free post-amp spectrum ring buffer (audio writes, UI reads)
     std::array<float, kSpecFftSize> specRing {};

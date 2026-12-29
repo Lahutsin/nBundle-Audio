@@ -24,6 +24,14 @@ inline constexpr const char* kRefPitch    = "refPitch";
 inline constexpr const char* kAmount      = "amount";
 inline constexpr const char* kTolerance   = "tolerance";
 inline constexpr const char* kNoteTransition = "noteTransition";
+inline constexpr const char* kGraphMode      = "graphMode";
+inline constexpr const char* kGraphCapture   = "graphCapture";
+inline constexpr const char* kJustIntonation = "justIntonation";
+inline constexpr const char* kHarmonyMode    = "harmonyMode";
+inline constexpr const char* kHarmonyMix     = "harmonyMix";
+inline constexpr const char* kHarmonySpread  = "harmonySpread";
+inline constexpr const char* kHarmonyVoice1  = "harmonyVoice1";
+inline constexpr const char* kHarmonyVoice2  = "harmonyVoice2";
 
 inline constexpr int kVoiceRangeCount = 4;
 inline constexpr std::array<const char*, kVoiceRangeCount> kVoiceRangeNames {
@@ -157,6 +165,41 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
         juce::ParameterID(kNoteTransition, 1), "Note Transition",
         juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f, 0.7f), 10.0f,
         juce::AudioParameterFloatAttributes().withStringFromValueFunction(msFmt)));
+
+    // Graph Mode (Melodyne / Auto-Tune Pro offline & timeline note-blob editing)
+    p.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID(kGraphMode, 1), "Graph Mode", false));
+
+    p.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID(kGraphCapture, 1), "Graph Capture", false));
+
+    // Just Intonation & 4-Voice Poly Harmony APVTS Controls
+    p.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID(kJustIntonation, 1), "Just Intonation", false));
+
+    p.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID(kHarmonyMode, 1), "Harmony Mode",
+        juce::StringArray { "OFF", "INTERVALS", "MIDI CHORD" }, 0));
+
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID(kHarmonyMix, 1), "Harmony Mix",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.5f), 0.0f,
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction(pctFmt)));
+
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID(kHarmonySpread, 1), "Harmony Spread",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.5f), 75.0f,
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction(pctFmt)));
+
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID(kHarmonyVoice1, 1), "Harmony Voice 1",
+        juce::NormalisableRange<float>(-12.0f, 12.0f, 1.0f), 4.0f,
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction(stFmt)));
+
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID(kHarmonyVoice2, 1), "Harmony Voice 2",
+        juce::NormalisableRange<float>(-12.0f, 12.0f, 1.0f), 7.0f,
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction(stFmt)));
 
     return { p.begin(), p.end() };
 }

@@ -1082,6 +1082,7 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             voicedOut = v01;
             eff -= 10.0 * v01;
         }
+        eff += evalSensitivityDb(freqHz, sensLowDb, sensMidDb, sensHighDb);
         return eff;
     };
 

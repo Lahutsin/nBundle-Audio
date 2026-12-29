@@ -494,6 +494,183 @@ bool WaveBank::readAudioCycle (const juce::File& file, std::vector<float>& cycle
     return true;
 }
 
+bool WaveBank::readMultiFrameWavetable (const juce::File& file,
+                                        std::vector<std::vector<float>>& cyclesOut,
+                                        int frameSamples,
+                                        int maxFrames,
+                                        juce::String* error)
+{
+    cyclesOut.clear();
+    if (frameSamples < 64 || frameSamples > 16384 || (frameSamples & (frameSamples - 1)) != 0)
+    {
+        if (error) *error = "Wavetable frame size must be a power of two (64..16384, e.g. 2048).";
+        return false;
+    }
+
+    juce::AudioFormatManager formats;
+    formats.registerBasicFormats();
+    auto reader = std::unique_ptr<juce::AudioFormatReader> (formats.createReaderFor (file));
+    if (reader == nullptr)
+    {
+        if (error) *error = "Could not decode wavetable audio file: " + file.getFullPathName();
+        return false;
+    }
+
+    const int64_t totalLen = reader->lengthInSamples;
+    const int availFrames = (int) (totalLen / frameSamples);
+    if (availFrames < 1 || reader->numChannels < 1 || reader->numChannels > 8)
+    {
+        if (error) *error = "Wavetable file is shorter than one frame or has unsupported channel count.";
+        return false;
+    }
+
+    const int capRead = (int) juce::jmin<int64_t> (totalLen, (int64_t) frameSamples * 256);
+    juce::AudioBuffer<float> audio ((int) reader->numChannels, capRead);
+    if (! reader->read (&audio, 0, capRead, 0, true, true))
+    {
+        if (error) *error = "Could not read wavetable samples.";
+        return false;
+    }
+
+    const int cappedAvail = juce::jmax (1, capRead / frameSamples);
+    const int targetFrames = juce::jlimit (1, juce::jmin (kNumAltWaves, juce::jmax (1, maxFrames)), cappedAvail);
+
+    const int fftOrder = (int) std::round (std::log2 ((double) frameSamples));
+    juce::dsp::FFT srcFft (fftOrder);
+    juce::dsp::FFT dstFft (12); // 4096-pt output cycle
+    std::vector<float> srcBuf ((size_t) frameSamples * 2, 0.0f);
+    std::vector<float> dstBuf ((size_t) N * 2, 0.0f);
+
+    const int maxHarmonic = juce::jmin (kAltMaxHarmonic, frameSamples / 2 - 1);
+    const float invCh = 1.0f / (float) audio.getNumChannels();
+    const float fftScale = (float) N / (float) frameSamples;
+
+    cyclesOut.reserve ((size_t) targetFrames);
+    for (int f = 0; f < targetFrames; ++f)
+    {
+        const int srcFrame = (targetFrames == 1)
+            ? 0
+            : (int) std::lround ((double) f * (double) (cappedAvail - 1) / (double) (targetFrames - 1));
+        const int base = srcFrame * frameSamples;
+
+        std::fill (srcBuf.begin(), srcBuf.end(), 0.0f);
+        for (int i = 0; i < frameSamples; ++i)
+        {
+            float sum = 0.0f;
+            for (int ch = 0; ch < audio.getNumChannels(); ++ch)
+                sum += audio.getSample (ch, base + i);
+            srcBuf[(size_t) i] = sum * invCh;
+        }
+
+        srcFft.performRealOnlyForwardTransform (srcBuf.data(), true);
+
+        std::fill (dstBuf.begin(), dstBuf.end(), 0.0f);
+        // Copy band-limited harmonics 1..maxHarmonic (DC=0 removed automatically)
+        for (int k = 1; k <= maxHarmonic; ++k)
+        {
+            dstBuf[(size_t) (2 * k)]     = srcBuf[(size_t) (2 * k)] * fftScale;
+            dstBuf[(size_t) (2 * k + 1)] = srcBuf[(size_t) (2 * k + 1)] * fftScale;
+        }
+        dstFft.performRealOnlyInverseTransform (dstBuf.data());
+
+        std::vector<float> cycle ((size_t) N, 0.0f);
+        float pk = 0.0f;
+        for (int i = 0; i < N; ++i)
+        {
+            const float v = std::isfinite (dstBuf[(size_t) i]) ? dstBuf[(size_t) i] : 0.0f;
+            cycle[(size_t) i] = v;
+            pk = juce::jmax (pk, std::abs (v));
+        }
+        if (pk > 1.0e-7f)
+        {
+            for (auto& v : cycle)
+                v /= pk;
+        }
+        cyclesOut.push_back (std::move (cycle));
+    }
+
+    return ! cyclesOut.empty();
+}
+
+int WaveBank::importMultiFrameWavetable (const juce::File& file, int startSlot, int frameSamples,
+                                         int maxFrames, juce::String* error)
+{
+    std::vector<std::vector<float>> frames;
+    if (! readMultiFrameWavetable (file, frames, frameSamples, maxFrames, error))
+        return 0;
+
+    const int start = juce::jlimit (0, kNumAltWaves - 1, startSlot);
+    int loaded = 0;
+    for (size_t i = 0; i < frames.size() && (start + (int) i) < kNumAltWaves; ++i)
+    {
+        setAltCycle (start + (int) i, frames[i].data());
+        ++loaded;
+    }
+    return loaded;
+}
+
+bool WaveBank::buildSpectralMorphFrames (int startSlot, int numFrames,
+                                         const std::vector<float>& cycleA,
+                                         const std::vector<float>& cycleB)
+{
+    if ((int) cycleA.size() != N || (int) cycleB.size() != N)
+        return false;
+    const int start = juce::jlimit (0, kNumAltWaves - 1, startSlot);
+    const int count = juce::jlimit (2, kNumAltWaves - start, numFrames);
+
+    juce::dsp::FFT fft (12); // 4096-pt
+    std::vector<float> bufA ((size_t) N * 2, 0.0f);
+    std::vector<float> bufB ((size_t) N * 2, 0.0f);
+    std::vector<float> bufOut ((size_t) N * 2, 0.0f);
+    std::copy (cycleA.begin(), cycleA.end(), bufA.begin());
+    std::copy (cycleB.begin(), cycleB.end(), bufB.begin());
+
+    fft.performRealOnlyForwardTransform (bufA.data(), true);
+    fft.performRealOnlyForwardTransform (bufB.data(), true);
+
+    std::vector<float> magA ((size_t) (kAltMaxHarmonic + 1), 0.0f), phA ((size_t) (kAltMaxHarmonic + 1), 0.0f);
+    std::vector<float> magB ((size_t) (kAltMaxHarmonic + 1), 0.0f), phB ((size_t) (kAltMaxHarmonic + 1), 0.0f);
+    for (int k = 1; k <= kAltMaxHarmonic; ++k)
+    {
+        const float reA = bufA[(size_t) (2 * k)], imA = bufA[(size_t) (2 * k + 1)];
+        const float reB = bufB[(size_t) (2 * k)], imB = bufB[(size_t) (2 * k + 1)];
+        magA[(size_t) k] = std::hypot (reA, imA);
+        magB[(size_t) k] = std::hypot (reB, imB);
+        phA[(size_t) k]  = std::atan2 (imA, reA);
+        phB[(size_t) k]  = std::atan2 (imB, reB);
+    }
+
+    std::vector<float> cycle ((size_t) N, 0.0f);
+    for (int f = 0; f < count; ++f)
+    {
+        const float t = (float) f / (float) (count - 1);
+        std::fill (bufOut.begin(), bufOut.end(), 0.0f);
+        for (int k = 1; k <= kAltMaxHarmonic; ++k)
+        {
+            const float m = magA[(size_t) k] + t * (magB[(size_t) k] - magA[(size_t) k]);
+            float dPh = phB[(size_t) k] - phA[(size_t) k];
+            while (dPh >  juce::MathConstants<float>::pi) dPh -= juce::MathConstants<float>::twoPi;
+            while (dPh < -juce::MathConstants<float>::pi) dPh += juce::MathConstants<float>::twoPi;
+            const float ph = (magA[(size_t) k] < 1.0e-5f) ? phB[(size_t) k]
+                           : (magB[(size_t) k] < 1.0e-5f) ? phA[(size_t) k]
+                           : (phA[(size_t) k] + t * dPh);
+            bufOut[(size_t) (2 * k)]     = m * std::cos (ph);
+            bufOut[(size_t) (2 * k + 1)] = m * std::sin (ph);
+        }
+        fft.performRealOnlyInverseTransform (bufOut.data());
+        float pk = 0.0f;
+        for (int i = 0; i < N; ++i)
+        {
+            cycle[(size_t) i] = bufOut[(size_t) i];
+            pk = juce::jmax (pk, std::abs (cycle[(size_t) i]));
+        }
+        if (pk > 1.0e-7f)
+            for (auto& v : cycle) v /= pk;
+        setAltCycle (start + f, cycle.data());
+    }
+    return true;
+}
+
 juce::ValueTree WaveBank::toValueTree() const
 {
     juce::MemoryBlock cycles ((size_t) kNumAltWaves * (size_t) N * 2);

@@ -44,6 +44,12 @@ public:
     std::array<float, kHistorySize> getEchoHistory() const noexcept;
     double getColorEqMagnitude(double freqHz, int colorMode, double hpfHz, double lpfHz) const noexcept;
 
+    // Bidirectional Reverb->Echo Cross-Feedback Matrix (0..0.45) & Wet Tail Swell Bloom (0..800 ms)
+    void setReverbToEchoSend(float amt01) noexcept { revToEchoSend.store(std::clamp(amt01, 0.0f, 0.45f), std::memory_order_relaxed); }
+    float getReverbToEchoSend() const noexcept { return revToEchoSend.load(std::memory_order_relaxed); }
+    void setBloomMs(float ms) noexcept { bloomMs.store(std::clamp(ms, 0.0f, 800.0f), std::memory_order_relaxed); }
+    float getBloomMs() const noexcept { return bloomMs.load(std::memory_order_relaxed); }
+
     struct ColorEqModel
     {
         nbundle::dsp::Biquad64 hpf, lpf, cLow, cHigh;
@@ -301,6 +307,12 @@ private:
     std::atomic<float> meterActiveDelayMs { 375.0f };
     std::atomic<bool> meterFrozen { false };
     mutable std::atomic<bool> clearRequested { false };
+
+    // Bidirectional Reverb->Echo cross-feedback state & Swell Bloom
+    std::atomic<float> revToEchoSend { 0.0f };
+    std::atomic<float> bloomMs { 0.0f };
+    double prevRevOutL { 0.0 }, prevRevOutR { 0.0 };
+    double bloomEnv { 1.0 }, bloomTrigEnv { 0.0 };
 
     std::array<std::atomic<float>, kHistorySize> revHistory {};
     std::array<std::atomic<float>, kHistorySize> echoHistory {};

@@ -1134,13 +1134,25 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         // =====================================================================
         // PAD ROLL GENERATOR (can be routed PRE FX or POST FX)
         // =====================================================================
+        const double swingNorm = static_cast<double>(stutterSwingPct.load(std::memory_order_relaxed)) / 50.0;
+        auto warpSwingBeat = [swingNorm](double beat, double divBeats) noexcept -> double
+        {
+            if (std::abs(swingNorm) <= 1.0e-4 || divBeats <= 1.0e-6)
+                return beat / divBeats;
+            const double u = beat / divBeats;
+            const double pairIdx = std::floor(u * 0.5);
+            const double pairFrac = u - pairIdx * 2.0;
+            const double split = 1.0 + swingNorm * 0.33;
+            return pairIdx * 2.0 + ((pairFrac < split) ? (pairFrac / split) : (1.0 + (pairFrac - split) / (2.0 - split)));
+        };
+
         bool firePad = false;
         if (padActive && padSlot < 4)
         {
             if (quantize)
             {
-                const int64_t prevSlot = static_cast<int64_t>(std::floor(prevBeat / padDivBeats));
-                const int64_t curSlot  = static_cast<int64_t>(std::floor(curBeat / padDivBeats));
+                const int64_t prevSlot = static_cast<int64_t>(std::floor(warpSwingBeat(prevBeat, padDivBeats)));
+                const int64_t curSlot  = static_cast<int64_t>(std::floor(warpSwingBeat(curBeat, padDivBeats)));
                 if (curSlot != prevSlot || (curBeat - lastPadTriggerBeat) > padDivBeats * 1.05)
                 {
                     firePad = true;
@@ -1719,9 +1731,30 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         float wetR = postMacroR * (1.0f - exitCrossfade) + exitOutR * exitCrossfade;
         exitWriteIdx = (exitWriteIdx + 1) % maxDelaySamples;
 
-        // Global Dry/Wet + Mono Sub (<120 Hz side HPF) + Output Gain
-        float finalL = (dryL * (1.0f - mix) + wetL * mix) * outG;
-        float finalR = (dryR * (1.0f - mix) + wetR * mix) * outG;
+        // Global Dry/Wet + Optional Riser Sub-Drop Boost + DJ Kill-Dry + Mono Sub (<120 Hz) + Output Gain
+        const float subBoostAmt = riserSubBoostAmt.load(std::memory_order_relaxed);
+        if (subBoostAmt > 1.0e-4f)
+        {
+            if (rampRunning)
+                riserSubEnv = std::min(1.0, riserSubEnv + 1.0 / (0.04 * sr));
+            else
+                riserSubEnv *= std::exp(-1.0 / (0.18 * sr));
+
+            if (riserSubEnv > 1.0e-4)
+            {
+                const double subHz = 36.0 + 58.0 * static_cast<double>(rampShaped);
+                riserSubPhase += nbundle::dsp::kTwoPi * subHz / sr;
+                if (riserSubPhase >= nbundle::dsp::kTwoPi)
+                    riserSubPhase -= nbundle::dsp::kTwoPi;
+                const float subSample = static_cast<float>(std::sin(riserSubPhase) * riserSubEnv * static_cast<double>(subBoostAmt) * 0.35);
+                wetL += subSample;
+                wetR += subSample;
+            }
+        }
+
+        const bool killDry = killDryMode.load(std::memory_order_relaxed);
+        float finalL = killDry ? ((wetL - dryL) * mix * outG) : ((dryL * (1.0f - mix) + wetL * mix) * outG);
+        float finalR = killDry ? ((wetR - dryR) * mix * outG) : ((dryR * (1.0f - mix) + wetR * mix) * outG);
 
         if (monoSubOn && (effMacroAmt > 0.001f || anyBandActive || padActive || exitActive))
         {

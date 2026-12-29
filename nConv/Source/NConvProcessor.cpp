@@ -104,6 +104,11 @@ void Processor::CachedParams::ensureBound(juce::AudioProcessorValueTreeState& ap
     irAttack.bind(apvts, params::kIrAttack, 0.0f);
     irStretch.bind(apvts, params::kIrStretch, 1.0f);
     decay.bind(apvts, params::kDecay, 100.0f);
+    decayLow.bind(apvts, params::kDecayLow, 100.0f);
+    decayHigh.bind(apvts, params::kDecayHigh, 100.0f);
+    erSplitMs.bind(apvts, params::kErSplitMs, 55.0f);
+    erGainDb.bind(apvts, params::kErGainDb, 0.0f);
+    lateGainDb.bind(apvts, params::kLateGainDb, 0.0f);
     reverse.bind(apvts, params::kReverse, 0.0f);
     hpf.bind(apvts, params::kHpf, 60.0f);
     eqLowGain.bind(apvts, params::kEqLowGain, 0.0f);
@@ -158,11 +163,17 @@ void Processor::IrWorkerThread::run()
             const float  attackMs = owner.reqIrAttack.load(std::memory_order_relaxed);
             const float  stretch  = owner.reqIrStretch.load(std::memory_order_relaxed);
             const float  decay    = owner.reqDecay.load(std::memory_order_relaxed);
+            const float  decayLo  = owner.reqDecayLow.load(std::memory_order_relaxed);
+            const float  decayHi  = owner.reqDecayHigh.load(std::memory_order_relaxed);
+            const float  erSpMs   = owner.reqErSplitMs.load(std::memory_order_relaxed);
+            const float  erGnDb   = owner.reqErGainDb.load(std::memory_order_relaxed);
+            const float  ltGnDb   = owner.reqLateGainDb.load(std::memory_order_relaxed);
             const bool   rev      = owner.reqReverse.load(std::memory_order_relaxed);
             const double targetSr = owner.reqSampleRate.load(std::memory_order_relaxed);
 
             owner.rebuildAndLoadIr(bank, bankB, blend, autoNorm, startPct, trimPct, attackMs,
-                                   stretch, decay, rev, targetSr);
+                                   stretch, decay, decayLo, decayHi, erSpMs, erGnDb, ltGnDb,
+                                   rev, targetSr);
         }
     }
 }
@@ -339,8 +350,9 @@ bool Processor::loadCustomIrFromFile(const juce::File& file, juce::String& error
         return false;
     }
 
-    // Preserve 4-channel True Stereo (LL, LR, RL, RR) or ensure stereo (2-ch)
+    // Preserve 4-channel True Stereo (LL, LR, RL, RR), auto-pair *_L/*_R True Stereo files, or ensure stereo (2-ch)
     juce::AudioBuffer<float> formatted;
+    juce::String pairedDisplayName = file.getFileNameWithoutExtension();
     if (fileCh >= 4)
     {
         formatted.setSize(4, numSamples);
@@ -349,9 +361,58 @@ bool Processor::loadCustomIrFromFile(const juce::File& file, juce::String& error
     }
     else
     {
-        formatted.setSize(2, numSamples);
-        formatted.copyFrom(0, 0, loaded, 0, 0, numSamples);
-        formatted.copyFrom(1, 0, loaded, fileCh > 1 ? 1 : 0, 0, numSamples);
+        // Check for matching True Stereo pair (*_L.wav + *_R.wav, *-L + *-R, * L + * R)
+        bool pairedTrueStereo = false;
+        if (fileCh == 2)
+        {
+            const juce::String stem = file.getFileNameWithoutExtension();
+            const juce::String ext  = file.getFileExtension();
+            juce::String rStem;
+            if (stem.endsWithIgnoreCase("_L"))
+                rStem = stem.dropLastCharacters(2) + (stem.endsWith("_l") ? "_r" : "_R");
+            else if (stem.endsWithIgnoreCase("-L"))
+                rStem = stem.dropLastCharacters(2) + (stem.endsWith("-l") ? "-r" : "-R");
+            else if (stem.endsWithIgnoreCase(" L"))
+                rStem = stem.dropLastCharacters(2) + (stem.endsWith(" l") ? " r" : " R");
+
+            if (rStem.isNotEmpty())
+            {
+                const juce::File sibR = file.getParentDirectory().getChildFile(rStem + ext);
+                if (sibR.existsAsFile())
+                {
+                    std::unique_ptr<juce::AudioFormatReader> readerR(mgr.createReaderFor(sibR));
+                    if (readerR && readerR->numChannels >= 2
+                        && std::abs(readerR->sampleRate - reader->sampleRate) < 1.0)
+                    {
+                        const int nR = static_cast<int>(std::min<juce::int64>(readerR->lengthInSamples,
+                                                                              static_cast<juce::int64>(readerR->sampleRate * 12.0)));
+                        if (nR > 4)
+                        {
+                            juce::AudioBuffer<float> loadedR(static_cast<int>(readerR->numChannels), nR);
+                            if (readerR->read(&loadedR, 0, nR, 0, true, true))
+                            {
+                                const int maxN = std::max(numSamples, nR);
+                                formatted.setSize(4, maxN);
+                                formatted.clear();
+                                formatted.copyFrom(0, 0, loaded,  0, 0, numSamples); // LL
+                                formatted.copyFrom(1, 0, loaded,  1, 0, numSamples); // LR
+                                formatted.copyFrom(2, 0, loadedR, 0, 0, nR);         // RL
+                                formatted.copyFrom(3, 0, loadedR, 1, 0, nR);         // RR
+                                pairedDisplayName = stem.dropLastCharacters(2) + " [TS]";
+                                pairedTrueStereo = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!pairedTrueStereo)
+        {
+            formatted.setSize(2, numSamples);
+            formatted.copyFrom(0, 0, loaded, 0, 0, numSamples);
+            formatted.copyFrom(1, 0, loaded, fileCh > 1 ? 1 : 0, 0, numSamples);
+        }
     }
 
     // Scan sibling .wav / .aiff / .aif files in the same folder (sorted naturally)
@@ -388,7 +449,7 @@ bool Processor::loadCustomIrFromFile(const juce::File& file, juce::String& error
         slot.rawIr = std::move(formatted);
         slot.sampleRate = std::max(8000.0, reader->sampleRate);
         slot.path = file.getFullPathName();
-        slot.displayName = file.getFileNameWithoutExtension();
+        slot.displayName = pairedDisplayName;
         slot.folderFiles = std::move(siblings);
         slot.folderIndex = foundIdx;
     }
@@ -406,6 +467,51 @@ bool Processor::loadCustomIrFromFile(const juce::File& file, juce::String& error
 
     requestIrRebuild();
     return true;
+}
+
+bool Processor::loadTrueStereoIrPair(const juce::File& fileL, const juce::File& fileR, juce::String& errorOut, bool slotB)
+{
+    if (!fileL.existsAsFile() || !fileR.existsAsFile())
+    {
+        errorOut = "Both L and R True Stereo IR files must exist.";
+        return false;
+    }
+
+    juce::AudioFormatManager mgr;
+    mgr.registerBasicFormats();
+    std::unique_ptr<juce::AudioFormatReader> rL(mgr.createReaderFor(fileL));
+    std::unique_ptr<juce::AudioFormatReader> rR(mgr.createReaderFor(fileR));
+    if (!rL || !rR)
+    {
+        errorOut = "Unsupported audio format in True Stereo pair.";
+        return false;
+    }
+
+    const int nL = static_cast<int>(std::min<juce::int64>(rL->lengthInSamples, static_cast<juce::int64>(rL->sampleRate * 12.0)));
+    const int nR = static_cast<int>(std::min<juce::int64>(rR->lengthInSamples, static_cast<juce::int64>(rR->sampleRate * 12.0)));
+    if (nL <= 4 || nR <= 4)
+    {
+        errorOut = "Empty IR in True Stereo pair.";
+        return false;
+    }
+
+    juce::AudioBuffer<float> bufL(std::max(1, static_cast<int>(rL->numChannels)), nL);
+    juce::AudioBuffer<float> bufR(std::max(1, static_cast<int>(rR->numChannels)), nR);
+    if (!rL->read(&bufL, 0, nL, 0, true, true) || !rR->read(&bufR, 0, nR, 0, true, true))
+    {
+        errorOut = "Failed to read True Stereo pair audio.";
+        return false;
+    }
+
+    const int maxN = std::max(nL, nR);
+    juce::AudioBuffer<float> ir4(4, maxN);
+    ir4.clear();
+    ir4.copyFrom(0, 0, bufL, 0, 0, nL);
+    ir4.copyFrom(1, 0, bufL, bufL.getNumChannels() > 1 ? 1 : 0, 0, nL);
+    ir4.copyFrom(2, 0, bufR, 0, 0, nR);
+    ir4.copyFrom(3, 0, bufR, bufR.getNumChannels() > 1 ? 1 : 0, 0, nR);
+
+    return loadCustomIrBuffer(ir4, rL->sampleRate, fileL.getFileNameWithoutExtension() + " [TS]", slotB);
 }
 
 bool Processor::loadCustomIrBuffer(const juce::AudioBuffer<float>& irBuffer, double irSampleRate,
@@ -595,20 +701,28 @@ juce::AudioBuffer<float> Processor::generateBuiltInIr(int irBank, double sampleR
     }
 
     const int n = std::max(64, static_cast<int>(std::round(durSec * fs)));
-    juce::AudioBuffer<float> ir(2, n);
+    const bool makeTrueStereo = (irBank == 0 || irBank == 1 || irBank == 2); // Studio Room, Concert Hall, EMT Plate -> 4-ch True Stereo!
+    juce::AudioBuffer<float> ir(makeTrueStereo ? 4 : 2, n);
     ir.clear();
 
-    auto* L = ir.getWritePointer(0);
-    auto* R = ir.getWritePointer(1);
+    auto* L  = ir.getWritePointer(0); // LL (or L)
+    auto* R  = ir.getWritePointer(makeTrueStereo ? 3 : 1); // RR (or R)
+    auto* LR = makeTrueStereo ? ir.getWritePointer(1) : nullptr;
+    auto* RL = makeTrueStereo ? ir.getWritePointer(2) : nullptr;
 
-    std::mt19937 rngL(static_cast<uint32_t>(104729 + irBank * 7919));
-    std::mt19937 rngR(static_cast<uint32_t>(314159 + irBank * 6271));
-    std::uniform_real_distribution<double> uni(-1.0, 1.0);
+    uint64_t sL = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(104729 + irBank * 7919);
+    uint64_t sR = 0xbf58476d1ce4e5b9ULL ^ static_cast<uint64_t>(314159 + irBank * 6271);
+    uint64_t sX = 0x94d049bb133111ebULL ^ static_cast<uint64_t>(524287 + irBank * 4999);
+    auto nextUni = [](uint64_t& st) noexcept -> double
+    {
+        st ^= st << 13; st ^= st >> 7; st ^= st << 17;
+        return static_cast<double>(static_cast<int64_t>(st) >> 11) * (1.0 / 4503599627370496.0);
+    };
 
     if (irBank <= 3 || irBank == 7)
     {
-        // Reverb & Spatial IRs (Room, Hall, Plate, Spring, Reverse Swell)
-        nbundle::dsp::Biquad64 lpL, lpR, hpL, hpR;
+        // Reverb & Spatial IRs (Room, Hall, Plate = True Stereo 4-ch; Spring & Reverse = Stereo 2-ch)
+        nbundle::dsp::Biquad64 lpL, lpR, hpL, hpR, lpLR, lpRL, hpLR, hpRL;
         double lpFreq = 9000.0;
         double hpFreq = 90.0;
         double decayRate = 4.2;
@@ -623,8 +737,12 @@ juce::AudioBuffer<float> Processor::generateBuiltInIr(int irBank, double sampleR
         lpR.setLowpass(fs, lpFreq, 0.707);
         hpL.setHighpass(fs, hpFreq, 0.707);
         hpR.setHighpass(fs, hpFreq, 0.707);
+        lpLR.setLowpass(fs, lpFreq * 0.88, 0.707);
+        lpRL.setLowpass(fs, lpFreq * 0.88, 0.707);
+        hpLR.setHighpass(fs, hpFreq * 1.10, 0.707);
+        hpRL.setHighpass(fs, hpFreq * 1.10, 0.707);
 
-        // Early reflections for Room & Hall
+        // Directional True Stereo Early Reflections for Room & Hall (ipsilateral arrives earlier than contralateral!)
         if (irBank == 0 || irBank == 1)
         {
             const int numEarly = (irBank == 0) ? 14 : 22;
@@ -633,10 +751,19 @@ juce::AudioBuffer<float> Processor::generateBuiltInIr(int irBank, double sampleR
             {
                 const double tMs = 3.5 + (maxEarlyMs - 3.5) * (static_cast<double>(e) / numEarly);
                 const int idxL = std::clamp(static_cast<int>(tMs * 0.001 * fs), 1, n - 1);
-                const int idxR = std::clamp(idxL + static_cast<int>((uni(rngR) * 3.0) * 0.001 * fs), 1, n - 1);
+                const int idxR = std::clamp(idxL + static_cast<int>((nextUni(sR) * 3.0) * 0.001 * fs), 1, n - 1);
                 const float amp = static_cast<float>(0.55 * std::exp(-tMs * 0.025) * (e % 2 == 0 ? 1.0 : -0.85));
                 L[idxL] += amp;
                 R[idxR] += amp * 0.94f;
+                if (makeTrueStereo)
+                {
+                    // Contralateral wall reflection arrives 4..11 ms later with natural air absorption
+                    const int crossLag = static_cast<int>((4.0 + 7.0 * (static_cast<double>(e) / numEarly)) * 0.001 * fs);
+                    const int idxLR = std::clamp(idxL + crossLag, 1, n - 1);
+                    const int idxRL = std::clamp(idxR + crossLag, 1, n - 1);
+                    LR[idxLR] += amp * 0.52f;
+                    RL[idxRL] -= amp * 0.50f;
+                }
             }
         }
 
@@ -649,7 +776,7 @@ juce::AudioBuffer<float> Processor::generateBuiltInIr(int irBank, double sampleR
 
         for (int i = 0; i < n; ++i)
         {
-            if ((i & 8191) == 0 && workerThread.threadShouldExit())
+            if ((i & 8191) == 0 && (workerThread.threadShouldExit() || irDirty.load(std::memory_order_relaxed)))
                 return ir;
             const double t = static_cast<double>(i) / fs;
             const double normT = static_cast<double>(i) / static_cast<double>(n - 1);
@@ -670,8 +797,8 @@ juce::AudioBuffer<float> Processor::generateBuiltInIr(int irBank, double sampleR
                 env = attack * std::exp(-decayRate * t);
             }
 
-            double nL = uni(rngL);
-            double nR = uni(rngR);
+            double nL = nextUni(sL);
+            double nR = nextUni(sR);
 
             if (irBank == 3)
             {
@@ -683,12 +810,23 @@ juce::AudioBuffer<float> Processor::generateBuiltInIr(int irBank, double sampleR
             double fL = hpL.process(lpL.process(nL));
             double fR = hpR.process(lpR.process(nR));
 
-            const double cross = (irBank == 0) ? 0.25 : (irBank == 2 ? 0.18 : 0.08);
-            const double outL = fL + cross * fR;
-            const double outR = fR + cross * fL;
-
-            L[i] += static_cast<float>(outL * env);
-            R[i] += static_cast<float>(outR * env);
+            if (makeTrueStereo)
+            {
+                const double nLR = hpLR.process(lpLR.process(nextUni(sX)));
+                const double nRL = hpRL.process(lpRL.process(nextUni(sX)));
+                // Smooth bloom of contralateral late diffuse tail (natural True Stereo spatial bloom)
+                const double crossEnv = env * std::min(1.0, t / 0.035) * (irBank == 2 ? 0.68 : 0.62);
+                L[i]  += static_cast<float>(fL * env);
+                R[i]  += static_cast<float>(fR * env);
+                LR[i] += static_cast<float>(nLR * crossEnv);
+                RL[i] += static_cast<float>(nRL * crossEnv);
+            }
+            else
+            {
+                const double cross = 0.08;
+                L[i] += static_cast<float>((fL + cross * fR) * env);
+                R[i] += static_cast<float>((fR + cross * fL) * env);
+            }
         }
     }
     else
@@ -733,7 +871,7 @@ juce::AudioBuffer<float> Processor::generateBuiltInIr(int irBank, double sampleR
             if (i == refl1) excite += 0.14;
             if (i == refl2) excite -= 0.08;
             if (i > 2 && i < n / 2)
-                excite += 0.012 * uni(rngL) * std::exp(-static_cast<double>(i) / (0.008 * fs));
+                excite += 0.012 * nextUni(sL) * std::exp(-static_cast<double>(i) / (0.008 * fs));
 
             double y = lp2.process(lp1.process(midBite.process(notch.process(bodyPeak.process(hp.process(excite))))));
             const double fadeOut = (i > n - 32) ? static_cast<double>(n - 1 - i) / 32.0 : 1.0;
@@ -747,7 +885,7 @@ juce::AudioBuffer<float> Processor::generateBuiltInIr(int irBank, double sampleR
 
     // Normalize peak to 0.85 so waveform visualization & convolution are clean
     float maxPeak = 0.0f;
-    for (int ch = 0; ch < 2; ++ch)
+    for (int ch = 0; ch < ir.getNumChannels(); ++ch)
         for (int i = 0; i < n; ++i)
             maxPeak = std::max(maxPeak, std::abs(ir.getSample(ch, i)));
 
@@ -759,8 +897,9 @@ juce::AudioBuffer<float> Processor::generateBuiltInIr(int irBank, double sampleR
 
 void Processor::rebuildAndLoadIr(int irBank, int irBankB, float irBlendPct, bool irAutoNorm,
                                  float startPct, float trimPct, float attackMs,
-                                 float stretchFactor, float decayPct, bool reverseIr,
-                                 double targetSr)
+                                 float stretchFactor, float decayPct, float decayLowPct, float decayHighPct,
+                                 float erSplitValMs, float erGainValDb, float lateGainValDb,
+                                 bool reverseIr, double targetSr)
 {
     if (workerThread.threadShouldExit())
         return;
@@ -922,6 +1061,60 @@ void Processor::rebuildAndLoadIr(int irBank, int irBankB, float irBlendPct, bool
         }
     }
 
+    // 3-Band Frequency-Dependent IR Decay Shaping (Altiverb / Seventh Heaven style, zero real-time CPU overhead!)
+    const float dLowFrac  = std::clamp(decayLowPct  * 0.01f, 0.10f, 2.0f);
+    const float dHighFrac = std::clamp(decayHighPct * 0.01f, 0.10f, 2.0f);
+    if (std::abs(dLowFrac - 1.0f) > 0.01f || std::abs(dHighFrac - 1.0f) > 0.01f)
+    {
+        const double loCoeff = (dLowFrac  < 1.0f) ? -(1.0 - static_cast<double>(dLowFrac))  * 14.0 : (static_cast<double>(dLowFrac)  - 1.0) * 2.2;
+        const double hiCoeff = (dHighFrac < 1.0f) ? -(1.0 - static_cast<double>(dHighFrac)) * 14.0 : (static_cast<double>(dHighFrac) - 1.0) * 2.2;
+        const double invLen  = 1.0 / static_cast<double>(std::max(1, trimmedSamples - 1));
+        for (int ch = 0; ch < irChannels; ++ch)
+        {
+            if (workerThread.threadShouldExit() || irDirty.load(std::memory_order_relaxed))
+                return;
+            nbundle::dsp::LinkwitzRiley3Band irSplit;
+            irSplit.setCrossovers(irSr, 280.0, 3200.0);
+            float* ptr = shaped.getWritePointer(ch);
+            for (int i = 0; i < trimmedSamples; ++i)
+            {
+                double lo = 0.0, mid = 0.0, hi = 0.0;
+                irSplit.process(static_cast<double>(ptr[i]), lo, mid, hi);
+                const double norm = static_cast<double>(i) * invLen;
+                const double gLo = std::clamp(std::exp(loCoeff * norm), 0.0, 4.0);
+                const double gHi = std::clamp(std::exp(hiCoeff * norm), 0.0, 4.0);
+                ptr[i] = static_cast<float>(lo * gLo + mid + hi * gHi);
+            }
+        }
+    }
+
+    // Independent Early Reflections vs Late Tail Split & Gain Shaping (raised-cosine 10 ms crossover)
+    const float erDb   = (std::abs(erGainValDb) > 0.05f) ? erGainValDb : erGainDb.load(std::memory_order_relaxed);
+    const float lateDb = (std::abs(lateGainValDb) > 0.05f) ? lateGainValDb : lateGainDb.load(std::memory_order_relaxed);
+    const float effSplitMs = (erSplitValMs >= 15.0f) ? erSplitValMs : erSplitMs.load(std::memory_order_relaxed);
+    if (std::abs(erDb) > 0.05f || std::abs(lateDb) > 0.05f)
+    {
+        const float gEr   = static_cast<float>(nbundle::dsp::dbToLin(static_cast<double>(erDb)));
+        const float gLate = static_cast<float>(nbundle::dsp::dbToLin(static_cast<double>(lateDb)));
+        const int splitCenter = std::clamp(static_cast<int>(std::lround(effSplitMs * 0.001 * irSr)),
+                                           16, std::max(16, trimmedSamples - 16));
+        const int halfXfade = std::max(8, static_cast<int>(std::lround(0.005 * irSr)));
+        for (int i = 0; i < trimmedSamples; ++i)
+        {
+            float g = gEr;
+            if (i >= splitCenter + halfXfade)
+                g = gLate;
+            else if (i > splitCenter - halfXfade)
+            {
+                const float t = static_cast<float>(i - (splitCenter - halfXfade)) / static_cast<float>(2 * halfXfade);
+                const float w = 0.5f - 0.5f * std::cos(static_cast<float>(nbundle::dsp::kPi) * t);
+                g = gEr + w * (gLate - gEr);
+            }
+            for (int ch = 0; ch < irChannels; ++ch)
+                shaped.setSample(ch, i, shaped.getSample(ch, i) * g);
+        }
+    }
+
     // Short fade-out at the end to avoid truncation click
     const int fadeLen = std::min(64, trimmedSamples / 4);
     for (int i = 0; i < fadeLen; ++i)
@@ -994,7 +1187,7 @@ void Processor::rebuildAndLoadIr(int irBank, int irBankB, float irBlendPct, bool
             irWaveform[p].store(wf[p], std::memory_order_relaxed);
     }
 
-    if (workerThread.threadShouldExit())
+    if (workerThread.threadShouldExit() || irDirty.load(std::memory_order_relaxed))
         return;
 
     activeIrLengthMs.store(static_cast<float>(trimmedSamples * 1000.0 / irSr), std::memory_order_relaxed);
@@ -1135,6 +1328,11 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
     const float irAttack     = cachedParams.irAttack.load();
     const float irStretch    = cachedParams.irStretch.load();
     const float decay        = cachedParams.decay.load();
+    const float decayLow     = cachedParams.decayLow.load();
+    const float decayHigh    = cachedParams.decayHigh.load();
+    const float erSplitP     = cachedParams.erSplitMs.load();
+    const float erGainP      = cachedParams.erGainDb.load();
+    const float lateGainP    = cachedParams.lateGainDb.load();
     const bool  reverseIr    = cachedParams.reverse.loadBool();
     const float hpfHz        = cachedParams.hpf.load();
     const float eqLowDb      = cachedParams.eqLowGain.load();
@@ -1178,6 +1376,11 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                           || std::abs(irAttack - lastIrAttack) > 0.25f
                           || std::abs(irStretch - lastIrStretch) > 0.005f
                           || std::abs(decay - lastDecay) > 0.25f
+                          || std::abs(decayLow - lastDecayLow) > 0.25f
+                          || std::abs(decayHigh - lastDecayHigh) > 0.25f
+                          || std::abs(erSplitP - lastErSplitMs) > 0.25f
+                          || std::abs(erGainP - lastErGainDb) > 0.05f
+                          || std::abs(lateGainP - lastLateGainDb) > 0.05f
                           || (reverseIr != lastReverse)
                           || (curCustomActive != lastCustomActive)
                           || (curCustomActive && curCustomSerial != lastCustomSerial)
@@ -1195,6 +1398,11 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         lastIrAttack = irAttack;
         lastIrStretch = irStretch;
         lastDecay = decay;
+        lastDecayLow = decayLow;
+        lastDecayHigh = decayHigh;
+        lastErSplitMs = erSplitP;
+        lastErGainDb = erGainP;
+        lastLateGainDb = lateGainP;
         lastReverse = reverseIr;
         lastCustomActive = curCustomActive;
         lastCustomBActive = curCustomBActive;
@@ -1210,6 +1418,11 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         reqIrAttack.store(irAttack, std::memory_order_relaxed);
         reqIrStretch.store(irStretch, std::memory_order_relaxed);
         reqDecay.store(decay, std::memory_order_relaxed);
+        reqDecayLow.store(decayLow, std::memory_order_relaxed);
+        reqDecayHigh.store(decayHigh, std::memory_order_relaxed);
+        reqErSplitMs.store(erSplitP, std::memory_order_relaxed);
+        reqErGainDb.store(erGainP, std::memory_order_relaxed);
+        reqLateGainDb.store(lateGainP, std::memory_order_relaxed);
         reqReverse.store(reverseIr, std::memory_order_relaxed);
         reqSampleRate.store(sr, std::memory_order_relaxed);
 

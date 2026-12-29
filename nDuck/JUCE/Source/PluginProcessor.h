@@ -51,6 +51,19 @@ public:
     const NDuck::DuckCurve& getCurve() const noexcept { return curve; }
     void setCurve(const NDuck::DuckCurve& newCurve, bool markDirty, bool notify);
 
+    const NDuck::DuckCurve& getBandCurve(int bandIndex) const noexcept
+    {
+        return bandCurves[static_cast<size_t>(juce::jlimit(0, NDuck::DuckEngine::kNumBands - 1, bandIndex))];
+    }
+    void setBandCurve(int bandIndex, const NDuck::DuckCurve& newCurve, bool markDirty = true);
+
+    const NDuck::DuckCurve& getBankCurve(int bankIndex) const noexcept
+    {
+        return bankCurves[static_cast<size_t>(juce::jlimit(0, NDuck::DuckEngine::kNumBanks - 1, bankIndex))];
+    }
+    void setBankCurve(int bankIndex, const NDuck::DuckCurve& newCurve, bool markDirty = true);
+    int getActiveBank() const noexcept { return engine.getActiveBank(); }
+
 
     juce::String getCurrentPresetName() const;
     bool isCurrentPresetDirty() const noexcept { return presetDirty.load(); }
@@ -144,10 +157,16 @@ private:
 
     NDuck::DuckEngine engine;
     NDuck::DuckCurve curve;
+    std::array<NDuck::DuckCurve, NDuck::DuckEngine::kNumBands> bandCurves {};
+    std::array<NDuck::DuckCurve, NDuck::DuckEngine::kNumBanks> bankCurves {};
     juce::AudioBuffer<float> scCopyBuf;
 
     juce::SpinLock lutLock;
     NDuck::DuckCurve::Lut pendingLut {};
+    std::array<NDuck::DuckCurve::Lut, NDuck::DuckEngine::kNumBands> pendingBandLuts {};
+    std::array<bool, NDuck::DuckEngine::kNumBands> pendingBandDirty {};
+    std::array<NDuck::DuckCurve::Lut, NDuck::DuckEngine::kNumBanks> pendingBankLuts {};
+    std::array<bool, NDuck::DuckEngine::kNumBanks> pendingBankDirty {};
     std::atomic<bool> lutDirty { true };
 
     double lastBpm { NDuck::DuckEngine::kFallbackBpm };

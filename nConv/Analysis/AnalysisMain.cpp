@@ -812,6 +812,109 @@ int main(int argc, char* argv[])
         allPass = allPass && ok;
     }
 
+    // Gate 16: Built-In True Stereo Spaces + 3-Band Frequency-Dependent IR Decay + Paired *_L/*_R True Stereo Auto-Load + APVTS ER/Late
+    std::cout << "[Gate 16] Testing True Stereo Spaces, 3-Band IR Decay, Paired *_L/*_R Load & ER/Late APVTS...\n";
+    {
+        // 16a: Built-in Concert Hall is True Stereo 4-ch
+        NConvAudioProcessor procHall;
+        procHall.prepareToPlay(48000.0, 512);
+        auto& stH = procHall.getState();
+        setParam(stH, NConv::params::kIrBank, 1.0f); // Concert Hall
+        settleConvolution(procHall);
+        const bool hallTs = procHall.getDsp().isTrueStereoActive();
+
+        // 16b: 3-Band Frequency-Dependent IR Decay (Low Decay=15% cuts 100 Hz tail while preserving 6 kHz tail)
+        auto measureBandTailRms = [](double toneHz, float decayLow, float decayHigh) -> double
+        {
+            NConvAudioProcessor proc;
+            proc.prepareToPlay(48000.0, 512);
+            auto& st = proc.getState();
+            setParam(st, NConv::params::kPower, 1.0f);
+            setParam(st, NConv::params::kIrBank, 1.0f); // Concert Hall (2.4s)
+            setParam(st, NConv::params::kPreDelay, 0.0f);
+            setParam(st, NConv::params::kKillDry, 1.0f);
+            setParam(st, NConv::params::kHpf, 20.0f);
+            setParam(st, NConv::params::kLpf, 20000.0f);
+            setParam(st, NConv::params::kDecayLow, decayLow);
+            setParam(st, NConv::params::kDecayHigh, decayHigh);
+            settleConvolution(proc);
+
+            juce::AudioBuffer<float> buf(2, 512);
+            juce::MidiBuffer midi;
+            std::vector<float> lateOut;
+            lateOut.reserve(24 * 512);
+            double ph = 0.0;
+            for (int b = 0; b < 40; ++b)
+            {
+                buf.clear();
+                if (b < 2)
+                {
+                    for (int i = 0; i < 512; ++i)
+                    {
+                        const float s = 0.6f * static_cast<float>(std::sin(2.0 * juce::MathConstants<double>::pi * toneHz * (ph++) / 48000.0));
+                        buf.setSample(0, i, s);
+                        buf.setSample(1, i, s);
+                    }
+                }
+                proc.processBlock(buf, midi);
+                if (b >= 16)
+                {
+                    for (int i = 0; i < 512; ++i)
+                        lateOut.push_back(buf.getSample(0, i));
+                }
+            }
+            return bufferRms(lateOut);
+        };
+
+        const double loBase = measureBandTailRms(110.0, 100.0f, 100.0f);
+        const double loCut  = measureBandTailRms(110.0,  15.0f, 100.0f);
+        const double hiBase = measureBandTailRms(6000.0, 100.0f, 100.0f);
+        const double hiCut  = measureBandTailRms(6000.0, 100.0f,  15.0f);
+        const double hiWhenLoCut = measureBandTailRms(6000.0, 15.0f, 100.0f);
+        const bool decay3bOk = (loCut < loBase * 0.50) && (hiCut < hiBase * 0.55) && (hiWhenLoCut > hiBase * 0.70);
+
+        // 16c: Paired *_L.wav + *_R.wav auto True Stereo load
+        auto tmpDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                          .getChildFile("nconv_ts_pair_" + juce::String(juce::Time::currentTimeMillis()));
+        tmpDir.createDirectory();
+        auto writeStereoIr = [](const juce::File& f, float c0, float c1) -> bool
+        {
+            juce::WavAudioFormat wav;
+            std::unique_ptr<juce::OutputStream> stream(f.createOutputStream());
+            if (!stream) return false;
+            auto writer = wav.createWriterFor(stream, juce::AudioFormatWriterOptions().withSampleRate(48000.0).withNumChannels(2).withBitsPerSample(24));
+            if (!writer) return false;
+            juce::AudioBuffer<float> buf(2, 1024);
+            buf.clear();
+            buf.setSample(0, 16, c0);
+            buf.setSample(1, 32, c1);
+            return writer->writeFromAudioSampleBuffer(buf, 0, 1024);
+        };
+        const auto fL = tmpDir.getChildFile("BricastiHall_L.wav");
+        const auto fR = tmpDir.getChildFile("BricastiHall_R.wav");
+        bool pairOk = false;
+        if (writeStereoIr(fL, 0.8f, 0.5f) && writeStereoIr(fR, 0.4f, 0.8f))
+        {
+            NConvAudioProcessor procPair;
+            procPair.prepareToPlay(48000.0, 512);
+            juce::String err;
+            const bool loaded = procPair.loadCustomIr(fL, err, false);
+            settleConvolution(procPair);
+            pairOk = loaded && procPair.getDsp().isTrueStereoActive()
+                  && procPair.getDsp().getCustomIrName(false).contains("[TS]");
+        }
+        tmpDir.deleteRecursively();
+
+        const bool ok = hallTs && decay3bOk && pairOk;
+        std::cout << "  HallTS=" << (hallTs ? "YES" : "NO")
+                  << ", 3BandDecay(loRatio=" << (loCut / std::max(1e-9, loBase))
+                  << ", hiRatio=" << (hiCut / std::max(1e-9, hiBase))
+                  << ", hiRetain=" << (hiWhenLoCut / std::max(1e-9, hiBase)) << ")"
+                  << ", PairedTS=" << (pairOk ? "YES" : "NO")
+                  << (ok ? " [PASS]" : " [FAIL]") << "\n";
+        allPass = allPass && ok;
+    }
+
     std::cout << "=== Overall: " << (allPass ? "ALL GATES PASSED" : "FAILED") << " ===\n";
     return allPass ? 0 : 1;
 }

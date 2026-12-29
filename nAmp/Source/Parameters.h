@@ -12,12 +12,22 @@ inline constexpr const char* kOutput       = "output";
 inline constexpr const char* kOversampling = "oversampling";
 inline constexpr const char* kCabOn        = "cabOn";
 
-// Pre-FX: Noise Gate + Overdrive Pedal
+// Pre-FX: Noise Gate + Compressor + Overdrive Pedal
 inline constexpr const char* kGateThresh   = "gateThresh";
+inline constexpr const char* kCompOn       = "compOn";
+inline constexpr const char* kCompAmt      = "compAmt";
 inline constexpr const char* kOdOn         = "odOn";
 inline constexpr const char* kOdDrive      = "odDrive";
 inline constexpr const char* kOdTone       = "odTone";
 inline constexpr const char* kOdLevel      = "odLevel";
+
+// Post-FX Pedalboard: Stereo Chorus & Stereo Tape Delay
+inline constexpr const char* kChorusOn     = "chorusOn";
+inline constexpr const char* kChorusMix    = "chorusMix";
+inline constexpr const char* kDelayOn      = "delayOn";
+inline constexpr const char* kDelayMs      = "delayMs";
+inline constexpr const char* kDelayFb      = "delayFb";
+inline constexpr const char* kDelayMix     = "delayMix";
 
 // Amp Head (5 Tube Topologies)
 inline constexpr const char* kAmpModel     = "ampModel";
@@ -129,7 +139,9 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
 
     // Pre-FX
     addFloat(kGateThresh, "Gate Thresh", -80.0f, -20.0f, 0.5f, 1.0f, -68.0f);
-    addBool(kOdOn, "Overdrive", false);
+    addBool (kCompOn,     "Compressor",  false);
+    addFloat(kCompAmt,    "Comp Sustain", 0.0f, 100.0f, 0.5f, 1.0f, 45.0f);
+    addBool (kOdOn, "Overdrive", false);
     addFloat(kOdDrive, "OD Drive", 0.0f, 100.0f, 0.5f, 1.0f, 45.0f);
     addFloat(kOdTone,  "OD Tone",  0.0f, 100.0f, 0.5f, 1.0f, 55.0f);
     addFloat(kOdLevel, "OD Level", 0.0f, 100.0f, 0.5f, 1.0f, 65.0f);
@@ -166,6 +178,14 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
     addFloat(kCabAir,   "Mic Air",   0.0f,    100.0f,   0.5f,  1.0f,  30.0f);
     addBool(kCabBPhase, "Cab B Phase", false);
     addFloat(kRoomMix,  "Room Mix",  0.0f,    100.0f,   0.5f,  1.0f,  18.0f);
+
+    // Post-FX Pedalboard (off by default, 0 CPU when off)
+    addBool (kChorusOn,  "Chorus On",   false);
+    addFloat(kChorusMix, "Chorus Mix",   0.0f, 100.0f, 0.5f, 1.0f,  35.0f);
+    addBool (kDelayOn,   "Delay On",    false);
+    addFloat(kDelayMs,   "Delay Time",  40.0f, 900.0f, 1.0f, 0.6f, 340.0f);
+    addFloat(kDelayFb,   "Delay Fb",     0.0f,  85.0f, 0.5f, 1.0f,  38.0f);
+    addFloat(kDelayMix,  "Delay Mix",    0.0f, 100.0f, 0.5f, 1.0f,  28.0f);
 
     return { layout.begin(), layout.end() };
 }

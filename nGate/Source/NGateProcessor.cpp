@@ -692,8 +692,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         procL = procL + smoothedScListen * (alignedScL - procL);
         procR = procR + smoothedScListen * (alignedScR - procR);
 
-        const double outL = dryL * (1.0 - bypassBlend) + procL * bypassBlend;
-        const double outR = dryR * (1.0 - bypassBlend) + procR * bypassBlend;
+        const double outL = dryRefL * (1.0 - bypassBlend) + procL * bypassBlend;
+        const double outR = dryRefR * (1.0 - bypassBlend) + procR * bypassBlend;
 
         ch0[i] = static_cast<float>(outL);
         if (ch1 != nullptr)

@@ -164,7 +164,8 @@ public:
                  juce::MidiBuffer& midi,
                  juce::AudioPlayHead* playHead,
                  PluginHostChain& chain,
-                 juce::AudioProcessorValueTreeState& apvts);
+                 juce::AudioProcessorValueTreeState& apvts,
+                 const juce::AudioBuffer<float>* sidechainBuffer = nullptr);
 
     void triggerCalibration() noexcept;
     void resetMeasurement();
@@ -272,7 +273,8 @@ private:
                       juce::MidiBuffer& midi,
                       juce::AudioPlayHead* playHead,
                       PluginHostChain& chain,
-                      juce::AudioProcessorValueTreeState& apvts);
+                      juce::AudioProcessorValueTreeState& apvts,
+                      const juce::AudioBuffer<float>* sidechainBuffer = nullptr);
     void processCalibrationBlock(juce::AudioBuffer<float>& buffer,
                                  PluginHostChain& chain,
                                  juce::AudioPlayHead* playHead);

@@ -46,6 +46,13 @@ public:
     void copyHistory(std::array<float, kHistorySize>& tailDbOut,
                      std::array<float, kHistorySize>& duckDbOut) const noexcept;
 
+    // Selectable Shimmer Interval (-12..+12 st, default +12 st), Dual-Octave Shimmer & Swell Bloom (0..800 ms)
+    void setShimmerPitchSemis(float semis) noexcept { shimmerPitchSemis.store(std::clamp(semis, -12.0f, 12.0f), std::memory_order_relaxed); }
+    float getShimmerPitchSemis() const noexcept { return shimmerPitchSemis.load(std::memory_order_relaxed); }
+    void setDualOctaveShimmer(bool enable) noexcept { dualOctaveShimmer.store(enable, std::memory_order_relaxed); }
+    void setBloomMs(float ms) noexcept { bloomMs.store(std::clamp(ms, 0.0f, 800.0f), std::memory_order_relaxed); }
+    float getBloomMs() const noexcept { return bloomMs.load(std::memory_order_relaxed); }
+
     // Analytical magnitude response (dB) of the Tail EQ (HPF + LPF + Low/High Shelf) + Damping contour for the OLED display
     static float computeTailResponseDb(float freqHz,
                                        float hpfHz,
@@ -167,9 +174,16 @@ private:
     float modeFadeGain   { 1.0f };
     bool  modeFadingOut  { false };
 
-    // Shimmer (+12 st) / Blackhole (detuned drift) pitch shifters (stereo)
+    // Shimmer (+12 st or custom interval / dual-octave) / Blackhole (detuned drift) pitch shifters
     ShimmerShifter shimmerL;
     ShimmerShifter shimmerR;
+    ShimmerShifter shimmerSubL;
+    ShimmerShifter shimmerSubR;
+    std::atomic<float> shimmerPitchSemis { 12.0f };
+    std::atomic<bool>  dualOctaveShimmer { false };
+    std::atomic<float> bloomMs { 0.0f };
+    float bloomEnv { 1.0f };
+    float bloomTriggerEnv { 0.0f };
 
     // Spring dispersive allpass chain (stereo x 12 stages) + resonant tank peak
     std::array<std::array<FirstOrderAllpass, kSpringDispStages>, 2> springDisp;

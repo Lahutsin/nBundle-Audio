@@ -65,6 +65,9 @@ inline void applyPreset(juce::AudioProcessorValueTreeState& state, int index)
     nbundle::dsp::setParamPlain(state, kDeHumHarmonics,   static_cast<float>(pr.deHumHarmonics));
     nbundle::dsp::setParamPlain(state, kDeClickAmount,    pr.deClickAmount);
     nbundle::dsp::setParamPlain(state, kDeClickSens,      pr.deClickSens);
+    nbundle::dsp::setParamPlain(state, kDeClipAmount,     0.0f);
+    nbundle::dsp::setParamPlain(state, kDeClipThresh,     -0.3f);
+    nbundle::dsp::setParamPlain(state, kDePlosiveAmount,  0.0f);
     nbundle::dsp::setParamPlain(state, kDenoiseMode,      static_cast<float>(pr.denoiseMode));
     nbundle::dsp::setParamPlain(state, kLearnNoise,       0.0f);
     nbundle::dsp::setParamPlain(state, kDenoiseReduction, pr.denoiseReduction);

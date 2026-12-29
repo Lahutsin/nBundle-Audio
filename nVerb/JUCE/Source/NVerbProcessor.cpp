@@ -325,6 +325,8 @@ void Processor::prepare(const juce::dsp::ProcessSpec& spec)
 
     shimmerL.prepare(sampleRate, 0.0f);
     shimmerR.prepare(sampleRate, 0.25f);
+    shimmerSubL.prepare(sampleRate, 0.125f);
+    shimmerSubR.prepare(sampleRate, 0.375f);
 
     // Resonant spring tank coil shimmer peaks (slightly offset L/R for organic stereo spring spread)
     springTankEq[0].setPeak(sampleRate, 2150.0, 2.2, 4.0);
@@ -361,6 +363,10 @@ void Processor::reset()
     cachedDecayHigh.fill(0.8f);
     shimmerL.clear();
     shimmerR.clear();
+    shimmerSubL.clear();
+    shimmerSubR.clear();
+    bloomEnv = 1.0f;
+    bloomTriggerEnv = 0.0f;
     for (auto& ch : springDisp)
         for (auto& ap : ch)
             ap.clear();
@@ -863,15 +869,25 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         float wetL = 0.25f * (fdnRead[0] + fdnRead[2] - fdnRead[4] - fdnRead[6]);
         float wetR = 0.25f * (fdnRead[1] - fdnRead[3] + fdnRead[5] - fdnRead[7]);
 
-        // 5. Shimmer Octave-Up (+12 st) / Blackhole Detuned Pitch-Drift Feedback Path
+        // 5. Shimmer (selectable -12..+12 st or Dual-Octave) / Blackhole Detuned Pitch-Drift Feedback Path
         float shimL = 0.0f;
         float shimR = 0.0f;
         if (shimmerMix > 0.001f)
         {
+            const float shimSt = shimmerPitchSemis.load(std::memory_order_relaxed);
+            const float shimRatio = std::pow(2.0f, shimSt / 12.0f);
+            const bool dualOct = dualOctaveShimmer.load(std::memory_order_relaxed);
             const float shimInL = wetL * (1.0f - 0.85f * smoothFreeze);
             const float shimInR = wetR * (1.0f - 0.85f * smoothFreeze);
-            shimL = shimmerL.processSample(shimInL, shimmerLpAlpha, 2.0f) * shimmerMix * (1.0f - smoothFreeze);
-            shimR = shimmerR.processSample(shimInR, shimmerLpAlpha, 2.0f) * shimmerMix * (1.0f - smoothFreeze);
+            shimL = shimmerL.processSample(shimInL, shimmerLpAlpha, shimRatio) * shimmerMix * (1.0f - smoothFreeze);
+            shimR = shimmerR.processSample(shimInR, shimmerLpAlpha, shimRatio) * shimmerMix * (1.0f - smoothFreeze);
+            if (dualOct)
+            {
+                const float subL = shimmerSubL.processSample(shimInL, shimmerLpAlpha, 0.5f) * (shimmerMix * 0.55f) * (1.0f - smoothFreeze);
+                const float subR = shimmerSubR.processSample(shimInR, shimmerLpAlpha, 0.5f) * (shimmerMix * 0.55f) * (1.0f - smoothFreeze);
+                shimL = 0.72f * shimL + subL;
+                shimR = 0.72f * shimR + subR;
+            }
         }
         else if (blackholeMix > 0.001f)
         {
@@ -897,6 +913,24 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         // Blend Early Reflections into the wet reverb bus before Tail EQ
         wetL += erL;
         wetR += erR;
+
+        // Optional Swell / Bloom envelope (smooth transient-triggered wet attack swell)
+        const float activeBloomMs = bloomMs.load(std::memory_order_relaxed);
+        if (activeBloomMs > 1.0f && smoothFreeze < 0.5f)
+        {
+            const float dryPk = std::max(std::abs(dryL), std::abs(dryR));
+            if (dryPk > bloomTriggerEnv * 2.5f + 0.02f)
+                bloomEnv = std::min(bloomEnv, 0.08f);
+            bloomTriggerEnv = std::max(dryPk, bloomTriggerEnv * 0.9992f);
+            const float bloomStep = 1.0f - std::exp(-1.0f / (activeBloomMs * 0.001f * sr));
+            bloomEnv += bloomStep * (1.0f - bloomEnv);
+            wetL *= bloomEnv;
+            wetR *= bloomEnv;
+        }
+        else
+        {
+            bloomEnv = 1.0f;
+        }
 
         // Mode-specific wet bus shaping (NONLIN gate & SPRING resonant tank shimmer)
         if (isNonlin)

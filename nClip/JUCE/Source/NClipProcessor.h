@@ -150,6 +150,13 @@ private:
     std::array<AdaaClipper, 2> mbSumClip;
 
     std::array<nbundle::dsp::LinkwitzRiley3Band, 2> crossover;
+    // Allpass phase matchers for Multiband Mix/Delta (matches LR4 3-band crossover phase with 0 dB ripple)
+    std::array<nbundle::dsp::TptSvf64, 2> dryMbApLow;
+    std::array<nbundle::dsp::TptSvf64, 2> dryMbApHigh;
+    std::array<nbundle::dsp::TptSvf64, 2> preMbApLow;
+    std::array<nbundle::dsp::TptSvf64, 2> preMbApHigh;
+    double lastBaseLowXover { -1.0 };
+    double lastBaseHighXover { -1.0 };
     double lastOsSr { 0.0 };
     double lastLowXover { -1.0 };
     double lastHighXover { -1.0 };

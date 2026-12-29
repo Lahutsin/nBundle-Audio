@@ -762,11 +762,17 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
             wetL *= appliedAutoGain;
             wetR *= appliedAutoGain;
 
-            // Mix & Delta (latency-aligned dry buffer)
-            const double mixedL = dryL + mix * (wetL - dryL);
-            const double mixedR = dryR + mix * (wetR - dryR);
-            const double diffL = wetL - dryL;
-            const double diffR = wetR - dryR;
+            // Phase-matched dry reference (dIn[0]+dIn[1]+dIn[2] carries exact LR4 allpass phase in 3-Band mode)
+            const double mbDryL = dInL[0] + dInL[1] + dInL[2];
+            const double mbDryR = dInR[0] + dInR[1] + dInR[2];
+            const double phaseDryL = dryL + mbBlend * (mbDryL - dryL);
+            const double phaseDryR = dryR + mbBlend * (mbDryR - dryR);
+
+            // Mix & Delta (latency- and phase-aligned dry reference)
+            const double mixedL = phaseDryL + mix * (wetL - phaseDryL);
+            const double mixedR = phaseDryR + mix * (wetR - phaseDryR);
+            const double diffL = wetL - phaseDryL;
+            const double diffR = wetR - phaseDryR;
 
             double stageL = (mixedL + deltaBlend * (diffL - mixedL)) * outTrim;
             double stageR = (mixedR + deltaBlend * (diffR - mixedR)) * outTrim;

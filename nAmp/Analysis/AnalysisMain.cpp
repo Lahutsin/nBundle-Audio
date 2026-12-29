@@ -200,7 +200,7 @@ int main(int argc, char** argv)
     juce::ScopedJuceInitialiser_GUI guiInit;
 
     int passed = 0;
-    constexpr int totalGates = 10;
+    constexpr int totalGates = 12;
 
     auto report = [&](int idx, const char* name, bool ok, const std::string& detail)
     {
@@ -209,7 +209,7 @@ int main(int argc, char** argv)
                   << " | " << detail << "\n";
     };
 
-    std::cout << "=== nAmp Offline DSP Verification Suite (10 Gates) ===\n";
+    std::cout << "=== nAmp Offline DSP Verification Suite (11 Gates) ===\n";
 
     //--------------------------------------------------------------------------
     // Gate 1: Power Bypass Unity Passthrough (< 0.02 dB error, exact PDC)
@@ -762,6 +762,201 @@ int main(int argc, char** argv)
            << ", NaN/Inf=" << (nanFinite ? "SAFE" : "FAIL")
            << ", 4x OS Full-Rig CPU=" << cpuPct << "% (< 6.0%)";
         report(10, "State Round-Trip, NaN Guard & CPU", ok, ss.str());
+    }
+
+    //--------------------------------------------------------------------------
+    // Gate 11: 4096-Tap Zero-Latency Hybrid Partitioned FFT IR & Dual-Cab Stereo Spread
+    //--------------------------------------------------------------------------
+    {
+        NAmpAudioProcessor proc;
+        resetNeutralClean(proc);
+        auto& st = proc.getState();
+        setParam(st, NAmp::params::kGain, 1.0f);
+        setParam(st, NAmp::params::kMaster, 4.0f);
+        setParam(st, NAmp::params::kCabOn, 1.0f);
+        setParam(st, NAmp::params::kCabBlend, 0.0f);
+        setParam(st, NAmp::params::kCabAHpf, 40.0f);
+        setParam(st, NAmp::params::kCabALpf, 16000.0f);
+
+        // Load a 3000-tap custom IR with primary pulse at tap 0 and late room reflection at tap 2400 (50 ms > old 1024-tap cap!)
+        juce::AudioBuffer<float> longIr(1, 3000);
+        longIr.clear();
+        longIr.setSample(0, 0, 0.8f);
+        longIr.setSample(0, 2400, 0.5f);
+        const bool loaded = proc.getDsp().loadCustomIrBuffer(longIr, kSr, "LongRoom3000", {}, false);
+
+        // Feed impulse after settling crossfade
+        juce::AudioBuffer<float> buf(2, kBlock);
+        juce::MidiBuffer midi;
+        for (int b = 0; b < 6; ++b) { buf.clear(); proc.processBlock(buf, midi); }
+
+        std::vector<float> resp;
+        resp.reserve(kBlock * 10);
+        for (int b = 0; b < 10; ++b)
+        {
+            buf.clear();
+            if (b == 0)
+            {
+                buf.setSample(0, 0, 0.5f);
+                buf.setSample(1, 0, 0.5f);
+            }
+            proc.processBlock(buf, midi);
+            for (int i = 0; i < kBlock; ++i)
+                resp.push_back(buf.getSample(0, i));
+        }
+
+        // Find primary peak and verify late echo appears ~2400 samples later!
+        int peak0 = 0;
+        float peak0Val = 0.0f;
+        for (int i = 0; i < 600; ++i)
+        {
+            if (std::abs(resp[static_cast<size_t>(i)]) > peak0Val)
+            {
+                peak0Val = std::abs(resp[static_cast<size_t>(i)]);
+                peak0 = i;
+            }
+        }
+        float latePeakVal = 0.0f;
+        int latePeakIdx = 0;
+        for (int i = peak0 + 2380; i <= std::min<int>(static_cast<int>(resp.size()) - 1, peak0 + 2420); ++i)
+        {
+            if (std::abs(resp[static_cast<size_t>(i)]) > latePeakVal)
+            {
+                latePeakVal = std::abs(resp[static_cast<size_t>(i)]);
+                latePeakIdx = i;
+            }
+        }
+
+        // Test Dual-Cab Haas micro-delay & stereo spread (L != R on mono input)
+        setParam(st, NAmp::params::kCabBlend, 50.0f);
+        proc.getDsp().setCabBDelayMs(4.0f);
+        proc.getDsp().setCabStereoSpread(80.0f);
+        double stereoDiff = 0.0;
+        for (int b = 0; b < 6; ++b)
+        {
+            for (int i = 0; i < kBlock; ++i)
+            {
+                const float s = 0.25f * std::sin(0.06f * static_cast<float>(b * kBlock + i));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            proc.processBlock(buf, midi);
+            if (b == 5)
+            {
+                for (int i = 0; i < kBlock; ++i)
+                    stereoDiff += std::abs(buf.getSample(0, i) - buf.getSample(1, i));
+            }
+        }
+
+        const bool echoOk = loaded && peak0Val > 1.0e-3f && latePeakVal > peak0Val * 0.35f && std::abs((latePeakIdx - peak0) - 2400) <= 4;
+        const bool stereoOk = (stereoDiff > 1.0);
+        const bool ok = echoOk && stereoOk;
+        std::ostringstream ss;
+        ss << std::fixed << std::setprecision(3)
+           << "LongIR(3000 taps): deltaTap=" << (latePeakIdx - peak0) << " (exp 2400), echoRatio="
+           << (latePeakVal / std::max(1.0e-6f, peak0Val)) << ", stereoDiff=" << stereoDiff;
+        report(11, "4096-Tap Hybrid FFT Cab IR & Stereo Spread", ok, ss.str());
+    }
+
+    //--------------------------------------------------------------------------
+    // Gate 12: Native .nam (LSTM & WaveNet) Inference, Pre/Post Pedalboard & Chromatic Tuner
+    //--------------------------------------------------------------------------
+    {
+        // 12a: Real .nam LSTM JSON capture
+        const juce::String lstmJson = R"({
+            "version": "0.5.2",
+            "architecture": "LSTM",
+            "sample_rate": 48000,
+            "config": { "num_layers": 1, "hidden_size": 2, "input_size": 1 },
+            "weights": [
+                0.8, 0.1, 0.0,  0.5, 0.0, 0.1,
+                0.2, 0.1, 0.0,  0.2, 0.0, 0.1,
+                1.4, 0.2, -0.1, -1.2, 0.1, 0.2,
+                0.9, 0.0, 0.1,  0.9, 0.1, 0.0,
+                0.5, 0.5,  0.5, 0.5,  0.0, 0.0,  0.5, 0.5,
+                0.85, -0.75, 0.0
+            ]
+        })";
+
+        // 12b: Real .nam WaveNet dilated causal Conv1D JSON capture
+        const juce::String wavenetJson = R"({
+            "version": "0.5.2",
+            "architecture": "WaveNet",
+            "sample_rate": 48000,
+            "config": {
+                "head_scale": 1.0,
+                "layers": [{
+                    "input_size": 1, "condition_size": 1, "head_size": 1,
+                    "channels": 2, "kernel_size": 2, "dilations": [1, 2],
+                    "activation": "Tanh", "gated": false, "head_bias": false
+                }]
+            },
+            "weights": [
+                1.0, -0.8,
+                0.5, 0.4, 0.1, -0.2,  -0.3, 0.6, 0.2, 0.3,   0.0, 0.0,   0.4, -0.3,   0.6, 0.1, -0.1, 0.5,   0.0, 0.0,
+                0.4, 0.5, -0.1, 0.2,  0.2, -0.4, 0.3, 0.4,   0.0, 0.0,   0.3, 0.2,    0.5, -0.1, 0.1, 0.6,   0.0, 0.0,
+                0.7, -0.5
+            ]
+        })";
+
+        NAmpAudioProcessor proc;
+        resetNeutralClean(proc);
+        auto& st = proc.getState();
+        setParam(st, NAmp::params::kCabOn, 0.0f);
+        setParam(st, NAmp::params::kGain, 6.0f);
+        setParam(st, NAmp::params::kMaster, 6.0f);
+
+        juce::String errLstm, errWn;
+        const bool lstmLoaded = proc.getDsp().loadNamJsonString("TestLSTM", lstmJson, errLstm);
+        const auto lstmOut = runSine(proc, 110.0, 0.30, 8);
+        double lstmRms = 0.0;
+        for (float v : lstmOut) lstmRms += v * v;
+        lstmRms = std::sqrt(lstmRms / std::max<size_t>(1, lstmOut.size()));
+
+        const bool wnLoaded = proc.getDsp().loadNamJsonString("TestWaveNet", wavenetJson, errWn);
+        const auto wnOut = runSine(proc, 110.0, 0.30, 8);
+        double wnRms = 0.0;
+        for (float v : wnOut) wnRms += v * v;
+        wnRms = std::sqrt(wnRms / std::max<size_t>(1, wnOut.size()));
+
+        // Chromatic tuner on 110.0 Hz A2 DI input
+        const auto tuner = proc.getDsp().getTunerReading();
+        const bool tunerOk = tuner.locked && tuner.midiNote == 45 && std::abs(tuner.centsError) < 3.0f;
+
+        // Pedalboard: Pre-Comp + Post Stereo Chorus + Post Stereo Delay
+        proc.getDsp().clearNamModel();
+        setParam(st, NAmp::params::kCompOn, 1.0f);
+        setParam(st, NAmp::params::kCompAmt, 70.0f);
+        setParam(st, NAmp::params::kChorusOn, 1.0f);
+        setParam(st, NAmp::params::kChorusMix, 60.0f);
+        setParam(st, NAmp::params::kDelayOn, 1.0f);
+        setParam(st, NAmp::params::kDelayMs, 60.0f);
+        setParam(st, NAmp::params::kDelayFb, 50.0f);
+        setParam(st, NAmp::params::kDelayMix, 50.0f);
+        juce::AudioBuffer<float> pbBuf(2, kBlock);
+        juce::MidiBuffer midi;
+        float tailEnergy = 0.0f;
+        for (int b = 0; b < 14; ++b)
+        {
+            pbBuf.clear();
+            if (b < 2)
+                for (int i = 0; i < kBlock; ++i)
+                {
+                    const float s = 0.3f * std::sin(0.05f * static_cast<float>(b * kBlock + i));
+                    pbBuf.setSample(0, i, s); pbBuf.setSample(1, i, s);
+                }
+            proc.processBlock(pbBuf, midi);
+            if (b >= 6)
+                for (int i = 0; i < kBlock; ++i)
+                    tailEnergy += std::abs(pbBuf.getSample(0, i)) + std::abs(pbBuf.getSample(1, i));
+        }
+
+        const bool ok = lstmLoaded && wnLoaded && lstmRms > 0.02 && wnRms > 0.02 && tunerOk && tailEnergy > 1.0f;
+        std::ostringstream ss;
+        ss << std::fixed << std::setprecision(3)
+           << "NAM(LSTM=" << lstmRms << ", WaveNet=" << wnRms << "), Tuner(A2=" << tuner.detectedHz
+           << "Hz, err=" << tuner.centsError << "ct), PedalTail=" << tailEnergy;
+        report(12, "Native .nam (LSTM/WaveNet), Pedalboard & Tuner", ok, ss.str());
     }
 
     std::cout << "\nSummary: " << passed << " / " << totalGates << " gates PASSED.\n";

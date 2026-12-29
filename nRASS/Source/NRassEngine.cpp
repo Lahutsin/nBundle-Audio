@@ -244,8 +244,8 @@ void Engine::configureMrStagesLocked(double sampleRate)
             stages[static_cast<size_t>(chosen)].ownedBins.push_back(i);
     }
 
-    // Wide-range Live IR / Delay Finder (covers +/-200 ms even up to 192 kHz)
-    const int targetIrOrder = (fs > 110000.0) ? 17 : ((fs > 55000.0) ? 16 : 15);
+    // Wide-range Live IR / Delay Finder (covers -100 .. +500 ms up to ~171 m for arena delay towers)
+    const int targetIrOrder = (fs > 110000.0) ? 18 : ((fs > 55000.0) ? 17 : 16);
     if (!irFft || irFftOrder != targetIrOrder)
     {
         irFftOrder = targetIrOrder;
@@ -302,6 +302,10 @@ void Engine::prepare(double sampleRate, int /*maxBlockSize*/)
     genSmoothCoeff = 1.0 - std::exp(-1.0 / (sr * 0.005));
     fastRmsCoeff   = 1.0 - std::exp(-1.0 / (sr * 0.125)); // IEC 61672 Fast 125 ms time constant
     splHistIntervalSamples = std::max(512, static_cast<int>(std::round(sr * 0.25)));
+    splLogPowA.assign(static_cast<size_t>(kSplLogCapacity), 0.0f);
+    splLogWrite = 0;
+    splLogCount = 0;
+    splAlarmSecAcc = 0.0;
 
     configureWeightingFilters(sr);
 
@@ -331,6 +335,14 @@ void Engine::reset()
     leqCount = 0;
     peakAbsC = 0.0;
     splHistSampleCounter = 0;
+    std::fill(splLogPowA.begin(), splLogPowA.end(), 0.0f);
+    splLogWrite = 0;
+    splLogCount = 0;
+    splAlarmSecAcc = 0.0;
+    atomSplLeq1mDb.store(-90.0f, std::memory_order_relaxed);
+    atomSplLeq15mDb.store(-90.0f, std::memory_order_relaxed);
+    atomSplAlarmSec.store(0.0f, std::memory_order_relaxed);
+    atomSplAlarmActive.store(false, std::memory_order_relaxed);
     linkActiveHoldBlocks = 0;
 
     {
@@ -617,12 +629,44 @@ void Engine::process(juce::AudioBuffer<float>& mainBuffer,
         {
             splHistSampleCounter = 0;
             const float cal = pSplCalDb.load();
+            const float splFastANow = std::max(20.0f, powerToDb(envSqA, -95.0f) + cal);
             const int hIdx = atomSplHistWrite.load(std::memory_order_relaxed);
-            atomSplHistA[static_cast<size_t>(hIdx)].store(std::max(20.0f, powerToDb(envSqA, -95.0f) + cal), std::memory_order_relaxed);
+            atomSplHistA[static_cast<size_t>(hIdx)].store(splFastANow, std::memory_order_relaxed);
             atomSplHistC[static_cast<size_t>(hIdx)].store(std::max(20.0f, powerToDb(envSqC, -95.0f) + cal), std::memory_order_relaxed);
             const double leqNowA = (leqCount > 0) ? (leqSumA / static_cast<double>(leqCount)) : 0.0;
             atomSplHistLeq[static_cast<size_t>(hIdx)].store(std::max(20.0f, powerToDb(leqNowA, -95.0f) + cal), std::memory_order_relaxed);
             atomSplHistWrite.store((hIdx + 1) % kSplHistoryPts, std::memory_order_release);
+
+            // 15-minute / 1-minute sliding LAeq compliance logger & SPL alarm tracker (4 Hz stride = 0.25 s)
+            if (!splLogPowA.empty())
+            {
+                splLogPowA[static_cast<size_t>(splLogWrite)] = static_cast<float>(envSqA);
+                splLogWrite = (splLogWrite + 1) % kSplLogCapacity;
+                if (splLogCount < kSplLogCapacity)
+                    ++splLogCount;
+
+                auto computeWindowLeqDb = [&](int maxSteps) noexcept -> float
+                {
+                    const int n = std::min(splLogCount, maxSteps);
+                    if (n <= 0) return -90.0f;
+                    double acc = 0.0;
+                    for (int k = 0; k < n; ++k)
+                    {
+                        const int idx = (splLogWrite - 1 - k + kSplLogCapacity) % kSplLogCapacity;
+                        acc += static_cast<double>(splLogPowA[static_cast<size_t>(idx)]);
+                    }
+                    return powerToDb(acc / static_cast<double>(n), -95.0f);
+                };
+                atomSplLeq1mDb.store(computeWindowLeqDb(240), std::memory_order_relaxed);   // 60 s @ 4 Hz
+                atomSplLeq15mDb.store(computeWindowLeqDb(3600), std::memory_order_relaxed); // 900 s @ 4 Hz
+
+                const float alarmThresh = atomSplAlarmThresh.load(std::memory_order_relaxed);
+                const bool over = (splFastANow >= alarmThresh);
+                if (over)
+                    splAlarmSecAcc += 0.25;
+                atomSplAlarmActive.store(over, std::memory_order_relaxed);
+                atomSplAlarmSec.store(static_cast<float>(splAlarmSecAcc), std::memory_order_relaxed);
+            }
         }
     }
 
@@ -1032,9 +1076,9 @@ void Engine::runLiveIrFromFifoLocked(uint32_t latestWritePos)
 
     irFft->performRealOnlyInverseTransform(irTimeOut.data());
 
-    // Search raw propagation lag in [-50 ms .. +200 ms]
-    const int maxPosLag = std::min(irWinSize - 4, static_cast<int>(std::ceil(0.200 * sr)));
-    const int maxNegLag = std::min(irWinSize - 4, static_cast<int>(std::ceil(0.050 * sr)));
+    // Search raw propagation lag in [-100 ms .. +500 ms]
+    const int maxPosLag = std::min(irWinSize - 4, static_cast<int>(std::ceil(0.500 * sr)));
+    const int maxNegLag = std::min(irWinSize - 4, static_cast<int>(std::ceil(0.100 * sr)));
 
     int bestLag = 0;
     float bestAbs = 0.0f;
@@ -1181,6 +1225,84 @@ void Engine::runLiveIrFromFifoLocked(uint32_t latestWritePos)
         curEdtSec    = okEdt ? static_cast<float>(edt) : 0.0f;
         curRt60Sec   = okRt  ? static_cast<float>(rt60) : 0.0f;
         curRt60Valid = okRt;
+
+        // Broadband ISO 3382 Clarity: C50 (speech, 50 ms) & C80 (music, 80 ms)
+        const int idx50 = std::clamp(static_cast<int>(std::lround(0.050 * sr)), 1, decayLen - 1);
+        const int idx80 = std::clamp(static_cast<int>(std::lround(0.080 * sr)), 1, decayLen - 1);
+        const double eLate50 = std::max(1.0e-18, sch[static_cast<size_t>(idx50)]);
+        const double eLate80 = std::max(1.0e-18, sch[static_cast<size_t>(idx80)]);
+        const double eEarly50 = std::max(1.0e-18, s0 - eLate50);
+        const double eEarly80 = std::max(1.0e-18, s0 - eLate80);
+        curC50Db = static_cast<float>(std::clamp(10.0 * std::log10(eEarly50 / eLate50), -30.0, 40.0));
+        curC80Db = static_cast<float>(std::clamp(10.0 * std::log10(eEarly80 / eLate80), -30.0, 40.0));
+
+        // 7-Band ISO 3382 Octave Acoustics (125 Hz .. 8 kHz): RT60, C50, C80 per octave band
+        for (int oct = 0; oct < kNumIsoOctaves; ++oct)
+        {
+            const double fc = kIsoOctaveCentersHz[static_cast<size_t>(oct)];
+            if (fc >= sr * 0.42)
+            {
+                curRt60Octave[static_cast<size_t>(oct)] = 0.0f;
+                curC50Octave[static_cast<size_t>(oct)]  = 0.0f;
+                curC80Octave[static_cast<size_t>(oct)]  = 0.0f;
+                continue;
+            }
+            nbundle::dsp::Biquad64 bp1, bp2;
+            bp1.setBandpass(sr, fc, 1.41421356);
+            bp2.setBandpass(sr, fc, 1.41421356);
+
+            std::vector<double> bandSq(static_cast<size_t>(decayLen), 0.0);
+            for (int k = 0; k < decayLen; ++k)
+            {
+                int idx = (centerLag + k) % irFftSize;
+                if (idx < 0) idx += irFftSize;
+                const double y = bp2.process(bp1.process(static_cast<double>(irTimeOut[static_cast<size_t>(idx)])));
+                bandSq[static_cast<size_t>(k)] = y * y;
+            }
+            double bNoise = 0.0;
+            for (int k = tailStart; k < decayLen; ++k)
+                bNoise += bandSq[static_cast<size_t>(k)];
+            bNoise /= static_cast<double>(std::max(1, decayLen - tailStart));
+
+            std::vector<double> bSch(static_cast<size_t>(decayLen), 0.0);
+            double bAcc = 0.0;
+            for (int k = decayLen - 1; k >= 0; --k)
+            {
+                bAcc += std::max(0.0, bandSq[static_cast<size_t>(k)] - 1.25 * bNoise);
+                bSch[static_cast<size_t>(k)] = bAcc;
+            }
+            const double bs0 = std::max(1.0e-18, bSch[0]);
+            const double bLate50 = std::max(1.0e-18, bSch[static_cast<size_t>(idx50)]);
+            const double bLate80 = std::max(1.0e-18, bSch[static_cast<size_t>(idx80)]);
+            curC50Octave[static_cast<size_t>(oct)] = static_cast<float>(std::clamp(10.0 * std::log10(std::max(1.0e-18, bs0 - bLate50) / bLate50), -30.0, 40.0));
+            curC80Octave[static_cast<size_t>(oct)] = static_cast<float>(std::clamp(10.0 * std::log10(std::max(1.0e-18, bs0 - bLate80) / bLate80), -30.0, 40.0));
+
+            double sumT = 0.0, sumY = 0.0, sumTT = 0.0, sumTY = 0.0;
+            int nPts = 0;
+            for (int k = 0; k < decayLen; ++k)
+            {
+                const double yDb = 10.0 * std::log10(std::max(1.0e-8, bSch[static_cast<size_t>(k)] / bs0));
+                if (yDb <= -5.0 && yDb >= -25.0)
+                {
+                    const double t = static_cast<double>(k) / sr;
+                    sumT += t; sumY += yDb; sumTT += t * t; sumTY += t * yDb;
+                    ++nPts;
+                }
+            }
+            double octRt = 0.0;
+            if (nPts >= 12)
+            {
+                const double dn = static_cast<double>(nPts);
+                const double den = dn * sumTT - sumT * sumT;
+                if (std::abs(den) > 1.0e-12)
+                {
+                    const double sl = (dn * sumTY - sumT * sumY) / den;
+                    if (sl < -5.0)
+                        octRt = std::clamp(-60.0 / sl, 0.025, 12.0);
+                }
+            }
+            curRt60Octave[static_cast<size_t>(oct)] = static_cast<float>(octRt);
+        }
     }
 }
 
@@ -1356,6 +1478,28 @@ void Engine::rebuildPublishedSnapshotLocked()
         }
     }
 
+    // Apply loaded measurement microphone calibration compensation (subtract mic response error)
+    const bool calActive = atomMicCalActive.load(std::memory_order_acquire);
+    if (calActive)
+    {
+        std::array<float, kNumFreqBins> calMag {};
+        std::array<float, kNumFreqBins> calPh {};
+        {
+            std::lock_guard<std::mutex> cLock(micCalMutex);
+            calMag = micCalMagDb;
+            calPh  = micCalPhaseDeg;
+        }
+        for (size_t si = 0; si < static_cast<size_t>(kNumFreqBins); ++si)
+        {
+            snap.tfMagDb[si]    = std::clamp(snap.tfMagDb[si] - calMag[si], -60.0f, 60.0f);
+            snap.rtaMeasDb[si]  = snap.rtaMeasDb[si] - calMag[si];
+            float ph = snap.tfPhaseDeg[si] - calPh[si];
+            while (ph > 180.0f)  ph -= 360.0f;
+            while (ph < -180.0f) ph += 360.0f;
+            snap.tfPhaseDeg[si] = ph;
+        }
+    }
+
     if (autoNorm)
     {
         // Center broadband TF gain around 250 Hz .. 4 kHz at 0 dB
@@ -1378,6 +1522,12 @@ void Engine::rebuildPublishedSnapshotLocked()
     snap.edtSec            = curEdtSec;
     snap.rt60Sec           = curRt60Sec;
     snap.rt60Valid         = curRt60Valid;
+    snap.c50Db             = curC50Db;
+    snap.c80Db             = curC80Db;
+    snap.rt60Octave        = curRt60Octave;
+    snap.c50Octave         = curC50Octave;
+    snap.c80Octave         = curC80Octave;
+    snap.micCalActive      = calActive;
     snap.detectedDelayMs   = curDetDelayMs;
     snap.detectedDistanceM = curDetDistM;
     snap.detectedInvert    = curDetInvert;
@@ -1391,7 +1541,12 @@ void Engine::rebuildPublishedSnapshotLocked()
     snap.splFastZ  = std::max(20.0f, snap.dbfsFastZ + splCal);
     snap.splLeqA   = std::max(20.0f, atomLeqDbA.load(std::memory_order_relaxed) + splCal);
     snap.splLeqC   = std::max(20.0f, atomLeqDbC.load(std::memory_order_relaxed) + splCal);
+    snap.splLeqA1m = std::max(20.0f, atomSplLeq1mDb.load(std::memory_order_relaxed) + splCal);
+    snap.splLeqA15m = std::max(20.0f, atomSplLeq15mDb.load(std::memory_order_relaxed) + splCal);
     snap.splPeakC  = std::max(20.0f, atomPeakDbC.load(std::memory_order_relaxed) + splCal);
+    snap.splAlarmThresholdDb = atomSplAlarmThresh.load(std::memory_order_relaxed);
+    snap.splAlarmExposureSec = atomSplAlarmSec.load(std::memory_order_relaxed);
+    snap.splAlarmActive      = atomSplAlarmActive.load(std::memory_order_relaxed);
 
     const int hWrite = atomSplHistWrite.load(std::memory_order_acquire);
     for (int i = 0; i < kSplHistoryPts; ++i)
@@ -1449,7 +1604,7 @@ void Engine::runWorkerIterationLocked()
     const bool mixSpecOn = (std::clamp(pViewMode.loadInt(), 0, 4) == 4);
     const double totalDelaySmp = mixSpecOn ? 0.0 : std::clamp(
         static_cast<double>(pRefDelayMs.load()) * (sr * 0.001) + static_cast<double>(pFineSamples.load()),
-        -0.050 * sr, 0.200 * sr);
+        -0.100 * sr, 0.500 * sr);
     const bool invMeas = mixSpecOn ? false : pInvertMeas.loadBool();
 
     // Reset spectral accumulators cleanly if user changed Ref Delay, Polarity, or switched Mix/TF view
@@ -1477,7 +1632,8 @@ void Engine::runWorkerIterationLocked()
         lastMixFftWritePos = 0;
     }
 
-    const uint32_t maxKeep = kFifoSize - static_cast<uint32_t>(std::ceil(0.210 * sr)) - 64u;
+    const uint32_t delayMargin = std::min<uint32_t>(kFifoSize / 2u, static_cast<uint32_t>(std::ceil(0.510 * sr)) + 64u);
+    const uint32_t maxKeep = kFifoSize - delayMargin;
     if (avail > maxKeep)
     {
         mrReadPos = w - maxKeep;
@@ -1585,5 +1741,261 @@ void Engine::getSpectrograph(std::array<uint8_t, kSpectroHistory * kSpectroCols>
     std::lock_guard<std::mutex> lock(snapshotMutex);
     outGrid = spectroGrid;
     outWriteRow = spectroWriteRow;
+}
+
+bool Engine::loadMicCalibrationFile(const juce::File& file)
+{
+    if (!file.existsAsFile())
+        return false;
+    return setMicCalibrationText(file.getFileNameWithoutExtension(), file.loadFileAsString());
+}
+
+bool Engine::setMicCalibrationText(const juce::String& name, const juce::String& text)
+{
+    struct CalPt { double freq; double magDb; double phaseDeg; };
+    std::vector<CalPt> pts;
+    pts.reserve(256);
+
+    juce::StringArray lines;
+    lines.addLines(text);
+    for (const auto& rawLine : lines)
+    {
+        auto line = rawLine.trim();
+        if (line.isEmpty())
+            continue;
+        const auto c0 = line[0];
+        if (c0 == '*' || c0 == '#' || c0 == ';' || c0 == '"' || c0 == '/')
+            continue;
+
+        juce::StringArray toks;
+        toks.addTokens(line, " \t,;", "");
+        toks.removeEmptyStrings();
+        if (toks.size() < 2)
+            continue;
+
+        const double f = toks[0].getDoubleValue();
+        const double m = toks[1].getDoubleValue();
+        const double p = (toks.size() >= 3) ? toks[2].getDoubleValue() : 0.0;
+        // Guard against text headers that convert to 0.0
+        if (f < 1.0 || f > 100000.0 || !std::isfinite(f) || !std::isfinite(m) || !std::isfinite(p))
+            continue;
+        if (!toks[0].containsAnyOf("0123456789") || !toks[1].containsAnyOf("0123456789"))
+            continue;
+
+        pts.push_back({ f, std::clamp(m, -30.0, 30.0), std::clamp(p, -180.0, 180.0) });
+    }
+
+    if (pts.size() < 2)
+        return false;
+
+    std::sort(pts.begin(), pts.end(), [](const CalPt& a, const CalPt& b) { return a.freq < b.freq; });
+
+    std::array<float, kNumFreqBins> newMag {};
+    std::array<float, kNumFreqBins> newPh {};
+
+    for (int i = 0; i < kNumFreqBins; ++i)
+    {
+        const double f = binToFreqHz(i);
+        if (f <= pts.front().freq)
+        {
+            newMag[static_cast<size_t>(i)] = static_cast<float>(pts.front().magDb);
+            newPh[static_cast<size_t>(i)]  = static_cast<float>(pts.front().phaseDeg);
+            continue;
+        }
+        if (f >= pts.back().freq)
+        {
+            newMag[static_cast<size_t>(i)] = static_cast<float>(pts.back().magDb);
+            newPh[static_cast<size_t>(i)]  = static_cast<float>(pts.back().phaseDeg);
+            continue;
+        }
+
+        auto it = std::lower_bound(pts.begin(), pts.end(), f,
+                                   [](const CalPt& pt, double val) { return pt.freq < val; });
+        const auto& hi = *it;
+        const auto& lo = *(it - 1);
+        const double logLo = std::log2(std::max(1.0, lo.freq));
+        const double logHi = std::log2(std::max(1.0, hi.freq));
+        const double t = (logHi > logLo + 1.0e-9)
+            ? std::clamp((std::log2(f) - logLo) / (logHi - logLo), 0.0, 1.0)
+            : 0.0;
+
+        newMag[static_cast<size_t>(i)] = static_cast<float>(lo.magDb + t * (hi.magDb - lo.magDb));
+        // Shortest-arc phase interpolation across +/-180 deg wrap
+        double dPh = hi.phaseDeg - lo.phaseDeg;
+        while (dPh > 180.0)  dPh -= 360.0;
+        while (dPh < -180.0) dPh += 360.0;
+        double ph = lo.phaseDeg + t * dPh;
+        while (ph > 180.0)  ph -= 360.0;
+        while (ph < -180.0) ph += 360.0;
+        newPh[static_cast<size_t>(i)] = static_cast<float>(ph);
+    }
+
+    {
+        std::lock_guard<std::mutex> cLock(micCalMutex);
+        micCalName     = name.isNotEmpty() ? name : "Mic Cal";
+        micCalMagDb    = newMag;
+        micCalPhaseDeg = newPh;
+    }
+    atomMicCalActive.store(true, std::memory_order_release);
+    return true;
+}
+
+void Engine::clearMicCalibration()
+{
+    atomMicCalActive.store(false, std::memory_order_release);
+    std::lock_guard<std::mutex> cLock(micCalMutex);
+    micCalName.clear();
+    micCalMagDb.fill(0.0f);
+    micCalPhaseDeg.fill(0.0f);
+}
+
+juce::String Engine::getMicCalibrationName() const
+{
+    std::lock_guard<std::mutex> cLock(micCalMutex);
+    return micCalName;
+}
+
+std::unique_ptr<juce::XmlElement> Engine::saveMicCalibrationToXml() const
+{
+    if (!atomMicCalActive.load(std::memory_order_acquire))
+        return nullptr;
+
+    std::lock_guard<std::mutex> cLock(micCalMutex);
+    auto el = std::make_unique<juce::XmlElement>("MIC_CAL");
+    el->setAttribute("name", micCalName);
+
+    juce::MemoryBlock mbMag(micCalMagDb.data(), sizeof(float) * micCalMagDb.size());
+    juce::MemoryBlock mbPh(micCalPhaseDeg.data(), sizeof(float) * micCalPhaseDeg.size());
+    el->setAttribute("magB64", mbMag.toBase64Encoding());
+    el->setAttribute("phaseB64", mbPh.toBase64Encoding());
+    return el;
+}
+
+bool Engine::loadMicCalibrationFromXml(const juce::XmlElement& xml)
+{
+    if (!xml.hasTagName("MIC_CAL"))
+        return false;
+
+    juce::MemoryBlock mbMag, mbPh;
+    if (!mbMag.fromBase64Encoding(xml.getStringAttribute("magB64"))
+        || !mbPh.fromBase64Encoding(xml.getStringAttribute("phaseB64")))
+        return false;
+
+    const size_t expectedBytes = sizeof(float) * static_cast<size_t>(kNumFreqBins);
+    if (mbMag.getSize() != expectedBytes || mbPh.getSize() != expectedBytes)
+        return false;
+
+    {
+        std::lock_guard<std::mutex> cLock(micCalMutex);
+        micCalName = xml.getStringAttribute("name", "Mic Cal");
+        std::memcpy(micCalMagDb.data(), mbMag.getData(), expectedBytes);
+        std::memcpy(micCalPhaseDeg.data(), mbPh.getData(), expectedBytes);
+    }
+    atomMicCalActive.store(true, std::memory_order_release);
+    return true;
+}
+
+bool Engine::computeSpatialAverage(const std::vector<const TraceSnapshot*>& inputs,
+                                   bool complexVectorMode,
+                                   TraceSnapshot& outAvg) noexcept
+{
+    if (inputs.empty())
+        return false;
+
+    outAvg = {};
+    outAvg.active = true;
+    outAvg.visible = true;
+    outAvg.label = complexVectorMode ? "AVG-VEC" : "AVG-PWR";
+
+    const double invN = 1.0 / static_cast<double>(inputs.size());
+    for (int i = 0; i < kNumFreqBins; ++i)
+    {
+        const size_t si = static_cast<size_t>(i);
+        double pwrMagSum = 0.0;
+        double rtaPwrSum = 0.0;
+        double cohSum = 0.0;
+        std::complex<double> vecSum { 0.0, 0.0 };
+        std::complex<double> unitPhSum { 0.0, 0.0 };
+
+        for (const auto* tr : inputs)
+        {
+            const double lin = nbundle::dsp::dbToLin(static_cast<double>(tr->magDb[si]));
+            const double rad = static_cast<double>(tr->phaseDeg[si]) * (nbundle::dsp::kPi / 180.0);
+            const std::complex<double> u(std::cos(rad), std::sin(rad));
+            pwrMagSum += lin * lin;
+            vecSum    += lin * u;
+            unitPhSum += u;
+            const double rtaLin = nbundle::dsp::dbToLin(static_cast<double>(tr->rtaDb[si]));
+            rtaPwrSum += rtaLin * rtaLin;
+            cohSum    += static_cast<double>(tr->coherence[si]);
+        }
+
+        if (complexVectorMode)
+        {
+            const auto vMean = vecSum * invN;
+            outAvg.magDb[si]    = std::clamp(static_cast<float>(nbundle::dsp::linToDb(std::max(1.0e-6, std::abs(vMean)))), -60.0f, 60.0f);
+            outAvg.phaseDeg[si] = static_cast<float>(std::atan2(vMean.imag(), vMean.real()) * (180.0 / nbundle::dsp::kPi));
+        }
+        else
+        {
+            const double rmsMag = std::sqrt(std::max(1.0e-12, pwrMagSum * invN));
+            outAvg.magDb[si]    = std::clamp(static_cast<float>(nbundle::dsp::linToDb(rmsMag)), -60.0f, 60.0f);
+            outAvg.phaseDeg[si] = static_cast<float>(std::atan2(unitPhSum.imag(), unitPhSum.real()) * (180.0 / nbundle::dsp::kPi));
+        }
+        outAvg.coherence[si] = static_cast<float>(std::clamp(cohSum * invN, 0.0, 1.0));
+        outAvg.rtaDb[si]     = static_cast<float>(10.0 * std::log10(std::max(1.0e-12, rtaPwrSum * invN)));
+    }
+    return true;
+}
+
+void Engine::buildTargetCurve(TargetCurve curve, std::array<float, kNumFreqBins>& outDb) noexcept
+{
+    outDb.fill(0.0f);
+    if (curve == TargetCurve::None || curve == TargetCurve::Flat)
+        return;
+
+    for (int i = 0; i < kNumFreqBins; ++i)
+    {
+        const double f = binToFreqHz(i);
+        const size_t si = static_cast<size_t>(i);
+        if (curve == TargetCurve::LivePaTilt)
+        {
+            // Classic live PA house curve: +6 dB sub lift (30..100 Hz) tapering smoothly to -4 dB @ 16 kHz
+            const double octFrom1k = std::log2(f / 1000.0);
+            outDb[si] = static_cast<float>(std::clamp(-0.95 * octFrom1k, -5.0, 6.0));
+        }
+        else if (curve == TargetCurve::Harman)
+        {
+            // Harman in-room preference target: warm +4.5 dB low shelf below 150 Hz, gentle -0.8 dB/oct above 1 kHz
+            double db = 0.0;
+            if (f < 200.0)
+                db = 4.5 * std::clamp(std::log2(200.0 / f) / std::log2(200.0 / 35.0), 0.0, 1.0);
+            else if (f > 1000.0)
+                db = -0.75 * std::log2(f / 1000.0);
+            outDb[si] = static_cast<float>(std::clamp(db, -4.5, 5.0));
+        }
+    }
+}
+
+juce::String Engine::exportSplLogCsv() const
+{
+    const auto snap = getSnapshot();
+    juce::String csv;
+    csv.preallocateBytes(4096);
+    csv << "# nRASS SPL Compliance Log (4 Hz / 0.25 s stride)\n";
+    csv << "# LAeq_1m=" << juce::String(snap.splLeqA1m, 2)
+        << " dBA, LAeq_15m=" << juce::String(snap.splLeqA15m, 2)
+        << " dBA, AlarmThresh=" << juce::String(snap.splAlarmThresholdDb, 1)
+        << " dBA, AlarmExposureSec=" << juce::String(snap.splAlarmExposureSec, 2) << "\n";
+    csv << "Time_Sec,SPL_Fast_dBA,SPL_Fast_dBC,SPL_LAeq_dBA\n";
+    for (int i = 0; i < kSplHistoryPts; ++i)
+    {
+        const size_t si = static_cast<size_t>(i);
+        csv << juce::String(static_cast<double>(i) * 0.25, 2) << ","
+            << juce::String(snap.splHistA[si], 2) << ","
+            << juce::String(snap.splHistC[si], 2) << ","
+            << juce::String(snap.splHistLeq[si], 2) << "\n";
+    }
+    return csv;
 }
 } // namespace NRass

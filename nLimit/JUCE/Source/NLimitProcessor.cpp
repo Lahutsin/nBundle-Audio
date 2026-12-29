@@ -236,6 +236,7 @@ void Processor::reset()
     for (int ch = 0; ch < 2; ++ch)
     {
         dcBlocker[ch].reset();
+        preClipAdaa[ch].reset();
         std::fill(dryDelayBuf[ch].begin(), dryDelayBuf[ch].end(), 0.0f);
         tpMeterFir[ch].reset();
         kStage1Wet[ch].reset();
@@ -249,6 +250,7 @@ void Processor::reset()
     dryLoudnessSq = 1.0e-8;
     wetLoudnessSq = 1.0e-8;
     unityGainSmooth.setCurrentAndTargetValue(1.0f);
+    autoTargetGainLin = 1.0f;
     ditherSilenceSamples = 0;
     ditherGate = 1.0f;
 
@@ -544,7 +546,26 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer, int startSample, 
     }
 
     // Apply subtle 5 Hz DC blocker, record dry + gain into latency-aligned buffers, and apply smoothed Input Gain
-    inputGainSmooth.setTargetValue(dbToLin(inGainDb));
+    float effInGainDb = inGainDb;
+    if (autoTargetLoudness.load(std::memory_order_relaxed))
+    {
+        const float curS = atomLufsS.load(std::memory_order_relaxed);
+        if (curS > -55.0f)
+        {
+            const float deltaDb = std::clamp(targetLufs.load(std::memory_order_relaxed) - curS, -12.0f, 12.0f);
+            const float tgtLin = dbToLin(deltaDb);
+            const float alpha = 1.0f - std::exp(-static_cast<float>(numSamples) / static_cast<float>(0.65 * sampleRate));
+            autoTargetGainLin += alpha * (tgtLin - autoTargetGainLin);
+        }
+        effInGainDb = std::clamp(inGainDb + linToDb(autoTargetGainLin), -18.0f, 24.0f);
+    }
+    else
+    {
+        autoTargetGainLin = 1.0f;
+    }
+
+    const float preClip = std::clamp(preClipAmt.load(std::memory_order_relaxed), 0.0f, 1.0f);
+    inputGainSmooth.setTargetValue(dbToLin(effInGainDb));
     ceilingSmooth.setTargetValue(dbToLin(ceilingDb));
     {
         float* wL = stereoWork.getWritePointer(0);
@@ -560,15 +581,27 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer, int startSample, 
             const float cleanR = static_cast<float>(dcBlocker[1].process(static_cast<double>(rawR)));
 
             const float g = inputGainSmooth.getNextValue();
-            ceilWork[static_cast<size_t>(i)] = ceilingSmooth.getNextValue();
+            const float ceilNow = ceilingSmooth.getNextValue();
+            ceilWork[static_cast<size_t>(i)] = ceilNow;
 
             dryDelayBuf[0][dryDelayWrite] = cleanL;
             dryDelayBuf[1][dryDelayWrite] = cleanR;
             dryGainDelayBuf[dryDelayWrite] = g;
             dryDelayWrite = (dryDelayWrite + 1) & dryDelayMask;
 
-            wL[i] = cleanL * g;
-            wR[i] = cleanR * g;
+            double sL = static_cast<double>(cleanL * g);
+            double sR = static_cast<double>(cleanR * g);
+            if (preClip > 1.0e-4f)
+            {
+                const double cLin = std::max(0.1, static_cast<double>(ceilNow));
+                const double drv = 1.0 + static_cast<double>(preClip) * 2.2;
+                const double cL = preClipAdaa[0].process((sL / cLin) * drv) * (cLin / std::tanh(drv));
+                const double cR = preClipAdaa[1].process((sR / cLin) * drv) * (cLin / std::tanh(drv));
+                sL += static_cast<double>(preClip) * (cL - sL);
+                sR += static_cast<double>(preClip) * (cR - sR);
+            }
+            wL[i] = static_cast<float>(sL);
+            wR[i] = static_cast<float>(sR);
         }
     }
 

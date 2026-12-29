@@ -627,6 +627,175 @@ bool gateMixSpectrumAnalyzer()
     return ok;
 }
 
+// Gate 10: Extended 320 ms Delay Finder, .cal Mic Calibration, Trace Persistence/CSV & ISO 3382 C50/C80
+bool gateMicCalTracePersistenceAndExtendedDelay()
+{
+    constexpr double sr = 48000.0;
+    NRassAudioProcessor proc;
+    proc.prepareToPlay(sr, 512);
+    auto& st = proc.getState();
+    setParam(st, NRass::params::kViewMode, 0.0f);
+    setParam(st, NRass::params::kRouteMode, 0.0f); // L=REF, R=MEAS
+    setParam(st, NRass::params::kSmoothOct, 2.0f);
+    setParam(st, NRass::params::kAvgTimeSec, 0.35f);
+
+    // 1) Feed flat 0 dB system with 320 ms delay (15360 samples > old 200 ms cap!)
+    constexpr int longDelaySmp = 15360; // 320.0 ms @ 48 kHz
+    std::vector<float> ring(32768, 0.0f);
+    int wp = 0;
+    XorShiftRng rng { 0x99887766u };
+    juce::AudioBuffer<float> buf(2, 512);
+    juce::MidiBuffer midi;
+    for (int blk = 0; blk < 260; ++blk)
+    {
+        for (int i = 0; i < 512; ++i)
+        {
+            const float x = rng.nextWhite() * 0.35f;
+            ring[static_cast<size_t>(wp & 32767)] = x;
+            const float y = ring[static_cast<size_t>((wp - longDelaySmp) & 32767)];
+            ++wp;
+            buf.setSample(0, i, x);
+            buf.setSample(1, i, y);
+        }
+        proc.processBlock(buf, midi);
+    }
+    proc.runAnalysisNow();
+    const auto snapDelay = proc.getEngine().getSnapshot();
+    const bool longDelayOk = snapDelay.delayValid && std::abs(snapDelay.detectedDelayMs - 320.0f) < 0.25f;
+
+    // 2) Apply 320 ms delay and verify .cal mic calibration subtraction (+4.0 dB error at 1 kHz -> -4.0 dB TF)
+    proc.applyDelayFinder();
+    proc.clearAverages();
+    for (int blk = 0; blk < 160; ++blk)
+    {
+        for (int i = 0; i < 512; ++i)
+        {
+            const float x = rng.nextWhite() * 0.35f;
+            ring[static_cast<size_t>(wp & 32767)] = x;
+            const float y = ring[static_cast<size_t>((wp - longDelaySmp) & 32767)];
+            ++wp;
+            buf.setSample(0, i, x);
+            buf.setSample(1, i, y);
+        }
+        proc.processBlock(buf, midi);
+    }
+    proc.runAnalysisNow();
+    const float rawTf1k = sampleAtFreq(proc.getEngine().getSnapshot().tfMagDb, 1000.0);
+
+    const juce::String calText =
+        "* UMIK-1 Test Cal\n"
+        "20.0 0.0 0.0\n"
+        "500.0 0.0 0.0\n"
+        "1000.0 4.0 15.0\n"
+        "2000.0 0.0 0.0\n"
+        "20000.0 0.0 0.0\n";
+    const bool calLoaded = proc.getEngine().setMicCalibrationText("UMIK-Test", calText);
+    proc.runAnalysisNow();
+    const auto calSnap = proc.getEngine().getSnapshot();
+    const float calTf1k = sampleAtFreq(calSnap.tfMagDb, 1000.0);
+    const bool calOk = calLoaded && calSnap.micCalActive && std::abs((calTf1k - rawTf1k) - (-4.0f)) < 0.25f;
+
+    // 3) Capture trace -> save state -> restore in fresh processor -> verify trace + micCal + CSV export
+    proc.captureTrace(0);
+    juce::MemoryBlock stateMb;
+    proc.getStateInformation(stateMb);
+
+    NRassAudioProcessor restored;
+    restored.prepareToPlay(sr, 512);
+    restored.setStateInformation(stateMb.getData(), static_cast<int>(stateMb.getSize()));
+    const auto restoredTrace = restored.getTrace(0);
+    const bool persistOk = restoredTrace.active
+                        && restoredTrace.label.isNotEmpty()
+                        && restored.hasMicCalibration()
+                        && restored.getMicCalibrationName() == "UMIK-Test";
+
+    const juce::File tmpCsv = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                  .getChildFile("nrass_gate10_trace.csv");
+    const bool csvOk = restored.exportTraceToCsv(0, tmpCsv)
+                    && tmpCsv.loadFileAsString().contains("Frequency_Hz,Magnitude_dB,Phase_deg,Coherence,RTA_dB");
+    tmpCsv.deleteFile();
+
+    // 4) ISO 3382 C50 / C80 finite sanity on the live impulse
+    const bool isoOk = std::isfinite(calSnap.c50Db) && std::isfinite(calSnap.c80Db)
+                    && (calSnap.c80Db >= calSnap.c50Db - 0.5f);
+
+    const bool ok = longDelayOk && calOk && persistOk && csvOk && isoOk;
+    std::cout << "[Gate 10] Extended 320ms Delay, .cal Mic Cal, Trace Persist/CSV & ISO3382: det="
+              << std::setprecision(2) << snapDelay.detectedDelayMs << "ms, calDelta1k="
+              << (calTf1k - rawTf1k) << "dB, persist=" << (persistOk ? "OK" : "FAIL")
+              << ", csv=" << (csvOk ? "OK" : "FAIL")
+              << ", C50/C80=" << calSnap.c50Db << "/" << calSnap.c80Db << "dB -> "
+              << (ok ? "PASS" : "FAIL") << "\n";
+    return ok;
+}
+
+// Gate 11: Smaart v9 Spatial Averaging, Concert SPL 1m/15m Logger & Alarm CSV, Target Curves
+bool gateSpatialAverageSplLoggerAndTargetCurves()
+{
+    constexpr double sr = 48000.0;
+    NRassAudioProcessor proc;
+    proc.prepareToPlay(sr, 512);
+    auto& st = proc.getState();
+    setParam(st, NRass::params::kViewMode, 0.0f);
+    setParam(st, NRass::params::kRouteMode, 0.0f);
+    setParam(st, NRass::params::kSmoothOct, 2.0f);
+    setParam(st, NRass::params::kAvgTimeSec, 0.25f);
+    setParam(st, NRass::params::kSplCalDb, 110.0f);
+    proc.getEngine().setSplAlarmThresholdDb(92.0f);
+
+    // Capture Mic 1 (flat 0 dB) into T1, Mic 2 (+6 dB @ 1 kHz) into T2, then Spatial Power Avg into T3
+    auto feedSystem = [&](double gainDb)
+    {
+        proc.clearAverages();
+        XorShiftRng rng { 0x11223344u };
+        const float g = static_cast<float>(nbundle::dsp::dbToLin(gainDb));
+        juce::AudioBuffer<float> buf(2, 512);
+        juce::MidiBuffer midi;
+        for (int blk = 0; blk < 140; ++blk)
+        {
+            for (int i = 0; i < 512; ++i)
+            {
+                const float x = rng.nextWhite() * 0.45f;
+                buf.setSample(0, i, x);
+                buf.setSample(1, i, x * g);
+            }
+            proc.processBlock(buf, midi);
+        }
+        proc.runAnalysisNow();
+    };
+
+    feedSystem(0.0);
+    proc.captureTrace(0);
+    feedSystem(6.0);
+    proc.captureTrace(1);
+
+    const bool avgOk = proc.captureSpatialAverageTrace(2, false);
+    const auto avgTrace = proc.getTrace(2);
+    // Exact power average of 0 dB (P=1) and +6.02 dB (P=4) = 10*log10(2.5) = +3.98 dB!
+    const float avg1k = sampleAtFreq(avgTrace.magDb, 1000.0);
+    const bool spatialMagOk = avgOk && std::abs(avg1k - 3.98f) < 0.65f;
+
+    const auto splSnap = proc.getEngine().getSnapshot();
+    const bool splLogOk = (splSnap.splLeqA1m > 85.0f) && (splSnap.splLeqA15m > 85.0f)
+                       && (splSnap.splAlarmExposureSec > 0.2f);
+    const auto splCsv = proc.getEngine().exportSplLogCsv();
+    const bool splCsvOk = splCsv.contains("Time_Sec,SPL_Fast_dBA,SPL_Fast_dBC,SPL_LAeq_dBA")
+                       && splCsv.contains("LAeq_1m=");
+
+    std::array<float, NRass::kNumFreqBins> paTarget {};
+    NRass::Engine::buildTargetCurve(NRass::Engine::TargetCurve::LivePaTilt, paTarget);
+    const float pa60 = sampleAtFreq(paTarget, 60.0);
+    const float pa10k = sampleAtFreq(paTarget, 10000.0);
+    const bool targetOk = (pa60 > 3.0f) && (pa10k < -2.5f);
+
+    const bool ok = spatialMagOk && splLogOk && splCsvOk && targetOk;
+    std::cout << "[Gate 11] Spatial Avg, SPL 1m/15m Logger & Target Curves: avg1k="
+              << std::setprecision(2) << avg1k << "dB (exp 3.98), LAeq1m=" << splSnap.splLeqA1m
+              << "dBA, alarmSec=" << splSnap.splAlarmExposureSec << "s, PA_Tilt(60/10k)="
+              << pa60 << "/" << pa10k << "dB -> " << (ok ? "PASS" : "FAIL") << "\n";
+    return ok;
+}
+
 bool saveEditorPng(NRassAudioProcessor& proc, const juce::File& outFile,
                    float previewHoverNormX = -1.0f, bool showBrowser = false)
 {
@@ -1052,7 +1221,7 @@ int main(int argc, char* argv[])
     std::cout << "============================================================\n";
 
     int passed = 0;
-    constexpr int total = 9;
+    constexpr int total = 11;
 
     if (gatePassthroughAndGenerator())    ++passed;
     if (gateMultiResTransferFunction())   ++passed;
@@ -1063,6 +1232,8 @@ int main(int argc, char* argv[])
     if (gateInterInstanceLinkBus())       ++passed;
     if (gateCpuHeadroom())                ++passed;
     if (gateMixSpectrumAnalyzer())        ++passed;
+    if (gateMicCalTracePersistenceAndExtendedDelay()) ++passed;
+    if (gateSpatialAverageSplLoggerAndTargetCurves()) ++passed;
 
     std::cout << "------------------------------------------------------------\n";
     std::cout << " Result: " << passed << " / " << total << " gates PASSED\n";

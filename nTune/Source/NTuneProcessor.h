@@ -29,26 +29,106 @@ struct MeterSnapshot
     bool liveMode { false };
     int latencySamples { 3072 };
     float cpuLoadPct { 0.0f };
+    bool graphModeActive { false };
+    int activeGraphBlobIndex { -1 };
+};
+
+struct GraphPitchPoint
+{
+    double timeSec { 0.0 };
+    float midi { 0.0f };
+    float confidence { 0.0f };
+};
+
+struct GraphNoteBlob
+{
+    double startSec { 0.0 };
+    double endSec { 0.0 };
+    float detectedMidi { 69.0f };
+    float targetMidi { 69.0f };
+    float pitchDriftScale { 0.0f };   // 0=flat pitch center, 1=preserve original drift
+    float vibratoScale { 1.0f };      // 0=flat, 1=natural vibrato, up to 2=exaggerated
+    float formantShiftSt { 0.0f };    // per-note formant shift (-12..+12 st)
+    float gainDb { 0.0f };            // per-note amplitude trim (-24..+12 dB)
+    bool muted { false };
 };
 
 class Processor
 {
 public:
     static constexpr int kHistorySize = 160;
+    static constexpr int kMaxGraphBlobs = 256;
+    static constexpr int kMaxCapturePoints = 16384;
 
     void prepare(double sampleRate, int maxBlockSize);
     void reset();
     void bindParameters(juce::AudioProcessorValueTreeState& apvts) noexcept;
-    void process(juce::AudioBuffer<float>& buffer, const juce::MidiBuffer& midi, juce::AudioProcessorValueTreeState& apvts);
+    void process(juce::AudioBuffer<float>& buffer,
+                 const juce::MidiBuffer& midi,
+                 juce::AudioProcessorValueTreeState& apvts,
+                 double playheadTimeSec = -1.0);
     void process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorValueTreeState& apvts)
     {
         const juce::MidiBuffer emptyMidi;
-        process(buffer, emptyMidi, apvts);
+        process(buffer, emptyMidi, apvts, -1.0);
     }
 
     int getLatencySamples() const noexcept { return totalLatencySamples; }
     bool detectKeyAndScale(int& outKey, int& outScale) const noexcept;
     void clearKeyHistogram() noexcept;
+
+    // Graph Mode (Melodyne / Auto-Tune Pro Note-Blob Capture, Segmentation, Editing & Playback)
+    void setGraphMode(bool enabled) noexcept { graphModeOverride.store(enabled ? 1 : 0, std::memory_order_relaxed); }
+    void setGraphCapture(bool enabled) noexcept
+    {
+        if (enabled && graphCaptureOverride.load(std::memory_order_relaxed) == 0)
+            clearGraphCapture();
+        graphCaptureOverride.store(enabled ? 1 : 0, std::memory_order_relaxed);
+    }
+    void clearGraphCapture() noexcept { captureWriteCount.store(0, std::memory_order_release); }
+    int  getCapturedPointCount() const noexcept { return std::min(kMaxCapturePoints, captureWriteCount.load(std::memory_order_acquire)); }
+    int  segmentCapturedPitchToBlobs(float minNoteSec = 0.055f, float splitSemiThreshold = 0.65f);
+    std::vector<GraphNoteBlob> getGraphBlobs() const;
+    void setGraphBlobs(const std::vector<GraphNoteBlob>& blobs);
+    void clearGraphBlobs();
+    bool editGraphBlob(int index,
+                       float newTargetMidi,
+                       float pitchDriftScale = 0.0f,
+                       float vibratoScale = 1.0f,
+                       float formantShiftSt = 0.0f,
+                       float gainDb = 0.0f,
+                       bool muted = false);
+    bool splitGraphBlob(int index, double splitTimeSec);
+    bool joinGraphBlobs(int indexA, int indexB);
+
+    // 4-Voice Polyphonic Harmony Player (0=Off, 1=Fixed Intervals, 2=Polyphonic MIDI Chord)
+    static constexpr int kMaxHarmonyVoices = 4;
+    void setHarmonyMode(int mode) noexcept { harmMode.store(std::clamp(mode, 0, 2), std::memory_order_relaxed); }
+    int  getHarmonyMode() const noexcept { return harmMode.load(std::memory_order_relaxed); }
+    void setHarmonyMix(float mix01) noexcept { harmMix.store(std::clamp(mix01, 0.0f, 1.0f), std::memory_order_relaxed); }
+    void setHarmonySpread(float spread01) noexcept { harmSpread.store(std::clamp(spread01, 0.0f, 1.0f), std::memory_order_relaxed); }
+    void setHarmonyVoiceInterval(int voiceIdx, float semitones, float gain01 = 0.75f) noexcept
+    {
+        if (voiceIdx >= 0 && voiceIdx < kMaxHarmonyVoices)
+        {
+            harmIntervalSt[static_cast<size_t>(voiceIdx)].store(std::clamp(semitones, -12.0f, 12.0f), std::memory_order_relaxed);
+            harmVoiceGain[static_cast<size_t>(voiceIdx)].store(std::clamp(gain01, 0.0f, 1.0f), std::memory_order_relaxed);
+        }
+    }
+
+    // Per-Pitch-Class Microtonal / Just Intonation Fine Cents Offset (-50..+50 ct)
+    void setPitchClassFineCents(int pitchClass, float cents) noexcept
+    {
+        const int pc = ((pitchClass % 12) + 12) % 12;
+        pitchClassFineCents[static_cast<size_t>(pc)].store(std::clamp(cents, -50.0f, 50.0f), std::memory_order_relaxed);
+    }
+    float getPitchClassFineCents(int pitchClass) const noexcept
+    {
+        const int pc = ((pitchClass % 12) + 12) % 12;
+        return pitchClassFineCents[static_cast<size_t>(pc)].load(std::memory_order_relaxed);
+    }
+    void applyJustIntonationForKey(int rootKey) noexcept;
+    void clearPitchClassFineCents() noexcept;
 
     MeterSnapshot getMeterSnapshot() const noexcept
     {
@@ -70,6 +150,8 @@ public:
         m.midiNote       = meterMidiNote.load(std::memory_order_relaxed);
         m.liveMode       = meterLiveMode.load(std::memory_order_relaxed);
         m.latencySamples = meterLatencySamples.load(std::memory_order_relaxed);
+        m.graphModeActive = meterGraphModeActive.load(std::memory_order_relaxed);
+        m.activeGraphBlobIndex = meterActiveGraphBlob.load(std::memory_order_relaxed);
         return m;
     }
 
@@ -118,8 +200,38 @@ private:
         nbundle::dsp::CachedParam power, key, scale, scaleMask, unvoicedBypass, liveMode, voiceRange, midiTarget;
         nbundle::dsp::CachedParam refPitch, retuneSpeed, humanize, vibrato, amount, tolerance, noteTransition;
         nbundle::dsp::CachedParam formant, detune, mix, output;
+        nbundle::dsp::CachedParam graphMode, graphCapture, justIntonation;
+        nbundle::dsp::CachedParam harmonyMode, harmonyMix, harmonySpread, harmonyVoice1, harmonyVoice2;
     } cachedParams;
     bool paramsBound { false };
+
+    // Sync trackers so APVTS changes drive Harmony/JI without clobbering direct programmatic calls
+    int lastApvtsHarmMode { 0 };
+    float lastApvtsHarmMix { 0.0f };
+    float lastApvtsHarmSpread { 75.0f };
+    float lastApvtsHarmV1 { 4.0f };
+    float lastApvtsHarmV2 { 7.0f };
+    bool lastApvtsJi { false };
+    int lastApvtsJiKey { -1 };
+    bool lastApvtsGraphCapture { false };
+
+    // Lock-free Double-Buffered Graph Mode Note-Blob Playback + Capture Buffer
+    struct GraphBlobSnapshot
+    {
+        int count { 0 };
+        std::array<GraphNoteBlob, kMaxGraphBlobs> blobs {};
+    };
+    std::array<GraphBlobSnapshot, 2> graphSlots {};
+    std::atomic<int> activeGraphSlot { 0 };
+    std::atomic<int> graphModeOverride { -1 };    // -1 = follow APVTS, 0/1 = explicit override
+    std::atomic<int> graphCaptureOverride { -1 }; // -1 = follow APVTS, 0/1 = explicit override
+    mutable juce::SpinLock graphEditLock;
+    std::vector<GraphNoteBlob> editableGraphBlobs;
+    std::vector<GraphPitchPoint> capturePoints;
+    std::atomic<int> captureWriteCount { 0 };
+    double smoothedBlobGain { 1.0 };
+    void publishGraphBlobsLocked() noexcept;
+    int findGraphBlobAtTime(const GraphBlobSnapshot& snap, double timeSec) const noexcept;
 
     // YIN pitch detector state (2x decimated with anti-aliasing LPF + HPF pre-filter)
     static constexpr int kYinRingSize = 4096;
@@ -231,6 +343,21 @@ private:
     int modeFadePos { 0 };
     double synthCountdown { 0.0 };
 
+    // 4-Voice Polyphonic Harmony TD-PSOLA Engine (zero extra YIN or PDC overhead)
+    std::atomic<int>   harmMode { 0 }; // 0=Off, 1=Intervals, 2=PolyMIDI
+    std::atomic<float> harmMix { 0.5f };
+    std::atomic<float> harmSpread { 0.75f };
+    std::array<std::atomic<float>, kMaxHarmonyVoices> harmIntervalSt {};
+    std::array<std::atomic<float>, kMaxHarmonyVoices> harmVoiceGain {};
+    std::array<std::vector<float>, kMaxHarmonyVoices> harmOutRing;
+    std::array<std::vector<float>, kMaxHarmonyVoices> harmWinRing;
+    std::array<double, kMaxHarmonyVoices> harmCountdown {};
+    std::array<double, kMaxHarmonyVoices> harmRatio {};
+    double smoothedHarmMix { 0.0 };
+
+    // Per-Pitch-Class Microtonal / Just Intonation Fine Cents (-50..+50 ct)
+    std::array<std::atomic<float>, 12> pitchClassFineCents {};
+
     // Bypass crossfade & DC blockers
     std::array<nbundle::dsp::DcBlocker, 2> dcBlockers;
     double powerGain { 1.0 };
@@ -274,6 +401,8 @@ private:
     std::atomic<int>   meterMidiNote { -1 };
     std::atomic<bool>  meterLiveMode { false };
     std::atomic<int>   meterLatencySamples { 3072 };
+    std::atomic<bool>  meterGraphModeActive { false };
+    std::atomic<int>   meterActiveGraphBlob { -1 };
 
     std::array<std::atomic<float>, kHistorySize> pitchHistory {};
     std::array<std::atomic<float>, kHistorySize> targetHistory {};

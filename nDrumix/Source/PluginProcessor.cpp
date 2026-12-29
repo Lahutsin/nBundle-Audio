@@ -29,6 +29,8 @@ void Pad::prepare(double sr) {
     padRate = std::max(8000.0, sr);
     smCoeff = float(std::exp(-1.0 / (0.005 * padRate))); // 5 ms smooth per-pad gain/pan
     smInit = false;
+    svfL.reset(); svfR.reset();
+    punchL.reset(); punchR.reset();
 }
 void Pad::fade(double sr) {
     const int chokeSamples = std::max(16, int(std::lround(std::max(8000.0, sr) * 0.001))); // 1.0 ms (48 @ 48k)
@@ -44,6 +46,7 @@ void Pad::trigger(const Sample& sample,float velocity,double sr,int key) {
     if(start->get()>=end->get()) return;
     int finish=jlimit(begin+1,n,int(n*end->get()/100.f));
     double step=sample.rate/sr*std::exp2(pitch->get()/12.);
+    v.sample=&sample;
     v.pos=reverse->get()?finish-1:begin;
     v.step=reverse->get()?-step:step;
     v.length=v.left=int(std::ceil((finish-begin)/step));
@@ -51,6 +54,8 @@ void Pad::trigger(const Sample& sample,float velocity,double sr,int key) {
     v.key=key;
     v.env=ampEnabled->get()?envelope(sr,v.length):Envelope{0,0,0,0,v.length,1,false};
     v.level=velocity;
+    v.velocity=velocity;
+    lastVoiceVelocity=velocity;
     v.multiplier=std::exp(-8*(1-decay->get()*.01f)/v.length);
     v.release=0;
     v.releaseTotal=std::max(16,int(std::lround(std::max(8000.0,sr)*0.001)));
@@ -66,17 +71,32 @@ void Pad::trigger(const Sample& sample,float velocity,double sr,int key) {
     latest=int(&v-voices.data());
     ++flash;
 }
-void Pad::render(const Sample& sample,AudioBuffer<float>& output,int offset,int frames) {
+void Pad::render(const Sample& fallbackSample,AudioBuffer<float>& output,int offset,int frames) {
     auto* l=output.getWritePointer(0,offset);
     auto* r=output.getWritePointer(1,offset);
-    auto* a=sample.data.getReadPointer(0);
-    auto* b=sample.data.getReadPointer(sample.data.getNumChannels()-1);
     const float volume=Decibels::decibelsToGain(gain->get(),-60.f);
     const float balance=pan->get();
     const float tgtGl=volume*std::min(100.f,100.f-balance)/100.f;
     const float tgtGr=volume*std::min(100.f,100.f+balance)/100.f;
     if(!smInit) { smGl=tgtGl; smGr=tgtGr; smInit=true; }
-    const int last=sample.data.getNumSamples()-1;
+
+    // Configure per-pad 64-bit TPT SVF Filter & ADAA1 Analog Punch Drive (bypassed when off -> 0 overhead)
+    const int fMode = std::clamp(filterMode.load(std::memory_order_relaxed), 0, 3);
+    const float driveAmt = std::clamp(drivePct.load(std::memory_order_relaxed) * 0.01f, 0.0f, 1.0f);
+    if(fMode > 0) {
+        const double baseCut = std::clamp(double(filterCutoffHz.load(std::memory_order_relaxed)), 20.0, padRate * 0.46);
+        const double velMod = std::clamp(double(velToFilter.load(std::memory_order_relaxed)), 0.0, 1.0);
+        const double velScale = std::pow(2.0, velMod * 3.0 * (double(lastVoiceVelocity) - 0.5));
+        const double effCut = std::clamp(baseCut * velScale, 20.0, padRate * 0.46);
+        const double res01 = std::clamp(double(filterRes.load(std::memory_order_relaxed)), 0.0, 0.92);
+        const double q = 0.70710678 / std::max(0.08, 1.0 - res01);
+        if(fMode == 1)      { svfL.setLowpass(padRate, effCut, q);  svfR.setLowpass(padRate, effCut, q); }
+        else if(fMode == 2) { svfL.setHighpass(padRate, effCut, q); svfR.setHighpass(padRate, effCut, q); }
+        else                { svfL.setBandpass(padRate, effCut, q); svfR.setBandpass(padRate, effCut, q); }
+    }
+    const double driveGain = 1.0 + double(driveAmt) * 5.0;
+    const double driveComp = (driveAmt > 1.0e-4f) ? (1.0 / std::tanh(driveGain * 0.65) * 0.65) : 1.0;
+
     for(int j=0;j<frames;++j) {
         smGl=tgtGl+smCoeff*(smGl-tgtGl);
         smGr=tgtGr+smCoeff*(smGr-tgtGr);
@@ -85,6 +105,10 @@ void Pad::render(const Sample& sample,AudioBuffer<float>& output,int offset,int 
             if(v.left<=0) continue;
             const int age=v.length-v.left;
             if(age>=v.env.off+v.env.release) {v.left=0;continue;}
+            const Sample& vs = (v.sample != nullptr) ? *v.sample : fallbackSample;
+            const int last=vs.data.getNumSamples()-1;
+            const auto* a=vs.data.getReadPointer(0);
+            const auto* b=vs.data.getReadPointer(vs.data.getNumChannels()-1);
             // Clamped 4-point Hermite cubic interpolation (eliminates frac overshoot bug)
             const double clampedPos=std::clamp(v.pos,0.0,double(last));
             const double fl=std::floor(clampedPos);
@@ -110,8 +134,18 @@ void Pad::render(const Sample& sample,AudioBuffer<float>& output,int offset,int 
             --v.left;
             if(v.release && !--v.release) v.left=0;
         }
-        l[j]+=smGl*sumL;
-        r[j]+=smGr*sumR;
+        double pL = double(sumL);
+        double pR = double(sumR);
+        if(fMode > 0) {
+            pL = svfL.process(pL);
+            pR = svfR.process(pR);
+        }
+        if(driveAmt > 1.0e-4f) {
+            pL = punchL.process(pL * driveGain, 0.08 * double(driveAmt)) * driveComp;
+            pR = punchR.process(pR * driveGain, 0.08 * double(driveAmt)) * driveComp;
+        }
+        l[j]+=smGl*float(pL);
+        r[j]+=smGr*float(pR);
     }
     if(latest>=0) {
         auto& active=voices[latest];
@@ -173,14 +207,18 @@ Processor::Processor():AudioProcessor(outputs()),ownedKit(std::make_shared<Kit>(
 Processor::~Processor() {
     std::lock_guard<std::mutex> lock(stateMutex);
     activeKitPtr.store(nullptr,std::memory_order_release);
+    activeLayersPtr.store(nullptr,std::memory_order_release);
     activeListenPtr.store(nullptr,std::memory_order_release);
     retiredKits.clear();
+    retiredLayers.clear();
     retiredListens.clear();
 }
 void Processor::pruneRetiredLocked() {
     const uint64_t ep=audioEpoch.load(std::memory_order_acquire);
     retiredKits.erase(std::remove_if(retiredKits.begin(),retiredKits.end(),
         [ep](const RetiredKit& r){return ep>=r.retiredEpoch+2;}),retiredKits.end());
+    retiredLayers.erase(std::remove_if(retiredLayers.begin(),retiredLayers.end(),
+        [ep](const RetiredLayers& r){return ep>=r.retiredEpoch+2;}),retiredLayers.end());
     retiredListens.erase(std::remove_if(retiredListens.begin(),retiredListens.end(),
         [ep](const RetiredSound& r){return ep>=r.retiredEpoch+2;}),retiredListens.end());
 }
@@ -189,6 +227,13 @@ void Processor::publishKitLocked(std::shared_ptr<const Kit> next) {
     if(ownedKit) retiredKits.push_back({ownedKit,ep});
     ownedKit=std::move(next);
     activeKitPtr.store(ownedKit.get(),std::memory_order_release);
+    pruneRetiredLocked();
+}
+void Processor::publishLayersLocked(std::shared_ptr<const LayerBank> next) {
+    const uint64_t ep=audioEpoch.load(std::memory_order_acquire);
+    if(ownedLayers) retiredLayers.push_back({ownedLayers,ep});
+    ownedLayers=std::move(next);
+    activeLayersPtr.store(ownedLayers.get(),std::memory_order_release);
     pruneRetiredLocked();
 }
 void Processor::loadBrowserSettings() {
@@ -236,6 +281,21 @@ void Processor::replace(int i,Sound sample) {
     }
     ++revision;
 }
+void Processor::setPadLayers(int padIndex, std::vector<PadLayer> layers, LayerMode mode) {
+    if(!isPositiveAndBelow(padIndex,count)) return;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex);
+        auto next=std::make_shared<LayerBank>(ownedLayers?*ownedLayers:LayerBank{});
+        (*next)[size_t(padIndex)].mode=mode;
+        (*next)[size_t(padIndex)].layers=std::move(layers);
+        publishLayersLocked(std::move(next));
+        pendingPadSilenceMask.fetch_or(uint32_t(1)<<padIndex,std::memory_order_release);
+    }
+    ++revision;
+}
+void Processor::clearPadLayers(int padIndex) {
+    setPadLayers(padIndex, {}, LayerMode::Single);
+}
 void Processor::resetKit(bool factory) {
     auto next=std::make_shared<Kit>(factory?factoryKit():Kit{});
     for(auto* p:getParameters()) p->setValueNotifyingHost(p->getDefaultValue());
@@ -272,12 +332,31 @@ void Processor::releaseKey(int key) {
     for(auto& p:pads) for(auto& v:p.voices)
         if(v.left && v.key==key) v.env.noteOff(v.length-v.left);
 }
-void Processor::hit(const Kit& curKit,int i,float velocity,int key) {
-    if(!curKit[i]) return;
+void Processor::hit(const Kit& curKit,const LayerBank* layersBank,int i,float velocity,int key) {
     auto& pad=pads[i];
+    const Sample* chosen = curKit[i].get();
+    if(layersBank != nullptr) {
+        const auto& lset = (*layersBank)[size_t(i)];
+        if(!lset.layers.empty() && lset.mode != LayerMode::Single) {
+            if(lset.mode == LayerMode::RoundRobin) {
+                const int n = int(lset.layers.size());
+                const auto& cand = lset.layers[size_t(pad.rrCursor % n)];
+                pad.rrCursor = (pad.rrCursor + 1) % n;
+                if(cand.sample) chosen = cand.sample.get();
+            } else if(lset.mode == LayerMode::Velocity) {
+                for(const auto& cand : lset.layers) {
+                    if(cand.sample && velocity >= cand.velMin && velocity <= cand.velMax) {
+                        chosen = cand.sample.get();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if(!chosen) return;
     auto group=pad.choke->get();
     if(group) for(auto& other:pads) if(other.choke->get()==group) other.fade(rate);
-    pad.trigger(*curKit[i],velocity,rate,key);
+    pad.trigger(*chosen,velocity,rate,key);
     lastHit=i;
 }
 void Processor::mix(const Kit& curKit,AudioBuffer<float>& output,int start,int frames,bool solo) {
@@ -347,6 +426,7 @@ void Processor::processBlock(AudioBuffer<float>& output,MidiBuffer& midi) {
         return;
     }
     const Kit& curKit=*curKitPtr;
+    const LayerBank* curLayersPtr=activeLayersPtr.load(std::memory_order_acquire);
 
     if(pendingFullReset.exchange(false,std::memory_order_acq_rel)) reset();
     if(uint32_t silMask=pendingPadSilenceMask.exchange(0,std::memory_order_acq_rel)) {
@@ -355,7 +435,7 @@ void Processor::processBlock(AudioBuffer<float>& output,MidiBuffer& midi) {
     if(panic.exchange(false)) {reset();listenPosition=-1;}
     bool solo=std::any_of(pads.begin(),pads.end(),[](auto& p){return p.solo->get();});
     auto pending=audition.exchange(0);
-    for(int i=0;i<count;++i) if(pending & (uint32_t(1)<<i)) hit(curKit,i,1,-1-i);
+    for(int i=0;i<count;++i) if(pending & (uint32_t(1)<<i)) hit(curKit,curLayersPtr,i,1,-1-i);
     auto up=previewOff.exchange(0);
     for(int i=0;i<count;++i) if(up & (uint32_t(1)<<i)) releaseKey(-1-i);
     int cursor=0;
@@ -370,7 +450,7 @@ void Processor::processBlock(AudioBuffer<float>& output,MidiBuffer& midi) {
         const int key=msg.getChannel()*128+msg.getNoteNumber();
         if(msg.isNoteOff()) {releaseKey(key);continue;}
         int index=msg.getNoteNumber()-firstNote;
-        if(isPositiveAndBelow(index,count)) hit(curKit,index,msg.getFloatVelocity(),key);
+        if(isPositiveAndBelow(index,count)) hit(curKit,curLayersPtr,index,msg.getFloatVelocity(),key);
     }
     mix(curKit,output,cursor,output.getNumSamples()-cursor,solo);
     mixListen(output);

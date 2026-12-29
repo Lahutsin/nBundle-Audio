@@ -73,7 +73,7 @@ void NDuckAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     sidechainSignalHold = 0;
 
     const auto s = readSettings();
-    const int initLatency = (s.mode == NDuck::params::TriggerMode::audio)
+    const int initLatency = (s.mode == NDuck::params::TriggerMode::audio || s.mode == NDuck::params::TriggerMode::midi)
         ? juce::roundToInt(juce::jlimit(0.0f, static_cast<float>(NDuck::DuckEngine::kMaxLookaheadMs), s.lookaheadMs) * 0.001 * sampleRate)
         : 0;
     latencyReporter.reportImmediate(initLatency);
@@ -153,6 +153,22 @@ void NDuckAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         if (lock.isLocked())
         {
             engine.setLut(pendingLut);
+            for (int b = 0; b < NDuck::DuckEngine::kNumBands; ++b)
+            {
+                if (pendingBandDirty[static_cast<size_t>(b)])
+                {
+                    engine.setBandLut(b, pendingBandLuts[static_cast<size_t>(b)]);
+                    pendingBandDirty[static_cast<size_t>(b)] = false;
+                }
+            }
+            for (int k = 0; k < NDuck::DuckEngine::kNumBanks; ++k)
+            {
+                if (pendingBankDirty[static_cast<size_t>(k)])
+                {
+                    engine.setBankLut(k, pendingBankLuts[static_cast<size_t>(k)]);
+                    pendingBankDirty[static_cast<size_t>(k)] = false;
+                }
+            }
             lutDirty.store(false, std::memory_order_release);
         }
     }
@@ -271,6 +287,40 @@ void NDuckAudioProcessor::setCurve(const NDuck::DuckCurve& newCurve, bool markDi
 
     if (notify)
         sendChangeMessage();
+}
+
+void NDuckAudioProcessor::setBandCurve(int bandIndex, const NDuck::DuckCurve& newCurve, bool markDirty)
+{
+    if (bandIndex < 0 || bandIndex >= NDuck::DuckEngine::kNumBands)
+        return;
+    bandCurves[static_cast<size_t>(bandIndex)] = newCurve;
+    NDuck::DuckCurve::Lut lut;
+    newCurve.renderLut(lut);
+    {
+        const juce::SpinLock::ScopedLockType lock(lutLock);
+        pendingBandLuts[static_cast<size_t>(bandIndex)] = lut;
+        pendingBandDirty[static_cast<size_t>(bandIndex)] = true;
+        lutDirty.store(true, std::memory_order_release);
+    }
+    if (markDirty && !applyingPreset.load())
+        presetDirty.store(true);
+}
+
+void NDuckAudioProcessor::setBankCurve(int bankIndex, const NDuck::DuckCurve& newCurve, bool markDirty)
+{
+    if (bankIndex < 0 || bankIndex >= NDuck::DuckEngine::kNumBanks)
+        return;
+    bankCurves[static_cast<size_t>(bankIndex)] = newCurve;
+    NDuck::DuckCurve::Lut lut;
+    newCurve.renderLut(lut);
+    {
+        const juce::SpinLock::ScopedLockType lock(lutLock);
+        pendingBankLuts[static_cast<size_t>(bankIndex)] = lut;
+        pendingBankDirty[static_cast<size_t>(bankIndex)] = true;
+        lutDirty.store(true, std::memory_order_release);
+    }
+    if (markDirty && !applyingPreset.load())
+        presetDirty.store(true);
 }
 
 void NDuckAudioProcessor::rebuildLut()

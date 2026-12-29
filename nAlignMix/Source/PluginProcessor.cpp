@@ -189,6 +189,8 @@ void NAlignMixAudioProcessor::applyPendingSolutionNow()
         dsp.loadSpectralIr(sol.spectralIr);
     else
         dsp.clearSpectralIr();
+
+    dsp.setStereoSkewSamples(isReset ? 0.0 : static_cast<double>(sol.stereoSkewSamples));
 }
 
 NAlignMix::TrackSolution NAlignMixAudioProcessor::getLatestSolutionSnapshot() const
@@ -316,6 +318,7 @@ void NAlignMixAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
         if (hasSpecIr)
             xml->setAttribute("spectralIrB64", juce::Base64::toBase64(savedIr.data(), savedIr.size() * sizeof(float)));
 
+        xml->setAttribute("stereoSkewSamples", dsp.getStereoSkewSamples());
         copyXmlToBinary(*xml, destData);
     }
 }
@@ -376,6 +379,7 @@ void NAlignMixAudioProcessor::setStateInformation(const void* data, int sizeInBy
         }
         if (!restoredSpec)
             dsp.clearSpectralIr();
+        dsp.setStereoSkewSamples(xml->getDoubleAttribute("stereoSkewSamples", 0.0));
     }
 }
 

@@ -1,6 +1,6 @@
-﻿<#
+<#
 .SYNOPSIS
-    nBundle-Audio — Windows Full Suite Build & Install Script (all 31 plugins: VST3 + optional CLAP).
+    nBundle-Audio — Windows Full Suite Build & Install Script (all 34 plugins: VST3 + optional CLAP).
 .DESCRIPTION
     Configures and builds every nBundle-Audio plugin in Release (or Debug) mode using CMake + Visual Studio
     (or Ninja/MSVC), reuses a single local JUCE checkout across all plugins, and installs built .vst3

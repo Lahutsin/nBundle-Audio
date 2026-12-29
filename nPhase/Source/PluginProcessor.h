@@ -74,6 +74,7 @@ private:
     NPhase::PluginHostChain hostChain;
     NPhase::PhaseEngine phaseEngine;
     double activeSampleRate { 48000.0 };
+    juce::AudioBuffer<float> scCopyBuffer;
 
     int currentPresetIndex { 0 };
     juce::String customPresetName;

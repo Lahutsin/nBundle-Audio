@@ -457,10 +457,22 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         if (driftPos >= 1024.0)
             driftPos -= 1024.0;
 
-        const double phaseL = lfoPhase;
-        const double phaseR = wrapTwoPi(lfoPhase + spread);
+        const double rawPhaseL = lfoPhase;
+        const double rawPhaseR = wrapTwoPi(lfoPhase + spread);
+        const double skewVal = static_cast<double>(lfoSkewAmt.load(std::memory_order_relaxed));
+        auto skewPhase = [skewVal](double ph) noexcept -> double
+        {
+            if (std::abs(skewVal) < 1.0e-4)
+                return ph;
+            const double u = std::clamp(ph / nbundle::dsp::kTwoPi, 0.0, 1.0);
+            const double gamma = std::pow(2.0, skewVal * 1.5);
+            return std::pow(u, gamma) * nbundle::dsp::kTwoPi;
+        };
+        const double phaseL = skewPhase(rawPhaseL);
+        const double phaseR = skewPhase(rawPhaseR);
         const double driftL = driftPos;
         const double driftR = driftPos + (spread / nbundle::dsp::kTwoPi) * 2.5;
+        const double xFb = static_cast<double>(crossFbAmt.load(std::memory_order_relaxed));
 
         lastPhaseL = phaseL;
         lastPhaseR = phaseR;
@@ -512,8 +524,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         {
             // Juno-style multi-voice BBD chorus
             const double fbAmt = fb * 0.48; // Musical chorus feedback ceiling
-            const double writeL = bbdInL + fbSat[0].process(delayFbState[0] * fbAmt);
-            const double writeR = bbdInR + fbSat[1].process(delayFbState[1] * fbAmt);
+            const double writeL = bbdInL + fbSat[0].process(delayFbState[0] * fbAmt + delayFbState[1] * xFb);
+            const double writeR = bbdInR + fbSat[1].process(delayFbState[1] * fbAmt + delayFbState[0] * xFb);
             mainDelay[0].push(writeL);
             mainDelay[1].push(writeR);
 
@@ -599,8 +611,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         {
             // Through-Zero / Classic Jet Flanger with smooth bipolar feedback (zero click through 0%)
             const double fbGain = fb * 0.92;
-            const double writeL = bbdInL + fbSat[0].process(delayFbState[0] * fbGain);
-            const double writeR = bbdInR + fbSat[1].process(delayFbState[1] * fbGain);
+            const double writeL = bbdInL + fbSat[0].process(delayFbState[0] * fbGain + delayFbState[1] * xFb);
+            const double writeR = bbdInR + fbSat[1].process(delayFbState[1] * fbGain + delayFbState[0] * xFb);
             mainDelay[0].push(writeL);
             mainDelay[1].push(writeR);
 
@@ -746,8 +758,8 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
                 const double aL   = (tanL - 1.0) / (tanL + 1.0);
                 const double aR   = (tanR - 1.0) / (tanR + 1.0);
 
-                double xL = modInL + fbSat[0].process(phaserFbState[0] * fbGain);
-                double xR = modInR + fbSat[1].process(phaserFbState[1] * fbGain);
+                double xL = modInL + fbSat[0].process(phaserFbState[0] * fbGain + phaserFbState[1] * xFb);
+                double xR = modInR + fbSat[1].process(phaserFbState[1] * fbGain + phaserFbState[0] * xFb);
 
                 for (int st = 0; st < numPhaserStg; ++st)
                 {

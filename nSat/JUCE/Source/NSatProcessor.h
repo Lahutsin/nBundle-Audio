@@ -155,7 +155,17 @@ public:
     void bindParameters(juce::AudioProcessorValueTreeState& state) noexcept;
     void prepare(const juce::dsp::ProcessSpec& spec);
     void reset();
-    void process(juce::AudioBuffer<float>& buffer, juce::AudioProcessorValueTreeState& state);
+    void process(juce::AudioBuffer<float>& buffer,
+                 juce::AudioProcessorValueTreeState& state,
+                 const juce::AudioBuffer<float>* sidechain = nullptr);
+
+    // Stage 5 Pro DSP Controls (lock-free, RT-safe, 100% backwards-compatible defaults)
+    void setFeedbackSatAmt(float amt) noexcept { feedbackSatAmt.store(std::clamp(amt, 0.0f, 0.45f), std::memory_order_relaxed); }
+    float getFeedbackSatAmt() const noexcept { return feedbackSatAmt.load(std::memory_order_relaxed); }
+    void setExtScDriveAmt(float amt) noexcept { extScDriveAmt.store(std::clamp(amt, 0.0f, 1.0f), std::memory_order_relaxed); }
+    float getExtScDriveAmt() const noexcept { return extScDriveAmt.load(std::memory_order_relaxed); }
+    void setEnvToToneDb(float db) noexcept { envToToneDb.store(std::clamp(db, -6.0f, 6.0f), std::memory_order_relaxed); }
+    float getEnvToToneDb() const noexcept { return envToToneDb.load(std::memory_order_relaxed); }
 
     int getLatencySamples() const noexcept { return currentLatencySamples.load(std::memory_order_relaxed); }
     MeterSnapshot getMeterSnapshot() const noexcept;
@@ -202,6 +212,7 @@ private:
         double slowEnv { 0.0 };
         double fastCoeff { 0.002 };
         double slowCoeff { 0.0002 };
+        double fbState { 0.0 };
 
         void prepare(double osSr) noexcept
         {
@@ -236,6 +247,7 @@ private:
             sagEnv = 0.0;
             fastEnv = 0.0;
             slowEnv = 0.0;
+            fbState = 0.0;
         }
 
         void updateTapeFilters(int modelIdx, double osSr) noexcept
@@ -283,7 +295,7 @@ private:
         }
     };
 
-    double processShaper(BandShaper& sh, int modelIdx, double x, double drive01, double biasNorm, double sag01, double envDriveNorm, double osSr) noexcept;
+    double processShaper(BandShaper& sh, int modelIdx, double x, double drive01, double biasNorm, double sag01, double envDriveNorm, double osSr, double fbAmt = 0.0, double scDriveBoost = 0.0) noexcept;
     void processChunk(juce::AudioBuffer<float>& buffer,
                       bool powerOn, bool mbOn, double lowXo, double highXo,
                       const std::array<double, 3>& targetDrive,
@@ -295,7 +307,8 @@ private:
                       double targetBias, double targetSag, double targetEnvDrive,
                       double wowPct, double toneDb, double targetMs,
                       double preHpfHz, double postLpfHz,
-                      bool autoGainOn, bool deltaOn, double targetMix, double targetOut) noexcept;
+                      bool autoGainOn, bool deltaOn, double targetMix, double targetOut,
+                      double targetFbAmt, double scDriveBoost, double targetEnvToneDb) noexcept;
     void updateOversampledState(int osIdx);
 
     CachedParams cachedParams;
@@ -382,5 +395,13 @@ private:
     std::array<std::atomic<float>, 3> atomBandSatNorm;
     std::atomic<float> atomLiveInPeak { 0.0f };
     std::atomic<float> atomLiveOutPeak { 0.0f };
+
+    // Stage 5 Pro DSP state
+    std::atomic<float> feedbackSatAmt { 0.0f };
+    std::atomic<float> extScDriveAmt { 0.0f };
+    std::atomic<float> envToToneDb { 0.0f };
+    double scEnvState { 0.0 };
+    double dynToneEnv { 0.0 };
+    double smoothedFbAmt { 0.0 };
 };
 } // namespace NSat

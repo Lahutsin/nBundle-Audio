@@ -6,6 +6,10 @@
 
 ## Key Features
 
+- **Melodyne-Style Graph Mode, 4-Voice Poly Harmony & Just Intonation (APVTS)**:
+  - **Non-Destructive Graph Mode (`kGraphMode`, `kGraphCapture`)**: Lock-free pitch contour capture → automatic Note-Blob segmentation (`GraphNoteBlob`: `startSec`, `endSec`, `detectedMidi`, `targetMidi`, `pitchDriftScale`, `vibratoScale`, `formantShiftSt`, `gainDb`, `muted`), `editGraphBlob`, `splitGraphBlob`, `joinGraphBlobs`, DAW timeline-synced double-buffered playback, and XML session persistence (`<GraphBlobs>`).
+  - **4-Voice Polyphonic Harmony Engine (`kHarmonyMode`, `kHarmonyMix`, `kHarmonySpread`, `kHarmonyVoice1/2`)**: Fixed stereo intervals or live Polyphonic MIDI chord harmonies with zero extra PDC.
+  - **5-Limit Just Intonation (`kJustIntonation`) & Per-Pitch-Class Microtonal Cents**: Pure harmonic tuning relative to the active Key (`-13.69 ct` major 3rd, etc.).
 - **Scale-Aware & MIDI-Guided Pitch Correction**:
   - **12 Keys** (`C`–`B`) and **7 Scale Modes** (`Chromatic`, `Major`, `Minor`, `Dorian`, `Pentatonic`, `Custom` 12-note mask, and `Bypass/Monitor`) with automatic **Key & Scale histogram detection**.
   - **Voice Range Targeting** (`All`, `Soprano`, `Alto/Tenor`, `Low Male`), adjustable **A4 Reference** (`415.0–466.0 Hz`), and optional **MIDI Target** note guidance.
@@ -48,4 +52,4 @@ Run the offline DSP verification suite and render a 2× Retina UI screenshot:
 ./build/nTuneAnalysis_artefacts/Release/nTuneAnalysis --screenshot docs/Plugin.png
 ```
 
-- **Latest Verified Result (`nTuneAnalysis`)**: **17/17 PASS**, **`0.62%` CPU**.
+- **Latest Verified Result (`nTuneAnalysis`)**: **19/19 PASS**, **`0.74%` CPU** (Graph Mode capture/segment/edit/split/XML round-trip, 4-Voice Harmony & Just Intonation via APVTS).

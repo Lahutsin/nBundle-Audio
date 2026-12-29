@@ -1400,6 +1400,20 @@ void NMixProcessor::processMasterChunk(float* left, float* right, int numSamples
             r = lowM + hiM - hiS;
         }
 
+        // Optional Analog Console Frequency-Shaped Crosstalk (SSL/Neve desk cohesion, up to -32 dB HF-tilted bleed)
+        const double xtAmt = static_cast<double>(consoleCrosstalkAmt.load(std::memory_order_relaxed));
+        if (xtAmt > 1.0e-4)
+        {
+            const double xtCoeff = 1.0 - std::exp(-nbundle::dsp::kTwoPi * 2200.0 / sr);
+            xtalkLpState[0] += xtCoeff * (l - xtalkLpState[0]);
+            xtalkLpState[1] += xtCoeff * (r - xtalkLpState[1]);
+            const double hfL = l - xtalkLpState[0];
+            const double hfR = r - xtalkLpState[1];
+            const double bleed = xtAmt * 0.025; // up to ~-32 dB realistic console bleed
+            l += bleed * (0.35 * r + 0.65 * hfR);
+            r += bleed * (0.35 * l + 0.65 * hfL);
+        }
+
         // Mastering-Grade 2.0 ms Lookahead BS.1770-4 True Peak Limiter (zero transient clicks, zero ISP!)
         l *= limDrive;
         r *= limDrive;

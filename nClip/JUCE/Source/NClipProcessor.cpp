@@ -232,6 +232,10 @@ void Processor::reset()
             mbLinkedDelay[static_cast<size_t>(b)][static_cast<size_t>(ch)].reset();
         }
         crossover[static_cast<size_t>(ch)].reset();
+        dryMbApLow[static_cast<size_t>(ch)].reset();
+        dryMbApHigh[static_cast<size_t>(ch)].reset();
+        preMbApLow[static_cast<size_t>(ch)].reset();
+        preMbApHigh[static_cast<size_t>(ch)].reset();
         kWeightIn[static_cast<size_t>(ch)].reset();
         kWeightOut[static_cast<size_t>(ch)].reset();
         truePeakFir[static_cast<size_t>(ch)].reset();
@@ -248,6 +252,8 @@ void Processor::reset()
     lastOsSr = 0.0;
     lastLowXover = -1.0;
     lastHighXover = -1.0;
+    lastBaseLowXover = -1.0;
+    lastBaseHighXover = -1.0;
 
     autoInPower = 1.0e-6;
     autoOutPower = 1.0e-6;
@@ -351,7 +357,7 @@ double Processor::clipChannelCurve(double x, ChannelClipper& st, int curve, doub
         const double normScale = 1.0 / (drv * sech2);
         double raw = st.tubeSat.process(u * drv, bias) * normScale;
         raw = st.dcBlocker.process(raw);
-        y = AdaaClipper::evalSoft(raw, 0.25);
+        y = st.adaa.process(raw, 1, 0.25);
     }
     else
     {
@@ -696,6 +702,23 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer, int startSample, 
         return ((c3 * t + c2) * t + c1) * t + c0;
     };
 
+    // Keep base-rate LR4 allpass phase matchers in sync for phase-coherent Multiband Mix & Delta
+    if (std::abs(lowXHz - lastBaseLowXover) > 0.5 || std::abs(highXHz - lastBaseHighXover) > 0.5)
+    {
+        lastBaseLowXover = lowXHz;
+        lastBaseHighXover = highXHz;
+        const double f1 = std::clamp(lowXHz, 40.0, std::min(1500.0, sampleRate * 0.35));
+        const double f2 = std::clamp(highXHz, f1 * 1.6, std::min(14000.0, sampleRate * 0.42));
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            const auto u = static_cast<size_t>(ch);
+            dryMbApLow[u].setAllpass(sampleRate, f1, 0.70710678);
+            dryMbApHigh[u].setAllpass(sampleRate, f2, 0.70710678);
+            preMbApLow[u].setAllpass(sampleRate, f1, 0.70710678);
+            preMbApHigh[u].setAllpass(sampleRate, f2, 0.70710678);
+        }
+    }
+
     double blkOutPeakL = 0.0, blkOutPeakR = 0.0;
     double blkPrePeak = 0.0, blkPostPeak = 0.0;
 
@@ -711,10 +734,21 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer, int startSample, 
             bypassMix = std::max(0.0, bypassMix - bypassStep);
 
         const int rpBase = baseWritePos + i - delayInt;
-        const double dryL = readFracDelay(dryDelayBuf[0], rpBase);
-        const double dryR = readFracDelay(dryDelayBuf[1], rpBase);
-        const double preL = readFracDelay(preClipDelayBuf[0], rpBase);
-        const double preR = readFracDelay(preClipDelayBuf[1], rpBase);
+        const double rawDryL = readFracDelay(dryDelayBuf[0], rpBase);
+        const double rawDryR = readFracDelay(dryDelayBuf[1], rpBase);
+        const double rawPreL = readFracDelay(preClipDelayBuf[0], rpBase);
+        const double rawPreR = readFracDelay(preClipDelayBuf[1], rpBase);
+
+        // Run allpasses continuously to keep state warm; select phase-matched refs in Multiband mode
+        const double apDryL = dryMbApHigh[0].process(dryMbApLow[0].process(rawDryL));
+        const double apDryR = dryMbApHigh[1].process(dryMbApLow[1].process(rawDryR));
+        const double apPreL = preMbApHigh[0].process(preMbApLow[0].process(rawPreL));
+        const double apPreR = preMbApHigh[1].process(preMbApLow[1].process(rawPreR));
+
+        const double dryL = (mode == 4) ? apDryL : rawDryL;
+        const double dryR = (mode == 4) ? apDryR : rawDryR;
+        const double preL = (mode == 4) ? apPreL : rawPreL;
+        const double preR = (mode == 4) ? apPreR : rawPreR;
 
         double postL = wL[i];
         double postR = wR[i];

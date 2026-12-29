@@ -65,7 +65,138 @@ struct GlobalParams
     int soloBand { 0 }; // 0=Off, 1=LF, 2=LMF, 3=HMF, 4=HF
     bool extSidechain { false };
     int linPhaseRes { params::linResMed }; // 0=LOW(1025), 1=MED(2049), 2=HIGH(4097)
+    float spectralDynDepthDb { 0.0f };
+    float spectralDynThreshDb { -18.0f };
+    float spectralDynLowHz { 250.0f };
+    float spectralDynHighHz { 8000.0f };
     std::array<PathParams, params::pathCount> path;
+};
+
+// Expandable Precision Band Bank (16 extra bands + 4 classic analog bands = 20 bands total!)
+static constexpr int kExtraBandCount = 16;
+static constexpr int kHubSpecBands   = 32;
+static constexpr int kHubMaxSlots    = 64;
+
+enum class ExtraBandType
+{
+    Bell = 0,
+    LowShelf,
+    HighShelf,
+    Notch,
+    BandPass,
+    AllPass,
+    Tilt
+};
+
+struct ExtraBandSpec
+{
+    bool enabled { false };
+    ExtraBandType type { ExtraBandType::Bell };
+    float freqHz { 1000.0f };
+    float gainDb { 0.0f };
+    float q { 1.0f };
+    int placement { params::placeStereo }; // 0=ST, 1=M, 2=S
+};
+
+struct InstanceInfo
+{
+    int slotId { -1 };
+    juce::String name;
+    std::array<float, kHubSpecBands> spectrumDb {};
+};
+
+// Lock-free Cross-Instance Hub (FabFilter Pro-Q 4 Instance List & Collision Visualizer)
+struct InstanceHub
+{
+    struct Slot
+    {
+        std::atomic<bool> active { false };
+        std::array<std::atomic<float>, kHubSpecBands> specDb {};
+        std::atomic<uint32_t> heartbeat { 0 };
+        juce::String name;
+    };
+
+    std::mutex nameMutex;
+    std::array<Slot, kHubMaxSlots> slots {};
+
+    int acquireSlot(const juce::String& label)
+    {
+        std::lock_guard<std::mutex> lock(nameMutex);
+        for (int i = 0; i < kHubMaxSlots; ++i)
+        {
+            bool expected = false;
+            if (slots[static_cast<size_t>(i)].active.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+            {
+                slots[static_cast<size_t>(i)].name = label.isNotEmpty() ? label : ("nEQ #" + juce::String(i + 1));
+                for (auto& v : slots[static_cast<size_t>(i)].specDb)
+                    v.store(-90.0f, std::memory_order_relaxed);
+                slots[static_cast<size_t>(i)].heartbeat.store(0u, std::memory_order_relaxed);
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    void releaseSlot(int id) noexcept
+    {
+        if (id >= 0 && id < kHubMaxSlots)
+            slots[static_cast<size_t>(id)].active.store(false, std::memory_order_release);
+    }
+
+    void setSlotName(int id, const juce::String& label)
+    {
+        if (id < 0 || id >= kHubMaxSlots) return;
+        std::lock_guard<std::mutex> lock(nameMutex);
+        slots[static_cast<size_t>(id)].name = label;
+    }
+
+    std::vector<InstanceInfo> getActiveInstances()
+    {
+        std::vector<InstanceInfo> out;
+        std::lock_guard<std::mutex> lock(nameMutex);
+        for (int i = 0; i < kHubMaxSlots; ++i)
+        {
+            const auto& s = slots[static_cast<size_t>(i)];
+            if (!s.active.load(std::memory_order_acquire))
+                continue;
+            InstanceInfo info;
+            info.slotId = i;
+            info.name = s.name;
+            for (int b = 0; b < kHubSpecBands; ++b)
+                info.spectrumDb[static_cast<size_t>(b)] = s.specDb[static_cast<size_t>(b)].load(std::memory_order_relaxed);
+            out.push_back(std::move(info));
+        }
+        return out;
+    }
+
+    void computeCollisions(int selfId, std::array<float, kHubSpecBands>& outCollision01, int compareSlotId = -1) const noexcept
+    {
+        outCollision01.fill(0.0f);
+        if (selfId < 0 || selfId >= kHubMaxSlots)
+            return;
+        const auto& self = slots[static_cast<size_t>(selfId)];
+        for (int b = 0; b < kHubSpecBands; ++b)
+        {
+            const float myDb = self.specDb[static_cast<size_t>(b)].load(std::memory_order_relaxed);
+            if (myDb < -52.0f) continue;
+            float maxOtherDb = -90.0f;
+            for (int i = 0; i < kHubMaxSlots; ++i)
+            {
+                if (i == selfId) continue;
+                if (compareSlotId >= 0 && i != compareSlotId) continue;
+                const auto& other = slots[static_cast<size_t>(i)];
+                if (!other.active.load(std::memory_order_acquire)) continue;
+                maxOtherDb = std::max(maxOtherDb, other.specDb[static_cast<size_t>(b)].load(std::memory_order_relaxed));
+            }
+            if (maxOtherDb > -52.0f)
+            {
+                // Collision peaks when both tracks share strong energy within +/-6 dB in the same frequency band
+                const float energyFactor = std::clamp((std::min(myDb, maxOtherDb) + 48.0f) / 36.0f, 0.0f, 1.0f);
+                const float closeness = std::clamp(1.0f - std::abs(myDb - maxOtherDb) / 14.0f, 0.0f, 1.0f);
+                outCollision01[static_cast<size_t>(b)] = energyFactor * closeness;
+            }
+        }
+    }
 };
 
 struct MeterSnapshot
@@ -99,6 +230,30 @@ public:
 
     MeterSnapshot getMeterSnapshot() const noexcept;
     void copyRtaBuffers(std::array<float, kRtaFftSize>& preOut, std::array<float, kRtaFftSize>& postOut) const noexcept;
+
+    // Pro-Q style Spectrum EQ Match (4-band spectral target capture & least-squares match solve)
+    void captureMatchReference(const float* monoSamples, int numSamples, double sampleRate);
+    void captureMatchSource(const float* monoSamples, int numSamples, double sampleRate);
+    void captureMatchReferenceLive();
+    void captureMatchSourceLive();
+    bool hasMatchProfiles() const noexcept { return hasMatchRef && hasMatchSrc; }
+    bool solveEqMatch(juce::AudioProcessorValueTreeState& state, float amountPct = 100.0f) const;
+
+    // Dynamic EQ Attack/Release speed multiplier (0.25x fast transient .. 4.0x smooth mastering)
+    void setDynSpeedScale(float scale) noexcept { dynSpeedScale.store(juce::jlimit(0.25f, 4.0f, scale), std::memory_order_relaxed); }
+    float getDynSpeedScale() const noexcept { return dynSpeedScale.load(std::memory_order_relaxed); }
+
+    // 20-Band Expandable Precision EQ Bank (16 extra bands beyond LF/LMF/HMF/HF)
+    void setExtraBand(int index, const ExtraBandSpec& spec) noexcept;
+    ExtraBandSpec getExtraBand(int index) const noexcept;
+    void clearExtraBands() noexcept;
+
+    // Cross-Instance Hub (Instance List & Collision Visualizer)
+    void setInstanceName(const juce::String& name);
+    int getInstanceSlotId() const noexcept { return hubSlotId; }
+    std::vector<InstanceInfo> getActiveInstances() const;
+    void computeCollisions(std::array<float, kHubSpecBands>& outCollision01, int compareSlotId = -1) const noexcept;
+    void publishInstanceSpectrumNow() noexcept;
 
     // Analytical magnitude in dB for UI curve rendering & offline analysis
     // placementFilter: 0 = all bands, 1 = ST + M only, 2 = ST + S only
@@ -179,6 +334,10 @@ private:
         nbundle::dsp::CachedParam soloBand;
         nbundle::dsp::CachedParam extSc;
         nbundle::dsp::CachedParam linPhaseRes;
+        nbundle::dsp::CachedParam spectralDynDepth;
+        nbundle::dsp::CachedParam spectralDynThresh;
+        nbundle::dsp::CachedParam spectralDynLowHz;
+        nbundle::dsp::CachedParam spectralDynHighHz;
         std::array<CachedPathParams, params::pathCount> path;
     };
 
@@ -311,6 +470,33 @@ private:
         void reset() noexcept;
     };
 
+    // Pro-Q 4 / Soothe2-style WOLA STFT Spectral Dynamics Engine (zero alloc on audio thread, 0 latency when depth==0)
+    struct SpectralDynamicsEngine
+    {
+        static constexpr int kFftOrder = 10;
+        static constexpr int kFftSize  = 1 << kFftOrder; // 1024
+        static constexpr int kHopSize  = kFftSize / 4;   // 256 (75% overlap, Hann^2 COLA = 1.5 exact)
+        static constexpr int kNumBins  = kFftSize / 2 + 1;
+
+        juce::dsp::FFT fft { kFftOrder };
+        std::array<float, kFftSize> hann {};
+        std::array<std::array<float, kFftSize>, 2> inRing {};
+        std::array<std::array<float, kFftSize>, 2> outAccum {};
+        std::array<float, kFftSize * 2> fftWork {};
+        std::array<float, kNumBins> magBuf {};
+        std::array<std::array<float, kNumBins>, 2> binGainSmooth {};
+        std::array<float, kNumBins> tmpGain {};
+        int hopCounter { 0 };
+        int ringPos { 0 };
+        double sr { 48000.0 };
+
+        void prepare(double sampleRate) noexcept;
+        void reset() noexcept;
+        void processBlock(float* ch0, float* ch1, int numSamples,
+                          float depthDb, float threshDb, float lowHz, float highHz) noexcept;
+        static constexpr int getLatency() noexcept { return kFftSize - kHopSize; } // 768 samples
+    };
+
     // Analytical filter design (Vicanek analog-matched, zero Nyquist cramping)
     static BiquadCoeffs makeIdentity() noexcept { return { 1.0, 0.0, 0.0, 0.0, 0.0 }; }
     static BiquadCoeffs makeMatchedPeak(double sampleRate, double freqHz, double q, double gainDb) noexcept;
@@ -374,12 +560,22 @@ private:
     double dryKPowerAvg { 1.0e-6 };
     double wetKPowerAvg { 1.0e-6 };
 
-    // Dry delay line for latency-aligned bypass & DELTA
+    // Dry & Sidechain delay lines for latency-aligned bypass, DELTA & Linear-Phase Ext-SC DynEQ
     static constexpr int kMaxDelaySamples = 16384;
     std::array<std::vector<float>, params::pathCount> dryDelayBuf;
+    std::array<std::vector<float>, params::pathCount> scDelayBuf;
     int dryDelayWritePos { 0 };
+    int scDelayWritePos { 0 };
     juce::AudioBuffer<float> dryAlignedBuf;
     juce::AudioBuffer<float> scWorkBuf;
+
+    // Dynamic EQ speed scale & Spectrum EQ Match profiles (LF/LMF/HMF/HF dB)
+    std::atomic<float> dynSpeedScale { 1.0f };
+    std::array<float, params::bandCount> matchRefBandDb {};
+    std::array<float, params::bandCount> matchSrcBandDb {};
+    bool hasMatchRef { false };
+    bool hasMatchSrc { false };
+    static std::array<float, params::bandCount> computeFourBandProfileDb(const float* mono, int count, double sr);
 
     // Meters & RTA ring buffers
     std::atomic<float> meterInL { 0.0f };
@@ -392,5 +588,22 @@ private:
     std::array<float, kRtaFftSize> rtaPreRing {};
     std::array<float, kRtaFftSize> rtaPostRing {};
     std::atomic<int> rtaWritePos { 0 };
+
+    // Pro-Q 4 Upgrades: Spectral Dynamics + 16 Extra Precision Bands (20 total) + Cross-Instance Hub
+    SpectralDynamicsEngine spectralDyn;
+    bool spectralDynWasActive { false };
+
+    std::array<ExtraBandSpec, kExtraBandCount> extraBandSpecs {};
+    std::atomic<uint32_t> extraBandVersion { 0 };
+    uint32_t appliedExtraBandVersion { 0 };
+    bool anyExtraBandEnabled { false };
+    std::array<std::array<nbundle::dsp::TptSvf64, kExtraBandCount>, 2> extraBandFilters;
+    std::array<std::array<nbundle::dsp::TptSvf64, kExtraBandCount>, 2> extraTiltHighFilters;
+
+    juce::SharedResourcePointer<InstanceHub> instanceHub;
+    int hubSlotId { -1 };
+    int hubPublishCounter { 0 };
+    juce::dsp::FFT hubFft { 10 }; // 1024-pt lightweight spectrum publish for Collision Visualizer
+    std::array<float, 2048> hubFftBuf {};
 };
 } // namespace NEQ

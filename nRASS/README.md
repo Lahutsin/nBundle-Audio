@@ -33,8 +33,8 @@ Welch-averaged Wiener deconvolution (`-50..+200 ms`, up to `~68 m` acoustic dist
 
 ![Live Impulse Response, ETC & Schroeder RT60](docs/LiveIR_ETC.png)
 
-### 6. Concert SPL & 30-Second LEQ Compliance (`SPL + LEQ`)
-Exact bilinear IEC 61672-1 **A-Weighting**, **C-Weighting**, and **Z-Weighting** (`FAST dBA`, `FAST dBC`, `LAeq`, `LCeq`, `Peak dBC`) with acoustic `SPL CAL` offset (`70–140 dB SPL @ 0 dBFS`) and 30-second rolling compliance history:
+### 6. Concert SPL & 1m / 15m Sliding LEQ Compliance Logger (`SPL + LEQ`)
+Exact bilinear IEC 61672-1 **A-Weighting**, **C-Weighting**, and **Z-Weighting** (`FAST dBA`, `FAST dBC`, `LAeq 1m`, `LAeq 15m`, `LCeq`, `Peak dBC`) with acoustic `SPL CAL` offset (`70–140 dB SPL @ 0 dBFS`), configurable **SPL Alarm Threshold & Exposure Tracker**, and one-click **CSV Compliance Export** (`exportSplLogCsv()`):
 
 ![SPL and LEQ Compliance Mode](docs/SPL_LEQ.png)
 
@@ -54,6 +54,9 @@ Exact bilinear IEC 61672-1 **A-Weighting**, **C-Weighting**, and **Z-Weighting**
 - **Stereo Mix M/S + 4 Dual-Channel Routing Modes**:
   - **`MIX SPECTRUM`** automatically analyzes Stereo `Mid/Side` and total `L+R` mix energy + per-band stereo correlation on any track or master bus.
   - **`L/R SPLIT`**, **`EXT SC`**, **`LINK TX`**, and **`LINK RX` (`BUS A–D`)** handle dual-channel Transfer Function and Live IR measurements across hardware loops, sidechains, or multi-instance plugin chains.
+- **Multi-Mic Spatial Averaging & Target Curves (Smaart-Class System Alignment)**:
+  - **Spatial Averaging (`computeSpatialAverage` / `captureSpatialAverageTrace`)**: Combines multiple stored microphone captures (`T1–T4`) in **Power / Magnitude** or **Complex Vector** averaging modes.
+  - **Acoustic Target Curves (`buildTargetCurve`)**: Reference overlays for `Flat`, `Harman`, and `Live PA Tilt` (`+3.9 dB` LF / `-3.2 dB` HF).
 - **Built-in Signal Generator**:
   - `OFF`, Paul Kellet `PINK`, `WHITE`, `SINE` (`20 Hz – 20 kHz`), and periodic exponential `SWEEP` with `GEN->REF` internal reference feed, protected by `OutputSafetyGuard`.
 
@@ -64,7 +67,7 @@ cmake -S nRASS -B nRASS/build -DCMAKE_BUILD_TYPE=Release \
   -DFETCHCONTENT_SOURCE_DIR_JUCE=/Volumes/DATA/Coding/nBundle-Audio/nPhase/build/_deps/juce-src
 cmake --build nRASS/build --config Release -j 2
 
-# Run 9-gate offline DSP & CPU benchmark verification suite
+# Run 11-gate offline DSP & CPU benchmark verification suite
 ./nRASS/build/nRASSAnalysis_artefacts/Release/nRASSAnalysis
 
 # Regenerate all 7 2x Retina documentation screenshots
@@ -76,4 +79,4 @@ auval -v aufx nRs1 NBUD
 
 ### Verified Results (`nRASSAnalysis`)
 
-- **All 9 / 9 DSP & CPU gates PASS** (`Passthrough & Generator`, `Multi-Resolution Transfer Function`, `Coherence Estimator`, `Delay Finder & Alignment`, `Fractional-Octave RTA`, `SPL IEC 61672 & Live IR RT60`, `Inter-Instance LINK TX -> RX`, `Full Engine CPU Benchmark: 0.71% of 1 core @ 48 kHz`, and `Stereo Mix Spectrum Analyzer`).
+- **All 11 / 11 DSP & CPU gates PASS** (`Passthrough & Generator`, `Multi-Resolution Transfer Function`, `Coherence Estimator`, `Delay Finder & Alignment`, `Fractional-Octave RTA`, `SPL IEC 61672 & Live IR RT60`, `Inter-Instance LINK TX -> RX`, `Full Engine CPU Benchmark: 0.137% of 1 core @ 48 kHz`, `Stereo Mix Spectrum Analyzer`, `Multi-Mic Spatial Averaging (Power & Complex)`, and `1m/15m LAeq SPL Logger + Alarm Exposure + CSV Export + Target Curves`).

@@ -318,6 +318,9 @@ void Processor::reset() noexcept
     duckEnv = 0.0;
     duckScHpfL.reset(); duckScHpfR.reset();
     duckScLpfL.reset(); duckScLpfR.reset();
+    prevRevOutL = prevRevOutR = 0.0;
+    bloomEnv = 1.0;
+    bloomTrigEnv = 0.0;
     firstBlockAfterReset = true;
 
     for (auto& v : revHistory)
@@ -1419,11 +1422,14 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
 
         double echoOutL = 0.0, echoOutR = 0.0;
         double revOutL = 0.0, revOutR = 0.0;
+        const double revBack = static_cast<double>(revToEchoSend.load(std::memory_order_relaxed));
 
         if (routing == 0)
         {
-            // ECHO > REV
-            processEchoSample(dryL, dryR, echoMode, colorMode, echoTimeMode, echoPitch, echoPattern,
+            // ECHO > REV (with optional soft-limited Reverb->Echo bidirectional matrix feedback)
+            const double fbInL = dryL + std::tanh(prevRevOutL * revBack);
+            const double fbInR = dryR + std::tanh(prevRevOutR * revBack);
+            processEchoSample(fbInL, fbInR, echoMode, colorMode, echoTimeMode, echoPitch, echoPattern,
                               delayMs, delayMsR, echoFeedback, echoSpread, echoDriveDetune,
                               echoHpf, echoLpf, echoPingPong, echoFreeze,
                               echoOutL, echoOutR);
@@ -1448,14 +1454,36 @@ void Processor::process(juce::AudioBuffer<float>& buffer,
         }
         else
         {
-            // PARALLEL
-            processEchoSample(dryL, dryR, echoMode, colorMode, echoTimeMode, echoPitch, echoPattern,
+            // PARALLEL (with optional bidirectional cross-send from Reverb -> Echo)
+            const double fbInL = dryL + std::tanh(prevRevOutL * revBack);
+            const double fbInR = dryR + std::tanh(prevRevOutR * revBack);
+            processEchoSample(fbInL, fbInR, echoMode, colorMode, echoTimeMode, echoPitch, echoPattern,
                               delayMs, delayMsR, echoFeedback, echoSpread, echoDriveDetune,
                               echoHpf, echoLpf, echoPingPong, echoFreeze,
                               echoOutL, echoOutR);
             processReverbSample(dryL, dryR, revMode, colorMode,
                                 revDecay, revPreDelay, smoothRevSize, revModRate, revModDepth,
                                 freezeOn, revDiffusion, revShimmer, revShimmerPitch, revOutL, revOutR);
+        }
+        prevRevOutL = revOutL;
+        prevRevOutR = revOutR;
+
+        // Optional Swell / Bloom envelope on wet Reverb tail
+        const double bMs = static_cast<double>(bloomMs.load(std::memory_order_relaxed));
+        if (bMs > 1.0 && !freezeOn)
+        {
+            const double dPk = std::max(std::abs(dryL), std::abs(dryR));
+            if (dPk > bloomTrigEnv * 2.5 + 0.02)
+                bloomEnv = std::min(bloomEnv, 0.08);
+            bloomTrigEnv = std::max(dPk, bloomTrigEnv * 0.9992);
+            const double bAlpha = 1.0 - std::exp(-1.0 / (bMs * 0.001 * sr));
+            bloomEnv += bAlpha * (1.0 - bloomEnv);
+            revOutL *= bloomEnv;
+            revOutR *= bloomEnv;
+        }
+        else
+        {
+            bloomEnv = 1.0;
         }
 
         blockRevEnv = std::max(blockRevEnv, static_cast<float>(std::max(std::abs(revOutL), std::abs(revOutR))));

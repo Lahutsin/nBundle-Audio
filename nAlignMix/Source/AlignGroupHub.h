@@ -41,6 +41,7 @@ struct TrackSolution
 {
     float delayMs     { 0.0f };
     float fineSamples { 0.0f };
+    float stereoSkewSamples { 0.0f }; // L-vs-R internal skew (positive = R late relative to L)
     bool  invert      { false };
     float phaseDeg    { 0.0f };
     float phaseFreq   { 220.0f };
@@ -48,6 +49,7 @@ struct TrackSolution
     float corrAfter   { 0.0f };
     float confidence  { 0.0f };
     bool  hasSpectralIr { false };
+    bool  usedMstChain  { false };
     std::array<float, kSpectralIrSize> spectralIr {};
     std::array<float, kCorrCurvePoints> corrCurve {};
     std::array<float, kWaveSnapshotSize> refWave {};
@@ -104,8 +106,10 @@ struct TrackChannel
     mutable juce::SpinLock nameLock;
     juce::String name;
 
-    // Lock-free SPSC/Seqlock timestamped mono capture ring buffer (raw pre-alignment input)
-    std::array<float, kRingSize> ringMono {};
+    // Lock-free SPSC/Seqlock timestamped stereo capture ring buffers (raw pre-alignment input)
+    std::array<float, kRingSize> ringLeft {};
+    std::array<float, kRingSize> ringRight {};
+    std::atomic<bool>     isStereoInput { false };
     std::atomic<uint32_t> metaSeq { 0 };
     std::atomic<uint64_t> writePos { 0 };
     std::atomic<int64_t>  lastBlockEndTime { 0 };
@@ -125,15 +129,19 @@ struct TrackChannel
             return;
 
         sampleRate.store(sr, std::memory_order_relaxed);
+        isStereoInput.store(right != nullptr, std::memory_order_relaxed);
         metaSeq.fetch_add(1, std::memory_order_acq_rel); // odd = writing
 
         uint64_t wp = writePos.load(std::memory_order_relaxed);
         float pk = 0.0f;
         for (int i = 0; i < numSamples; ++i)
         {
-            const float m = (right != nullptr) ? (0.5f * (left[i] + right[i])) : left[i];
-            ringMono[static_cast<size_t>(wp & kRingMask)] = m;
-            pk = std::max(pk, std::abs(m));
+            const float l = left[i];
+            const float r = (right != nullptr) ? right[i] : l;
+            const size_t idx = static_cast<size_t>(wp & kRingMask);
+            ringLeft[idx]  = l;
+            ringRight[idx] = r;
+            pk = std::max(pk, std::max(std::abs(l), std::abs(r)));
             ++wp;
         }
         writePos.store(wp, std::memory_order_relaxed);
@@ -145,12 +153,13 @@ struct TrackChannel
                       std::memory_order_relaxed);
     }
 
-    // Read a consistent tail snapshot of length count samples from the ring buffer
-    bool readWindow(std::vector<float>& dst, int count,
-                    uint64_t& outEndWritePos, int64_t& outEndTime, bool& outHasTime,
-                    int64_t timeShiftBack = 0) const
+    // Read a consistent stereo tail snapshot of length count samples from the ring buffer
+    bool readStereoWindow(std::vector<float>& dstL, std::vector<float>& dstR, int count,
+                          uint64_t& outEndWritePos, int64_t& outEndTime, bool& outHasTime,
+                          bool& outIsStereo, int64_t timeShiftBack = 0) const
     {
-        dst.assign(static_cast<size_t>(count), 0.0f);
+        dstL.assign(static_cast<size_t>(count), 0.0f);
+        dstR.assign(static_cast<size_t>(count), 0.0f);
         for (int attempt = 0; attempt < 6; ++attempt)
         {
             const uint32_t s1 = metaSeq.load(std::memory_order_acquire);
@@ -160,6 +169,7 @@ struct TrackChannel
             const uint64_t wp = writePos.load(std::memory_order_relaxed);
             const int64_t endT = lastBlockEndTime.load(std::memory_order_relaxed);
             const bool hasT = hasPlayHeadTime.load(std::memory_order_relaxed);
+            const bool st = isStereoInput.load(std::memory_order_relaxed);
 
             if (wp < static_cast<uint64_t>(count) + static_cast<uint64_t>(std::max<int64_t>(0, timeShiftBack)))
                 return false;
@@ -168,7 +178,11 @@ struct TrackChannel
             const uint64_t startPos = endPos - static_cast<uint64_t>(count);
 
             for (int i = 0; i < count; ++i)
-                dst[static_cast<size_t>(i)] = ringMono[static_cast<size_t>((startPos + static_cast<uint64_t>(i)) & kRingMask)];
+            {
+                const size_t idx = static_cast<size_t>((startPos + static_cast<uint64_t>(i)) & kRingMask);
+                dstL[static_cast<size_t>(i)] = ringLeft[idx];
+                dstR[static_cast<size_t>(i)] = ringRight[idx];
+            }
 
             const uint32_t s2 = metaSeq.load(std::memory_order_acquire);
             if (s1 == s2)
@@ -176,10 +190,27 @@ struct TrackChannel
                 outEndWritePos = endPos;
                 outEndTime = endT - std::max<int64_t>(0, timeShiftBack);
                 outHasTime = hasT;
+                outIsStereo = st;
                 return true;
             }
         }
         return false;
+    }
+
+    // Read a consistent mono-summed tail snapshot of length count samples from the ring buffer
+    bool readWindow(std::vector<float>& dst, int count,
+                    uint64_t& outEndWritePos, int64_t& outEndTime, bool& outHasTime,
+                    int64_t timeShiftBack = 0) const
+    {
+        std::vector<float> tmpL, tmpR;
+        bool isSt = false;
+        if (!readStereoWindow(tmpL, tmpR, count, outEndWritePos, outEndTime, outHasTime, isSt, timeShiftBack))
+            return false;
+        dst.resize(static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i)
+            dst[static_cast<size_t>(i)] = isSt ? (0.5f * (tmpL[static_cast<size_t>(i)] + tmpR[static_cast<size_t>(i)]))
+                                               : tmpL[static_cast<size_t>(i)];
+        return true;
     }
 
     void setName(const juce::String& newName)

@@ -68,6 +68,12 @@ public:
     static double evalLfoWave(double phaseRad, double driftCycles, int shapeIdx) noexcept;
     static double evalTremoloWave(double phaseRad, int shapeIdx) noexcept;
 
+    // Stereo Cross-Feedback Matrix (-0.5..+0.5) & LFO Phase Asymmetry / Skew (-0.8..+0.8)
+    void setCrossFeedback(float amt) noexcept { crossFbAmt.store(std::clamp(amt, -0.5f, 0.5f), std::memory_order_relaxed); }
+    float getCrossFeedback() const noexcept   { return crossFbAmt.load(std::memory_order_relaxed); }
+    void setLfoSkew(float skew) noexcept      { lfoSkewAmt.store(std::clamp(skew, -0.8f, 0.8f), std::memory_order_relaxed); }
+    float getLfoSkew() const noexcept         { return lfoSkewAmt.load(std::memory_order_relaxed); }
+
     MeterSnapshot getMeters() const noexcept;
 
 private:
@@ -172,6 +178,8 @@ private:
     // Master LFO phase & continuous drift clock (periodic mod 1024 cycles)
     double lfoPhase { 0.0 };
     double driftPos { 0.0 };
+    std::atomic<float> crossFbAmt { 0.0f };
+    std::atomic<float> lfoSkewAmt { 0.0f };
 
     // Parameter smoothers
     juce::SmoothedValue<double, juce::ValueSmoothingTypes::Linear> smRate;

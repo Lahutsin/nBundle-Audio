@@ -18,9 +18,12 @@ inline constexpr const char* kDeHumMode        = "deHumMode";
 inline constexpr const char* kDeHumAmount      = "deHumAmount";
 inline constexpr const char* kDeHumHarmonics   = "deHumHarmonics";
 
-// Stage 2: Zero-Latency Transient De-Click
+// Stage 2: Zero-Latency Transient De-Click, De-Clip & De-Plosive
 inline constexpr const char* kDeClickAmount    = "deClickAmount";
 inline constexpr const char* kDeClickSens      = "deClickSens";
+inline constexpr const char* kDeClipAmount     = "deClipAmount";
+inline constexpr const char* kDeClipThresh     = "deClipThresh";
+inline constexpr const char* kDePlosiveAmount  = "dePlosiveAmount";
 
 // Stage 3: Dual-Engine Spectral STFT Restoration
 inline constexpr const char* kDenoiseMode      = "denoiseMode";
@@ -43,15 +46,15 @@ inline constexpr std::array<const char*, kDeHumModeCount> kDeHumModeNames {
     "OFF", "50 Hz", "60 Hz"
 };
 
-inline constexpr int kDenoiseModeCount = 2;
+inline constexpr int kDenoiseModeCount = 3;
 inline constexpr std::array<const char*, kDenoiseModeCount> kDenoiseModeNames {
-    "ADAPTIVE", "LEARNED"
+    "ADAPTIVE", "LEARNED", "NEURAL"
 };
 
 inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
 {
     std::vector<std::unique_ptr<juce::RangedAudioParameter>> p;
-    p.reserve(18);
+    p.reserve(22);
 
     p.push_back(std::make_unique<juce::AudioParameterBool>(
         juce::ParameterID(kPower, 1), "Power", true));
@@ -85,7 +88,7 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
         juce::ParameterID(kDeHumHarmonics, 1), "De-Hum Harmonics",
         1, 8, 5));
 
-    // Stage 2: Zero-Latency De-Click
+    // Stage 2: Zero-Latency De-Click, De-Clip & De-Plosive
     p.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID(kDeClickAmount, 1), "De-Click Amount",
         juce::NormalisableRange<float>(0.0f, 100.0f, 0.5f), 0.0f));
@@ -94,10 +97,22 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout
         juce::ParameterID(kDeClickSens, 1), "De-Click Sensitivity",
         juce::NormalisableRange<float>(0.0f, 100.0f, 0.5f), 55.0f));
 
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID(kDeClipAmount, 1), "De-Clip Amount",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.5f), 0.0f));
+
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID(kDeClipThresh, 1), "De-Clip Threshold",
+        juce::NormalisableRange<float>(-12.0f, 0.0f, 0.1f), -0.3f));
+
+    p.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID(kDePlosiveAmount, 1), "De-Plosive Amount",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.5f), 0.0f));
+
     // Stage 3: Spectral De-Noise & De-Reverb
     p.push_back(std::make_unique<juce::AudioParameterChoice>(
         juce::ParameterID(kDenoiseMode, 1), "De-Noise Mode",
-        juce::StringArray { "ADAPTIVE", "LEARNED" }, 0));
+        juce::StringArray { "ADAPTIVE", "LEARNED", "NEURAL" }, 0));
 
     p.push_back(std::make_unique<juce::AudioParameterBool>(
         juce::ParameterID(kLearnNoise, 1), "Learn Noise", false));

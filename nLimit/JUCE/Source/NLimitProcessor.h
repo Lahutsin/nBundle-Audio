@@ -57,6 +57,20 @@ public:
     MeterSnapshot getMeterSnapshot() const noexcept;
     void copyHistory(std::array<HistoryFrame, kHistorySize>& dest) const noexcept;
 
+    // Stage 6 Pro DSP Controls: ADAA1 Pre-Clip Transient Shaper & Target LUFS Calibration
+    void setPreClipAmt(float amt) noexcept { preClipAmt.store(std::clamp(amt, 0.0f, 1.0f), std::memory_order_relaxed); }
+    float getPreClipAmt() const noexcept { return preClipAmt.load(std::memory_order_relaxed); }
+    void setTargetLufs(float lufs) noexcept { targetLufs.store(std::clamp(lufs, -24.0f, -4.0f), std::memory_order_relaxed); }
+    float getTargetLufs() const noexcept { return targetLufs.load(std::memory_order_relaxed); }
+    void setAutoTargetLoudness(bool on) noexcept { autoTargetLoudness.store(on, std::memory_order_relaxed); }
+    bool isAutoTargetLoudness() const noexcept { return autoTargetLoudness.load(std::memory_order_relaxed); }
+    float computeSuggestedGainDb() const noexcept
+    {
+        const float curI = atomLufsI.load(std::memory_order_relaxed);
+        if (curI <= -69.0f) return 0.0f;
+        return std::clamp(targetLufs.load(std::memory_order_relaxed) - curI, -18.0f, 18.0f);
+    }
+
 private:
     struct Biquad
     {
@@ -248,5 +262,12 @@ private:
     std::atomic<float> atomUnityDb { 0.0f };
     std::atomic<int>   currentLatencySamples { 0 };
     std::atomic<int>   atomEffectiveOs { 4 };
+
+    // Stage 6 Pro DSP state: ADAA1 Pre-Clipper & Target LUFS Auto-Calibrate
+    std::atomic<float> preClipAmt { 0.0f };
+    std::atomic<float> targetLufs { -14.0f };
+    std::atomic<bool>  autoTargetLoudness { false };
+    std::array<nbundle::dsp::AdaaTanh, 2> preClipAdaa;
+    float autoTargetGainLin { 1.0f };
 };
 } // namespace NLimit

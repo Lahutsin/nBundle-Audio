@@ -2604,8 +2604,14 @@ void NCompProcessor::processChunk(float* outL,
                 referenceRight = decodeRight(dryMid, drySide);
             }
 
-            processedOutL = saturatedBlockL[static_cast<size_t>(i)];
-            processedOutR = isMono ? processedOutL : saturatedBlockR[static_cast<size_t>(i)];
+            const double clippedOutL = saturatedBlockL[static_cast<size_t>(i)];
+            const double clippedOutR = isMono ? clippedOutL : saturatedBlockR[static_cast<size_t>(i)];
+
+            const double deltaOutL = referenceLeft - clippedOutL;
+            const double deltaOutR = referenceRight - clippedOutR;
+
+            processedOutL = lerp(clippedOutL, deltaOutL, deltaBlend);
+            processedOutR = lerp(clippedOutR, deltaOutR, deltaBlend);
 
             if (msFade < 1.0)
             {

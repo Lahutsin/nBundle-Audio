@@ -5,7 +5,8 @@
 NPhaseAudioProcessor::NPhaseAudioProcessor()
     : AudioProcessor(BusesProperties()
                          .withInput("Input", juce::AudioChannelSet::stereo(), true)
-                         .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
+                         .withOutput("Output", juce::AudioChannelSet::stereo(), true)
+                         .withInput("Sidechain", juce::AudioChannelSet::stereo(), false)),
       apvts(*this, &undoManager, "PARAMETERS", NPhase::params::createParameterLayout())
 {
     NPhase::presets::applyPreset(apvts, 0);
@@ -29,6 +30,7 @@ int NPhaseAudioProcessor::computeLatencySamples() const noexcept
 void NPhaseAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
     activeSampleRate = std::max(8000.0, sampleRate);
+    scCopyBuffer.setSize(2, std::max(samplesPerBlock, 8192), false, true, true);
     hostChain.prepare(activeSampleRate, samplesPerBlock);
     phaseEngine.prepare(activeSampleRate, samplesPerBlock);
     safetyGuard.prepare(activeSampleRate);
@@ -63,6 +65,12 @@ bool NPhaseAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) co
         return false;
     if (mainIn != mainOut && mainIn != juce::AudioChannelSet::mono())
         return false;
+    if (layouts.inputBuses.size() > 1)
+    {
+        const auto& sc = layouts.getChannelSet(true, 1);
+        if (!sc.isDisabled() && sc != juce::AudioChannelSet::mono() && sc != juce::AudioChannelSet::stereo())
+            return false;
+    }
     return true;
 }
 
@@ -70,11 +78,39 @@ void NPhaseAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::
 {
     juce::ScopedNoDenormals noDenormals;
 
-    if (getMainBusNumInputChannels() == 1 && buffer.getNumChannels() >= 2)
-        buffer.copyFrom(1, 0, buffer, 0, 0, buffer.getNumSamples());
+    const int numSamples = buffer.getNumSamples();
+    auto mainOutBuf = getBusBuffer(buffer, false, 0);
+    if (mainOutBuf.getNumChannels() <= 0 || numSamples <= 0)
+        return;
 
-    phaseEngine.process(buffer, midiMessages, getPlayHead(), hostChain, apvts);
-    safetyGuard.process(buffer);
+    const juce::AudioBuffer<float>* scPtr = nullptr;
+    juce::AudioBuffer<float> scBuf;
+    juce::AudioBuffer<float> scAliasView;
+    if (getBusCount(true) > 1)
+    {
+        if (const auto* scBus = getBus(true, 1); scBus != nullptr && scBus->isEnabled())
+        {
+            scBuf = getBusBuffer(buffer, true, 1);
+            if (scBuf.getNumChannels() > 0 && scBuf.getNumSamples() == numSamples)
+                scPtr = &scBuf;
+        }
+    }
+
+    if (getMainBusNumInputChannels() == 1 && mainOutBuf.getNumChannels() >= 2)
+    {
+        if (scPtr != nullptr && numSamples <= scCopyBuffer.getNumSamples())
+        {
+            const int scCh = std::min(2, scPtr->getNumChannels());
+            for (int c = 0; c < scCh; ++c)
+                scCopyBuffer.copyFrom(c, 0, *scPtr, c, 0, numSamples);
+            scAliasView.setDataToReferTo(scCopyBuffer.getArrayOfWritePointers(), scCh, numSamples);
+            scPtr = &scAliasView;
+        }
+        mainOutBuf.copyFrom(1, 0, mainOutBuf, 0, 0, numSamples);
+    }
+
+    phaseEngine.process(mainOutBuf, midiMessages, getPlayHead(), hostChain, apvts, scPtr);
+    safetyGuard.process(mainOutBuf);
 
     latencyReporter.report(computeLatencySamples());
 }

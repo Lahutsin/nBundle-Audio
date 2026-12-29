@@ -51,6 +51,18 @@ public:
     LocalMeters getMeters() const;
     void resetMasterLoudness() noexcept;
 
+    // Stage 6 Pro DSP Controls: Analog Console Crosstalk & Master Loudness Target Helper
+    void setConsoleCrosstalkAmt(float amt01) noexcept { consoleCrosstalkAmt.store(std::clamp(amt01, 0.0f, 1.0f), std::memory_order_relaxed); }
+    float getConsoleCrosstalkAmt() const noexcept { return consoleCrosstalkAmt.load(std::memory_order_relaxed); }
+    void setMasterTargetLufs(float lufs) noexcept { masterTargetLufs.store(std::clamp(lufs, -24.0f, -4.0f), std::memory_order_relaxed); }
+    float getMasterTargetLufs() const noexcept { return masterTargetLufs.load(std::memory_order_relaxed); }
+    float getMasterTargetGainDeltaDb() const noexcept
+    {
+        const float cur = atomLufsI.load(std::memory_order_relaxed);
+        if (cur <= -59.0f) return 0.0f;
+        return std::clamp(masterTargetLufs.load(std::memory_order_relaxed) - cur, -18.0f, 18.0f);
+    }
+
 private:
     void processChunk(float* left, float* right, int numSamples,
                       double bpm, MixBusHub& hub, MixTrackSlot& slot, bool isOffline);
@@ -208,5 +220,10 @@ private:
     std::atomic<float> atomLufsI { -60.0f }, atomLufsS { -60.0f }, atomTpDb { -60.0f }, atomCorr { 1.0f };
     std::array<std::atomic<float>, kSpecBands> atomSpecDb {};
     std::array<std::atomic<float>, 8> atomMasterMatchDb {};
+
+    // Stage 6 Pro DSP state: Analog Console Crosstalk & Master Target LUFS
+    std::atomic<float> consoleCrosstalkAmt { 0.0f };
+    std::atomic<float> masterTargetLufs { -14.0f };
+    std::array<double, 2> xtalkLpState { 0.0, 0.0 };
 };
 } // namespace NMix

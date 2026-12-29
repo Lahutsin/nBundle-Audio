@@ -62,6 +62,12 @@ public:
 
     MeterSnapshot getMeterSnapshot() const noexcept;
     std::array<float, kCorrCurvePoints> getCorrelationCurve() const noexcept;
+
+    // Stage 6 Pro DSP Controls: Stereo Target L-vs-R Internal Skew & Phase-Cancel Null Audition
+    void setStereoSkewMs(float ms) noexcept { stereoSkewMs.store(std::clamp(ms, -10.0f, 10.0f), std::memory_order_relaxed); }
+    float getStereoSkewMs() const noexcept { return stereoSkewMs.load(std::memory_order_relaxed); }
+    void setPhaseCancelMonitor(bool on) noexcept { phaseCancelMonitor.store(on, std::memory_order_relaxed); }
+    bool isPhaseCancelMonitor() const noexcept { return phaseCancelMonitor.load(std::memory_order_relaxed); }
     void getPhaseScope(std::array<float, kScopeSize>& refOut,
                        std::array<float, kScopeSize>& tgtOut) const noexcept;
     void getWaveformSnapshot(std::array<float, kWaveformSize>& refOut,
@@ -298,6 +304,11 @@ private:
     std::array<std::atomic<float>, kScopeSize> atomScopeTgt {};
     std::array<std::atomic<float>, kWaveformSize> atomWaveRef {};
     std::array<std::atomic<float>, kWaveformSize> atomWaveTgt {};
+
+    // Stage 6 Pro DSP state
+    std::atomic<float> stereoSkewMs { 0.0f };
+    std::atomic<bool>  phaseCancelMonitor { false };
+    double smoothedSkewSamples { 0.0 };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(Processor)
 };

@@ -1415,4 +1415,52 @@ juce::String Processor::getReferenceFilePath() const
     std::lock_guard<std::mutex> lock(refMutex);
     return refFilePath;
 }
+
+Processor::ComplianceReport Processor::evaluateCompliance(LoudnessTarget target,
+                                                          float customLufs,
+                                                          float customTpDb) const noexcept
+{
+    ComplianceReport r;
+    switch (target)
+    {
+        case LoudnessTarget::Spotify:    r.targetLufs = -14.0f; r.targetTruePeakDb = -1.0f; break;
+        case LoudnessTarget::AppleMusic: r.targetLufs = -16.0f; r.targetTruePeakDb = -1.0f; break;
+        case LoudnessTarget::YouTube:    r.targetLufs = -14.0f; r.targetTruePeakDb = -1.0f; break;
+        case LoudnessTarget::Tidal:      r.targetLufs = -14.0f; r.targetTruePeakDb = -1.0f; break;
+        case LoudnessTarget::Club:       r.targetLufs =  -8.0f; r.targetTruePeakDb = -0.3f; break;
+        case LoudnessTarget::EbuR128:    r.targetLufs = -23.0f; r.targetTruePeakDb = -1.0f; break;
+        case LoudnessTarget::AtscA85:    r.targetLufs = -24.0f; r.targetTruePeakDb = -2.0f; break;
+        case LoudnessTarget::Custom:
+        default:                         r.targetLufs = customLufs; r.targetTruePeakDb = customTpDb; break;
+    }
+
+    r.measuredLufs = outIntegratedLufs.load(std::memory_order_relaxed);
+    r.measuredTruePeakDb = outMaxTruePeakDb.load(std::memory_order_relaxed);
+    r.loudnessDeltaDb = r.measuredLufs - r.targetLufs;
+    r.platformTurnDownDb = (r.loudnessDeltaDb > 0.0f) ? -r.loudnessDeltaDb : 0.0f;
+    r.lufsPass = (r.measuredLufs > -69.0f) && (std::abs(r.loudnessDeltaDb) <= 1.0f);
+    r.truePeakPass = (r.measuredTruePeakDb <= r.targetTruePeakDb + 0.05f);
+    return r;
+}
+
+juce::String Processor::exportHistoryCsv() const
+{
+    const uint32_t total = historyTotalWritten.load(std::memory_order_acquire);
+    const uint32_t hw = historyWritePos.load(std::memory_order_acquire);
+    const int count = static_cast<int>(std::min<uint32_t>(total, static_cast<uint32_t>(kHistoryPoints)));
+
+    juce::String csv;
+    csv.preallocateBytes(static_cast<size_t>(count * 40 + 64));
+    csv << "Time_Sec,Momentary_LUFS,ShortTerm_LUFS,TruePeak_dBTP\n";
+    for (int i = 0; i < count; ++i)
+    {
+        const uint32_t idx = (hw - static_cast<uint32_t>(count) + static_cast<uint32_t>(i)) & (kHistoryRingSize - 1u);
+        const auto& hp = historyRing[idx];
+        csv << juce::String(static_cast<double>(i) * 0.1, 1) << ","
+            << juce::String(hp.momentaryLufs, 2) << ","
+            << juce::String(hp.shortTermLufs, 2) << ","
+            << juce::String(hp.truePeakDb, 2) << "\n";
+    }
+    return csv;
+}
 } // namespace NMeter

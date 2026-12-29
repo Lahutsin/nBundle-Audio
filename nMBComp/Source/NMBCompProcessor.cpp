@@ -352,6 +352,8 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
         double atkCoeff, relCoeff, relFastCoeff, relSlowCoeff;
         double makeupLin, makeupDb;
         double bypassTarget, soloTarget;
+        double bandMix;
+        double bandLinkOverride;
         int mode;
         bool tubeMu;
         double tubeTran;
@@ -391,6 +393,8 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
         dst.makeupLin = nbundle::dsp::dbToLin(dst.makeupDb);
         dst.bypassTarget = src.bypass.loadBool() ? 1.0 : 0.0;
         dst.soloTarget = (!anySolo || src.solo.loadBool()) ? 1.0 : 0.0;
+        dst.bandMix = std::clamp(static_cast<double>(bandMixOverride[static_cast<size_t>(b)].load(std::memory_order_relaxed)), 0.0, 1.0);
+        dst.bandLinkOverride = static_cast<double>(bandLinkOverride[static_cast<size_t>(b)].load(std::memory_order_relaxed));
         dst.mode = std::clamp(src.mode.loadInt(), 0, params::kBandModeCount - 1);
         dst.rmsCoeff = 1.0 - std::exp(-1.0 / (sampleRate * kBandRmsMs[static_cast<size_t>(b)] * 0.001));
 
@@ -558,6 +562,8 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
         // Process dynamics independently on each of the 4 bands
         double wetL = 0.0;
         double wetR = 0.0;
+        const int scAudIdx = scAuditionBand.load(std::memory_order_relaxed);
+        double scAudL = 0.0, scAudR = 0.0;
 
         for (int b = 0; b < params::kNumBands; ++b)
         {
@@ -645,12 +651,13 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
 
             if (pb.mode == params::kStereo || !isStereo)
             {
-                // Stereo Link: blend between dual-mono and linked detector
+                // Stereo Link: per-band override if >= 0, else global stereoLink
+                const double effLink = (pb.bandLinkOverride >= 0.0) ? pb.bandLinkOverride : stereoLink;
                 const double absL = std::abs(detSrcL);
                 const double absR = std::abs(detSrcR);
                 const double linked = std::max(absL, absR);
-                const double d0 = absL + stereoLink * (linked - absL);
-                const double d1 = absR + stereoLink * (linked - absR);
+                const double d0 = absL + effLink * (linked - absL);
+                const double d1 = absR + effLink * (linked - absR);
 
                 double lvl0 = -60.0, lvl1 = -60.0;
                 const double gDb0 = runDetector(0, d0, lvl0);
@@ -700,6 +707,18 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
                 visLvlDb = lvlS;
             }
 
+            // Per-band parallel mix blend (default 1.0 = 100% wet, zero overhead when 1.0)
+            if (pb.bandMix < 0.9999)
+            {
+                outBandL = audL + pb.bandMix * (outBandL - audL);
+                outBandR = audR + pb.bandMix * (outBandR - audR);
+            }
+            if (scAudIdx == b)
+            {
+                scAudL = detSrcL;
+                scAudR = detSrcR;
+            }
+
             wetL += outBandL * st.smoothSoloGain;
             wetR += outBandR * st.smoothSoloGain;
 
@@ -744,8 +763,8 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
         const double deltaL = agWetL - dryL;
         const double deltaR = agWetR - dryR;
 
-        const double procL = (mixedL + smoothDelta * (deltaL - mixedL)) * smoothOutGain;
-        const double procR = (mixedR + smoothDelta * (deltaR - mixedR)) * smoothOutGain;
+        const double procL = (scAudIdx >= 0) ? scAudL : ((mixedL + smoothDelta * (deltaL - mixedL)) * smoothOutGain);
+        const double procR = (scAudIdx >= 0) ? scAudR : ((mixedR + smoothDelta * (deltaR - mixedR)) * smoothOutGain);
 
         // Smooth power crossfade
         const double outL = bypassRefL + smoothPower * (procL - bypassRefL);

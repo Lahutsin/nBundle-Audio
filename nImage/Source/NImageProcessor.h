@@ -43,6 +43,12 @@ public:
 
     MeterSnapshot getMeterSnapshot() const noexcept;
 
+    // Stage 5 Pro DSP Controls: Adjustable Stereoize Haas Delay (0.5..25 ms) & Side-Channel Tilt EQ (-6..+6 dB)
+    void setStereoizeDelayMs(float ms) noexcept { stereoizeDelayMs.store(std::clamp(ms, 0.5f, 25.0f), std::memory_order_relaxed); }
+    float getStereoizeDelayMs() const noexcept { return stereoizeDelayMs.load(std::memory_order_relaxed); }
+    void setSideTiltDb(float db) noexcept { sideTiltDb.store(std::clamp(db, -6.0f, 6.0f), std::memory_order_relaxed); }
+    float getSideTiltDb() const noexcept { return sideTiltDb.load(std::memory_order_relaxed); }
+
 private:
     struct Allpass2
     {
@@ -63,6 +69,14 @@ private:
     std::vector<double> haasDelayBuf;
     int haasWritePos { 0 };
     int haasDelaySamples { 192 };
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smHaasDelaySmp;
+
+    // Side-Channel Tilt EQ (shapes stereo air vs low-mid sides without coloring Mid)
+    nbundle::dsp::TptSvf64 sideTiltLowShelf;
+    nbundle::dsp::TptSvf64 sideTiltHighShelf;
+    double lastSideTiltDb { 0.0 };
+    std::atomic<float> stereoizeDelayMs { 4.2f };
+    std::atomic<float> sideTiltDb { 0.0f };
 
     // 3-band LR4 crossover (L and R)
     nbundle::dsp::LinkwitzRiley3Band xoverL;

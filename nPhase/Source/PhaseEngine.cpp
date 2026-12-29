@@ -667,7 +667,8 @@ void PhaseEngine::process(juce::AudioBuffer<float>& buffer,
                           juce::MidiBuffer& midi,
                           juce::AudioPlayHead* playHead,
                           PluginHostChain& chain,
-                          juce::AudioProcessorValueTreeState& apvts)
+                          juce::AudioProcessorValueTreeState& apvts,
+                          const juce::AudioBuffer<float>* sidechainBuffer)
 {
     const int numCh = buffer.getNumChannels();
     const int totalSamples = buffer.getNumSamples();
@@ -676,7 +677,7 @@ void PhaseEngine::process(juce::AudioBuffer<float>& buffer,
 
     if (totalSamples <= maxBlock)
     {
-        processChunk(buffer, midi, playHead, chain, apvts);
+        processChunk(buffer, midi, playHead, chain, apvts, sidechainBuffer);
         return;
     }
 
@@ -689,9 +690,21 @@ void PhaseEngine::process(juce::AudioBuffer<float>& buffer,
             (numCh > 1 ? buffer.getWritePointer(1) : buffer.getWritePointer(0)) + offset
         };
         juce::AudioBuffer<float> subBuf(ptrs.data(), std::min(2, numCh), chunk);
+        juce::AudioBuffer<float> scSub;
+        const juce::AudioBuffer<float>* scChunkPtr = nullptr;
+        if (sidechainBuffer != nullptr && sidechainBuffer->getNumChannels() > 0 && sidechainBuffer->getNumSamples() >= offset + chunk)
+        {
+            const int scCh = std::min(2, sidechainBuffer->getNumChannels());
+            std::array<float*, 2> scPtrs {
+                const_cast<float*>(sidechainBuffer->getReadPointer(0)) + offset,
+                const_cast<float*>(sidechainBuffer->getReadPointer(scCh > 1 ? 1 : 0)) + offset
+            };
+            scSub.setDataToReferTo(scPtrs.data(), scCh, chunk);
+            scChunkPtr = &scSub;
+        }
         chunkMidiScratch.clear();
         chunkMidiScratch.addEvents(midi, offset, chunk, -offset);
-        processChunk(subBuf, chunkMidiScratch, playHead, chain, apvts);
+        processChunk(subBuf, chunkMidiScratch, playHead, chain, apvts, scChunkPtr);
     }
 }
 
@@ -699,7 +712,8 @@ void PhaseEngine::processChunk(juce::AudioBuffer<float>& buffer,
                                juce::MidiBuffer& midi,
                                juce::AudioPlayHead* playHead,
                                PluginHostChain& chain,
-                               juce::AudioProcessorValueTreeState& apvts)
+                               juce::AudioProcessorValueTreeState& apvts,
+                               const juce::AudioBuffer<float>* sidechainBuffer)
 {
     const int numCh = buffer.getNumChannels();
     const int numSamples = buffer.getNumSamples();
@@ -819,9 +833,9 @@ void PhaseEngine::processChunk(juce::AudioBuffer<float>& buffer,
         wetScratch.setSample(1, i, r);
     }
 
-    // 1) Process hosted AU/VST3 effect chain
+    // 1) Process hosted AU/VST3 effect chain (with external stereo sidechain passthrough)
     juce::AudioBuffer<float> wetView(wetScratch.getArrayOfWritePointers(), 2, numSamples);
-    chain.process(wetView, midi, playHead);
+    chain.process(wetView, midi, playHead, sidechainBuffer);
 
     const int chainLat = std::max(0, chain.getTotalReportedLatency());
     const bool fixPdc = nbundle::dsp::loadBool(apvts, params::kFixPdc, true);

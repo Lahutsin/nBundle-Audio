@@ -382,6 +382,28 @@ public:
     int computeLatencySamples() const noexcept;
     MeterSnapshot getMeterSnapshot() const noexcept;
 
+    // Stage 6 Pro DSP Controls: Per-Band Parallel Mix, Per-Band Stereo Link Override, & SC Audition
+    void setBandMix(int bandIdx, float mix01) noexcept
+    {
+        if (bandIdx >= 0 && bandIdx < params::kNumBands)
+            bandMixOverride[static_cast<size_t>(bandIdx)].store(std::clamp(mix01, 0.0f, 1.0f), std::memory_order_relaxed);
+    }
+    float getBandMix(int bandIdx) const noexcept
+    {
+        return (bandIdx >= 0 && bandIdx < params::kNumBands)
+            ? bandMixOverride[static_cast<size_t>(bandIdx)].load(std::memory_order_relaxed) : 1.0f;
+    }
+    void setBandStereoLinkOverride(int bandIdx, float link01) noexcept
+    {
+        if (bandIdx >= 0 && bandIdx < params::kNumBands)
+            bandLinkOverride[static_cast<size_t>(bandIdx)].store(link01 < 0.0f ? -1.0f : std::clamp(link01, 0.0f, 1.0f), std::memory_order_relaxed);
+    }
+    void setScAuditionBand(int bandIdx) noexcept
+    {
+        scAuditionBand.store((bandIdx >= 0 && bandIdx < params::kNumBands) ? bandIdx : -1, std::memory_order_relaxed);
+    }
+    int getScAuditionBand() const noexcept { return scAuditionBand.load(std::memory_order_relaxed); }
+
     // Lock-free copy of latest 2048 pre/post mono samples for UI FFT spectrum analyzer
     void copySpectrumBuffers(std::array<float, kSpectrumSize>& preOut,
                              std::array<float, kSpectrumSize>& postOut) const noexcept;
@@ -506,5 +528,10 @@ private:
     std::array<std::atomic<float>, params::kNumBands> meterBandDynDb {};
     std::array<std::atomic<float>, params::kNumBands> meterBandTotalDb {};
     std::array<std::atomic<float>, params::kNumBands> meterBandLevelDb {};
+
+    // Stage 6 Pro DSP per-band controls
+    std::array<std::atomic<float>, params::kNumBands> bandMixOverride { 1.0f, 1.0f, 1.0f, 1.0f };
+    std::array<std::atomic<float>, params::kNumBands> bandLinkOverride { -1.0f, -1.0f, -1.0f, -1.0f };
+    std::atomic<int> scAuditionBand { -1 };
 };
 } // namespace NMBComp

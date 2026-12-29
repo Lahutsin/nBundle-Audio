@@ -56,6 +56,14 @@ public:
     TapeTelemetry getTelemetry() const noexcept;
     ScopeSnapshot getScopeSnapshot() const noexcept;
 
+    // Stage 5 Pro DSP Controls: Authentic Tape Stop/Brake & Azimuth Stereo Head Phase Skew
+    void setTapeBrake(bool active) noexcept { tapeBrakeActive.store(active, std::memory_order_relaxed); }
+    bool isTapeBrakeActive() const noexcept { return tapeBrakeActive.load(std::memory_order_relaxed); }
+    void setBrakeTimeMs(float ms) noexcept { brakeTimeMs.store(std::clamp(ms, 50.0f, 2000.0f), std::memory_order_relaxed); }
+    float getBrakeTimeMs() const noexcept { return brakeTimeMs.load(std::memory_order_relaxed); }
+    void setAzimuthSkewMs(float ms) noexcept { azimuthSkewMs.store(std::clamp(ms, -0.5f, 0.5f), std::memory_order_relaxed); }
+    float getAzimuthSkewMs() const noexcept { return azimuthSkewMs.load(std::memory_order_relaxed); }
+
     // Analytical combined frequency response (Tone HPF + Tone LPF + Tape Head-Bump) in dB for the OLED plot.
     double computeToneResponseDb(double freqHz, double sampleRateOverride = 0.0) const noexcept;
 
@@ -242,6 +250,15 @@ private:
     std::array<double, 2> flutterDriftLp { 0.0, 0.0 };
     std::array<Rng, 2> wobbleRng;
     double smoothWobbleBase { 0.0 };
+
+    // 2b. Tape Stop / Brake & Azimuth Stereo Head Phase Skew state
+    std::array<HermiteDelayLine, 2> brakeDelay;
+    double brakeSpeed { 1.0 };
+    double brakeReadOffset { 0.0 };
+    double smoothAzimuthMs { 0.0 };
+    std::atomic<bool> tapeBrakeActive { false };
+    std::atomic<float> brakeTimeMs { 350.0f };
+    std::atomic<float> azimuthSkewMs { 0.0f };
 
     // 3. Saturation (2x OS) state
     std::array<nbundle::dsp::TptSvf64, 2> satHeadBump;

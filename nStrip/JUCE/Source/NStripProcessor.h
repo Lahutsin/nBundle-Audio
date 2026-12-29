@@ -165,6 +165,28 @@ private:
         }
     };
 
+    struct AdaaQuadState
+    {
+        double xPrev { 0.0 };
+        bool initialized { false };
+
+        void reset() noexcept { xPrev = 0.0; initialized = false; }
+
+        // Exact closed-form ADAA1 for f(x) = x^2: (x^3 - xPrev^3) / (3*(x - xPrev)) = (x^2 + x*xPrev + xPrev^2) / 3.
+        inline double process(double x) noexcept
+        {
+            if (!initialized)
+            {
+                initialized = true;
+                xPrev = x;
+                return x * x;
+            }
+            const double y = (x * x + x * xPrev + xPrev * xPrev) * (1.0 / 3.0);
+            xPrev = x;
+            return y;
+        }
+    };
+
     struct PreampChannelState
     {
         Biquad64 xfmrSubHpf;
@@ -173,7 +195,9 @@ private:
         Biquad64 xfmrUltrasonic;
         OnePole64 lfFluxIntegrator;
         AdaaTanhState lfFluxAdaa;
+        nbundle::dsp::ThiranHalfSampleDelay lfFluxDelay;
         AdaaTanhState stage1Adaa;
+        AdaaQuadState h2QuadAdaa;
         AdaaTanhState stage2Adaa;
         DcBlocker64 dcBlocker;
 
@@ -185,7 +209,9 @@ private:
             xfmrUltrasonic.reset();
             lfFluxIntegrator.reset();
             lfFluxAdaa.reset();
+            lfFluxDelay.reset();
             stage1Adaa.reset();
+            h2QuadAdaa.reset();
             stage2Adaa.reset();
             dcBlocker.reset();
         }

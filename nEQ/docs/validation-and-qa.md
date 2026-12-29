@@ -26,15 +26,19 @@ The harness verifies:
 - **Stereo-linked BS.1770-4 K-weighted Auto-Gain** L/R image stability on asymmetric stereo material (`12.04 dB` offset)
 - **Zero-allocation RT audio (`CachedParam`) & CPU headroom** across 10 seconds of stereo 48 kHz audio in `MIN`, `NAT`, and `LIN` modes
 
-## Latest Verified Baseline (`nEQAnalysis`: 11/11 PASS)
+## Latest Verified Baseline (`nEQAnalysis`: 13/13 PASS)
 
 | Check | Latest Verified Result | Gate |
 | --- | --- | --- |
-| Overall suite | `11/11 PASS` | All gates pass |
+| Overall suite | `13/13 PASS` (0 failures) | All gates pass |
 | Flat `DELTA` residual (`MIN`) | `-180 dB` | `< -70 dBFS` |
 | Flat `DELTA` residual (`LIN`) | `-143 dB` | `< -70 dBFS` |
 | 8192-pt `LIN` live sweep max block time | `0.15 ms` | Glitch-free RT budget |
-| Audio-thread parameter allocations | `0` (`CachedParam`, removed 74 `juce::String` allocs/block) | Zero RT heap allocs |
+| Spectral Dynamics (`3 kHz` resonance) | `-8.68 dB` selective cut (`0 smp` latency when off) | `> 4 dB` resonance cut |
+| 20-Band Precision Bank (`ExtraBand 12`) | `-12.00 dB` exact Bell/Shelf/Notch/AllPass/Tilt | `±0.2 dB` accuracy |
+| Cross-Instance Hub (`InstanceHub`) | `3` instances tracked, `MaxColl = 0.98` | Lock-free collision detect |
+| CPU Headroom (`MIN` / `LIN`) | `1.31%` MIN / `0.58%` LIN | `< 15%` RT |
+| Audio-thread parameter allocations | `0` (`CachedParam`, zero RT heap allocs) | Zero RT heap allocs |
 
 ## Acceptance Gates
 

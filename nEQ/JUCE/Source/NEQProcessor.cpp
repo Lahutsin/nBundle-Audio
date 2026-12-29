@@ -913,11 +913,18 @@ Processor::Processor()
     }
     for (auto& buf : dryDelayBuf)
         buf.assign(kMaxDelaySamples, 0.0f);
+    for (auto& buf : scDelayBuf)
+        buf.assign(kMaxDelaySamples, 0.0f);
+
+    if (instanceHub != nullptr)
+        hubSlotId = instanceHub->acquireSlot("nEQ");
 }
 
 Processor::~Processor()
 {
     stopKernelWorker();
+    if (instanceHub != nullptr && hubSlotId >= 0)
+        instanceHub->releaseSlot(hubSlotId);
 }
 
 void Processor::startKernelWorker()
@@ -979,6 +986,10 @@ void Processor::bindParameters(juce::AudioProcessorValueTreeState& state) noexce
     cachedParams.soloBand.bind(state, params::soloBand, 0.0f);
     cachedParams.extSc.bind(state, params::extSc, 0.0f);
     cachedParams.linPhaseRes.bind(state, params::linPhaseRes, static_cast<float>(params::linResMed));
+    cachedParams.spectralDynDepth.bind(state, params::spectralDynDepth, 0.0f);
+    cachedParams.spectralDynThresh.bind(state, params::spectralDynThresh, -18.0f);
+    cachedParams.spectralDynLowHz.bind(state, params::spectralDynLowHz, 250.0f);
+    cachedParams.spectralDynHighHz.bind(state, params::spectralDynHighHz, 8000.0f);
 
     for (int pathIdx = 0; pathIdx < params::pathCount; ++pathIdx)
     {
@@ -1063,8 +1074,10 @@ void Processor::prepare(const juce::dsp::ProcessSpec& spec)
         kWeightDry[static_cast<size_t>(ch)].prepare(currentSampleRate);
         kWeightWet[static_cast<size_t>(ch)].prepare(currentSampleRate);
         std::fill(dryDelayBuf[static_cast<size_t>(ch)].begin(), dryDelayBuf[static_cast<size_t>(ch)].end(), 0.0f);
+        std::fill(scDelayBuf[static_cast<size_t>(ch)].begin(), scDelayBuf[static_cast<size_t>(ch)].end(), 0.0f);
     }
     dryDelayWritePos = 0;
+    scDelayWritePos = 0;
     dryAlignedBuf.setSize(2, maxBlockSize, false, true, true);
     scWorkBuf.setSize(2, maxBlockSize, false, true, true);
 
@@ -1091,6 +1104,19 @@ void Processor::prepare(const juce::dsp::ProcessSpec& spec)
     rtaWritePos.store(0, std::memory_order_relaxed);
     reportedLatencySamples.store(0, std::memory_order_relaxed);
 
+    spectralDyn.prepare(currentSampleRate);
+    spectralDynWasActive = false;
+    appliedExtraBandVersion = 0;
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        for (int eb = 0; eb < kExtraBandCount; ++eb)
+        {
+            extraBandFilters[static_cast<size_t>(ch)][static_cast<size_t>(eb)].reset();
+            extraTiltHighFilters[static_cast<size_t>(ch)][static_cast<size_t>(eb)].reset();
+        }
+    }
+    hubPublishCounter = 0;
+
     startKernelWorker();
 }
 
@@ -1103,13 +1129,25 @@ void Processor::reset() noexcept
     for (auto& ps : pathStates)
         ps.reset();
 
+    spectralDyn.reset();
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        for (int eb = 0; eb < kExtraBandCount; ++eb)
+        {
+            extraBandFilters[static_cast<size_t>(ch)][static_cast<size_t>(eb)].reset();
+            extraTiltHighFilters[static_cast<size_t>(ch)][static_cast<size_t>(eb)].reset();
+        }
+    }
+
     for (int ch = 0; ch < params::pathCount; ++ch)
     {
         kWeightDry[static_cast<size_t>(ch)].reset();
         kWeightWet[static_cast<size_t>(ch)].reset();
         std::fill(dryDelayBuf[static_cast<size_t>(ch)].begin(), dryDelayBuf[static_cast<size_t>(ch)].end(), 0.0f);
+        std::fill(scDelayBuf[static_cast<size_t>(ch)].begin(), scDelayBuf[static_cast<size_t>(ch)].end(), 0.0f);
     }
     dryDelayWritePos = 0;
+    scDelayWritePos = 0;
     dryKPowerAvg = 1.0e-6;
     wetKPowerAvg = 1.0e-6;
 }
@@ -1133,6 +1171,10 @@ GlobalParams Processor::readParameters(juce::AudioProcessorValueTreeState& state
     g.soloBand = getChoiceParam(state, params::soloBand, 0, params::kSoloBandCount);
     g.extSidechain = getBoolParam(state, params::extSc, false);
     g.linPhaseRes = getChoiceParam(state, params::linPhaseRes, params::linResMed, params::kLinPhaseResCount);
+    g.spectralDynDepthDb = juce::jlimit(0.0f, 18.0f, getFloatParam(state, params::spectralDynDepth, 0.0f));
+    g.spectralDynThreshDb = juce::jlimit(-36.0f, 0.0f, getFloatParam(state, params::spectralDynThresh, -18.0f));
+    g.spectralDynLowHz = juce::jlimit(60.0f, 8000.0f, getFloatParam(state, params::spectralDynLowHz, 250.0f));
+    g.spectralDynHighHz = juce::jlimit(400.0f, 18000.0f, getFloatParam(state, params::spectralDynHighHz, 8000.0f));
 
     for (int pathIdx = 0; pathIdx < params::pathCount; ++pathIdx)
     {
@@ -1224,6 +1266,10 @@ GlobalParams Processor::readParametersCached(juce::AudioProcessorValueTreeState&
     g.soloBand = loadChoice(cachedParams.soloBand, params::kSoloBandCount);
     g.extSidechain = cachedParams.extSc.loadBool();
     g.linPhaseRes = loadChoice(cachedParams.linPhaseRes, params::kLinPhaseResCount);
+    g.spectralDynDepthDb = juce::jlimit(0.0f, 18.0f, cachedParams.spectralDynDepth.load());
+    g.spectralDynThreshDb = juce::jlimit(-36.0f, 0.0f, cachedParams.spectralDynThresh.load());
+    g.spectralDynLowHz = juce::jlimit(60.0f, 8000.0f, cachedParams.spectralDynLowHz.load());
+    g.spectralDynHighHz = juce::jlimit(400.0f, 18000.0f, cachedParams.spectralDynHighHz.load());
 
     for (int pathIdx = 0; pathIdx < params::pathCount; ++pathIdx)
     {
@@ -1291,6 +1337,14 @@ void Processor::updateOversamplingAndLatency(const GlobalParams& p) noexcept
         latency += juce::roundToInt(oversamplers[static_cast<size_t>(activeOsIndex)]->getLatencyInSamples());
     if (activePhaseMode == params::phaseLinear)
         latency += pathStates[0].linPhase.getLatency();
+    const bool specActive = (p.spectralDynDepthDb > 0.05f);
+    if (specActive)
+        latency += SpectralDynamicsEngine::getLatency();
+    if (specActive != spectralDynWasActive)
+    {
+        spectralDynWasActive = specActive;
+        spectralDyn.reset();
+    }
 
     reportedLatencySamples.store(latency, std::memory_order_relaxed);
 }
@@ -1461,32 +1515,41 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
     auto* ch0 = buffer.getWritePointer(0);
     auto* ch1 = isStereo ? buffer.getWritePointer(1) : nullptr;
 
-    // Prepare external sidechain buffer if enabled & connected (preallocated to maxBlockSize)
+    // Prepare external sidechain buffer if enabled & connected (preallocated to maxBlockSize).
+    // In Linear-Phase mode, delay external sidechain by linPhase latency so Dynamic EQ triggers sample-accurately!
     const bool useExtSc = (scIn0 != nullptr && scIn1 != nullptr);
+    const int latency = reportedLatencySamples.load(std::memory_order_relaxed);
     if (useExtSc)
     {
         auto* scOut0 = scWorkBuf.getWritePointer(0);
         auto* scOut1 = scWorkBuf.getWritePointer(1);
+        const int scDelay = (activePhaseMode == params::phaseLinear)
+            ? juce::jlimit(0, kMaxDelaySamples - 1, latency)
+            : 0;
 
-        if (isStereo && p.midSideMode)
+        for (int i = 0; i < numSamples; ++i)
         {
-            for (int i = 0; i < numSamples; ++i)
+            float s0 = scIn0[i];
+            float s1 = scIn1[i];
+            if (isStereo && p.midSideMode)
             {
-                scOut0[i] = (scIn0[i] + scIn1[i]) * kMidSideNorm;
-                scOut1[i] = (scIn0[i] - scIn1[i]) * kMidSideNorm;
+                const float m = (s0 + s1) * kMidSideNorm;
+                const float s = (s0 - s1) * kMidSideNorm;
+                s0 = m;
+                s1 = s;
             }
-        }
-        else
-        {
-            std::copy_n(scIn0, numSamples, scOut0);
-            std::copy_n(scIn1, numSamples, scOut1);
+            scDelayBuf[0][static_cast<size_t>(scDelayWritePos)] = s0;
+            scDelayBuf[1][static_cast<size_t>(scDelayWritePos)] = s1;
+            const int rPos = (scDelayWritePos - scDelay + kMaxDelaySamples) % kMaxDelaySamples;
+            scOut0[i] = (scDelay > 0) ? scDelayBuf[0][static_cast<size_t>(rPos)] : s0;
+            scOut1[i] = (scDelay > 0) ? scDelayBuf[1][static_cast<size_t>(rPos)] : s1;
+            scDelayWritePos = (scDelayWritePos + 1) % kMaxDelaySamples;
         }
     }
 
     // 1. Apply input gain, measure input peaks, push latency-aligned dry delay
     float peakInL = 0.0f;
     float peakInR = 0.0f;
-    const int latency = reportedLatencySamples.load(std::memory_order_relaxed);
 
     for (int i = 0; i < numSamples; ++i)
     {
@@ -1546,12 +1609,13 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
         ps.lpfStages[0].coeffs = lpfC[0];
         ps.lpfStages[1].coeffs = lpfC[1];
 
+        const double spd = static_cast<double>(juce::jlimit(0.25f, 4.0f, dynSpeedScale.load(std::memory_order_relaxed)));
         for (int b = 0; b < params::bandCount; ++b)
         {
             auto& db = ps.dynBands[static_cast<size_t>(b)];
             const auto& bs = pp.bands[static_cast<size_t>(b)];
-            db.attackCoeff = std::exp(-1.0 / (kBandAttackMs[static_cast<size_t>(b)] * 0.001 * procSampleRate));
-            db.releaseCoeff = std::exp(-1.0 / (kBandReleaseMs[static_cast<size_t>(b)] * 0.001 * procSampleRate));
+            db.attackCoeff = std::exp(-1.0 / (kBandAttackMs[static_cast<size_t>(b)] * spd * 0.001 * procSampleRate));
+            db.releaseCoeff = std::exp(-1.0 / (kBandReleaseMs[static_cast<size_t>(b)] * spd * 0.001 * procSampleRate));
 
             if (b == 0 && !bs.bell)
                 db.detectorFilter.coeffs = makeSecondOrderLpf(procSampleRate, bs.freqHz, 0.7071);
@@ -1984,6 +2048,98 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
         processDynamicEqAndFilters(chPtrs, isStereo ? 2 : 1, numSamples, currentSampleRate, false);
     }
 
+    // 3b. 16 Extra Precision Bands (20 total bands: Bell/Shelf/Notch/BP/AllPass/Tilt + per-band M/S)
+    const uint32_t curEbVer = extraBandVersion.load(std::memory_order_acquire);
+    if (curEbVer != appliedExtraBandVersion)
+    {
+        appliedExtraBandVersion = curEbVer;
+        anyExtraBandEnabled = false;
+        for (int eb = 0; eb < kExtraBandCount; ++eb)
+        {
+            const auto& sp = extraBandSpecs[static_cast<size_t>(eb)];
+            if (!sp.enabled) continue;
+            anyExtraBandEnabled = true;
+            const double fc = std::clamp(static_cast<double>(sp.freqHz), 20.0, currentSampleRate * 0.46);
+            const double q  = std::clamp(static_cast<double>(sp.q), 0.2, 18.0);
+            const double g  = std::clamp(static_cast<double>(sp.gainDb), -24.0, 24.0);
+            for (int c = 0; c < 2; ++c)
+            {
+                auto& flt = extraBandFilters[static_cast<size_t>(c)][static_cast<size_t>(eb)];
+                auto& tiltHi = extraTiltHighFilters[static_cast<size_t>(c)][static_cast<size_t>(eb)];
+                tiltHi.setUnity();
+                switch (sp.type)
+                {
+                    case ExtraBandType::LowShelf:  flt.setShelf(currentSampleRate, fc, q, g, false); break;
+                    case ExtraBandType::HighShelf: flt.setShelf(currentSampleRate, fc, q, g, true);  break;
+                    case ExtraBandType::Notch:
+                        flt.setBandpass(currentSampleRate, fc, q);
+                        flt.m0 = 1.0; flt.m1 = -flt.k; flt.m2 = 0.0;
+                        break;
+                    case ExtraBandType::BandPass:  flt.setBandpass(currentSampleRate, fc, q);        break;
+                    case ExtraBandType::AllPass:   flt.setAllpass(currentSampleRate, fc, q);         break;
+                    case ExtraBandType::Tilt:
+                        flt.setShelf(currentSampleRate, fc * 0.5, 0.707, -g * 0.5, false);
+                        tiltHi.setShelf(currentSampleRate, std::min(currentSampleRate * 0.45, fc * 2.0), 0.707, g * 0.5, true);
+                        break;
+                    case ExtraBandType::Bell:
+                    default:                       flt.setPeak(currentSampleRate, fc, q, g);         break;
+                }
+            }
+        }
+    }
+
+    if (anyExtraBandEnabled && p.soloBand == 0)
+    {
+        for (int i = 0; i < numSamples; ++i)
+        {
+            double x0 = static_cast<double>(ch0[i]);
+            double x1 = isStereo ? static_cast<double>(ch1[i]) : x0;
+            for (int eb = 0; eb < kExtraBandCount; ++eb)
+            {
+                const auto& sp = extraBandSpecs[static_cast<size_t>(eb)];
+                if (!sp.enabled) continue;
+                const size_t ebi = static_cast<size_t>(eb);
+                const bool isTilt = (sp.type == ExtraBandType::Tilt);
+                auto applyEb = [&](int ch, double v) noexcept -> double
+                {
+                    double y = extraBandFilters[static_cast<size_t>(ch)][ebi].process(v);
+                    if (isTilt)
+                        y = extraTiltHighFilters[static_cast<size_t>(ch)][ebi].process(y);
+                    return y;
+                };
+                if (isStereo && !p.midSideMode && sp.placement == params::placeMid)
+                {
+                    const double m = applyEb(0, (x0 + x1) * kMidSideNorm);
+                    const double s = (x0 - x1) * kMidSideNorm;
+                    x0 = (m + s) * kMidSideNorm;
+                    x1 = (m - s) * kMidSideNorm;
+                }
+                else if (isStereo && !p.midSideMode && sp.placement == params::placeSide)
+                {
+                    const double m = (x0 + x1) * kMidSideNorm;
+                    const double s = applyEb(1, (x0 - x1) * kMidSideNorm);
+                    x0 = (m + s) * kMidSideNorm;
+                    x1 = (m - s) * kMidSideNorm;
+                }
+                else
+                {
+                    x0 = applyEb(0, x0);
+                    if (isStereo) x1 = applyEb(1, x1);
+                }
+            }
+            ch0[i] = static_cast<float>(x0);
+            if (isStereo) ch1[i] = static_cast<float>(x1);
+        }
+    }
+
+    // 3c. Pro-Q 4 Spectral Dynamics Engine (active ONLY when spectralDynDepthDb > 0.05 dB)
+    if (p.spectralDynDepthDb > 0.05f && p.soloBand == 0)
+    {
+        spectralDyn.processBlock(ch0, isStereo ? ch1 : nullptr, numSamples,
+                                 p.spectralDynDepthDb, p.spectralDynThreshDb,
+                                 p.spectralDynLowHz, p.spectralDynHighHz);
+    }
+
     // 4. Decode M/S & apply Stereo Width, Latency-Aligned K-weighted Auto-Gain, Bypass/Delta, Output Gain, Meters & RTA
     float peakOutL = 0.0f;
     float peakOutR = 0.0f;
@@ -2085,6 +2241,13 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
     meterOutL.store(peakOutL, std::memory_order_relaxed);
     meterOutR.store(peakOutR, std::memory_order_relaxed);
 
+    hubPublishCounter += numSamples;
+    if (hubPublishCounter >= 2048)
+    {
+        hubPublishCounter = 0;
+        publishInstanceSpectrumNow();
+    }
+
     for (int pathIdx = 0; pathIdx < params::pathCount; ++pathIdx)
     {
         for (int b = 0; b < params::bandCount; ++b)
@@ -2097,5 +2260,340 @@ void Processor::processChunk(juce::AudioBuffer<float>& buffer,
             meterDynGainDb[static_cast<size_t>(pathIdx)][static_cast<size_t>(b)].store(dg, std::memory_order_relaxed);
         }
     }
+}
+
+// ============================================================================
+// Spectrum EQ Match (4-Band Target Profile Capture & Least-Squares Match Solve)
+// ============================================================================
+std::array<float, params::bandCount> Processor::computeFourBandProfileDb(const float* mono, int count, double sr)
+{
+    std::array<float, params::bandCount> out {};
+    if (mono == nullptr || count < 64)
+        return out;
+
+    const double fs = juce::jmax(8000.0, sr);
+    juce::dsp::FFT fft(kRtaFftOrder);
+    std::vector<float> buf(static_cast<size_t>(kRtaFftSize * 2), 0.0f);
+    std::array<double, params::bandCount> bandPow {};
+    std::array<int, params::bandCount> bandBins {};
+
+    constexpr std::array<double, params::bandCount> loHz { 35.0,  180.0,  850.0, 4000.0 };
+    constexpr std::array<double, params::bandCount> hiHz { 180.0, 850.0, 4000.0, 16000.0 };
+
+    const int hop = kRtaFftSize / 2;
+    int frames = 0;
+    for (int start = 0; start < count; start += hop)
+    {
+        std::fill(buf.begin(), buf.end(), 0.0f);
+        const int n = juce::jmin(kRtaFftSize, count - start);
+        if (n < 64 && frames > 0)
+            break;
+        for (int i = 0; i < n; ++i)
+        {
+            const double w = 0.5 * (1.0 - std::cos(kTwoPi * static_cast<double>(i) / static_cast<double>(juce::jmax(1, n - 1))));
+            buf[static_cast<size_t>(i)] = static_cast<float>(mono[start + i] * w);
+        }
+        fft.performRealOnlyForwardTransform(buf.data(), true);
+
+        const int half = kRtaFftSize / 2;
+        for (int k = 1; k < half; ++k)
+        {
+            const double f = static_cast<double>(k) * fs / static_cast<double>(kRtaFftSize);
+            const double re = static_cast<double>(buf[static_cast<size_t>(k * 2)]);
+            const double im = static_cast<double>(buf[static_cast<size_t>(k * 2 + 1)]);
+            const double p2 = re * re + im * im;
+            for (int b = 0; b < params::bandCount; ++b)
+            {
+                if (f >= loHz[static_cast<size_t>(b)] && f < hiHz[static_cast<size_t>(b)])
+                {
+                    bandPow[static_cast<size_t>(b)] += p2;
+                    bandBins[static_cast<size_t>(b)] += 1;
+                    break;
+                }
+            }
+        }
+        ++frames;
+        if (start + kRtaFftSize >= count)
+            break;
+    }
+
+    for (int b = 0; b < params::bandCount; ++b)
+    {
+        const double meanP = bandPow[static_cast<size_t>(b)] / static_cast<double>(juce::jmax(1, bandBins[static_cast<size_t>(b)]));
+        out[static_cast<size_t>(b)] = static_cast<float>(10.0 * std::log10(juce::jmax(1.0e-12, meanP)));
+    }
+    return out;
+}
+
+void Processor::captureMatchReference(const float* monoSamples, int numSamples, double sampleRate)
+{
+    matchRefBandDb = computeFourBandProfileDb(monoSamples, numSamples, sampleRate);
+    hasMatchRef = true;
+}
+
+void Processor::captureMatchSource(const float* monoSamples, int numSamples, double sampleRate)
+{
+    matchSrcBandDb = computeFourBandProfileDb(monoSamples, numSamples, sampleRate);
+    hasMatchSrc = true;
+}
+
+void Processor::captureMatchReferenceLive()
+{
+    std::array<float, kRtaFftSize> pre {}, post {};
+    copyRtaBuffers(pre, post);
+    captureMatchReference(pre.data(), kRtaFftSize, currentSampleRate);
+}
+
+void Processor::captureMatchSourceLive()
+{
+    std::array<float, kRtaFftSize> pre {}, post {};
+    copyRtaBuffers(pre, post);
+    captureMatchSource(pre.data(), kRtaFftSize, currentSampleRate);
+}
+
+bool Processor::solveEqMatch(juce::AudioProcessorValueTreeState& state, float amountPct) const
+{
+    if (!hasMatchRef || !hasMatchSrc)
+        return false;
+
+    const float amt = juce::jlimit(0.0f, 1.5f, amountPct * 0.01f);
+    std::array<float, params::bandCount> delta {};
+    float meanDelta = 0.0f;
+    for (int b = 0; b < params::bandCount; ++b)
+    {
+        delta[static_cast<size_t>(b)] = matchRefBandDb[static_cast<size_t>(b)] - matchSrcBandDb[static_cast<size_t>(b)];
+        meanDelta += delta[static_cast<size_t>(b)];
+    }
+    meanDelta /= static_cast<float>(params::bandCount);
+
+    constexpr std::array<float, params::bandCount> centers { 90.0f, 400.0f, 1900.0f, 7500.0f };
+    constexpr std::array<float, params::bandCount> qs      { 0.75f, 0.80f, 0.80f, 0.75f };
+
+    auto setPlain = [&](const juce::String& id, float v)
+    {
+        if (auto* param = state.getParameter(id))
+            param->setValueNotifyingHost(param->convertTo0to1(v));
+    };
+
+    const auto ids = params::idsForPath(0);
+    const std::array<juce::String, 4> enableIds { ids.lfEnable, ids.lmfEnable, ids.hmfEnable, ids.hfEnable };
+    const std::array<juce::String, 4> freqIds   { ids.lfFreq,   ids.lmfFreq,   ids.hmfFreq,   ids.hfFreq };
+    const std::array<juce::String, 4> qIds      { ids.lfQ,      ids.lmfQ,      ids.hmfQ,      ids.hfQ };
+    const std::array<juce::String, 4> gainIds   { ids.lfGain,   ids.lmfGain,   ids.hmfGain,   ids.hfGain };
+
+    setPlain(ids.lfBell, 0.0f);
+    setPlain(ids.hfBell, 0.0f);
+    for (int b = 0; b < params::bandCount; ++b)
+    {
+        const float g = juce::jlimit(-12.0f, 12.0f, (delta[static_cast<size_t>(b)] - meanDelta) * amt);
+        setPlain(enableIds[static_cast<size_t>(b)], 1.0f);
+        setPlain(freqIds[static_cast<size_t>(b)], centers[static_cast<size_t>(b)]);
+        setPlain(qIds[static_cast<size_t>(b)], qs[static_cast<size_t>(b)]);
+        setPlain(gainIds[static_cast<size_t>(b)], g);
+    }
+    return true;
+}
+
+// ============================================================================
+// Pro-Q 4 Spectral Dynamics Engine (1024-pt 75%-Overlap WOLA STFT)
+// ============================================================================
+void Processor::SpectralDynamicsEngine::prepare(double sampleRate) noexcept
+{
+    sr = juce::jmax(8000.0, sampleRate);
+    for (int i = 0; i < kFftSize; ++i)
+        hann[static_cast<size_t>(i)] = static_cast<float>(0.5 * (1.0 - std::cos(kTwoPi * static_cast<double>(i) / static_cast<double>(kFftSize))));
+    reset();
+}
+
+void Processor::SpectralDynamicsEngine::reset() noexcept
+{
+    for (auto& r : inRing) r.fill(0.0f);
+    for (auto& a : outAccum) a.fill(0.0f);
+    for (auto& g : binGainSmooth) g.fill(1.0f);
+    hopCounter = 0;
+    ringPos = 0;
+}
+
+void Processor::SpectralDynamicsEngine::processBlock(float* ch0, float* ch1, int numSamples,
+                                                     float depthDb, float threshDb,
+                                                     float lowHz, float highHz) noexcept
+{
+    const int numCh = (ch1 != nullptr) ? 2 : 1;
+    const float loHz = std::min(lowHz, highHz);
+    const float hiHz = std::max(lowHz, highHz);
+    const double binHz = sr / static_cast<double>(kFftSize);
+    const int kLo = std::clamp(static_cast<int>(std::floor(loHz / binHz)), 1, kNumBins - 2);
+    const int kHi = std::clamp(static_cast<int>(std::ceil(hiHz / binHz)), kLo + 1, kNumBins - 1);
+    const float maxAttLin = static_cast<float>(std::pow(10.0, -std::clamp(static_cast<double>(depthDb), 0.0, 18.0) / 20.0));
+    constexpr float kColaNorm = 1.0f / 1.5f; // Exact Hann^2 75% overlap sum = 1.5
+    const float normScale = 2.0f / static_cast<float>(kFftSize);
+
+    for (int i = 0; i < numSamples; ++i)
+    {
+        for (int c = 0; c < numCh; ++c)
+        {
+            float* ptr = (c == 0) ? ch0 : ch1;
+            const float x = ptr[i];
+            inRing[static_cast<size_t>(c)][static_cast<size_t>(ringPos)] = x;
+            const float y = outAccum[static_cast<size_t>(c)][static_cast<size_t>(ringPos)] * kColaNorm;
+            outAccum[static_cast<size_t>(c)][static_cast<size_t>(ringPos)] = 0.0f;
+            ptr[i] = y;
+        }
+
+        ringPos = (ringPos + 1) & (kFftSize - 1);
+        if (++hopCounter >= kHopSize)
+        {
+            hopCounter = 0;
+            for (int c = 0; c < numCh; ++c)
+            {
+                const size_t sc = static_cast<size_t>(c);
+                std::fill(fftWork.begin(), fftWork.end(), 0.0f);
+                for (int n = 0; n < kFftSize; ++n)
+                {
+                    const int idx = (ringPos + n) & (kFftSize - 1);
+                    fftWork[static_cast<size_t>(n)] = inRing[sc][static_cast<size_t>(idx)] * hann[static_cast<size_t>(n)];
+                }
+
+                fft.performRealOnlyForwardTransform(fftWork.data(), true);
+
+                for (int k = 0; k < kNumBins; ++k)
+                {
+                    const float re = fftWork[static_cast<size_t>(k * 2)];
+                    const float im = fftWork[static_cast<size_t>(k * 2 + 1)];
+                    magBuf[static_cast<size_t>(k)] = std::hypot(re, im) * normScale;
+                }
+
+                // Compute per-bin resonance prominence vs local spectral neighborhood (leaves broadband music intact!)
+                tmpGain.fill(1.0f);
+                for (int k = kLo; k <= kHi; ++k)
+                {
+                    const float m = magBuf[static_cast<size_t>(k)];
+                    const float mDb = 20.0f * std::log10(std::max(1.0e-6f, m));
+                    if (mDb > threshDb)
+                    {
+                        float bgSum = 0.0f;
+                        int bgCnt = 0;
+                        const int bStart = std::max(1, k - 12);
+                        const int bEnd   = std::min(kNumBins - 1, k + 12);
+                        for (int j = bStart; j <= bEnd; ++j)
+                        {
+                            if (std::abs(j - k) >= 3)
+                            {
+                                bgSum += magBuf[static_cast<size_t>(j)];
+                                ++bgCnt;
+                            }
+                        }
+                        const float bgMean = (bgCnt > 0) ? (bgSum / static_cast<float>(bgCnt)) : m;
+                        const float promDb = 20.0f * std::log10(std::max(1.0e-6f, m) / std::max(1.0e-6f, bgMean));
+                        const float excessProm = std::max(0.0f, promDb - 2.5f);
+                        const float excessThr  = std::max(0.0f, mDb - threshDb);
+                        const float cutDb = std::min(depthDb, std::min(excessThr, excessProm * 1.15f));
+                        tmpGain[static_cast<size_t>(k)] = std::max(maxAttLin, static_cast<float>(std::pow(10.0, -cutDb / 20.0)));
+                    }
+                }
+
+                // 3-bin frequency smoothing + temporal attack/release smoothing (eliminates metallic ringing)
+                for (int k = 1; k < kNumBins - 1; ++k)
+                {
+                    const float gFreq = 0.25f * tmpGain[static_cast<size_t>(k - 1)]
+                                      + 0.50f * tmpGain[static_cast<size_t>(k)]
+                                      + 0.25f * tmpGain[static_cast<size_t>(k + 1)];
+                    float& gSm = binGainSmooth[sc][static_cast<size_t>(k)];
+                    const float alpha = (gFreq < gSm) ? 0.65f : 0.22f;
+                    gSm += alpha * (gFreq - gSm);
+                    fftWork[static_cast<size_t>(k * 2)]     *= gSm;
+                    fftWork[static_cast<size_t>(k * 2 + 1)] *= gSm;
+                }
+
+                fft.performRealOnlyInverseTransform(fftWork.data());
+
+                for (int n = 0; n < kFftSize; ++n)
+                {
+                    const int idx = (ringPos + n) & (kFftSize - 1);
+                    outAccum[sc][static_cast<size_t>(idx)] += fftWork[static_cast<size_t>(n)] * hann[static_cast<size_t>(n)];
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 20-Band Precision Bank & Cross-Instance Hub API
+// ============================================================================
+void Processor::setExtraBand(int index, const ExtraBandSpec& spec) noexcept
+{
+    if (index < 0 || index >= kExtraBandCount) return;
+    extraBandSpecs[static_cast<size_t>(index)] = spec;
+    extraBandVersion.fetch_add(1u, std::memory_order_release);
+}
+
+ExtraBandSpec Processor::getExtraBand(int index) const noexcept
+{
+    if (index < 0 || index >= kExtraBandCount) return {};
+    return extraBandSpecs[static_cast<size_t>(index)];
+}
+
+void Processor::clearExtraBands() noexcept
+{
+    for (auto& b : extraBandSpecs) b = {};
+    extraBandVersion.fetch_add(1u, std::memory_order_release);
+}
+
+void Processor::setInstanceName(const juce::String& name)
+{
+    if (instanceHub != nullptr && hubSlotId >= 0)
+        instanceHub->setSlotName(hubSlotId, name);
+}
+
+std::vector<InstanceInfo> Processor::getActiveInstances() const
+{
+    return (instanceHub != nullptr) ? instanceHub->getActiveInstances() : std::vector<InstanceInfo>{};
+}
+
+void Processor::computeCollisions(std::array<float, kHubSpecBands>& outCollision01, int compareSlotId) const noexcept
+{
+    if (instanceHub != nullptr)
+        instanceHub->computeCollisions(hubSlotId, outCollision01, compareSlotId);
+    else
+        outCollision01.fill(0.0f);
+}
+
+void Processor::publishInstanceSpectrumNow() noexcept
+{
+    if (instanceHub == nullptr || hubSlotId < 0)
+        return;
+
+    constexpr int kN = 1024;
+    const int wp = rtaWritePos.load(std::memory_order_relaxed);
+    hubFftBuf.fill(0.0f);
+    for (int i = 0; i < kN; ++i)
+    {
+        const int idx = (wp - kN + i + kRtaFftSize) & (kRtaFftSize - 1);
+        const float w = 0.5f * (1.0f - std::cos(static_cast<float>(kTwoPi * i / kN)));
+        hubFftBuf[static_cast<size_t>(i)] = rtaPostRing[static_cast<size_t>(idx)] * w;
+    }
+    hubFft.performRealOnlyForwardTransform(hubFftBuf.data(), true);
+
+    auto& dst = instanceHub->slots[static_cast<size_t>(hubSlotId)];
+    const double binHz = currentSampleRate / static_cast<double>(kN);
+    const double logMin = std::log2(30.0);
+    const double logMax = std::log2(16000.0);
+    for (int b = 0; b < kHubSpecBands; ++b)
+    {
+        const double f0 = std::pow(2.0, logMin + (logMax - logMin) * (static_cast<double>(b) / kHubSpecBands));
+        const double f1 = std::pow(2.0, logMin + (logMax - logMin) * (static_cast<double>(b + 1) / kHubSpecBands));
+        const int k0 = std::clamp(static_cast<int>(std::floor(f0 / binHz)), 1, kN / 2 - 1);
+        const int k1 = std::clamp(static_cast<int>(std::ceil(f1 / binHz)), k0, kN / 2 - 1);
+        double maxP = 1.0e-12;
+        for (int k = k0; k <= k1; ++k)
+        {
+            const double re = static_cast<double>(hubFftBuf[static_cast<size_t>(k * 2)]);
+            const double im = static_cast<double>(hubFftBuf[static_cast<size_t>(k * 2 + 1)]);
+            maxP = std::max(maxP, (re * re + im * im) * (4.0 / (kN * kN)));
+        }
+        const float db = static_cast<float>(std::clamp(10.0 * std::log10(maxP), -90.0, 6.0));
+        dst.specDb[static_cast<size_t>(b)].store(db, std::memory_order_relaxed);
+    }
+    dst.heartbeat.fetch_add(1u, std::memory_order_release);
 }
 } // namespace NEQ

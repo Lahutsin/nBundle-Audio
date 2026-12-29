@@ -21,6 +21,10 @@
   - Dedicated band-tuned sidechain detectors with frequency-adaptive musical ballistics, 6 dB soft knee, and optional external sidechain (`EXT SC`)
   - `Thresh` (`-48..0 dB`) and bipolar `Range` (`-12..+12 dB`) for both dynamic attenuation (de-essing, de-mudding) and dynamic upward expansion (punch, transient lift)
   - Per-band `ST / M / S` placement (including dual-mono per-band M/S routing) and stereo-linked detection in `L/R LINK` mode
+- **Pro-Q 4 Class Spectral Dynamics, 20-Band Precision Bank & Cross-Instance Hub**:
+  - **WOLA STFT Spectral Dynamics Engine** (`spectralDynDepth`, `spectralDynThresh`, `spectralDynLowHz`, `spectralDynHighHz`): 1024-pt 75%-overlap Hann WOLA per-bin resonance suppressor (`0 smp` latency & `0%` CPU when off, `768 smp` auto-PDC when active).
+  - **20-Band Expandable Precision EQ Bank**: 4 classic dynamic bands + 16 extra `TptSvf64` precision bands (`Bell`, `LowShelf`, `HighShelf`, `Notch`, `BandPass`, `AllPass`, `Tilt`) with independent per-band `ST / M / S` routing.
+  - **Lock-Free Cross-Instance `InstanceHub`**: Shared 64-track instance list publishing 32-band live spectra with automatic inter-track **Collision Detection** (`getActiveInstances()`, `computeCollisions()`).
 - **Full Mastering Feature Set & RT-Safe Engine**:
   - Zero-allocation `CachedParam` audio path (eliminating 74 per-block `juce::String` allocations) and Mono-in → Stereo-out bus handling
   - Dedicated `HPF` (`10..350 Hz`) and `LPF` (`4..30 kHz`) with `6 / 12 / 18 / 24 dB/oct` Butterworth slopes
@@ -62,7 +66,7 @@ Run `nEQAnalysis` to verify 30 Hz / 1 kHz / 16 kHz frequency accuracy across `MI
 ./JUCE/build/nEQAnalysis_artefacts/Release/nEQAnalysis
 ```
 
-Latest verified results: **11/11 PASS** (`DELTA` `-180 dB` `MIN` / `-143 dB` `LIN`, 8192-pt `LIN` sweep max audio block **`0.15 ms`**).
+Latest verified results: **13/13 PASS** (0 failures, `DELTA` `-180 dB` `MIN` / `-143 dB` `LIN`, `SpecCut3k = -8.68 dB`, `ExtraBand12 = -12.00 dB`, `HubInst = 3`, `MaxColl = 0.98`, CPU `1.31%` MIN / `0.58%` LIN).
 
 Render an updated 2x UI screenshot to `docs/Plugin.png`:
 

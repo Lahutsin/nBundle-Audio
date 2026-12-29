@@ -208,9 +208,11 @@ void NTapeProcessor::prepare(double sampleRate, int maxBlockSize)
     dryDelayWrite = 0;
 
     const int maxWobbleSamples = static_cast<int>(std::ceil(sr * 0.040)) + 64;
+    const int maxBrakeSamples  = static_cast<int>(std::ceil(sr * 2.15)) + 64;
     for (int ch = 0; ch < 2; ++ch)
     {
         wobbleDelay[static_cast<size_t>(ch)].prepare(maxWobbleSamples);
+        brakeDelay[static_cast<size_t>(ch)].prepare(maxBrakeSamples);
         satDcBlock[static_cast<size_t>(ch)].prepare(sr * 2.0, 5.0);
     }
 
@@ -245,6 +247,9 @@ void NTapeProcessor::reset() noexcept
     flutterPhase1 = 0.0;
     flutterPhase2 = 0.73;
     smoothWobbleBase = 0.0;
+    brakeSpeed = 1.0;
+    brakeReadOffset = 0.0;
+    smoothAzimuthMs = 0.0;
 
     for (int ch = 0; ch < 2; ++ch)
     {
@@ -258,6 +263,7 @@ void NTapeProcessor::reset() noexcept
         crackleVal[c] = 0.0;
 
         wobbleDelay[c].reset();
+        brakeDelay[c].reset();
         wowDriftLp1[c] = 0.0;
         wowDriftLp2[c] = 0.0;
         flutterDriftLp[c] = 0.0;
@@ -514,6 +520,12 @@ void NTapeProcessor::processChunk(juce::AudioBuffer<float>& buffer, int startSam
     float blockLastWobble = 0.0f;
     float blockLastCents = 0.0f;
 
+    const bool   brakeOn      = tapeBrakeActive.load(std::memory_order_relaxed);
+    const double brakeSec     = std::clamp(static_cast<double>(brakeTimeMs.load(std::memory_order_relaxed)) * 0.001, 0.05, 2.0);
+    const double brakeStep    = 1.0 / (brakeSec * sr);
+    const double maxBrakeDel  = static_cast<double>(brakeDelay[0].mask - 16);
+    const double targetAzMs   = std::clamp(static_cast<double>(azimuthSkewMs.load(std::memory_order_relaxed)), -0.5, 0.5);
+
     // -------------------------------------------------------------------------
     // STAGE 1 & 2 (Pre-OS): Input Gain + Noise/Vinyl + Wobble (Wow & Flutter)
     // -------------------------------------------------------------------------
@@ -721,6 +733,43 @@ void NTapeProcessor::processChunk(juce::AudioBuffer<float>& buffer, int startSam
 
         wobbleDelay[0].advance();
         wobbleDelay[1].advance();
+
+        // 2b. Authentic Tape Stop / Brake & Azimuth Stereo Head Phase Skew
+        brakeDelay[0].push(xL);
+        brakeDelay[1].push(xR);
+
+        if (brakeOn || brakeSpeed < 0.9999 || brakeReadOffset > 0.05 || std::abs(targetAzMs) > 1.0e-5 || std::abs(smoothAzimuthMs) > 1.0e-5)
+        {
+            smoothAzimuthMs += paramSlew * (targetAzMs - smoothAzimuthMs);
+
+            if (brakeOn)
+            {
+                brakeSpeed = std::max(0.0, brakeSpeed - brakeStep);
+                brakeReadOffset = std::min(maxBrakeDel, brakeReadOffset + (1.0 - brakeSpeed));
+            }
+            else
+            {
+                brakeSpeed = std::min(1.0, brakeSpeed + brakeStep * 1.15);
+                brakeReadOffset = std::max(0.0, brakeReadOffset - (brakeSpeed * 1.25 + 0.05));
+            }
+
+            const double azSmp = smoothAzimuthMs * 0.001 * sr;
+            const double dL = std::clamp(brakeReadOffset + std::max(0.0, azSmp),  0.0, maxBrakeDel);
+            const double dR = std::clamp(brakeReadOffset + std::max(0.0, -azSmp), 0.0, maxBrakeDel);
+
+            xL = brakeDelay[0].readHermite(dL);
+            xR = brakeDelay[1].readHermite(dR);
+
+            if (brakeSpeed < 0.08)
+            {
+                const double motorGain = std::clamp(brakeSpeed / 0.08, 0.0, 1.0);
+                xL *= motorGain;
+                xR *= motorGain;
+            }
+        }
+
+        brakeDelay[0].advance();
+        brakeDelay[1].advance();
 
         wetL[i] = static_cast<float>(xL);
         wetR[i] = static_cast<float>(xR);

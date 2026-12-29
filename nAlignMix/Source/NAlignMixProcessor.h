@@ -95,6 +95,9 @@ public:
     void clearSpectralIr();
     bool getSavedSpectralIr(std::array<float, kSpectralIrSize>& outIr) const;
 
+    void setStereoSkewSamples(double skewSamples) noexcept { targetStereoSkewSamples.store(std::clamp(skewSamples, -512.0, 512.0), std::memory_order_relaxed); }
+    double getStereoSkewSamples() const noexcept { return targetStereoSkewSamples.load(std::memory_order_relaxed); }
+
     void process(juce::AudioBuffer<float>& buffer,
                  juce::AudioPlayHead* playHead,
                  TrackChannel* hubChannel,
@@ -204,6 +207,8 @@ private:
     juce::AudioBuffer<float> wetScratch;
 
     double smoothedDelaySamples { 0.0 };
+    double smoothedStereoSkew   { 0.0 };
+    std::atomic<double> targetStereoSkewSamples { 0.0 };
     double smoothedPolarity { 1.0 };
     double smoothedMix { 1.0 };
     double smoothedTrim { 1.0 };

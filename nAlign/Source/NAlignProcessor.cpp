@@ -151,6 +151,7 @@ void Processor::reset()
     smoothedLowPhaseDeg = 0.0;
     smoothedLowXoverHz = 160.0;
     smoothedLowPhaseWet = 0.0;
+    smoothedSkewSamples = 0.0;
     lastPhaseDeg = -1.0;
     lastPhaseFreq = -1.0;
     lastLowPhaseDeg = -999.0;
@@ -328,12 +329,15 @@ void Processor::process(juce::AudioBuffer<float>& mainBuffer,
     const double pdcBiasTarget = pdcModeOn ? std::round(0.020 * sr) : 0.0;
     const double polSignTarget = invertPol ? -1.0 : 1.0;
     const double powerTarget = powerOn ? 1.0 : 0.0;
+    const double skewTargetSmp = static_cast<double>(stereoSkewMs.load(std::memory_order_relaxed)) * (sr * 0.001);
+    const bool phaseCancelOn = phaseCancelMonitor.load(std::memory_order_relaxed);
 
     if (firstBlockAfterReset)
     {
         firstBlockAfterReset = false;
         const double initDelayMs = autoTrackActive ? static_cast<double>(autoTrackDelayMs) : delayMsParam;
         smoothedDelaySamples = initDelayMs * (sr * 0.001) + fineSamples;
+        smoothedSkewSamples = skewTargetSmp;
         smoothedPdcBias = pdcBiasTarget;
         smoothedMix = mixTarget;
         smoothedTrimLin = trimTarget;
@@ -360,6 +364,7 @@ void Processor::process(juce::AudioBuffer<float>& mainBuffer,
         const double totalDelaySamplesTarget = effectiveDelayMs * (sr * 0.001) + fineSamples;
 
         smoothedDelaySamples += delaySmoothCoeff * (totalDelaySamplesTarget - smoothedDelaySamples);
+        smoothedSkewSamples  += delaySmoothCoeff * (skewTargetSmp - smoothedSkewSamples);
         smoothedPdcBias += delaySmoothCoeff * (pdcBiasTarget - smoothedPdcBias);
         smoothedMix += paramSmoothCoeff * (mixTarget - smoothedMix);
         smoothedTrimLin += paramSmoothCoeff * (trimTarget - smoothedTrimLin);
@@ -455,12 +460,14 @@ void Processor::process(juce::AudioBuffer<float>& mainBuffer,
                 procR = procL;
             }
         }
-        else // EXT SIDECHAIN: Sidechain is Reference, Main L/R is Target
+        else // EXT SIDECHAIN: Sidechain is Reference, Main L/R is Target (+ optional Stereo L/R internal skew!)
         {
             // With PDC +/-20ms enabled, smoothedPdcBias = +20 ms so negative delays genuinely advance Target!
             const double delayMain = std::max(0.0, smoothedPdcBias + smoothedDelaySamples);
-            const double delL = delayLines[0].readFractional(delayMain);
-            const double delR = (numCh > 1) ? delayLines[1].readFractional(delayMain) : delL;
+            const double delayL = std::max(0.0, delayMain + std::max(0.0, smoothedSkewSamples));
+            const double delayR = std::max(0.0, delayMain + std::max(0.0, -smoothedSkewSamples));
+            const double delL = delayLines[0].readFractional(delayL);
+            const double delR = (numCh > 1) ? delayLines[1].readFractional(delayR) : delL;
 
             const double wetL = applyTargetPhase(0, delL * smoothedPolSign, fullPhaseActive);
             const double wetR = (numCh > 1) ? applyTargetPhase(1, delR * smoothedPolSign, fullPhaseActive) : wetL;
@@ -488,24 +495,25 @@ void Processor::process(juce::AudioBuffer<float>& mainBuffer,
             tgtPostSample = (numCh > 1) ? 0.5 * (outL + outR) : outL;
         }
 
-        // Reference Audition Monitor routing (TARGET / SUM (R+T) / REF / DIFF)
+        // Reference Audition Monitor routing (TARGET / SUM (R+T) / REF / DIFF, plus Phase-Cancel override)
         double finalL = outL;
         double finalR = outR;
-        if (monitorMode != 0)
+        const int effMonMode = phaseCancelOn ? 3 : monitorMode;
+        if (effMonMode != 0)
         {
             if (mode == 1 && hasSidechain)
             {
-                if (monitorMode == 1) // SUM (Ref + Target)
+                if (effMonMode == 1) // SUM (Ref + Target)
                 {
                     finalL = 0.5 * (scDelL + outL);
                     finalR = 0.5 * (scDelR + outR);
                 }
-                else if (monitorMode == 2) // REF
+                else if (effMonMode == 2) // REF
                 {
                     finalL = scDelL;
                     finalR = scDelR;
                 }
-                else if (monitorMode == 3) // DIFF (Ref - Target)
+                else if (effMonMode == 3) // DIFF (Ref - Target)
                 {
                     finalL = 0.5 * (scDelL - outL);
                     finalR = 0.5 * (scDelR - outR);
@@ -513,15 +521,15 @@ void Processor::process(juce::AudioBuffer<float>& mainBuffer,
             }
             else if (numCh > 1)
             {
-                if (monitorMode == 1) // SUM (L + R mono)
+                if (effMonMode == 1) // SUM (L + R mono)
                 {
                     finalL = finalR = 0.5 * (outL + outR);
                 }
-                else if (monitorMode == 2) // REF (L mono)
+                else if (effMonMode == 2) // REF (L mono)
                 {
                     finalL = finalR = outL;
                 }
-                else if (monitorMode == 3) // DIFF (L - R mono)
+                else if (effMonMode == 3) // DIFF (L - R mono)
                 {
                     finalL = finalR = 0.5 * (outL - outR);
                 }

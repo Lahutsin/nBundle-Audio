@@ -48,7 +48,12 @@ public:
     void bindParameters(juce::AudioProcessorValueTreeState& apvts) noexcept;
     void process(juce::AudioBuffer<float>& buffer,
                  juce::AudioProcessorValueTreeState& apvts,
-                 double hostBpm = 120.0) noexcept;
+                 double hostBpm = 120.0,
+                 const juce::AudioBuffer<float>* sidechain = nullptr) noexcept;
+
+    // Organic per-voice random-walk humanize drift (0..1: pitch +/-8 ct & timing +/-1.5 ms)
+    void setHumanizeDrift(float amt01) noexcept { humanizeDriftAmt.store(std::clamp(amt01, 0.0f, 1.0f), std::memory_order_relaxed); }
+    float getHumanizeDrift() const noexcept     { return humanizeDriftAmt.load(std::memory_order_relaxed); }
 
     int getLatencySamples() const noexcept { return totalLatencySamples; }
     MeterSnapshot getMeterSnapshot() const noexcept;
@@ -613,5 +618,11 @@ private:
     std::array<std::atomic<float>, kScopePoints> scopeR {};
     std::atomic<int> scopeWriteIdx { 0 };
     int scopeDecimCounter { 0 };
+
+    // Per-voice organic random-walk humanize drift (pitch & micro-timing)
+    std::atomic<float> humanizeDriftAmt { 0.0f };
+    std::array<uint32_t, kNumVoices> driftRng { 0x13579BDFu, 0x2468ACE0u, 0x9E3779B9u, 0x85EBCA6Bu };
+    std::array<double, kNumVoices> driftPitchState {};
+    std::array<double, kNumVoices> driftDelayState {};
 };
 } // namespace NDouble

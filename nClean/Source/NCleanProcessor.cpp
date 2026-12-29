@@ -68,6 +68,29 @@ DspProcessor::DspProcessor()
         synthesisWin[static_cast<size_t>(i)] = static_cast<float>(w * kInvCola);
     }
 
+    // Symmetric Tukey (flat-top) IR window (513 taps: flat |n|<=192, cosine taper 192..256)
+    // Preserves sharp single-bin tonal passbands while eliminating circular convolution wrap-around
+    constexpr int kFlatHalf = 192;
+    for (int n = 0; n <= kGainIrHalfLen; ++n)
+    {
+        if (n <= kFlatHalf)
+        {
+            gainIrWindow[static_cast<size_t>(n)] = 1.0f;
+        }
+        else
+        {
+            const double t = static_cast<double>(n - kFlatHalf) / static_cast<double>(kGainIrHalfLen - kFlatHalf);
+            gainIrWindow[static_cast<size_t>(n)] = static_cast<float>(0.5 * (1.0 + std::cos(nbundle::dsp::kPi * t)));
+        }
+    }
+
+    for (auto& a : bandThreshOffsetDb)
+        a.store(0.0f, std::memory_order_relaxed);
+    bandThreshDbPerBin.fill(0.0f);
+    neuralGruH.fill(0.0f);
+    neuralBandPrevLog.fill(-12.0f);
+    curMag.fill(0.0f);
+
     dispInDb.fill(-96.0f);
     dispOutDb.fill(-96.0f);
     dispNoiseDb.fill(-96.0f);
@@ -93,6 +116,9 @@ void DspProcessor::bindParameters(juce::AudioProcessorValueTreeState& apvts) noe
 
     pDeClickAmount.bind(apvts, kDeClickAmount, 0.0f);
     pDeClickSens.bind(apvts, kDeClickSens, 55.0f);
+    pDeClipAmount.bind(apvts, kDeClipAmount, 0.0f);
+    pDeClipThresh.bind(apvts, kDeClipThresh, -0.3f);
+    pDePlosiveAmount.bind(apvts, kDePlosiveAmount, 0.0f);
 
     pDenoiseMode.bind(apvts, kDenoiseMode, 0.0f);
     pLearnNoise.bind(apvts, kLearnNoise, 0.0f);
@@ -113,6 +139,38 @@ void DspProcessor::prepare(double sampleRate, int /*maxBlockSize*/)
     clickEnvAlpha = 1.0 - std::exp(-1.0 / (sr * 0.025)); // 25 ms local innovation baseline
     sigEnvAlpha   = 1.0 - std::exp(-1.0 / (sr * 0.015));
     maxClickRunSamples = std::clamp(static_cast<int>(std::round(sr * 0.0022)), 24, 256);
+    earlyHops = std::clamp(static_cast<int>(std::round((0.021333 * sr) / static_cast<double>(kHopSize))), 2, kMaxEarlyHops);
+
+    // Stage 2b: De-Plosive detector & dynamic low-shelf filter setup
+    plosiveAtkFast   = 1.0 - std::exp(-1.0 / (sr * 0.0025));
+    plosiveRelFast   = 1.0 - std::exp(-1.0 / (sr * 0.035));
+    plosiveSlowCoeff = 1.0 - std::exp(-1.0 / (sr * 0.250));
+    plosiveMidCoeff  = 1.0 - std::exp(-1.0 / (sr * 0.015));
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        plosiveLowLp[static_cast<size_t>(ch)].setLowpass(sr, 160.0, 0.70710678);
+        plosiveMidBp[static_cast<size_t>(ch)].setBandpass(sr, 1100.0, 0.75);
+        plosiveShelf[static_cast<size_t>(ch)].setShelf(sr, 165.0, 0.70710678, 0.0, false);
+    }
+
+    // Precompute 22 ERB-spaced band edges (Glasberg & Moore) for Neural Voice Masker
+    {
+        auto hzToErb = [](double f) { return 21.4 * std::log10(1.0 + 0.00437 * f); };
+        auto erbToHz = [](double e) { return (std::pow(10.0, e / 21.4) - 1.0) / 0.00437; };
+        const double erbMin = hzToErb(60.0);
+        const double erbMax = hzToErb(std::min(16000.0, sr * 0.48));
+        const double binHzLocal = sr / static_cast<double>(kFftSize);
+        for (int b = 0; b <= kNeuralBands; ++b)
+        {
+            const double t = static_cast<double>(b) / static_cast<double>(kNeuralBands);
+            const double f = erbToHz(erbMin + t * (erbMax - erbMin));
+            int bin = std::clamp(static_cast<int>(std::round(f / binHzLocal)), 1, kNumBins - 1);
+            if (b > 0 && bin <= neuralBandEdges[static_cast<size_t>(b - 1)])
+                bin = std::min(kNumBins - 1, neuralBandEdges[static_cast<size_t>(b - 1)] + 1);
+            neuralBandEdges[static_cast<size_t>(b)] = bin;
+        }
+        neuralBandEdges[kNeuralBands] = kNumBins - 1;
+    }
 
     // Precompute log-spaced OLED spectrum bin ranges (20 Hz .. 20 kHz)
     constexpr double fMin = 20.0;
@@ -142,6 +200,10 @@ void DspProcessor::reset() noexcept
         for (int h = 0; h < kMaxHarmonics; ++h)
             humNotches[static_cast<size_t>(ch)][static_cast<size_t>(h)].reset();
         deClickCh[static_cast<size_t>(ch)].reset();
+        plosiveLowLp[static_cast<size_t>(ch)].reset();
+        plosiveMidBp[static_cast<size_t>(ch)].reset();
+        plosiveShelf[static_cast<size_t>(ch)].reset();
+        plosiveShelf[static_cast<size_t>(ch)].setShelf(sr, 165.0, 0.70710678, 0.0, false);
         inRing[static_cast<size_t>(ch)].fill(0.0f);
         olaRing[static_cast<size_t>(ch)].fill(0.0f);
         dryDelay[static_cast<size_t>(ch)].fill(0.0f);
@@ -161,6 +223,15 @@ void DspProcessor::reset() noexcept
     clickMeterSmooth = 0.0f;
     clickCounterAccum = 0;
     clickCounterDecaySamples = 0;
+
+    plosiveEnvLowFast = 0.0;
+    plosiveEnvLowSlow = 1.0e-4;
+    plosiveEnvMid = 1.0e-4;
+    plosiveGainDbSmooth = 0.0;
+
+    neuralGruH.fill(0.0f);
+    neuralBandPrevLog.fill(-12.0f);
+    neuralVoiceGruH = 0.0f;
 
     inWritePos = 0;
     outReadPos = 0;
@@ -194,6 +265,29 @@ void DspProcessor::reset() noexcept
     powerGain = paramsBound ? (pPower.loadBool() ? 1.0 : 0.0) : 1.0;
     mixSmooth = paramsBound ? static_cast<double>(std::clamp(pMix.load(), 0.0f, 100.0f)) * 0.01 : 1.0;
     outGainSmooth = paramsBound ? nbundle::dsp::dbToLin(static_cast<double>(pOutTrimDb.load())) : 1.0;
+
+    // Symmetric Tukey (flat-top) IR window (513 taps: flat |n|<=192, cosine taper 192..256)
+    // Preserves sharp single-bin tonal passbands while eliminating circular convolution wrap-around
+    constexpr int kFlatHalf = 192;
+    for (int n = 0; n <= kGainIrHalfLen; ++n)
+    {
+        if (n <= kFlatHalf)
+        {
+            gainIrWindow[static_cast<size_t>(n)] = 1.0f;
+        }
+        else
+        {
+            const double t = static_cast<double>(n - kFlatHalf) / static_cast<double>(kGainIrHalfLen - kFlatHalf);
+            gainIrWindow[static_cast<size_t>(n)] = static_cast<float>(0.5 * (1.0 + std::cos(nbundle::dsp::kPi * t)));
+        }
+    }
+
+    for (auto& a : bandThreshOffsetDb)
+        a.store(0.0f, std::memory_order_relaxed);
+    bandThreshDbPerBin.fill(0.0f);
+    neuralGruH.fill(0.0f);
+    neuralBandPrevLog.fill(-12.0f);
+    curMag.fill(0.0f);
 
     dispInDb.fill(-96.0f);
     dispOutDb.fill(-96.0f);
@@ -351,9 +445,273 @@ double DspProcessor::processDeClickSample(int ch, double x, float amount, float 
     return x + amt * (cleanSample - x);
 }
 
+void DspProcessor::windowSpectralGainMask(std::array<float, kNumBins>& gains) noexcept
+{
+    bool allUnity = true;
+    gainMaskWork.fill(0.0f);
+    for (int k = 0; k < kNumBins; ++k)
+    {
+        const float g = gains[static_cast<size_t>(k)];
+        if (g < 0.9999f)
+            allUnity = false;
+        gainMaskWork[static_cast<size_t>(k * 2)] = g;
+        gainMaskWork[static_cast<size_t>(k * 2 + 1)] = 0.0f;
+    }
+    if (allUnity)
+        return;
+
+    for (int k = 1; k < kFftSize / 2; ++k)
+    {
+        const size_t pos = static_cast<size_t>(k * 2);
+        const size_t neg = static_cast<size_t>((kFftSize - k) * 2);
+        gainMaskWork[neg]     =  gainMaskWork[pos];
+        gainMaskWork[neg + 1] = -gainMaskWork[pos + 1];
+    }
+
+    fft.performRealOnlyInverseTransform(gainMaskWork.data());
+
+    for (int n = 1; n <= kGainIrHalfLen; ++n)
+    {
+        const float w = gainIrWindow[static_cast<size_t>(n)];
+        gainMaskWork[static_cast<size_t>(n)] *= w;
+        gainMaskWork[static_cast<size_t>(kFftSize - n)] *= w;
+    }
+    for (int n = kGainIrHalfLen + 1; n < kFftSize - kGainIrHalfLen; ++n)
+        gainMaskWork[static_cast<size_t>(n)] = 0.0f;
+    std::fill(gainMaskWork.begin() + kFftSize, gainMaskWork.end(), 0.0f);
+
+    fft.performRealOnlyForwardTransform(gainMaskWork.data(), false);
+
+    for (int k = 0; k < kNumBins; ++k)
+        gains[static_cast<size_t>(k)] = std::clamp(gainMaskWork[static_cast<size_t>(k * 2)], 0.01f, 1.0f);
+}
+
+void DspProcessor::processDeClipFrame(float* frame, int len, float amountPct, float threshDb) noexcept
+{
+    const float amt = std::clamp(amountPct * 0.01f, 0.0f, 1.0f);
+    if (amt <= 1.0e-4f || len < 16)
+        return;
+
+    const float thr = static_cast<float>(nbundle::dsp::dbToLin(static_cast<double>(std::clamp(threshDb, -12.0f, 0.0f)))) * 0.985f;
+    const float maxAbs = std::min(3.5f, thr * 3.2f);
+
+    int i = 3;
+    while (i < len - 3)
+    {
+        if (std::abs(frame[i]) < thr)
+        {
+            ++i;
+            continue;
+        }
+
+        const float sgn = (frame[i] >= 0.0f) ? 1.0f : -1.0f;
+        const int a = i;
+        int b = i;
+        while (b + 1 < len - 3 && frame[b + 1] * sgn >= thr)
+            ++b;
+
+        const int runLen = b - a + 1;
+        if (runLen >= 1 && runLen <= 144)
+        {
+            const int i0 = a - 1;
+            const int i1 = b + 1;
+            const float y0 = frame[i0];
+            const float y1 = frame[i1];
+
+            // 2nd-order backward/forward derivative estimates at clip entry & exit
+            float m0 = 1.5f * frame[i0] - 2.0f * frame[i0 - 1] + 0.5f * frame[i0 - 2];
+            if (m0 * sgn <= 0.0f)
+                m0 = frame[i0] - frame[i0 - 1];
+            float m1 = -1.5f * frame[i1] + 2.0f * frame[i1 + 1] - 0.5f * frame[i1 + 2];
+            if (m1 * sgn >= 0.0f)
+                m1 = frame[i1 + 1] - frame[i1];
+
+            if (m0 * sgn > 1.0e-5f && m1 * sgn < -1.0e-5f)
+            {
+                const float span = static_cast<float>(i1 - i0);
+                const float d0 = m0 * span;
+                const float d1 = m1 * span;
+                for (int k = a; k <= b; ++k)
+                {
+                    const float u = static_cast<float>(k - i0) / span;
+                    const float u2 = u * u;
+                    const float u3 = u2 * u;
+                    const float h00 =  2.0f * u3 - 3.0f * u2 + 1.0f;
+                    const float h10 =         u3 - 2.0f * u2 + u;
+                    const float h01 = -2.0f * u3 + 3.0f * u2;
+                    const float h11 =         u3 -        u2;
+                    float rec = h00 * y0 + h10 * d0 + h01 * y1 + h11 * d1;
+                    // Guarantee reconstructed arch stays outward from clipped ceiling & safely bounded
+                    if (rec * sgn < frame[k] * sgn)
+                        rec = frame[k];
+                    rec = std::clamp(rec, -maxAbs, maxAbs);
+                    frame[k] = frame[k] + amt * (rec - frame[k]);
+                }
+            }
+        }
+        i = b + 1;
+    }
+}
+
+void DspProcessor::computeNeuralVoiceMask(float denoiseThreshDb,
+                                          float gMinDn,
+                                          std::array<float, kNumBins>& outGains) noexcept
+{
+    auto sigmoidf = [](float x) noexcept -> float
+    {
+        return 1.0f / (1.0f + std::exp(-std::clamp(x, -16.0f, 16.0f)));
+    };
+
+    const float binHz = static_cast<float>(sr / static_cast<double>(kFftSize));
+    float totalPower = 1.0e-12f;
+    float vocalPower = 0.0f;
+    for (int k = 0; k < kNumBins; ++k)
+    {
+        const size_t kk = static_cast<size_t>(k);
+        const float p = curPower[kk];
+        curMag[kk] = std::sqrt(std::max(0.0f, p));
+        totalPower += p;
+        const float f = static_cast<float>(k) * binHz;
+        if (f >= 140.0f && f <= 3800.0f)
+            vocalPower += p;
+    }
+    const float formantRatio = std::clamp(vocalPower / totalPower, 0.0f, 1.0f);
+
+    // 1) Harmonic Comb Pitch Strength across vocal F0 range (85..400 Hz)
+    float bestComb = 1.0f;
+    for (float f0 = 85.0f; f0 <= 400.0f; f0 += 12.5f)
+    {
+        float harmSum = 0.0f;
+        float interSum = 0.0f;
+        for (int h = 1; h <= 6; ++h)
+        {
+            const int bh = static_cast<int>(std::round((static_cast<float>(h) * f0) / binHz));
+            if (bh >= 2 && bh < kNumBins - 2)
+                harmSum += curPower[static_cast<size_t>(bh)];
+            const int bi = static_cast<int>(std::round(((static_cast<float>(h) + 0.5f) * f0) / binHz));
+            if (bi >= 2 && bi < kNumBins - 2)
+                interSum += 0.5f * (curPower[static_cast<size_t>(bi)] + curPower[static_cast<size_t>(bi + 1)]);
+        }
+        const float ratio = harmSum / std::max(1.0e-12f, interSum);
+        if (ratio > bestComb)
+            bestComb = ratio;
+    }
+    // Broadband white noise gives bestComb ~ 1.4..2.6; harmonic voice gives 15..300+
+    const float harmonicity = std::clamp((std::log2(std::max(1.0f, bestComb)) - 1.85f) / 2.3f, 0.0f, 1.0f);
+
+    // 2) Extract 22 ERB-Band Acoustic Features (Tonality, Spectral Crest, Log-Energy Flux)
+    std::array<float, kNeuralBands> bandTonality {};
+    std::array<float, kNeuralBands> bandCrest {};
+    std::array<float, kNeuralBands> bandMask {};
+    float midTonalitySum = 0.0f;
+    int midBandCount = 0;
+
+    for (int b = 0; b < kNeuralBands; ++b)
+    {
+        const int b0 = neuralBandEdges[static_cast<size_t>(b)];
+        const int b1 = std::max(b0 + 1, neuralBandEdges[static_cast<size_t>(b + 1)]);
+        const int cnt = b1 - b0;
+
+        float sumP = 0.0f;
+        float maxP = 0.0f;
+        float sumLogP = 0.0f;
+        for (int k = b0; k < b1; ++k)
+        {
+            const float p = std::max(1.0e-15f, curPower[static_cast<size_t>(k)]);
+            sumP += p;
+            if (p > maxP) maxP = p;
+            sumLogP += std::log(p);
+        }
+        const float meanP = sumP / static_cast<float>(cnt);
+        const float geoP  = std::exp(sumLogP / static_cast<float>(cnt));
+        const float flatness = std::clamp(geoP / std::max(1.0e-15f, meanP), 0.0f, 1.0f);
+        const float tonality = 1.0f - flatness;
+        const float crest    = std::clamp((maxP / std::max(1.0e-15f, meanP) - 2.6f) / 6.0f, 0.0f, 1.0f);
+
+        bandTonality[static_cast<size_t>(b)] = tonality;
+        bandCrest[static_cast<size_t>(b)]    = crest;
+
+        const float logE = std::log10(meanP + 1.0e-12f);
+        neuralBandPrevLog[static_cast<size_t>(b)] = logE;
+
+        const float fc = 0.5f * static_cast<float>(b0 + b1) * binHz;
+        if (fc >= 150.0f && fc <= 3800.0f)
+        {
+            midTonalitySum += tonality;
+            ++midBandCount;
+        }
+    }
+    const float midTonality = (midBandCount > 0) ? (midTonalitySum / static_cast<float>(midBandCount)) : 0.0f;
+
+    // 3) Global Voice-Activity GRU Cell (tracks speech presence across non-stationary noise bursts)
+    const float threshBias = -0.10f * denoiseThreshDb;
+    const float gZ = sigmoidf(2.4f * harmonicity + 1.0f * (midTonality - 0.55f) - 0.3f * neuralVoiceGruH + 0.2f);
+    const float gR = sigmoidf(1.8f * harmonicity + 0.9f * midTonality + 0.4f * neuralVoiceGruH);
+    const float gCand = std::tanh(4.2f * (harmonicity - 0.26f)
+                                + 1.6f * (midTonality - 0.60f)
+                                + 0.8f * (formantRatio - 0.35f)
+                                + threshBias
+                                + 0.45f * (gR * neuralVoiceGruH));
+    neuralVoiceGruH = (1.0f - gZ) * neuralVoiceGruH + gZ * gCand;
+    const float globalVoiceProb = sigmoidf(4.2f * neuralVoiceGruH - 0.35f);
+
+    // 4) Per-Band Recurrent GRU Speech-Presence Mask (22 ERB bands)
+    for (int b = 0; b < kNeuralBands; ++b)
+    {
+        const size_t bb = static_cast<size_t>(b);
+        const int b0 = neuralBandEdges[bb];
+        const int b1 = std::max(b0 + 1, neuralBandEdges[bb + 1]);
+        const int bMid = (b0 + b1) / 2;
+        const float fc = static_cast<float>(bMid) * binHz;
+        const float bandOffDb = bandThreshDbPerBin[static_cast<size_t>(std::clamp(bMid, 0, kNumBins - 1))];
+        const bool inVocalRange = (fc >= 110.0f && fc <= 5200.0f);
+
+        const float ev = 2.0f * (bandTonality[bb] - 0.62f)
+                       + 1.3f * bandCrest[bb]
+                       + 3.6f * (globalVoiceProb - 0.48f)
+                       + (inVocalRange ? 0.20f : -0.65f)
+                       - 0.12f * (denoiseThreshDb + bandOffDb);
+
+        float& h = neuralGruH[bb];
+        const float zb = sigmoidf(1.8f * std::abs(ev) + 0.40f);
+        const float rb = sigmoidf(0.8f * ev + 0.4f * h);
+        const float ht = std::tanh(1.65f * ev + 0.45f * (rb * h));
+        h = (1.0f - zb) * h + zb * ht;
+        bandMask[bb] = sigmoidf(4.0f * h - 0.55f);
+    }
+
+    // 5) Map 22 ERB Band Masks -> Per-Bin Gains (with local harmonic bin preservation)
+    outGains.fill(gMinDn);
+    for (int b = 0; b < kNeuralBands; ++b)
+    {
+        const int b0 = neuralBandEdges[static_cast<size_t>(b)];
+        const int b1 = (b + 1 < kNeuralBands) ? neuralBandEdges[static_cast<size_t>(b + 1)] : kNumBins;
+        const float mCur = bandMask[static_cast<size_t>(b)];
+        const float mNxt = (b + 1 < kNeuralBands) ? bandMask[static_cast<size_t>(b + 1)] : mCur;
+        const float span = static_cast<float>(std::max(1, b1 - b0));
+        for (int k = b0; k < b1 && k < kNumBins; ++k)
+        {
+            const float t = static_cast<float>(k - b0) / span;
+            float m = mCur + t * (mNxt - mCur);
+            // Preserve sharp harmonic peaks during active speech
+            if (globalVoiceProb > 0.50f && k >= 2 && k < kNumBins - 2)
+            {
+                const float localAvg = 0.25f * (curPower[static_cast<size_t>(k - 2)] + curPower[static_cast<size_t>(k - 1)]
+                                              + curPower[static_cast<size_t>(k + 1)] + curPower[static_cast<size_t>(k + 2)]);
+                if (curPower[static_cast<size_t>(k)] > localAvg * 2.5f)
+                    m = std::max(m, 0.85f * globalVoiceProb + 0.15f);
+            }
+            outGains[static_cast<size_t>(k)] = std::clamp(gMinDn + (1.0f - gMinDn) * m, gMinDn, 1.0f);
+        }
+    }
+    outGains[0] = outGains[1];
+}
+
 void DspProcessor::processSpectralFrame(int activeChannels,
                                         int denoiseMode,
                                         bool learnNow,
+                                        float deClipAmtPct,
+                                        float deClipThreshDb,
                                         float denoiseRedDb,
                                         float denoiseThreshDb,
                                         float smoothnessPct,
@@ -386,7 +744,8 @@ void DspProcessor::processSpectralFrame(int activeChannels,
         }
     }
 
-    // 1. Window & Forward Real FFT per active channel
+    // 1. Copy Frame (+ Optional RX-Style Cubic Hermite De-Clip), Window & Forward Real FFT
+    const bool deClipOn = (deClipAmtPct > 0.05f);
     for (int ch = 0; ch < activeChannels; ++ch)
     {
         auto& work = fftWork[static_cast<size_t>(ch)];
@@ -394,8 +753,12 @@ void DspProcessor::processSpectralFrame(int activeChannels,
         for (int i = 0; i < kFftSize; ++i)
         {
             const int idx = (inWritePos + i) & kInMask;
-            work[static_cast<size_t>(i)] = ring[static_cast<size_t>(idx)] * analysisWin[static_cast<size_t>(i)];
+            work[static_cast<size_t>(i)] = ring[static_cast<size_t>(idx)];
         }
+        if (deClipOn)
+            processDeClipFrame(work.data(), kFftSize, deClipAmtPct, deClipThreshDb);
+        for (int i = 0; i < kFftSize; ++i)
+            work[static_cast<size_t>(i)] *= analysisWin[static_cast<size_t>(i)];
         std::fill(work.begin() + kFftSize, work.end(), 0.0f);
         fft.performRealOnlyForwardTransform(work.data(), true);
     }
@@ -539,21 +902,89 @@ void DspProcessor::processSpectralFrame(int activeChannels,
             minSubWin[static_cast<size_t>(minSubSlot)][static_cast<size_t>(k)] = std::max(1.0e-14f, smoothedPower[static_cast<size_t>(k)]);
     }
 
-    // Select active noise floor profile + mild 3-bin spectral smoothing for variance reduction
+    // Select active noise floor profile (with Hz-accurate resampling when learnedProfileSr != sr) + 3-bin smoothing
     const bool useLearned = (denoiseMode == 1) && hasLearnedProfile.load(std::memory_order_acquire);
-    const auto& activeNoiseSrc = useLearned ? learnedNoisePsd : adaptiveNoisePsd;
+    const bool resampleLearned = useLearned && learnedProfileSr > 7999.0 && std::abs(learnedProfileSr - sr) > 1.0;
+    const double srRatio = resampleLearned ? (sr / learnedProfileSr) : 1.0;
+    auto sampleLearnedAt = [&](int k) noexcept -> float
+    {
+        if (!resampleLearned)
+            return learnedNoisePsd[static_cast<size_t>(k)];
+        const double srcBin = std::clamp(static_cast<double>(k) * srRatio, 0.0, static_cast<double>(kNumBins - 1));
+        const int b0 = static_cast<int>(std::floor(srcBin));
+        const int b1 = std::min(kNumBins - 1, b0 + 1);
+        const float frac = static_cast<float>(srcBin - static_cast<double>(b0));
+        return learnedNoisePsd[static_cast<size_t>(b0)] * (1.0f - frac)
+             + learnedNoisePsd[static_cast<size_t>(b1)] * frac;
+    };
+    auto readNoiseBin = [&](int k) noexcept -> float
+    {
+        return useLearned ? sampleLearnedAt(k) : adaptiveNoisePsd[static_cast<size_t>(k)];
+    };
     for (int k = 0; k < kNumBins; ++k)
     {
         const size_t kk = static_cast<size_t>(k);
-        const float nC = activeNoiseSrc[kk];
-        const float nL = (k > 0) ? activeNoiseSrc[kk - 1] : nC;
-        const float nR = (k + 1 < kNumBins) ? activeNoiseSrc[kk + 1] : nC;
+        const float nC = readNoiseBin(k);
+        const float nL = (k > 0) ? readNoiseBin(k - 1) : nC;
+        const float nR = (k + 1 < kNumBins) ? readNoiseBin(k + 1) : nC;
         noiseSmoothed[kk] = std::max(1.0e-15f, 0.2f * nL + 0.6f * nC + 0.2f * nR);
     }
 
-    // 5. Check if Spectral Stage is completely neutral (exact COLA unity bypass!)
+    // 5. Compute 5-Node Multi-Band Spectral Threshold Shaping Curve (log-freq interpolation)
+    {
+        static constexpr std::array<float, kThreshBands> kNodeLogHz {
+            4.78749f, // ln(120 Hz)
+            6.21461f, // ln(500 Hz)
+            7.31322f, // ln(1500 Hz)
+            8.29405f, // ln(4000 Hz)
+            9.21034f  // ln(10000 Hz)
+        };
+        std::array<float, kThreshBands> nodeDb {};
+        bool anyNonZero = false;
+        for (int b = 0; b < kThreshBands; ++b)
+        {
+            nodeDb[static_cast<size_t>(b)] = bandThreshOffsetDb[static_cast<size_t>(b)].load(std::memory_order_relaxed);
+            if (std::abs(nodeDb[static_cast<size_t>(b)]) > 0.01f)
+                anyNonZero = true;
+        }
+        if (!anyNonZero)
+        {
+            bandThreshDbPerBin.fill(0.0f);
+        }
+        else
+        {
+            const float binHzLocal = static_cast<float>(sr / static_cast<double>(kFftSize));
+            bandThreshDbPerBin[0] = nodeDb[0];
+            for (int k = 1; k < kNumBins; ++k)
+            {
+                const float lf = std::log(std::max(20.0f, static_cast<float>(k) * binHzLocal));
+                float db = nodeDb[kThreshBands - 1];
+                if (lf <= kNodeLogHz[0])
+                {
+                    db = nodeDb[0];
+                }
+                else
+                {
+                    for (int b = 0; b < kThreshBands - 1; ++b)
+                    {
+                        if (lf <= kNodeLogHz[static_cast<size_t>(b + 1)])
+                        {
+                            const float t = (lf - kNodeLogHz[static_cast<size_t>(b)])
+                                          / (kNodeLogHz[static_cast<size_t>(b + 1)] - kNodeLogHz[static_cast<size_t>(b)]);
+                            db = nodeDb[static_cast<size_t>(b)] + t * (nodeDb[static_cast<size_t>(b + 1)] - nodeDb[static_cast<size_t>(b)]);
+                            break;
+                        }
+                    }
+                }
+                bandThreshDbPerBin[static_cast<size_t>(k)] = db;
+            }
+        }
+    }
+
+    // 5b. Check if Spectral Stage is completely neutral (exact COLA unity bypass!)
     const bool denoiseActive  = (denoiseRedDb > 0.05f) && !learnNow;
     const bool dereverbActive = (dereverbAmtPct > 0.1f) && !learnNow;
+    const bool useNeuralMode  = (denoiseMode == 2) && denoiseActive;
 
     if (!denoiseActive && !dereverbActive)
     {
@@ -561,7 +992,7 @@ void DspProcessor::processSpectralFrame(int activeChannels,
         prevCleanPsd = curPower;
         // Still feed dereverb history so enabling it is seamless
         earlyPowerHist[static_cast<size_t>(earlyHistPos)] = curPower;
-        earlyHistPos = (earlyHistPos + 1) % kEarlyHops;
+        earlyHistPos = (earlyHistPos + 1) % earlyHops;
         lateReverbPsd.fill(0.0f);
     }
     else
@@ -572,6 +1003,10 @@ void DspProcessor::processSpectralFrame(int activeChannels,
         const float smoothNorm = std::clamp(smoothnessPct * 0.01f, 0.0f, 1.0f);
         const float alphaDD = 0.94f + 0.04f * smoothNorm; // 0.94..0.98 Ephraim-Malah Decision-Directed smoothing
         const float voiceNorm = std::clamp(voiceFocusPct * 0.01f, 0.0f, 1.0f);
+
+        std::array<float, kNumBins> neuralGains {};
+        if (useNeuralMode)
+            computeNeuralVoiceMask(denoiseThreshDb, gMinDn, neuralGains);
 
         const float revAmt = std::clamp(dereverbAmtPct * 0.01f, 0.0f, 1.0f);
         const float revFocus = std::clamp(dereverbFocusPct * 0.01f, 0.0f, 1.0f);
@@ -588,11 +1023,18 @@ void DspProcessor::processSpectralFrame(int activeChannels,
             const float freq = static_cast<float>(k) * binHz;
             const float pk = curPower[kk];
 
-            // --- A) Cohen OM-LSA / Ephraim-Malah Decision-Directed MMSE Spectral De-Noise ---
+            // --- A) Spectral De-Noise (Neural Recurrent Voice Mask OR Cohen OM-LSA MMSE) ---
             float gDn = 1.0f;
-            if (denoiseActive)
+            if (useNeuralMode)
             {
-                const float nEff = std::max(1.0e-15f, noiseSmoothed[kk] * threshPow * overSub);
+                gDn = neuralGains[kk];
+            }
+            else if (denoiseActive)
+            {
+                const float bandMult = (std::abs(bandThreshDbPerBin[kk]) > 0.01f)
+                    ? static_cast<float>(std::pow(10.0, static_cast<double>(bandThreshDbPerBin[kk]) * 0.1))
+                    : 1.0f;
+                const float nEff = std::max(1.0e-15f, noiseSmoothed[kk] * threshPow * bandMult * overSub);
                 const float gamma = std::clamp(pk / nEff, 1.0e-4f, 1.0e6f);
                 const float xiPrev = prevCleanPsd[kk] / nEff;
                 const float xi = std::max(1.0e-4f, alphaDD * xiPrev + (1.0f - alphaDD) * std::max(0.0f, gamma - 1.0f));
@@ -663,7 +1105,7 @@ void DspProcessor::processSpectralFrame(int activeChannels,
 
             gainRaw[kk] = std::clamp(gDn * gRev, 0.01f, 1.0f);
         }
-        earlyHistPos = (earlyHistPos + 1) % kEarlyHops;
+        earlyHistPos = (earlyHistPos + 1) % earlyHops;
 
         // 6. 3-bin Frequency Smoothing + Asymmetric Temporal Smoothing (zero musical noise)
         const float freqSmooth = 0.08f + 0.24f * smoothNorm; // center weight 0.84..0.52
@@ -684,6 +1126,9 @@ void DspProcessor::processSpectralFrame(int activeChannels,
             gainSmooth[kk] = gFinal;
             gainPrev[kk] = gFinal;
         }
+
+        // 6b. Zero-phase IR windowing of the spectral gain mask prevents circular convolution pre-echo
+        windowSpectralGainMask(gainSmooth);
 
         // 7. Apply Spectral Gains to Complex Spectrum + Mirror Conjugate Symmetry
         for (int ch = 0; ch < activeChannels; ++ch)
@@ -849,6 +1294,9 @@ void DspProcessor::process(juce::AudioBuffer<float>& buffer, int numInputChannel
 
     const float deClickAmt    = std::clamp(pDeClickAmount.load(), 0.0f, 100.0f);
     const float deClickSens   = std::clamp(pDeClickSens.load(), 0.0f, 100.0f);
+    const float deClipAmt     = std::clamp(pDeClipAmount.load(), 0.0f, 100.0f);
+    const float deClipThresh  = std::clamp(pDeClipThresh.load(), -12.0f, 0.0f);
+    const float dePlosiveAmt  = std::clamp(pDePlosiveAmount.load(), 0.0f, 100.0f);
 
     const int denoiseMode     = std::clamp(pDenoiseMode.loadInt(), 0, params::kDenoiseModeCount - 1);
     const bool learnNow       = pLearnNoise.loadBool();
@@ -865,6 +1313,7 @@ void DspProcessor::process(juce::AudioBuffer<float>& buffer, int numInputChannel
     const double targetRumbleBlend = (rumbleHz >= 20.0f) ? 1.0 : 0.0;
     const double targetHumBlend    = (deHumMode > 0 && deHumAmtPct > 0.05f) ? 1.0 : 0.0;
     const bool deClickOn           = (deClickAmt > 0.05f);
+    const bool dePlosiveOn         = (dePlosiveAmt > 0.05f) || (plosiveGainDbSmooth < -0.05);
     const double targetPower       = (powerOn && listenMode != 3) ? 1.0 : 0.0;
 
     float inPeakL = 0.0f, inPeakR = 0.0f;
@@ -969,6 +1418,38 @@ void DspProcessor::process(juce::AudioBuffer<float>& buffer, int numInputChannel
             }
         }
 
+        // 3b) Stage 2b: Zero-Latency Dynamic De-Plosive (20-165 Hz air-blast suppressor)
+        if (dePlosiveOn)
+        {
+            const double monoS2 = (activeCh > 1) ? 0.5 * (s2[0] + s2[1]) : s2[0];
+            const double lowSig = plosiveLowLp[0].process(monoS2);
+            const double midSig = plosiveMidBp[0].process(monoS2);
+            const double absLow = std::abs(lowSig);
+            const double absMid = std::abs(midSig);
+
+            plosiveEnvLowFast += ((absLow > plosiveEnvLowFast) ? plosiveAtkFast : plosiveRelFast) * (absLow - plosiveEnvLowFast);
+            plosiveEnvLowSlow += plosiveSlowCoeff * (absLow - plosiveEnvLowSlow);
+            plosiveEnvMid     += plosiveMidCoeff  * (absMid - plosiveEnvMid);
+
+            const double subToMid   = plosiveEnvLowFast / std::max(0.012, plosiveEnvMid * 0.90);
+            const double burstRatio = plosiveEnvLowFast / std::max(0.012, plosiveEnvLowSlow * 1.15);
+            const double plosiveScore = std::max(0.0, std::min(subToMid, burstRatio) - 1.20);
+            const double targetCutDb = (dePlosiveAmt > 0.05f)
+                ? (-std::clamp(plosiveScore * 8.0, 0.0, 22.0) * (static_cast<double>(dePlosiveAmt) * 0.01))
+                : 0.0;
+
+            const double gCoeff = (targetCutDb < plosiveGainDbSmooth) ? plosiveAtkFast : plosiveRelFast;
+            plosiveGainDbSmooth += gCoeff * (targetCutDb - plosiveGainDbSmooth);
+
+            if ((i & 3) == 0)
+            {
+                for (int c = 0; c < activeCh; ++c)
+                    plosiveShelf[static_cast<size_t>(c)].setShelf(sr, 165.0, 0.70710678, plosiveGainDbSmooth, false);
+            }
+            for (int c = 0; c < activeCh; ++c)
+                s2[c] = plosiveShelf[static_cast<size_t>(c)].process(s2[c]);
+        }
+
         // Store Stage 2 output in 1024-sample alignment ring (for NOISE ONLY spectral residual audition)
         stage2Delay[0][static_cast<size_t>(delayWritePos)] = static_cast<float>(s2[0]);
         if (activeCh > 1)
@@ -988,6 +1469,7 @@ void DspProcessor::process(juce::AudioBuffer<float>& buffer, int numInputChannel
         {
             hopCount = 0;
             processSpectralFrame(activeCh, denoiseMode, learnNow,
+                                 deClipAmt, deClipThresh,
                                  denoiseRedDb, denoiseThrDb, smoothnessPct,
                                  dereverbAmt, dereverbTail, dereverbFocus, voiceFocus);
         }
@@ -1088,5 +1570,24 @@ void DspProcessor::clearLearnedNoiseProfile() noexcept
     }
     hasLearnedProfile.store(false, std::memory_order_release);
     pendingProfileReload.store(true, std::memory_order_release);
+}
+
+void DspProcessor::setBandThresholdOffsetDb(int bandIndex, float offsetDb) noexcept
+{
+    if (bandIndex >= 0 && bandIndex < kThreshBands)
+        bandThreshOffsetDb[static_cast<size_t>(bandIndex)].store(std::clamp(offsetDb, -18.0f, 18.0f), std::memory_order_relaxed);
+}
+
+float DspProcessor::getBandThresholdOffsetDb(int bandIndex) const noexcept
+{
+    if (bandIndex >= 0 && bandIndex < kThreshBands)
+        return bandThreshOffsetDb[static_cast<size_t>(bandIndex)].load(std::memory_order_relaxed);
+    return 0.0f;
+}
+
+void DspProcessor::resetBandThresholdOffsets() noexcept
+{
+    for (auto& a : bandThreshOffsetDb)
+        a.store(0.0f, std::memory_order_relaxed);
 }
 } // namespace NClean
