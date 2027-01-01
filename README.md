@@ -1,6 +1,6 @@
 # nBundle-Audio
 
-A suite of **34 studio audio plugins** for mixing, mastering, audio restoration, guitar/bass amp modeling, vocal production, sound design, drums, performance, and metering, unified under an **Obsidian & Champagne Gold** visual design.
+A suite of **35 studio audio plugins** for mixing, mastering, audio restoration, guitar/bass amp modeling, vocal production, sound design, drums, performance, and metering, unified under an **Obsidian & Champagne Gold** visual design.
 
 - **Formats**: `AU` (macOS), `VST3`, `CLAP` (optional via `clap-juce-extensions`)
 - **Shared Features**: Unified preset browser (Factory + User XML presets with in-overlay rename/delete and favourites), tactile hardware-styled rotary knobs with right-click typed numeric entry and tabular monospace readouts, `TooltipWindow` across the suite, A/B comparison, Undo/Redo, persistent UI scaling (`75%–150%`), click-to-reset IEC `MeterBridge` v2 with peak-hold & clip readout, lock-free cached parameters, async PDC reporting, and `OutputSafetyGuard` protection against clipping, `NaN`/`Inf`, and sudden level spikes
@@ -8,7 +8,7 @@ A suite of **34 studio audio plugins** for mixing, mastering, audio restoration,
 
 ---
 
-## Plugin Catalog (34 Plugins)
+## Plugin Catalog (35 Plugins)
 
 ### 1. Dynamics, Transients & Mastering
 | Plugin | Purpose | Key Features | UI |
@@ -63,6 +63,7 @@ A suite of **34 studio audio plugins** for mixing, mastering, audio restoration,
 | **[nRASS](./nRASS/)** | Real-Time Acoustic & Spectral Suite | Off-thread 7/8-stage multirate `MR-FFT` (`0.73 Hz` LF / `21 ms` HF, `0.14%` CPU), `MIX SPECTRUM` (`L+R`/`M`/`S` + Target Curves + Resonance Callouts), `H1` Transfer Fn + `Coherence`, Multi-Mic `Spatial Averaging` (Power & Complex), `LINK TX-RX`, `Live IR/ETC/RT60`, `RTA + Spectrograph`, IEC 61672 `1m/15m LAeq` Compliance Logger + Alarm & CSV Export | [Mix_Spectrum.png](./nRASS/docs/Mix_Spectrum.png) |
 | **[nDrumix](./nDrumix/)** | Multi-Out Drum Sampler | 32-pad lock-free drum machine (32 stereo outs, 128 voices), Per-Pad FX Strip (`TPT SVF` Filter, `ADAA1` Punch Drive, Pitch Env, Transient Shaper), up to 8 Velocity & Round-Robin Layers, 16-Step Sequencer + `.mid` export, XO-style `2D MAP` & 1-click `SIMILAR` swap, AHDSR, `NDK1`/`NDK2`+`EXT3` kits | [Plugin.png](./nDrumix/docs/Plugin.png) |
 | **[nSynth](./nSynth/)** | Polyphonic Synthesizer | Dual-layer 128-voice MPE synth, Drag-and-Drop Mod Matrix + 16 MSEGs, DDS1 Multi-Frame Wavetable Scan & `Phase Warp`, Serum/Vital multi-frame `.wav` import & FFT `SPECTRAL MORPH`, 8 reorderable FX including 3-Band **OTT Multiband Compressor**, Per-Layer Arp, Live Scope | [Plugin.png](./nSynth/docs/Plugin.png) |
+| **[n1080](./n1080/)** | 64-Voice 2U Rack Synthesizer | Brand-free hardware-accurate 2U rackmount PCM synth module with exact front-panel buttons, backlit `40×2` LCD, `VALUE` jog dial, `VOLUME (PUSH: PREVIEW)`, `PALETTE`/`COMPARE`/`WRITE`/`ROM PLAY`, 64-voice 4-Tone **10 Structures** (incl. Ring Mod & Boost), 128-wave 32 kHz PCM ROM + FXM, **40 EFX** + Chorus + 8-mode FDN Reverb, 16-part `PERFORM`/`GM` & `RHYTHM` modes, plus toggleable Deep Editor & Playable Keyboard | [Plugin.png](./n1080/docs/Plugin.png) |
 
 ---
 
